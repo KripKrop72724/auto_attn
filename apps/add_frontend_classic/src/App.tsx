@@ -1107,6 +1107,6 @@ export default function App() {
     path: '*',
     element: <DashboardApp />,
     errorElement: <RouteErrorBoundary />,
-  }], { basename: CLASSIC_BASE }), [])
+  }], { basename: CLASSIC_BASE || '/' }), [])
   return <RouterProvider router={router} />
 }

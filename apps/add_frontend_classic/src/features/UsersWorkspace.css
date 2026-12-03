@@ -13,6 +13,7 @@
 .terminal-picker-facts dd { white-space: nowrap; }
 .terminal-picker-popover { width: 100%; min-width: 0; max-height: inherit; display: flex; flex-direction: column; overflow: hidden; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); }
 .terminal-picker-popover .search-field { flex: none; margin-bottom: 6px; }
+.terminal-picker-spares { flex: none; min-height: 36px; margin: 0 4px 6px; color: var(--text-secondary); font-size: 13px; cursor: pointer; }
 .terminal-picker-results { max-height: calc(var(--anchored-max-height, 520px) - 70px); display: grid; align-content: start; gap: 2px; overflow: auto; overscroll-behavior: contain; }
 .terminal-picker-results > button { width: 100%; min-height: 56px; display: grid; grid-template-columns: minmax(0, 1fr) auto 16px; align-items: center; gap: 12px; padding: 8px 10px 8px 12px; border: 0; border-radius: var(--radius-sm); color: var(--text); background: transparent; text-align: left; }
 .terminal-picker-results > button:hover, .terminal-picker-results > button:focus-visible { outline: none; background: var(--surface-hover); }
