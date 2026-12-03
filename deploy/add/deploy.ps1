@@ -1047,6 +1047,11 @@ try {
         $phaseClock.Restart()
         Wait-Endpoint -Uri "http://127.0.0.1:8096/health/ready"
         Wait-Endpoint -Uri "http://127.0.0.1:8095/health/ui"
+        # The main screens at /, the new screens' preview at /new/ and the
+        # public status page (docs/add-ui-paths.md).
+        Wait-Endpoint -Uri "http://127.0.0.1:8095/"
+        Wait-Endpoint -Uri "http://127.0.0.1:8095/new/"
+        Wait-Endpoint -Uri "http://127.0.0.1:8095/status"
         Assert-OrdsContainerAuthentication -AllowUnavailable:$allowDegradedOrds
         Write-DeployTiming -Phase "local_endpoints_and_ords" -Clock $phaseClock
         $postRevision = Get-DatabaseRevision -DatabaseUser $dbUser -DatabaseName $dbName

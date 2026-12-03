@@ -1,5 +1,11 @@
 # ADD frontend operations
 
+> **Where these screens are:** this page describes the new screens
+> (`apps/add_frontend`), which are a preview at `/new/`. The main screens
+> (`apps/add_frontend_classic`) are at `/`. Every page address below is under
+> `/new/` (for example `/new/home`); `/status` stays where it is. See
+> [add-ui-paths.md](add-ui-paths.md).
+
 The Attendance Device Dashboard is the single administrator interface for State Life's attendance devices. **Home** is the first page; **Devices**, **Attendance**, **Problems** and **People** are the everyday pages, and **Advanced tools** holds **Recover attendance**, **Software updates**, **Set up a device** and **Settings**. Old addresses (`/fleet`, `/users`, `/alerts`, `/reconciliation`, `/firmware`) redirect to the new pages with their filters kept. The same safety and audit boundaries apply on desktop and mobile.
 
 ## Navigation and live state
@@ -29,7 +35,7 @@ Every device, the ones that need attention first, then by name with numbers in o
 
 ### Settings
 
-"Show technical details" (opens every Technical details box), check-in phone messages (the settings dialog and its password step are unchanged), contact IT, and **Use the old screens for now** (`/classic/`).
+"Show technical details" (opens every Technical details box), check-in phone messages (the settings dialog and its password step are unchanged), contact IT, and **Open the main screens** (`/`).
 
 ### People (was Users)
 
@@ -87,8 +93,9 @@ Frontend and additive backend contracts ship as one exact-SHA replacement. Run t
 
 The dashboard pages are `/home` (the default), `/devices` and `/devices/{connector}` (the device panel),
 `/attendance`, `/problems`, `/people` and `/people/{connector}`, `/recover` (`?tab=recoveries | unreadable | held`),
-`/updates` (`?tab=overview | updates | versions`), `/setup` and `/settings`. `/status` is the public page and is
-separate. Old addresses keep working: `/fleet` opens Home, `/fleet/{connector}` the device, `/users` People,
+`/updates` (`?tab=overview | updates | versions`), `/setup` and `/settings`, all under `/new/` while these screens
+are a preview (`/new/home`, …; nginx sends a bookmark such as `/home` to `/new/home`). `/status` is the public page and
+is separate. Old addresses keep working: `/fleet` opens Home, `/fleet/{connector}` the device, `/users` People,
 `/alerts` Problems, `/reconciliation` Recover attendance (old tab names are translated, `job_id` and `device_id`
 kept), `/firmware` Software updates and `/firmware?tab=prepare` Set up a device; very old `#users`-style links work
 too. Every redirect keeps the query string and `?division=`; `routing.ts` `legacyRedirect()` holds the table and
