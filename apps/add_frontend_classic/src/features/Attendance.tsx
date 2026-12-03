@@ -15,6 +15,7 @@ import {
   relativeTime, statusPattern,
 } from '../App'
 import { Icon } from '../Icon'
+import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
 import { humanizeStatus } from '../status'
 import type { RealtimeState } from '../realtime'
 import type { AttendanceEvent, CheckinNotificationOverview, CheckinNotificationStatus, Device } from '../types'
@@ -402,7 +403,7 @@ function AllAttendanceEvents({
 
         <div className="attendance-primary-filters">
           <label className="search-field"><span className="sr-only">Search employee name, user ID, or UID</span><Icon name="search" /><input type="search" value={filters.q} onChange={(event) => setFilters({ ...filters, q: event.target.value })} placeholder="Search employee, user ID, or UID" /></label>
-          <label><span className="sr-only">Attendance device</span><select value={filters.device_id} onChange={(event) => setFilters({ ...filters, device_id: event.target.value })}><option value="">All devices</option>{devices.map((device) => <option key={device.connector_id} value={device.connector_id}>{device.display_name}</option>)}</select></label>
+          <label><span className="sr-only">Attendance device</span><select value={filters.device_id} onChange={(event) => setFilters({ ...filters, device_id: event.target.value })}><option value="">All devices</option>{pickerDevices(devices, { keepId: filters.device_id }).map((device) => <option key={device.connector_id} value={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select></label>
           <div className="segmented-control attendance-range" role="group" aria-label="Attendance range">
             {([
               ['latest', 'Latest'], ['today', 'Today'], ['last24', '24 hours'], ['custom', 'Custom'],

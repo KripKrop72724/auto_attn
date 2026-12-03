@@ -12,6 +12,7 @@ import {
 import { Icon } from '../Icon'
 import { AnchoredLayer } from '../AnchoredLayer'
 import { humanizeStatus } from '../status'
+import { isSpareDevice, pickerDevices, spareDeviceCount } from '../lib/devicePickers'
 import type {
   Command, Device, DeviceUser, HistoricalIdentityReport, IdentityConflictReport,
   IdentityIntegrity, UserDeletionJob,
@@ -62,13 +63,15 @@ function TerminalPicker({
   onSelect: (id: string) => void
 }) {
   const [query, setQuery] = useState('')
+  const [showSpares, setShowSpares] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
   const cardRef = useRef<HTMLElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
   const selected = detail || devices.find((device) => device.connector_id === selectedDeviceId)
   const terminalName = selected?.zkt?.model || (selected?.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'ZKT terminal')
-  const shown = devices.filter((device) =>
+  const spareCount = spareDeviceCount(devices)
+  const shown = pickerDevices(devices, { includeSpares: showSpares, keepId: selectedDeviceId }).filter((device) =>
     `${device.display_name} ${device.zone_name} ${device.zone_id} ${device.zkt?.serial || ''}`
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
@@ -109,7 +112,7 @@ function TerminalPicker({
           <div><dt>Snapshot</dt><dd>{selected.zkt?.snapshot_complete ? 'Complete' : 'Pending'}</dd></div>
           <div><dt>Last contact</dt><dd>{relativeTime(selected.last_seen_at)}</dd></div>
         </dl>}
-        {selected && <StatusBadge state={selected.state} live={selected.connected} />}
+        {selected && <StatusBadge state={isSpareDevice(selected) ? 'SPARE' : selected.state} live={!isSpareDevice(selected) && selected.connected} />}
         <button ref={triggerRef} className={`button ${selected ? 'secondary' : 'primary'}`} type="button" aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? 'authorized-terminal-options' : undefined} onClick={() => onOpenChange(!open)}><Icon name="search" /> {selected ? 'Change terminal' : 'Select terminal'}</button>
       </div>
       {open && (
@@ -123,6 +126,7 @@ function TerminalPicker({
         >
           <div className="terminal-picker-popover" aria-label="Choose an authorized terminal">
           <label className="search-field"><span className="sr-only">Search terminals</span><Icon name="search" /><input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'ArrowDown') { event.preventDefault(); resultsRef.current?.querySelector<HTMLButtonElement>('[role="option"]')?.focus() } else if (event.key === 'Escape') closePicker() }} placeholder="Search terminal, zone, or serial" /></label>
+          {spareCount > 0 && <label className="check-row terminal-picker-spares"><input type="checkbox" checked={showSpares} onChange={(event) => setShowSpares(event.target.checked)} /> Show spare devices ({spareCount.toLocaleString()})</label>}
           <div id="authorized-terminal-options" ref={resultsRef} className="terminal-picker-results" role="listbox" aria-label="Authorized terminals">
             {shown.map((device, index) => (
               <button
@@ -134,7 +138,7 @@ function TerminalPicker({
                 onClick={() => { closePicker(false); onSelect(device.connector_id) }}
               >
                 <span><strong>{device.display_name}</strong><small>{device.zone_name} · {device.zkt?.serial || 'Serial pending'}</small></span>
-                <span><StatusBadge state={device.state} /><small>{device.zkt?.user_count == null ? 'Users pending' : `${device.zkt.user_count.toLocaleString()} users`} · {relativeTime(device.last_seen_at)}</small></span>
+                <span><StatusBadge state={isSpareDevice(device) ? 'SPARE' : device.state} /><small>{device.zkt?.user_count == null ? 'Users pending' : `${device.zkt.user_count.toLocaleString()} users`} · {relativeTime(device.last_seen_at)}</small></span>
                 {device.connector_id === selectedDeviceId ? <Icon name="check" /> : <Icon name="chevron" />}
               </button>
             ))}

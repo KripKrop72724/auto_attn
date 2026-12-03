@@ -607,3 +607,62 @@ describe('Selected-terminal users workspace', () => {
     expect((screen.getByRole('button', { name: 'Confirm operation' }) as HTMLButtonElement).disabled).toBe(false)
   })
 })
+
+describe('Users terminal picker spare devices', () => {
+  const spare: Device = {
+    ...device, connector_id: 'connector-spare', hardware_id: 'hw-spare', display_name: 'Reserve board', state: 'OFFLINE', connected: false,
+    is_spare: true, zkt: { ...device.zkt!, serial: 'SPARE0001' },
+  }
+
+  function PickerHarness({ devices, selectedDeviceId = '' }: { devices: Device[]; selectedDeviceId?: string }) {
+    const toast = useToast()
+    return <UsersView devices={devices} selectedDeviceId={selectedDeviceId} onSelectDevice={() => {}} revision={0} toast={toast} refreshFleet={async () => {}} />
+  }
+
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+    window.history.replaceState(null, '', '/')
+  })
+
+  it('offers active devices by default and shows spares last with a Spare badge only when asked', async () => {
+    vi.stubGlobal('fetch', workspaceFetch())
+    // With no terminal chosen yet the picker opens by itself.
+    render(<PickerHarness devices={[spare, device]} />)
+    const listbox = await screen.findByRole('listbox', { name: 'Authorized terminals' })
+    expect(within(listbox).getAllByRole('option').map((option) => option.textContent)).toEqual([expect.stringContaining('SLICTOWER · 3rd Floor')])
+    const toggle = screen.getByRole('checkbox', { name: 'Show spare devices (1)' }) as HTMLInputElement
+    expect(toggle.checked).toBe(false)
+
+    fireEvent.click(toggle)
+    const options = within(listbox).getAllByRole('option')
+    expect(options.map((option) => option.textContent)).toEqual([expect.stringContaining('SLICTOWER · 3rd Floor'), expect.stringContaining('Reserve board')])
+    expect(within(options[1]).getByLabelText('Status: SPARE').textContent).toContain('Spare')
+    expect(within(options[1]).queryByLabelText('Status: OFFLINE')).toBeNull()
+
+    fireEvent.click(toggle)
+    expect(within(listbox).getAllByRole('option')).toHaveLength(1)
+  })
+
+  it('has no spare toggle when there are no spares', async () => {
+    vi.stubGlobal('fetch', workspaceFetch())
+    render(<PickerHarness devices={[device]} />)
+    await screen.findByRole('listbox', { name: 'Authorized terminals' })
+    expect(screen.queryByRole('checkbox', { name: /Show spare devices/ })).toBeNull()
+  })
+
+  it('keeps an already selected spare listed and marked as a spare', async () => {
+    const selectedSpare: Device = { ...device, is_spare: true }
+    const active: Device = { ...device, connector_id: 'connector-two', hardware_id: 'hw-two', display_name: 'Lahore Davis Road', zkt: { ...device.zkt!, serial: 'ACTIVE0002' } }
+    vi.stubGlobal('fetch', workspaceFetch({ selectedDevice: selectedSpare }))
+    render(<PickerHarness devices={[selectedSpare, active, spare]} selectedDeviceId="connector-one" />)
+    const current = screen.getByRole('region', { name: 'Selected terminal' })
+    await waitFor(() => expect(within(current).getAllByLabelText('Status: SPARE').length).toBeGreaterThan(0))
+    fireEvent.click(within(current).getByRole('button', { name: /Change terminal/i }))
+    const listbox = await screen.findByRole('listbox', { name: 'Authorized terminals' })
+    const options = within(listbox).getAllByRole('option')
+    expect(options.map((option) => option.textContent)).toEqual([expect.stringContaining('Lahore Davis Road'), expect.stringContaining('SLICTOWER · 3rd Floor')])
+    expect(options[1].getAttribute('aria-selected')).toBe('true')
+    expect(within(options[1]).getByLabelText('Status: SPARE')).toBeTruthy()
+  })
+})

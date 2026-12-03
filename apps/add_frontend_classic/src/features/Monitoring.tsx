@@ -5,6 +5,7 @@ import {
   relativeTime, useToast,
 } from '../App'
 import { Icon } from '../Icon'
+import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
 import type {
   Alert, AlertQueueResponse, AlertQueueTotals, AttendanceQuarantineItem,
   AttendanceQuarantineResponse, AttendanceQuarantineReveal, Device,
@@ -248,7 +249,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         <div className="segmented-control" role="group" aria-label="Alert queue">
           {queueTabs.map((item) => <button key={item.id} type="button" className={queue === item.id ? 'active' : ''} aria-pressed={queue === item.id} onClick={() => setQueue(item.id)}>{item.label} <span>{totals[item.total]}</span></button>)}
         </div>
-        <div className="queue-selects"><label><span>Severity</span><select value={severity} onChange={(event) => setSeverity(event.target.value)}><option value="ALL">All severities</option><option value="CRITICAL">Critical</option><option value="HIGH">High</option><option value="WARNING">Warning</option></select></label><label><span>Device</span><select value={deviceId} onChange={(event) => setDeviceId(event.target.value)}><option value="ALL">All devices</option>{devices.map((device) => <option key={device.connector_id} value={device.connector_id}>{device.display_name}</option>)}</select></label></div>
+        <div className="queue-selects"><label><span>Severity</span><select value={severity} onChange={(event) => setSeverity(event.target.value)}><option value="ALL">All severities</option><option value="CRITICAL">Critical</option><option value="HIGH">High</option><option value="WARNING">Warning</option></select></label><label><span>Device</span><select value={deviceId} onChange={(event) => setDeviceId(event.target.value)}><option value="ALL">All devices</option>{pickerDevices(devices, { keepId: deviceId }).map((device) => <option key={device.connector_id} value={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select></label></div>
       </section>
       <section className="alert-list">
         {error && <div className="panel message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" onClick={() => void load()}>Retry queue</button></div>}

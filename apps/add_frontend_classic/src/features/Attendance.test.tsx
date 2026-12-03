@@ -273,6 +273,17 @@ describe('Live attendance workspace', () => {
     expect(within(row).getByLabelText('Status: BLOCKED IDENTITY')).toBeTruthy()
   })
 
+  it('offers only active devices in the device filter but still names punches from a spare', async () => {
+    const spare: Device = { ...device, connector_id: 'connector-spare', display_name: 'Reserve board', is_spare: true, zkt: { ...device.zkt!, serial: 'SPARE0001' } }
+    vi.stubGlobal('fetch', vi.fn(async () => response({ rows: [event({ device_serial: 'SPARE0001' })], next_cursor: null })))
+    render(<AttendanceView {...attendanceProps} devices={[spare, device]} />)
+
+    const row = await screen.findByRole('article', { name: /Ayesha Khan, Check in/i })
+    expect(within(row).getByText('Reserve board')).toBeTruthy()
+    const select = screen.getByLabelText('Attendance device') as HTMLSelectElement
+    expect(Array.from(select.options).map((option) => option.textContent)).toEqual(['All devices', 'SLICTOWER · 3rd Floor'])
+  })
+
   it('keeps the provenance warning when connector custody is unavailable', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => response({
       rows: [event({ device_serial: null, source_connector: null })], next_cursor: null,

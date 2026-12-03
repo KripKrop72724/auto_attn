@@ -15,6 +15,7 @@ import {
   useToast,
 } from '../App'
 import { Icon } from '../Icon'
+import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
 import type {
   AttendanceRepairCandidates,
   AttendanceRepairJob,
@@ -959,9 +960,9 @@ export function EmployeeRepair({
               Attendance machine
               <select value={deviceId} onChange={(event) => setDeviceId(event.target.value)}>
                 <option value="">Choose a machine</option>
-                {devices.map((device) => (
+                {pickerDevices(devices, { keepId: deviceId }).map((device) => (
                   <option key={device.connector_id} value={device.connector_id}>
-                    {device.display_name} · {device.zone_name}
+                    {deviceOptionLabel(device, `${device.display_name} · ${device.zone_name}`)}
                   </option>
                 ))}
               </select>
