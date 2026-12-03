@@ -71,11 +71,15 @@ function TerminalPicker({
   const selected = detail || devices.find((device) => device.connector_id === selectedDeviceId)
   const terminalName = selected?.zkt?.model || (selected?.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'ZKT terminal')
   const spareCount = spareDeviceCount(devices)
-  const shown = pickerDevices(devices, { includeSpares: showSpares, keepId: selectedDeviceId }).filter((device) =>
+  const matchesQuery = (device: Device) =>
     `${device.display_name} ${device.zone_name} ${device.zone_id} ${device.zkt?.serial || ''}`
       .toLowerCase()
-      .includes(query.trim().toLowerCase()),
-  )
+      .includes(query.trim().toLowerCase())
+  const shown = pickerDevices(devices, { includeSpares: showSpares, keepId: selectedDeviceId }).filter(matchesQuery)
+  const shownIds = new Set(shown.map((device) => device.connector_id))
+  const hiddenSpareMatches = showSpares
+    ? 0
+    : devices.filter((device) => isSpareDevice(device) && !shownIds.has(device.connector_id) && matchesQuery(device)).length
 
   useEffect(() => {
     if (open) window.setTimeout(() => searchRef.current?.focus(), 0)
@@ -142,7 +146,9 @@ function TerminalPicker({
                 {device.connector_id === selectedDeviceId ? <Icon name="check" /> : <Icon name="chevron" />}
               </button>
             ))}
-            {!shown.length && <div className="empty-state compact"><Icon name="search" /><p>No authorized terminals match this search.</p></div>}
+            {!shown.length && <div className="empty-state compact"><Icon name="search" /><p>{hiddenSpareMatches
+              ? `No active terminals match. ${hiddenSpareMatches.toLocaleString()} spare ${hiddenSpareMatches === 1 ? 'device matches' : 'devices match'}: tick Show spare devices to see ${hiddenSpareMatches === 1 ? 'it' : 'them'}.`
+              : 'No authorized terminals match this search.'}</p></div>}
           </div>
           </div>
         </AnchoredLayer>

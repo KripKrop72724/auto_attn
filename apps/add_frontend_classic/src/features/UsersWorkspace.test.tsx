@@ -644,6 +644,21 @@ describe('Users terminal picker spare devices', () => {
     expect(within(listbox).getAllByRole('option')).toHaveLength(1)
   })
 
+  it('says when a search only matches hidden spare devices', async () => {
+    vi.stubGlobal('fetch', workspaceFetch())
+    render(<PickerHarness devices={[spare, device]} />)
+    const listbox = await screen.findByRole('listbox', { name: 'Authorized terminals' })
+    fireEvent.change(screen.getByPlaceholderText('Search terminal, zone, or serial'), { target: { value: 'SPARE0001' } })
+    expect(within(listbox).queryAllByRole('option')).toHaveLength(0)
+    expect(within(listbox).getByText('No active terminals match. 1 spare device matches: tick Show spare devices to see it.')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Show spare devices (1)' }))
+    expect(within(listbox).getAllByRole('option').map((option) => option.textContent)).toEqual([expect.stringContaining('Reserve board')])
+
+    fireEvent.change(screen.getByPlaceholderText('Search terminal, zone, or serial'), { target: { value: 'no such terminal' } })
+    expect(within(listbox).getByText('No authorized terminals match this search.')).toBeTruthy()
+  })
+
   it('has no spare toggle when there are no spares', async () => {
     vi.stubGlobal('fetch', workspaceFetch())
     render(<PickerHarness devices={[device]} />)
