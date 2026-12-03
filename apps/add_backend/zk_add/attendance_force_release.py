@@ -51,6 +51,7 @@ from zk_add.models import (
     TerminalRecordManifest,
 )
 from zk_add.ords_states import ORDS_ACKNOWLEDGED_STATUSES
+from zk_add.redundancy import provenance_hardware_id
 from zk_add.service import attendance_device_time_is_plausible, create_command, oracle_payload
 from zk_add.settings import settings
 from zk_add.time_utils import ensure_utc, utc_now
@@ -143,7 +144,7 @@ def _binding(task, connector):
         and not connector.is_spare
         and terminal
         and terminal.terminal_binding_state == "CONFIRMED"
-        and task.hardware_id == connector.hardware_id
+        and task.hardware_id == provenance_hardware_id(connector)
         and task.terminal_serial
         and task.terminal_serial == terminal.serial == terminal.confirmed_serial
     )
@@ -210,7 +211,7 @@ def create_check(session, *, actor, request):
                 job_id=job.id,
                 connector_id=connector.id,
                 terminal_serial=terminal.confirmed_serial if terminal else None,
-                hardware_id=connector.hardware_id,
+                hardware_id=provenance_hardware_id(connector),
                 high_water_id=boundaries.get(connector.id, 0),
                 baseline_revision=(terminal.identity_snapshot_revision or 0) if terminal else 0,
             )
@@ -678,7 +679,7 @@ def identity_proof(session, event, connector, task=None, *, scan_cache=None):
         "device_user_id": user.id,
         "cnic_hash": user.cnic_lookup_hash,
         "terminal": event.device_serial,
-        "hardware_id": connector.hardware_id,
+        "hardware_id": provenance_hardware_id(connector),
     }, None
 
 

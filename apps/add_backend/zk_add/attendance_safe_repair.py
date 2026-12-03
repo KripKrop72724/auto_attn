@@ -34,6 +34,7 @@ from zk_add.models import (
     OrdsOutbox,
 )
 from zk_add.ords_states import ORDS_ACKNOWLEDGED_STATUSES
+from zk_add.redundancy import provenance_hardware_id
 from zk_add.service import ensure_attendance_ords_outbox, upsert_alert
 from zk_add.settings import settings
 from zk_add.time_utils import ensure_utc, utc_now
@@ -208,7 +209,7 @@ def create_check(
                 terminal_serial=connector.zkt_device.confirmed_serial
                 if connector.zkt_device
                 else None,
-                hardware_id=connector.hardware_id,
+                hardware_id=provenance_hardware_id(connector),
                 high_water_id=boundaries.get(connector.id, 0),
             )
         )
@@ -227,7 +228,7 @@ def create_check(
 
 def _task_matches(task: Task, connector: Connector) -> bool:
     zkt = connector.zkt_device
-    return connector.hardware_id == task.hardware_id and bool(
+    return provenance_hardware_id(connector) == task.hardware_id and bool(
         zkt and zkt.confirmed_serial == task.terminal_serial and zkt.serial == task.terminal_serial
     )
 
