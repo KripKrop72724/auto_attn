@@ -263,7 +263,7 @@ def test_comm_key_terminal_change_is_refused_on_a_grouped_terminal(db):
     with pytest.raises(RedundancyRefused) as refused:
         create_comm_key_change(
             db, connector=main, new_key="123456", mode="ESP_AND_TERMINAL", expected_revision=0,
-            expected_terminal_serial=SERIAL, reason="rotate the key", idempotency_key="comm-key-group-1",
+            expected_terminal_serial=SERIAL, reason="rotate the key", idempotency_key="comm-key-group-1",  # gitleaks:allow -- test idempotency key, not a secret
             typed_confirmation=f"CHANGE {main.connector_id} {SERIAL}", actor="test")
     assert refused.value.code == "GROUPED_TERMINAL_KEY"
 
