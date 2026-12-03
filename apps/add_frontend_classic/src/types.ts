@@ -553,7 +553,75 @@ export interface Device {
   active_lease?: Lease | null
   terminal_link?: TerminalLink | null
   health?: DeviceHealth | null
+  /** Main/backup (-DUP) pairing. Older backends omit it: treat as standalone. */
+  redundancy?: DeviceRedundancy | null
+  /** Set only on removed devices (ISO time, actor, reason, MAC before removal). */
+  removed_at?: string | null
+  removed_by?: string | null
+  removed_reason?: string | null
+  original_hardware_id?: string | null
 }
+
+export type RedundancyRole = 'STANDALONE' | 'PRIMARY' | 'BACKUP'
+export type RedundancyGroupState =
+  | 'OK' | 'NO_PRIMARY' | 'AMBIGUOUS_PRIMARY' | 'SERIAL_DIFFERS' | 'NAME_MISMATCH' | 'UNSUPPORTED_FAMILY'
+
+export interface DeviceRedundancy {
+  role: RedundancyRole
+  primary_connector_id: string | null
+  primary_display_name: string | null
+  backup_connector_ids: string[]
+  group_state: RedundancyGroupState
+  dup_name: boolean
+}
+
+export interface DeviceRef {
+  connector_id: string
+  display_name: string
+}
+
+export type RemovalWarning = string | { message?: string | null; code?: string | null }
+
+export interface RemovalPreview {
+  confirmation_phrase: string
+  connected?: boolean
+  last_seen_at?: string | null
+  warnings?: RemovalWarning[]
+  will_cancel?: Partial<Record<
+    'commands' | 'reconciliation_jobs' | 'user_deletion_jobs' | 'comm_key_operations' | 'admin_leases' | 'ota_deployments' | 'repair_jobs',
+    number
+  >>
+  undelivered_punches?: number
+  identity_held_punches?: number
+  open_alerts?: number
+  serial_also_claimed_by?: Array<DeviceRef & { quarantine_lifts?: boolean }>
+  redundancy?: {
+    role?: RedundancyRole
+    backups?: DeviceRef[]
+    promote_on_remove?: DeviceRef | null
+  } | null
+}
+
+export interface RemoveDeviceResult {
+  device?: Device | null
+  promoted?: DeviceRef | null
+  cancelled?: Record<string, number>
+  cleared_quarantine?: string[]
+}
+
+export interface RemovedDevice {
+  connector_id: string
+  display_name: string
+  zone_name?: string | null
+  original_hardware_id?: string | null
+  terminal_serial?: string | null
+  removed_at?: string | null
+  removed_by?: string | null
+  removed_reason?: string | null
+  last_seen_at?: string | null
+}
+
+export type RedundancyAction = 'LINK' | 'UNLINK' | 'PROMOTE'
 
 export interface CommKeyOperation {
   operation_id: string
@@ -613,6 +681,10 @@ export interface Overview {
   open_unacknowledged_alerts?: number
   terminal_attention?: number
   active_leases: number
+  /** Backup (-DUP) boards; total/online/offline do not count them. */
+  backups_total?: number
+  backups_online?: number
+  sites_on_backup?: number
   ords_delivery?: {
     backlog: number
     pending: number

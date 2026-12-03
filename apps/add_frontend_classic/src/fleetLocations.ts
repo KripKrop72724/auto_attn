@@ -1,4 +1,5 @@
-import { isOnlineState, normalizedStatus, statusPattern, type StatusPattern } from './status'
+import { isBackup, runningOnBackup } from './lib/redundancy'
+import { isOnlineState, normalizedStatus, statusPattern, terminalLinkNeedsAttention, terminalLinkPattern, type StatusPattern } from './status'
 import type { Device } from './types'
 
 export type FleetLocationId =
@@ -27,6 +28,8 @@ export interface FleetLocationGroup {
   devices: Device[]
   pattern: StatusPattern
   total: number
+  /** Backup boards at this location; not part of `total`. */
+  backups: number
   online: number
   // Online devices whose tier is ONLINE_WITH_WARNINGS (also counted as online).
   warnings: number
@@ -108,10 +111,38 @@ export function resolveFleetLocation(device: Pick<Device, 'zone_id' | 'zone_name
   return null
 }
 
-const aggregatePattern = (devices: Device[]) => devices.reduce<StatusPattern>((worst, device) => {
-  const current = statusPattern(device.state)
-  return patternRank[current] > patternRank[worst] ? current : worst
-}, 'confirmed')
+// The worse of the ESP state and a terminal link that is down: an online ESP
+// whose terminal is disconnected still needs attention.
+export function devicePattern(device: Pick<Device, 'state' | 'terminal_link'>): StatusPattern {
+  const own = statusPattern(device.state)
+  if (!terminalLinkNeedsAttention(device.terminal_link?.state)) return own
+  const link = terminalLinkPattern(device.terminal_link?.state)
+  return patternRank[link] > patternRank[own] ? link : own
+}
+
+/** The list's ATTENTION rule: not online, or its terminal link is down. */
+export const deviceNeedsAttention = (device: Pick<Device, 'state' | 'terminal_link'>) =>
+  !isOnlineState(device.state) || terminalLinkNeedsAttention(device.terminal_link?.state)
+
+/**
+ * The pattern the fleet shows for one device. A main device that is down while
+ * its backup still sends attendance is a warning, not a critical outage.
+ */
+export const fleetDevicePattern = (device: Device, devices: readonly Device[]): StatusPattern =>
+  runningOnBackup(device, devices) ? 'waiting' : devicePattern(device)
+
+/**
+ * Worst pattern of the counted (non-backup) devices, using the same ATTENTION
+ * rule as the counts: a device that needs attention is never shown calmer than
+ * 'waiting', whatever its state maps to.
+ */
+export function fleetPattern(counted: readonly Device[], devices: readonly Device[]): StatusPattern {
+  return counted.reduce<StatusPattern>((worst, device) => {
+    let current = fleetDevicePattern(device, devices)
+    if (deviceNeedsAttention(device) && patternRank[current] < patternRank.waiting) current = 'waiting'
+    return patternRank[current] > patternRank[worst] ? current : worst
+  }, 'confirmed')
+}
 
 const newestContact = (devices: Device[]) => devices.reduce<string | null>((latest, device) => {
   if (!device.last_seen_at) return latest
@@ -136,16 +167,20 @@ export function groupFleetLocations(devices: Device[]): FleetLocationResult {
   const groups = fleetLocationDefinitions.flatMap((definition) => {
     const rows = grouped.get(definition.id)
     if (!rows?.length) return []
-    const pattern = aggregatePattern(rows)
+    // Backup (-DUP) boards ride along with their main device: they are listed,
+    // but are not counted as devices of their own.
+    const counted = rows.filter((device) => !isBackup(device))
+    const pattern = fleetPattern(counted, devices)
     return [{
       definition,
       devices: rows,
       pattern,
-      total: rows.length,
-      online: rows.filter((device) => isOnlineState(device.state)).length,
-      warnings: rows.filter((device) => normalizedStatus(device.state).toUpperCase() === 'ONLINE_WITH_WARNINGS').length,
-      // Warnings rank as 'notice', so they never count as attention.
-      attention: rows.filter((device) => statusPattern(device.state) === 'blocked' || statusPattern(device.state) === 'waiting').length,
+      total: counted.length,
+      backups: rows.length - counted.length,
+      online: counted.filter((device) => isOnlineState(device.state)).length,
+      warnings: counted.filter((device) => normalizedStatus(device.state).toUpperCase() === 'ONLINE_WITH_WARNINGS').length,
+      // The headline's rule: online with warnings never counts as attention.
+      attention: counted.filter(deviceNeedsAttention).length,
       lastSeenAt: newestContact(rows),
     }]
   })

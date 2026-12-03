@@ -327,7 +327,16 @@ describe('DeviceDrawer COMM Key controls', () => {
     )
 
     fireEvent.click(await screen.findByRole('button', { name: 'Move to spare inventory' }))
+    // A live device moves to spares only after a confirmation that explains it.
+    const confirm = await screen.findByRole('dialog', { name: 'Move Quetta device to spare inventory?' })
+    expect(within(confirm).getByText(/online and sending attendance now/i)).toBeTruthy()
+    expect(within(confirm).getByText(/does not free the terminal/i)).toBeTruthy()
+    const patches = () => vi.mocked(fetch).mock.calls.filter(([input, init]) => String(input).endsWith('/spare') && init?.method === 'PATCH').length
+    expect(patches()).toBe(0)
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Move to spare' }))
     await screen.findByText(/excluded from fleet health and alerts/i)
+    expect(patches()).toBe(1)
+    expect(screen.queryByRole('dialog', { name: /to spare inventory\?/ })).toBeNull()
     expect(screen.getByRole('button', { name: 'Return to active fleet' })).toBeTruthy()
     expect(onInventoryChanged).toHaveBeenCalledTimes(1)
     expect(toast.notice).toHaveBeenCalledWith(expect.stringMatching(/moved to spare inventory/i))
