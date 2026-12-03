@@ -716,14 +716,18 @@ def auto_certify_zkt(session: Session, connector: Connector, zkt: ZKTDevice) -> 
         zkt.certification_state = "READ_ONLY"
         zkt.writes_disabled_reason = "SERIAL_MISMATCH"
         return
-    duplicates = session.scalars(
-        select(ZKTDevice).where(
-            ZKTDevice.serial == zkt.serial,
-            ZKTDevice.id != zkt.id,
-        )
-    ).all()
+    # Removed connectors and linked -DUP partners never count as a second
+    # claimant (zk_add.redundancy.serial_conflicts).
+    from zk_add.redundancy import serial_conflicts
+
+    duplicates = serial_conflicts(session, zkt)
     if not duplicates:
         resolve_on_evidence(session, connector, code="QUARANTINED_DUPLICATE_SERIAL")
+        if connector.lifecycle_state == "QUARANTINED_DUPLICATE_SERIAL":
+            connector.lifecycle_state = "ONLINE" if connector.connected else "OFFLINE"
+        if zkt.certification_state == "QUARANTINED" and zkt.writes_disabled_reason == "DUPLICATE_SERIAL":
+            zkt.certification_state = "READ_ONLY"
+            zkt.writes_disabled_reason = None
     if duplicates:
         # A duplicate serial is ambiguous by definition. Quarantining only the
         # newest claimant would leave an older connector able to mutate the same
