@@ -198,7 +198,7 @@ describe('signed release inventory hides superseded releases without revoking th
     vi.stubGlobal('fetch', fetchMock)
     releasesView()
     expect(await screen.findByText('2 older releases hidden')).toBeTruthy()
-    expect(screen.getByText('3 devices')).toBeTruthy()
+    expect(await screen.findByText('3 devices')).toBeTruthy()
     expect(screen.queryByRole('heading', { name: 'ZKT Zone Lite 2.6.0' })).toBeNull()
     const inventory = () => (fetchMock.mock.calls as unknown as Array<[string]>)
       .map(([path]) => path)

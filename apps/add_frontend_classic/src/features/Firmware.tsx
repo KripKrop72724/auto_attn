@@ -1052,7 +1052,12 @@ export function FirmwareView({
     const timer = window.setTimeout(() => void loadCampaigns(), 250)
     return () => window.clearTimeout(timer)
   }, [loadCampaigns])
+  // Revisions refresh in place. The debounced loads above are the mount's
+  // first load, so a refresh never races them (or a quick 'Load more').
+  const listRevisionRef = useRef(revision)
   useEffect(() => {
+    if (listRevisionRef.current === revision) return
+    listRevisionRef.current = revision
     if (section === 'releases') void loadReleases({ quiet: true, refresh: true })
     if (section === 'campaigns' || section === 'overview')
       void loadCampaigns({ quiet: true, refresh: true })
