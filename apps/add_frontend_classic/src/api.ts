@@ -23,11 +23,62 @@ export function setCsrfToken(value: string) {
   csrfToken = value
 }
 
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+// The server's refusal when the X-CSRF-Token header does not match the
+// session cookie. A sign-in in another tab (for example /new beside this
+// one) replaces the cookie's session, so this tab's token goes stale.
+const CSRF_REFUSAL = 'Invalid CSRF token.'
+export const SESSION_CHANGED_CODE = 'SESSION_CHANGED'
+export const SESSION_CHANGED_MESSAGE = 'Your session changed in another tab — please retry.'
+
+const isMutation = (init: RequestInit) => Boolean(init.method && init.method.toUpperCase() !== 'GET')
+
+const send = (path: string, init: RequestInit) => {
   const headers = new Headers(init.headers)
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-  if (init.method && init.method !== 'GET' && csrfToken) headers.set('X-CSRF-Token', csrfToken)
-  const response = await fetch(path, { ...init, headers, credentials: 'include' })
+  if (isMutation(init) && csrfToken) headers.set('X-CSRF-Token', csrfToken)
+  return fetch(path, { ...init, headers, credentials: 'include' })
+}
+
+async function isCsrfRefusal(response: Response) {
+  if (response.status !== 403) return false
+  try {
+    const body = await response.clone().json()
+    return body?.detail === CSRF_REFUSAL
+  } catch {
+    return false
+  }
+}
+
+// Reads this browser's current session token. False when there is none.
+async function refreshCsrfToken(signal?: AbortSignal | null) {
+  try {
+    const response = await fetch('/api/v1/auth/session', { credentials: 'include', signal: signal ?? undefined })
+    if (response.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('add:session-expired'))
+      return false
+    }
+    if (!response.ok) return false
+    const session = await response.json()
+    if (typeof session?.csrf_token !== 'string' || !session.csrf_token) return false
+    csrfToken = session.csrf_token
+    return true
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    return false
+  }
+}
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  let response = await send(path, init)
+  if (isMutation(init) && await isCsrfRefusal(response)) {
+    // The server refuses a bad token before any handler runs, so the first
+    // attempt changed nothing: read the current token and retry once.
+    const refreshed = await refreshCsrfToken(init.signal)
+    if (refreshed) response = await send(path, init)
+    if (!refreshed || await isCsrfRefusal(response)) {
+      throw new ApiError(403, SESSION_CHANGED_MESSAGE, {}, response.headers.get('x-request-id') || response.headers.get('x-correlation-id'), SESSION_CHANGED_CODE)
+    }
+  }
   if (!response.ok) {
     if (response.status === 401 && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('add:session-expired'))

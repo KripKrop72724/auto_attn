@@ -44,6 +44,28 @@ describe('device refresh and stream recovery', () => {
     unmount()
     expect(Stream.latest.close).toHaveBeenCalledOnce()
   })
+  it('does not resync a healthy stream on every tick or focus, but keeps a once-a-minute safety net', () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', Stream)
+    const topics = vi.fn()
+    renderHook(() => useRealtime(true, topics))
+    act(() => { Stream.latest.onopen?.(); vi.advanceTimersByTime(120) })
+    expect(topics).toHaveBeenLastCalledWith(new Set(['resync']))
+    topics.mockClear()
+    const resyncs = () => topics.mock.calls.filter(([set]) => (set as Set<string>).has('resync')).length
+    // Keepalives every 10 s keep the stream healthy.
+    for (let tick = 0; tick < 3; tick += 1) {
+      act(() => { vi.advanceTimersByTime(10_000); Stream.latest.dispatchEvent(new Event('keepalive')) })
+    }
+    act(() => { window.dispatchEvent(new Event('focus')); vi.advanceTimersByTime(120) })
+    expect(resyncs()).toBe(0)
+    for (let tick = 0; tick < 3; tick += 1) {
+      act(() => { vi.advanceTimersByTime(10_000); Stream.latest.dispatchEvent(new Event('keepalive')) })
+    }
+    act(() => { vi.advanceTimersByTime(120) })
+    expect(resyncs()).toBe(1)
+    expect(Stream.instances).toHaveLength(1)
+  })
   it('replaces a permanently closed connection and resynchronizes on its new open event', () => {
     vi.useFakeTimers()
     vi.stubGlobal('EventSource', Stream)

@@ -8,11 +8,12 @@ import { Icon } from '../Icon'
 import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
 import type {
   Alert, AlertQueueResponse, AlertQueueTotals, AttendanceQuarantineItem,
-  AttendanceQuarantineResponse, AttendanceQuarantineReveal, Device,
+  AttendanceQuarantineResponse, AttendanceQuarantineReveal, Device, HealthOperatorPolicy,
 } from '../types'
-import { AlertCard } from './AlertCard'
+import { AlertCard, AppLink } from './AlertCard'
+import { mergeWindow, windowLimit } from '../lib/pagedWindow'
+import { useThrottledRunner } from '../lib/throttle'
 import { AlertResolveDialog, explainOperatorError } from './AlertResolveDialog'
-import { withBase } from '../classic'
 
 // Opened on demand; keeps the review tooling out of the Alerts route chunk.
 const HealthCleanupDialog = lazy(() => import('./HealthCleanupDialog').then((module) => ({ default: module.HealthCleanupDialog })))
@@ -145,6 +146,20 @@ function AttendanceQuarantineDialog({
   )
 }
 
+// Alerts per page and the server's cap on one request.
+const ALERT_PAGE = 100
+const ALERT_LIMIT_CAP = 500
+// Realtime alert events and the resync refresh the queue at most this often.
+const ALERT_REFRESH_MS = 5_000
+// The shell's Alerts badge listens for this after an alert action.
+export const ALERTS_CHANGED_EVENT = 'add:alerts-changed'
+const announceAlertsChanged = () => {
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(ALERTS_CHANGED_EVENT))
+}
+// The list rows carry the server's answer to "can an operator resolve this?".
+// Declared here because src/types.ts is shared with other screens.
+type QueueRowWithPolicy = QueueRow & { operator?: HealthOperatorPolicy | null }
+
 export function AlertsView({ devices, toast, revision }: { devices: Device[]; toast: ReturnType<typeof useToast>; revision: number }) {
   const [rows, setRows] = useState<AlertQueueResponse['rows']>([])
   const [queue, setQueue] = useState<AlertQueueView>('NEEDS_ACTION')
@@ -157,47 +172,110 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  // Which queue and filters the rows on screen belong to. After a tab or
+  // filter switch the old rows are hidden until the new ones arrive.
+  const viewKey = `${queue}|${severity}|${deviceId}`
+  const [loadedKey, setLoadedKey] = useState<string | null>(null)
   const [quarantine, setQuarantine] = useState<AttendanceQuarantineResponse | null>(null)
   const [quarantineError, setQuarantineError] = useState('')
   const [selectedQuarantine, setSelectedQuarantine] = useState<AttendanceQuarantineItem | null>(null)
   const requestRef = useRef<AbortController | null>(null)
   const quarantineRequestRef = useRef<AbortController | null>(null)
-  const load = useCallback(async (cursor?: string, append = false) => {
+  const windowRef = useRef({ key: '', rows: [] as AlertQueueResponse['rows'], cursor: null as string | null })
+  windowRef.current = { key: loadedKey ?? '', rows, cursor: nextCursor }
+  // Every load gets a number; only the newest one may update the list.
+  const generationRef = useRef(0)
+  const foregroundRef = useRef(false)
+  // A live refresh that arrived during a foreground load runs once that load
+  // settles, so the change it announced is never dropped.
+  const deferredRefreshRef = useRef(false)
+  const runDeferredRefreshRef = useRef<() => void>(() => {})
+  const fetchQueue = useCallback((cursor: string | undefined, limit: number, signal: AbortSignal) => api<AlertQueueResponse>(`/api/v1/alerts${queryString({
+    queue,
+    severity: severity === 'ALL' ? undefined : severity,
+    connector_id: deviceId === 'ALL' ? undefined : deviceId,
+    cursor,
+    limit,
+  })}`, { signal }), [deviceId, queue, severity])
+  const applyTotals = (response: AlertQueueResponse) => {
+    // Older backends report only state totals, where OPEN still meant unacknowledged.
+    setTotals(response.queue_totals ?? {
+      needs_action: response.totals.open,
+      acknowledged: response.totals.acknowledged,
+      resolved: response.totals.resolved,
+      all: response.totals.all,
+    })
+  }
+  /**
+   * Loads the queue. A first load (or a filter change) reads page 1. `append`
+   * adds the next page. `keepWindow` re-reads the rows already loaded in place,
+   * so pages added with "Load more" stay; `background` does that without a
+   * loading state and gives way to anything the operator started.
+   */
+  const load = useCallback(async ({ cursor, append = false, keepWindow = false, background = false }: { cursor?: string; append?: boolean; keepWindow?: boolean; background?: boolean } = {}) => {
+    if (background && foregroundRef.current) {
+      deferredRefreshRef.current = true
+      return
+    }
     requestRef.current?.abort()
     const controller = new AbortController()
     requestRef.current = controller
-    setLoading(true)
-    setError('')
+    const generation = ++generationRef.current
+    const key = viewKey
+    const current = windowRef.current.key === key ? windowRef.current : { key, rows: [], cursor: null }
+    const inPlace = (keepWindow || background) && current.rows.length > 0
+    if (!background) {
+      foregroundRef.current = true
+      setLoading(true)
+      setError('')
+    }
     try {
-      const response = await api<AlertQueueResponse>(`/api/v1/alerts${queryString({
-        queue,
-        severity: severity === 'ALL' ? undefined : severity,
-        connector_id: deviceId === 'ALL' ? undefined : deviceId,
-        cursor,
-        limit: 100,
-      })}`, { signal: controller.signal })
-      setRows((current) => append ? [...current, ...response.rows] : response.rows)
-      // Older backends report only state totals, where OPEN still meant unacknowledged.
-      setTotals(response.queue_totals ?? {
-        needs_action: response.totals.open,
-        acknowledged: response.totals.acknowledged,
-        resolved: response.totals.resolved,
-        all: response.totals.all,
-      })
-      setNextCursor(response.next_cursor)
+      if (append) {
+        const response = await fetchQueue(cursor, ALERT_PAGE, controller.signal)
+        if (generation !== generationRef.current) return
+        const next = [...new Map([...windowRef.current.rows, ...response.rows].map((row) => [row.id, row])).values()]
+        // The window ref moves now, so a refresh that waited for this page
+        // re-reads it too, before React re-renders.
+        windowRef.current = { key, rows: next, cursor: response.next_cursor }
+        setRows(next)
+        applyTotals(response)
+        setNextCursor(response.next_cursor)
+      } else {
+        const limit = inPlace ? windowLimit(current.rows.length, ALERT_PAGE, ALERT_LIMIT_CAP) : ALERT_PAGE
+        const response = await fetchQueue(undefined, limit, controller.signal)
+        if (generation !== generationRef.current) return
+        const merged = inPlace
+          ? mergeWindow(current.rows, response.rows, response.next_cursor != null, (row) => row.id)
+          : { rows: response.rows, keptTail: false }
+        const cursorAfter = merged.keptTail ? current.cursor : response.next_cursor
+        windowRef.current = { key, rows: merged.rows, cursor: cursorAfter }
+        setRows(merged.rows)
+        applyTotals(response)
+        setNextCursor(cursorAfter)
+        setLoadedKey(key)
+      }
+      if (background) setError('')
     } catch (reason) {
       if (reason instanceof DOMException && reason.name === 'AbortError') return
-      setError(reason instanceof Error ? reason.message : 'Unable to load the alert queue.')
+      if (generation !== generationRef.current) return
+      // A failed background refresh keeps the rows on screen; the next one retries.
+      if (!background) setError(reason instanceof Error ? reason.message : 'Unable to load the alert queue.')
     } finally {
-      if (requestRef.current === controller) setLoading(false)
+      if (generation === generationRef.current) {
+        foregroundRef.current = false
+        setLoading(false)
+        if (deferredRefreshRef.current) {
+          deferredRefreshRef.current = false
+          runDeferredRefreshRef.current()
+        }
+      }
     }
-  }, [deviceId, queue, severity])
+  }, [fetchQueue, viewKey])
   const loadQuarantine = useCallback(async () => {
     quarantineRequestRef.current?.abort()
     const controller = new AbortController()
     quarantineRequestRef.current = controller
-    setQuarantineError('')
-    setQuarantine(null)
+    // The panel keeps its last answer on screen while it reloads.
     try {
       const response = await api<AttendanceQuarantineResponse>(`/api/v1/attendance-quarantine${queryString({
         device_id: deviceId === 'ALL' ? undefined : deviceId,
@@ -208,32 +286,59 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         throw new Error('Attendance quarantine diagnostics returned an invalid response.')
       }
       setQuarantine(response)
+      setQuarantineError('')
     } catch (reason) {
       if (reason instanceof DOMException && reason.name === 'AbortError') return
       setQuarantineError(reason instanceof Error ? reason.message : 'Unable to load attendance quarantine diagnostics.')
     }
   }, [deviceId])
+  // A queue or filter change reads page 1 of the new view.
   useEffect(() => {
     void load()
-    return () => requestRef.current?.abort()
-  }, [load, revision])
+  }, [load])
+  useEffect(() => () => requestRef.current?.abort(), [])
+  // A device change shows that device's quarantine, never the previous one's.
   useEffect(() => {
+    setQuarantine(null)
+    setQuarantineError('')
     void loadQuarantine()
-    return () => quarantineRequestRef.current?.abort()
-  }, [loadQuarantine, revision])
+  }, [loadQuarantine])
+  useEffect(() => () => quarantineRequestRef.current?.abort(), [])
+  // Realtime events and the resync refresh what is already loaded, in place
+  // and at most every few seconds.
+  const latest = useRef({ load, loadQuarantine })
+  latest.current = { load, loadQuarantine }
+  const backgroundRefresh = useThrottledRunner(
+    () => Promise.all([latest.current.load({ background: true }), latest.current.loadQuarantine()]),
+    ALERT_REFRESH_MS,
+  )
+  runDeferredRefreshRef.current = () => void backgroundRefresh.runNow()
+  const seenRevision = useRef(revision)
+  useEffect(() => {
+    if (seenRevision.current === revision) return
+    seenRevision.current = revision
+    backgroundRefresh.schedule()
+  }, [backgroundRefresh, revision])
   useEffect(() => setSelectedQuarantine(null), [deviceId])
+  const refreshAfterAction = async () => {
+    announceAlertsChanged()
+    await load({ keepWindow: true })
+  }
   const acknowledge = async (row: Alert) => {
     setActionBusy(true)
     try {
       await api(`/api/v1/alerts/${row.id}/acknowledge`, { method: 'POST', body: '{}' })
       toast.notice('Alert acknowledged with an audit entry. It stays active until its condition clears.')
-      await load()
+      await refreshAfterAction()
     } catch (reason) {
       toast.error(explainOperatorError(reason, 'Unable to acknowledge alert.').summary)
     } finally {
       setActionBusy(false)
     }
   }
+  const showingView = loadedKey === viewKey
+  const shownRows: QueueRowWithPolicy[] = showingView ? rows : []
+  const switching = !showingView && !error
   const unfiltered = severity === 'ALL' && deviceId === 'ALL'
   return (
     <>
@@ -242,7 +347,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         description="Alerts that need action first. Acknowledged alerts stay active until their condition clears."
         action={<div className="page-actions">
           <button className="button secondary" onClick={() => setCleanupOpen(true)}><Icon name="shield" /> Stranded alert review</button>
-          <button className="button secondary" onClick={() => void Promise.all([load(), loadQuarantine()])}><Icon name="refresh" /> Refresh</button>
+          <button className="button secondary" onClick={() => void Promise.all([load({ keepWindow: true }), loadQuarantine()])}><Icon name="refresh" /> Refresh</button>
         </div>}
       />
       <section className="queue-toolbar" aria-label="Alert filters">
@@ -251,17 +356,17 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         </div>
         <div className="queue-selects"><label><span>Severity</span><select value={severity} onChange={(event) => setSeverity(event.target.value)}><option value="ALL">All severities</option><option value="CRITICAL">Critical</option><option value="HIGH">High</option><option value="WARNING">Warning</option></select></label><label><span>Device</span><select value={deviceId} onChange={(event) => setDeviceId(event.target.value)}><option value="ALL">All devices</option>{pickerDevices(devices, { keepId: deviceId }).map((device) => <option key={device.connector_id} value={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select></label></div>
       </section>
-      <section className="alert-list">
-        {error && <div className="panel message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" onClick={() => void load()}>Retry queue</button></div>}
-        {loading && !rows.length && <div className="panel empty-state is-loading" role="status"><Icon name="refresh" /><h2>Loading alerts…</h2></div>}
-        {rows.map((row) => {
+      <section className="alert-list" aria-busy={loading || switching}>
+        {error && <div className="panel message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" onClick={() => void load({ keepWindow: true })}>Retry queue</button></div>}
+        {(loading || switching) && !shownRows.length && !error && <div className="panel empty-state is-loading" role="status"><Icon name="refresh" /><h2>Loading alerts…</h2></div>}
+        {shownRows.map((row) => {
           const inspectorPath = typeof row.details.inspector_path === 'string' && /^\/reconciliation\?tab=source-exceptions&device_id=[A-Za-z0-9-]{1,100}$/.test(row.details.inspector_path) ? row.details.inspector_path : null
-          return <AlertCard key={`${row.device.connector_id}-${row.id}`} alert={row} device={row.device} busy={actionBusy} onAcknowledge={(item) => void acknowledge(item)} onResolve={() => setResolving(row)}>
-            {inspectorPath && <a className="button primary" href={withBase(inspectorPath)}><Icon name="search" /> Inspect source rows</a>}
+          return <AlertCard key={`${row.device.connector_id}-${row.id}`} alert={row} device={row.device} operator={row.operator ?? null} busy={actionBusy} onAcknowledge={(item) => void acknowledge(item)} onResolve={() => setResolving(row)}>
+            {inspectorPath && <AppLink className="button primary" to={inspectorPath}><Icon name="search" /> Inspect source rows</AppLink>}
           </AlertCard>
         })}
-        {!loading && !error && !rows.length && <div className="panel empty-state"><Icon name={queue === 'NEEDS_ACTION' && unfiltered ? 'check' : 'search'} /><h2>{queue === 'NEEDS_ACTION' && unfiltered ? 'No alerts need action' : 'No alerts in this view'}</h2><p>{queue === 'NEEDS_ACTION' && unfiltered ? 'New device conditions appear here as telemetry arrives. Acknowledged alerts stay in the Acknowledged queue until their condition clears.' : 'Change the queue or filters to see other alerts.'}</p></div>}
-        {nextCursor && <div className="load-more"><button className="button secondary" disabled={loading} onClick={() => void load(nextCursor, true)}>{loading ? 'Loading…' : 'Load more alerts'}</button><small>{rows.length.toLocaleString()} alerts loaded</small></div>}
+        {!loading && !switching && !error && !shownRows.length && <div className="panel empty-state"><Icon name={queue === 'NEEDS_ACTION' && unfiltered ? 'check' : 'search'} /><h2>{queue === 'NEEDS_ACTION' && unfiltered ? 'No alerts need action' : 'No alerts in this view'}</h2><p>{queue === 'NEEDS_ACTION' && unfiltered ? 'New device conditions appear here as telemetry arrives. Acknowledged alerts stay in the Acknowledged queue until their condition clears.' : 'Change the queue or filters to see other alerts.'}</p></div>}
+        {showingView && nextCursor && <div className="load-more"><button className="button secondary" disabled={loading} onClick={() => void load({ cursor: nextCursor, append: true })}>{loading ? 'Loading…' : 'Load more alerts'}</button><small>{rows.length.toLocaleString()} alerts loaded</small></div>}
       </section>
       <section className="panel attendance-quarantine-panel" aria-labelledby="attendance-quarantine-title">
         <div className="panel-header">
@@ -273,9 +378,9 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         {quarantine?.rows.map((row) => <article className="quarantine-row" key={row.id}><div><strong>{row.display_name} · {row.zone_id}</strong><p>{row.error_code || 'VALIDATION_ERROR'}{row.error_path ? ` · ${row.error_path}` : ''} · Batch item {row.item_index}</p></div><div className="quarantine-row-actions"><StatusBadge state="QUARANTINED" /><small>{relativeTime(row.observed_at)} · Receipt {row.receipt_id.slice(0, 8)}</small><button className="button secondary" onClick={() => setSelectedQuarantine(row)}><Icon name="search" /> Review</button></div></article>)}
         {quarantine && !quarantine.rows.length && !quarantineError && <p className="quarantine-clear">No attendance rows are waiting for review in this scope.</p>}
       </section>
-      {selectedQuarantine && <AttendanceQuarantineDialog row={selectedQuarantine} toast={toast} onClose={() => setSelectedQuarantine(null)} onChanged={async () => { await Promise.all([loadQuarantine(), load()]) }} />}
-      {resolving && <AlertResolveDialog alert={resolving} deviceName={resolving.device.display_name} toast={toast} onClose={() => setResolving(null)} onResolved={() => load()} />}
-      {cleanupOpen && <Suspense fallback={null}><HealthCleanupDialog devices={devices} toast={toast} onClose={() => setCleanupOpen(false)} onApplied={() => load()} /></Suspense>}
+      {selectedQuarantine && <AttendanceQuarantineDialog row={selectedQuarantine} toast={toast} onClose={() => setSelectedQuarantine(null)} onChanged={async () => { await Promise.all([loadQuarantine(), load({ keepWindow: true })]) }} />}
+      {resolving && <AlertResolveDialog alert={resolving} deviceName={resolving.device.display_name} toast={toast} onClose={() => setResolving(null)} onResolved={() => refreshAfterAction()} />}
+      {cleanupOpen && <Suspense fallback={null}><HealthCleanupDialog devices={devices} toast={toast} onClose={() => setCleanupOpen(false)} onApplied={() => refreshAfterAction()} /></Suspense>}
     </>
   )
 }

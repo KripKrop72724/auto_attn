@@ -160,10 +160,10 @@ describe('Alerts queues', () => {
     expect(await within(dialog).findByText(/The device still reports this condition/)).toBeTruthy()
     expect(within(dialog).getByText('The latest evidence still asserts this condition.')).toBeTruthy()
     expect(within(dialog).getByText('Clears when every required delivery worker reports running with a fresh tick.')).toBeTruthy()
-    expect(password.value).toBe('')
-    expect(submit.disabled).toBe(true)
+    // A refusal keeps what was typed so the operator can retry without retyping.
+    expect(password.value).toBe('local-step-up')
+    expect(submit.disabled).toBe(false)
 
-    fireEvent.change(password, { target: { value: 'local-step-up' } })
     fireEvent.click(submit)
     await waitFor(() => expect(notices.notice).toHaveBeenCalledWith(expect.stringMatching(/Alert resolved with an audit entry/)))
     expect(screen.queryByRole('dialog', { name: 'Resolve alert with reason' })).toBeNull()
@@ -190,5 +190,161 @@ describe('Alerts queues', () => {
     fireEvent.click(screen.getByRole('button', { name: /Stranded alert review/ }))
     expect(await screen.findByRole('dialog', { name: 'Stranded alert review' })).toBeTruthy()
     expect(screen.getByRole('radio', { name: /Peshawar 02 \+ 06/ })).toHaveProperty('checked', true)
+  })
+
+  it('clears only a rejected password and keeps the reason', async () => {
+    resolveResponses = [json({ detail: { code: 'STEP_UP_FAILED', message: 'Administrator password is incorrect.' } }, 403)]
+    render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+    const card = await screen.findByRole('article', { name: needsAction.message })
+    fireEvent.click(within(card).getByRole('button', { name: /Resolve/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'Resolve alert with reason' })
+    const reason = within(dialog).getByLabelText('Audited reason') as HTMLTextAreaElement
+    const password = within(dialog).getByLabelText('Administrator password') as HTMLInputElement
+    fireEvent.change(reason, { target: { value: 'Raised under the 2.6.27 recovery image.' } })
+    fireEvent.change(password, { target: { value: 'wrong-password' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Resolve alert' }))
+    expect(await within(dialog).findByText('The password field was cleared. Enter it again to retry.')).toBeTruthy()
+    expect(password.value).toBe('')
+    expect(reason.value).toBe('Raised under the 2.6.27 recovery image.')
+  })
+
+  it('disables Resolve and says why when the server says the alert cannot be resolved by hand', async () => {
+    queues.NEEDS_ACTION = [{ ...needsAction, operator: { resolvable: false, refusal_code: 'ALERT_CONDITION_CURRENT', refusal: 'The device still reports this condition. ADD resolves it when it clears.' } } as AlertQueueResponse['rows'][number]]
+    try {
+      render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+      const card = await screen.findByRole('article', { name: needsAction.message })
+      const resolve = within(card).getByRole('button', { name: /Resolve/ }) as HTMLButtonElement
+      expect(resolve.disabled).toBe(true)
+      expect(within(card).getByText('The device still reports this condition. ADD resolves it when it clears.')).toBeTruthy()
+      expect(resolve.getAttribute('aria-describedby')).toBe(`alert-${needsAction.id}-refusal`)
+    } finally {
+      queues.NEEDS_ACTION = [needsAction]
+    }
+  })
+
+  it('tells the shell to refresh its Alerts badge after an acknowledgement', async () => {
+    const changed = vi.fn()
+    window.addEventListener('add:alerts-changed', changed)
+    try {
+      render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+      const card = await screen.findByRole('article', { name: needsAction.message })
+      fireEvent.click(within(card).getByRole('button', { name: /Acknowledge/ }))
+      await waitFor(() => expect(changed).toHaveBeenCalledOnce())
+    } finally {
+      window.removeEventListener('add:alerts-changed', changed)
+    }
+  })
+})
+
+describe('Alerts queue refreshes', () => {
+  const page = (from: number, count: number) => Array.from({ length: count }, (_, index) => alert({ id: 1000 - from - index, message: `Alert ${from + index}` }))
+  let quarantineGate: Promise<void> = Promise.resolve()
+  let queueGate: Promise<void> = Promise.resolve()
+
+  beforeEach(() => {
+    quarantineGate = Promise.resolve()
+    queueGate = Promise.resolve()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (url.pathname === '/api/v1/alerts') {
+        await queueGate
+        if (url.searchParams.get('queue') === 'RESOLVED') {
+          return json({ rows: [resolved], next_cursor: null, totals: { all: 251, open: 250, acknowledged: 0, resolved: 1 }, queue_totals: { needs_action: 250, acknowledged: 0, resolved: 1, all: 251 } })
+        }
+        const start = Number(url.searchParams.get('cursor') || 0)
+        const limit = Number(url.searchParams.get('limit'))
+        const end = Math.min(250, start + limit)
+        return json({
+          rows: page(start, end - start),
+          next_cursor: end < 250 ? String(end) : null,
+          totals: { all: 251, open: 250, acknowledged: 0, resolved: 1 },
+          queue_totals: { needs_action: 250, acknowledged: 0, resolved: 1, all: 251 },
+        })
+      }
+      if (url.pathname === '/api/v1/attendance-quarantine') {
+        await quarantineGate
+        return json({ totals: { all: 3, open: 2 }, filtered_total: 2, rows: [], next_cursor: null })
+      }
+      throw new Error(`Unexpected request: ${url.pathname}${url.search}`)
+    }))
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+  })
+
+  const alertRequests = () => vi.mocked(fetch).mock.calls
+    .map(([input]) => new URL(String(input), 'http://localhost'))
+    .filter((url) => url.pathname === '/api/v1/alerts')
+
+  it('keeps pages loaded with Load more and the quarantine panel through a live refresh', async () => {
+    const { rerender } = render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+    expect(await screen.findByText('100 alerts loaded')).toBeTruthy()
+    fireEvent.click(screen.getByText('Load more alerts'))
+    expect(await screen.findByText('200 alerts loaded')).toBeTruthy()
+    expect(await screen.findByText('2 open')).toBeTruthy()
+
+    let release = () => {}
+    quarantineGate = new Promise((resolve) => { release = resolve })
+    const before = alertRequests().length
+    rerender(<AlertsView devices={[device]} toast={toast()} revision={1} />)
+    await waitFor(() => expect(alertRequests().length).toBe(before + 1))
+    // The refresh re-reads the 200 loaded rows, not page 1.
+    expect(alertRequests().at(-1)?.searchParams.get('limit')).toBe('200')
+    expect(alertRequests().at(-1)?.searchParams.has('cursor')).toBe(false)
+    // The quarantine panel keeps its numbers while it reloads.
+    expect(screen.getByText('2 open')).toBeTruthy()
+    release()
+    await waitFor(() => expect(screen.getByText('200 alerts loaded')).toBeTruthy())
+    expect(screen.getByText('Alert 199')).toBeTruthy()
+    expect(screen.getByText('Load more alerts')).toBeTruthy()
+  }, 30_000)
+
+  it('runs a live refresh that arrived during a foreground load once that load settles', async () => {
+    let release = () => {}
+    queueGate = new Promise((resolve) => { release = resolve })
+    const { rerender } = render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+    await waitFor(() => expect(alertRequests().length).toBe(1))
+    rerender(<AlertsView devices={[device]} toast={toast()} revision={1} />)
+    // The live refresh gives way to the first page load in flight…
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(alertRequests().length).toBe(1)
+    release()
+    expect(await screen.findByText('100 alerts loaded')).toBeTruthy()
+    // …and then runs, instead of being dropped.
+    await waitFor(() => expect(alertRequests().length).toBe(2))
+  })
+
+  it('keeps a page added with Load more when a live refresh arrives while it loads', async () => {
+    const { rerender } = render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+    expect(await screen.findByText('100 alerts loaded')).toBeTruthy()
+    let release = () => {}
+    queueGate = new Promise((resolve) => { release = resolve })
+    fireEvent.click(screen.getByText('Load more alerts'))
+    await waitFor(() => expect(alertRequests().at(-1)?.searchParams.get('cursor')).toBe('100'))
+    const before = alertRequests().length
+    rerender(<AlertsView devices={[device]} toast={toast()} revision={1} />)
+    release()
+    expect(await screen.findByText('200 alerts loaded')).toBeTruthy()
+    await waitFor(() => expect(alertRequests().length).toBe(before + 1))
+    expect(alertRequests().at(-1)?.searchParams.get('limit')).toBe('200')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(screen.getByText('200 alerts loaded')).toBeTruthy()
+    expect(screen.getByText('Alert 199')).toBeTruthy()
+  })
+
+  it('shows a loading state instead of the previous tab\'s rows while a new tab loads', async () => {
+    render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+    expect(await screen.findByRole('heading', { name: 'Alert 0' })).toBeTruthy()
+    let release = () => {}
+    queueGate = new Promise((resolve) => { release = resolve })
+    fireEvent.click(within(screen.getByRole('group', { name: 'Alert queue' })).getByRole('button', { name: /^Resolved/ }))
+    expect(screen.queryByRole('heading', { name: 'Alert 0' })).toBeNull()
+    expect(screen.queryAllByRole('article')).toHaveLength(0)
+    expect(screen.getByRole('status').textContent).toContain('Loading alerts…')
+    release()
+    expect(await screen.findByRole('article', { name: resolved.message })).toBeTruthy()
+    expect(screen.queryByText('Loading alerts…')).toBeNull()
   })
 })
