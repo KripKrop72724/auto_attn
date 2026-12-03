@@ -11,6 +11,7 @@ import { RECOVER_BLOCKERS, RECOVER_WAITS, TOOLS_WORDS, type DeviceDetail } from 
 import { recoverJobStatus } from '../../words/recover'
 import { isHikvision } from './deviceNaming'
 import { usePreflight } from './useDeviceData'
+import { appHref } from '../../lib/appBase'
 
 interface StartedJob { job_id: string; status: string; created_at?: string | null }
 
@@ -54,7 +55,7 @@ export function RecoverAttendanceAction({ device, custodyRevision }: { device: D
     body = (
       <>
         <p role="status">{TOOLS_WORDS.startedAt(clock(started.at))} {job.data?.status ? `${recoverJobStatus(job.data.status).label}.` : ''}</p>
-        <p><a href={follow}>{TOOLS_WORDS.follow}</a></p>
+        <p><a href={appHref(follow)}>{TOOLS_WORDS.follow}</a></p>
       </>
     )
   } else if (preflight.isPending) {
@@ -71,7 +72,7 @@ export function RecoverAttendanceAction({ device, custodyRevision }: { device: D
     body = (
       <>
         {ready && <p>{TOOLS_WORDS.ready}</p>}
-        {running && <p>{TOOLS_WORDS.running} <a href={follow}>{TOOLS_WORDS.openIt}</a></p>}
+        {running && <p>{TOOLS_WORDS.running} <a href={appHref(follow)}>{TOOLS_WORDS.openIt}</a></p>}
         {!ready && !running && hard[0] && <p>{RECOVER_BLOCKERS[hard[0].code] ?? TOOLS_WORDS.cantStart}</p>}
         {!ready && !running && !hard[0] && waitable[0] && <p>{TOOLS_WORDS.waitFor(RECOVER_WAITS[waitable[0].code] ?? 'the device is ready')}</p>}
         <div className="dv-tool-actions">

@@ -12,6 +12,7 @@ import { FORCE_RUN_WORDS, type ForceRun } from '../ManualForceRelease'
 import { AttendanceReleaseHistory } from '../AttendanceRelease'
 import { SafeAttendanceRepair } from '../SafeAttendanceRepair'
 import { checkins, longTime } from './attendanceWords'
+import { appHref } from '../../lib/appBase'
 
 type Toast = { notice: (text: string) => void; error: (text: string) => void }
 export type HistoryKind = 'all' | 'hand' | 'not-matched' | 'old-release' | 'old-repair'
@@ -83,7 +84,7 @@ export function AttendanceHistory({ devices, toast, kind, onKind, releaseJobId, 
       {(direct === null || force === null) && !failed && <p role="status" className="attendance-history-note">Loading…</p>}
       {direct !== null && force !== null && !items.length && <p className="attendance-history-note">Nothing sent yet.</p>}
       <ul className="attendance-history-list">{items.map((item) => <li key={item.key}>
-        <a href={item.open} className="attendance-history-row" onClick={(event) => { event.preventDefault(); navigate(item.open) }}>
+        <a href={appHref(item.open)} className="attendance-history-row" onClick={(event) => { event.preventDefault(); navigate(item.open) }}>
           <span className="attendance-history-main"><strong>{item.kind === 'hand' ? 'Sent by hand' : 'Not-matched check-ins sent'}</strong><small>{longTime(item.at)} · <span data-user-text>{item.who}</span>{item.places ? ` · ${item.places}` : ''}</small></span>
           <span className="attendance-history-tags">{item.divisions.length === 2 ? <span className="attendance-history-both">Life and Health</span> : item.divisions.map((division) => <DivisionTag key={division} division={division} />)}</span>
           <span className="attendance-history-count">{item.sent.toLocaleString('en-PK')} sent of {checkins(item.total)}</span>

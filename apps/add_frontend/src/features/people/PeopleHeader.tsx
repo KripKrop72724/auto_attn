@@ -10,6 +10,7 @@ import { toneToPattern } from '../../words/types'
 import { CAPABILITY_OFF, HEADER, NOTICE, writesOff } from '../../words/people'
 import { MachineCheckCard, MachineCheckPending } from './MachineCheck'
 import { baseWritable, divisionOf, friendlyName, machineBinding, type PeopleDevice } from './model'
+import { appHref } from '../../lib/appBase'
 
 export function PeopleDeviceHeader({ device, otherDivision, canCreate, onAdd, onChangeDevice, onRefresh, refreshing, changing }: {
   device: PeopleDevice
@@ -84,7 +85,7 @@ export function PeopleNotice({ device, command, onConfirmMachine, deviceHref }: 
         <Callout
           tone="warning"
           title={<><StatusChip tone="attention" label={NOTICE.viewOnlyChip} labelPrefix={null} size="sm" code={zkt.certification_state} /> {NOTICE.viewOnly}</>}
-          action={code === 'SERIAL_MISMATCH' ? <a className="button secondary" href={deviceHref}>{HEADER.openDevice}</a> : undefined}
+          action={code === 'SERIAL_MISMATCH' ? <a className="button secondary" href={appHref(deviceHref)}>{HEADER.openDevice}</a> : undefined}
         >
           <p>{reason.sentence}</p>
           {reason.unknown && code && <TechnicalDetails>{code}</TechnicalDetails>}

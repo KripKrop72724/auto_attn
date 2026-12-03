@@ -473,7 +473,11 @@ jobs:
       - name: Run dashboard interaction tests
         run: pnpm test
       - name: Build production dashboard
-        run: pnpm run build
+        # The new screens are a preview under /new/ (docs/add-ui-paths.md).
+        run: |
+          pnpm run build
+          grep -q 'src="/new/assets/' dist/index.html
+          grep -q 'href="/new/site.webmanifest"' dist/index.html
       - name: Enforce frontend bundle budgets
         run: pnpm run budget
       # The browser downloads take seconds; the slow part of
@@ -556,11 +560,9 @@ jobs:
           retention-days: 14
 
   frontend-classic:
-    # The old screens (apps/add_frontend_classic) are a frozen copy served
-    # under /classic/ for one week after the revamp release. They are only
-    # built here: no unit tests, browser tests or bundle budgets, because the
-    # frontend job above covers the live app only. Delete this job with the
-    # folder (docs/add-classic-screens.md).
+    # The main screens (apps/add_frontend_classic), served at / by the web
+    # image (docs/add-ui-paths.md). The new screens in the job above are a
+    # preview under /new/.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -573,17 +575,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Old screens use the live app's exact lockfile
+      - name: Main screens use the new screens' exact lockfile
         # The image builds them offline from the main build stage's package
         # store (apps/add_frontend/Dockerfile), so the two lockfiles must match.
         run: cmp pnpm-lock.yaml ../add_frontend/pnpm-lock.yaml
-      - name: Install exact old-screens dependencies
+      - name: Install exact main-screens dependencies
         run: corepack enable && corepack prepare pnpm@11.7.0 --activate && pnpm install --frozen-lockfile
-      - name: Build the old screens under /classic/
+      - name: Run main-screens unit tests
+        run: pnpm test
+      - name: Build the main screens for /
         run: |
           pnpm run build
-          grep -q '<title>ADD (old screens)</title>' dist/index.html
-          grep -q 'src="/classic/assets/' dist/index.html
+          grep -q '<title>State Life · Attendance Device Dashboard</title>' dist/index.html
+          grep -q 'src="/assets/' dist/index.html
+          if grep -q '/classic/' dist/index.html; then
+            echo "dist/index.html still points at /classic/" >&2
+            exit 1
+          fi
 
   firmware-production:
     # The firmware parts run in parallel on separate runners. Each original
@@ -903,12 +911,33 @@ jobs:
           docker compose --env-file .env.add -f docker-compose.add.yml up -d --build --wait --wait-timeout 240
           curl --fail --silent --show-error http://127.0.0.1:8096/health/ready
           curl --fail --silent --show-error http://127.0.0.1:8095/health/ui
-          curl --fail --silent --show-error http://127.0.0.1:8095/ | grep -q 'Attendance Device Dashboard'
-          curl --fail --silent --show-error http://127.0.0.1:8095/status | grep -q 'Attendance Device Dashboard'
-          # Old screens for one week (docs/add-classic-screens.md): served under
-          # /classic/ with the SPA fallback and the same security headers.
-          curl --fail --silent --show-error http://127.0.0.1:8095/classic/ | grep -q 'ADD (old screens)'
-          curl --fail --silent --show-error http://127.0.0.1:8095/classic/fleet | grep -q 'ADD (old screens)'
-          curl --silent --show-error --head http://127.0.0.1:8095/classic | tr -d '\r' | grep -qi '^location: /classic/$'
-          curl --fail --silent --show-error --head http://127.0.0.1:8095/classic/fleet | grep -qi '^content-security-policy:'
+          # UI layout (docs/add-ui-paths.md): the main screens at /, the new
+          # screens as a preview at /new/, and /status from the new screens.
+          base=http://127.0.0.1:8095
+          for path in / /fleet; do
+            page="$(curl --fail --silent --show-error "$base$path")"
+            grep -q 'Attendance Device Dashboard' <<<"$page"
+            grep -q 'src="/assets/' <<<"$page"
+          done
+          for path in /new/ /new/home; do
+            curl --fail --silent --show-error "$base$path" | grep -q 'src="/new/assets/'
+          done
+          curl --fail --silent --show-error --head "$base/new/home" | grep -qi '^content-security-policy:'
+          curl --silent --show-error --head "$base/new" | tr -d '\r' | grep -qi '^location: /new/$'
+          for path in /status /status/; do
+            curl --fail --silent --show-error "$base$path" | grep -q 'src="/new/assets/'
+            curl --fail --silent --show-error --head "$base$path" | grep -qi '^content-security-policy:'
+          done
+          # Old /classic/ bookmarks open the same page at /; bookmarks from the
+          # weeks the new screens were at / open under /new/.
+          curl --silent --show-error --head "$base/classic" | tr -d '\r' | grep -qi '^location: /$'
+          curl --silent --show-error --head "$base/classic/fleet?x=1" | tr -d '\r' | grep -qi '^location: /fleet?x=1$'
+          curl --silent --show-error --head "$base/classic//example.com" | tr -d '\r' | grep -qi '^location: /$'
+          curl --silent --show-error --head "$base/home" | tr -d '\r' | grep -qi '^location: /new/home$'
+          curl --silent --show-error --head "$base/devices/x?tab=summary" | tr -d '\r' | grep -qi '^location: /new/devices/x?tab=summary$'
+          # The installer catalogue is proxied to add-api, never redirected.
+          if curl --silent --show-error --head "$base/api/v1/installer/apps" | tr -d '\r' | grep -qi '^location:'; then
+            echo "/api/v1/installer/apps was redirected" >&2
+            exit 1
+          fi
           docker compose --env-file .env.add -f docker-compose.add.yml exec -T add-api alembic -c apps/add_backend/alembic.ini current

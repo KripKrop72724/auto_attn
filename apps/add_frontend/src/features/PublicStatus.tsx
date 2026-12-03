@@ -11,6 +11,7 @@ import {
   type PublicZone,
 } from '../publicStatus'
 import './PublicStatus.css'
+import { LOGO_SRC } from '../lib/appBase'
 
 type Connection = 'connecting' | 'live' | 'reconnecting'
 
@@ -169,7 +170,7 @@ export default function PublicStatus() {
       <header className="ps-header">
         <div className="ps-header-inner">
           <div className="ps-brand">
-            <img src="/state-life-logo.png" alt="" width="44" height="44" />
+            <img src={LOGO_SRC} alt="" width="44" height="44" />
             <div>
               <p className="ps-org">State Life Insurance Corporation of Pakistan</p>
               <h1>Attendance Device Status</h1>

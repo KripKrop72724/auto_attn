@@ -48,3 +48,23 @@ test('every page: tap targets, plain words, reduced motion and WCAG 2.2 (report 
   // The sweep itself must reach every page.
   expect(DASHBOARD_ROUTES.length).toBeGreaterThan(9)
 })
+
+// The new screens live under /new/ while the main screens own / (docs/add-ui-paths.md).
+// A plain link to '/devices' would open the main screens or a redirect, so every
+// site link on every page must be a /new/ page, a server file (/api/), the public
+// status page or the main screens themselves. This catches links held in variables.
+test('every link stays inside the new screens (/new/)', async ({ page }) => {
+  test.setTimeout(120_000)
+  const allowed = (href: string) => href.startsWith('/new/') || href.startsWith('/api/') || href === '/' || href === '/status'
+  const wrong: string[] = []
+  for (const route of DASHBOARD_ROUTES) {
+    await page.goto(route)
+    await expect(page.locator('.app-header')).toBeVisible()
+    await page.waitForTimeout(300)
+    const hrefs = await page.evaluate(() => Array.from(document.querySelectorAll('a[href^="/"]')).map((link) => link.getAttribute('href') || ''))
+    for (const href of hrefs) if (!allowed(href)) wrong.push(`${route}: ${href}`)
+  }
+  expect(wrong).toEqual([])
+  await expect(page.getByRole('note').filter({ hasText: 'You are trying the new screens (preview).' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Back to the main screens' })).toHaveAttribute('href', '/')
+})

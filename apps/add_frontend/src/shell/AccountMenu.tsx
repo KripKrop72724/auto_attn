@@ -6,6 +6,7 @@ import { Icon } from '../Icon'
 import { usePrefs } from '../lib/prefs'
 import { useDismiss } from '../ui/useDismiss'
 import { FRAME_WORDS } from '../words/home'
+import { appHref } from '../lib/appBase'
 
 export function operatorInitials(name: string) {
   const words = name.replace(/([a-z])([A-Z])/g, '$1 $2').split(/[\s._@-]+/).filter(Boolean)
@@ -83,7 +84,7 @@ export function AccountMenu({ username, onLogout, onSettings }: {
         >
           <p className="account-who">{FRAME_WORDS.signedInAs(username)}</p>
           <div className="account-row"><TechnicalSwitch id="account-technical" /></div>
-          <a className="account-link" href="/settings" onClick={(event) => { setOpen(false); onSettings(event) }}>
+          <a className="account-link" href={appHref('/settings')} onClick={(event) => { setOpen(false); onSettings(event) }}>
             <Icon name="settings" size="sm" /> {FRAME_WORDS.settings}
           </a>
           <a className="account-link" href="/status" target="_blank" rel="noopener">

@@ -108,6 +108,9 @@ describe('public status formatting', () => {
   it('serves the page at /status only', () => {
     expect(isPublicStatusPath('/status')).toBe(true)
     expect(isPublicStatusPath('/status/')).toBe(true)
+    expect(isPublicStatusPath('/new/status')).toBe(true)
+    expect(isPublicStatusPath('/new/status/')).toBe(true)
+    expect(isPublicStatusPath('/new/home')).toBe(false)
     expect(isPublicStatusPath('/fleet')).toBe(false)
     expect(isPublicStatusPath('/status/extra')).toBe(false)
   })

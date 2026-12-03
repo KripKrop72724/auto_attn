@@ -21,6 +21,7 @@ import { prefersReducedMotion } from './ui/modalLock'
 import { useIsPhone } from './ui/useMediaQuery'
 import { FRAME_WORDS, MENU_WORDS } from './words/home'
 import './shell/shell.css'
+import { appHref, LOGO_SRC } from './lib/appBase'
 
 export { operatorInitials }
 
@@ -146,7 +147,7 @@ export function AppShell({
     setMoreOpen(false)
     onNavigate(id)
   }
-  const href = (id: DashboardRoute) => routePath(id, undefined, { division })
+  const href = (id: DashboardRoute) => appHref(routePath(id, undefined, { division }))
   const label = (id: DashboardRoute) => MENU_WORDS[id].label
   const current = MENU_WORDS[route]
   const moreActive = !phoneBar.has(route)
@@ -188,7 +189,7 @@ export function AppShell({
       <a className="skip-link" href="#main" onClick={(event) => { event.preventDefault(); document.getElementById('main')?.focus() }}>{FRAME_WORDS.skipLink}</a>
       <aside className="app-sidebar">
         <a className="app-brand" href={href('home')} onClick={go('home')}>
-          <img src="/state-life-logo.png" alt="State Life Insurance Corporation" />
+          <img src={LOGO_SRC} alt="State Life Insurance Corporation" />
           <span><strong>{FRAME_WORDS.brandName}</strong><small>{FRAME_WORDS.brandSub}</small></span>
         </a>
         <nav aria-label={FRAME_WORDS.mainMenu}>
@@ -218,7 +219,7 @@ export function AppShell({
       <section ref={workspaceRef} className="app-workspace">
         <header className={`app-header ${scrolled ? 'is-scrolled' : ''}`}>
           <div className="app-header-start">
-            <img className="app-header-logo" src="/state-life-logo.png" alt="" />
+            <img className="app-header-logo" src={LOGO_SRC} alt="" />
             {showDivision && !phone && <DivisionSwitch value={division} onChange={setDivision} className="header-division" />}
             <strong className="app-header-title" aria-hidden={!scrolled || undefined}>{current.label}</strong>
           </div>

@@ -1,6 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { useRouteError } from 'react-router-dom'
 import { isChunkLoadError, reloadOnceForChunkError } from '../lib/newVersion'
+import { appHref, LOGO_SRC } from '../lib/appBase'
 
 // The card shown when a page could not open. A page file missing after an
 // update reloads the page once by itself before this card shows.
@@ -12,13 +13,13 @@ export function PageErrorCard({ error, fullPage = false }: { error: unknown; ful
       <p>{isChunkLoadError(error) ? 'The app may have been updated. Reload to continue.' : 'Something went wrong while opening this page. Reload to continue.'}</p>
       <div className="page-error-actions">
         <button type="button" className="button primary" onClick={() => window.location.reload()}>Reload</button>
-        <a className="button secondary" href="/home">Go to Home</a>
+        <a className="button secondary" href={appHref('/home')}>Go to Home</a>
       </div>
       {message && <details className="technical-details" data-technical="true"><summary>Technical details</summary><p>{message}</p></details>}
     </section>
   )
   return fullPage
-    ? <main className="boot-screen route-error"><img src="/state-life-logo.png" alt="State Life Insurance Corporation" />{card}</main>
+    ? <main className="boot-screen route-error"><img src={LOGO_SRC} alt="State Life Insurance Corporation" />{card}</main>
     : card
 }
 

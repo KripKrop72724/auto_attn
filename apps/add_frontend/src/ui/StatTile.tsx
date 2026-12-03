@@ -4,6 +4,7 @@ import type { Tone } from './StatusChip'
 import { formatCount } from './uiText'
 import { cx } from './cx'
 import './content.css'
+import { appHref } from '../lib/appBase'
 
 export type StatTileProps = {
   label: string
@@ -45,7 +46,7 @@ export function StatTile({ label, value, subtitle, tone = 'neutral', icon, href,
       {loading && <span className="sr-only">{`Loading ${label}…`}</span>}
     </>
   )
-  if (href) return <a className={classes} href={href} onClick={onClick} data-tone={tone}>{body}</a>
+  if (href) return <a className={classes} href={appHref(href)} onClick={onClick} data-tone={tone}>{body}</a>
   if (onClick) return <button type="button" className={classes} onClick={onClick} data-tone={tone} aria-pressed={pressed}>{body}</button>
   return <div className={classes} data-tone={tone}>{body}</div>
 }

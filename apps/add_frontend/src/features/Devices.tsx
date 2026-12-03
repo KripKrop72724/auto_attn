@@ -24,6 +24,7 @@ import {
 import { useDivision } from '../lib/useDivision'
 import { useStatusChange } from './devices/useStatusChange'
 import './Devices.css'
+import { appHref } from '../lib/appBase'
 
 const STATUS_VALUES = ['all', 'attention', 'offline', 'working', 'setup'] as const
 const SORT_VALUES = ['attention', 'name', 'seen'] as const
@@ -154,7 +155,7 @@ export function DevicesView() {
           <small className="device-brand">{row.brand ? <span data-brand>{BRAND_WORD[row.brand]}</span> : DEVICES_WORDS.noMachine}</small>
           <a
             className="device-people-link"
-            href={routePath('people', row.id, { division })}
+            href={appHref(routePath('people', row.id, { division }))}
             aria-label={DEVICES_WORDS.peopleOn(row.name)}
             onClick={(event) => openPeople(row.device, event)}
           >

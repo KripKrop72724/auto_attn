@@ -21,7 +21,7 @@ request and appears automatically. The browser never connects directly to a ZKT 
 
 | Surface | Public endpoint | Host binding |
 | --- | --- | --- |
-| State Life dashboard | `https://attendancedevices.slichealth.com` | `0.0.0.0:8095` |
+| State Life dashboard (main screens at `/`, new screens preview at `/new/`, public `/status`; see `docs/add-ui-paths.md`) | `https://attendancedevices.slichealth.com` | `0.0.0.0:8095` |
 | ADD API and ESP gateway | `https://autoattn.slichealth.com` | `0.0.0.0:8096` |
 | PostgreSQL and Redis | private Compose network only | no host port |
 

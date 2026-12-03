@@ -119,7 +119,8 @@ def main() -> int:
     expected_apps = {
         "add_backend",
         "add_frontend",
-        # Old screens, one week after the revamp release (docs/add-classic-screens.md).
+        # The main screens, served at / (docs/add-ui-paths.md); add_frontend is
+        # the new screens, a preview at /new/.
         "add_frontend_classic",
         "add_provisioner",
         "esp_installer",
@@ -215,9 +216,12 @@ def main() -> int:
                 f"Oracle authoritative truth is missing completeness guard: {attestation}"
             )
 
-    logo = ROOT / "apps/add_frontend/public/state-life-logo.png"
-    if not logo.is_file() or logo.stat().st_size < 1_000:
-        problems.append("the State Life production logo asset is missing or invalid")
+    # Both screen sets show the logo from their own files: the main screens at
+    # /, the new screens under /new/ (docs/add-ui-paths.md).
+    for app in ("add_frontend", "add_frontend_classic"):
+        logo = ROOT / "apps" / app / "public/state-life-logo.png"
+        if not logo.is_file() or logo.stat().st_size < 1_000:
+            problems.append(f"the State Life production logo asset is missing or invalid in apps/{app}")
 
     if problems:
         print("Repository contract check failed:")
