@@ -119,3 +119,45 @@ def serial_conflicts(session: Session, zkt: ZKTDevice, serial: str | None = None
             continue
         conflicts.append(row)
     return conflicts
+
+
+def reevaluate_serial(session: Session, serial: str | None) -> list[int]:
+    """Lift the duplicate-serial quarantine from claimants that no longer conflict.
+
+    Run after a board is removed from ADD or linked/unlinked as a backup. Today
+    a quarantine only clears on the heartbeating board's own next heartbeat, so
+    an offline or quiet claimant would otherwise stay quarantined. Returns the
+    ids of the connectors that were cleared. Claimants that still conflict keep
+    their quarantine; certification is fully recomputed at their next heartbeat.
+    """
+    if not serial:
+        return []
+    from zk_add.service import auto_certify_zkt, resolve_on_evidence
+
+    cleared: list[int] = []
+    rows = session.scalars(
+        select(ZKTDevice)
+        .join(Connector, Connector.id == ZKTDevice.connector_id)
+        .where(ZKTDevice.serial == serial, Connector.active.is_(True), Connector.removed_at.is_(None))
+        .order_by(ZKTDevice.id.asc())
+    ).all()
+    for zkt in rows:
+        connector = session.get(Connector, zkt.connector_id)
+        if connector is None or serial_conflicts(session, zkt):
+            continue
+        was_quarantined = (
+            connector.lifecycle_state == "QUARANTINED_DUPLICATE_SERIAL"
+            or zkt.certification_state == "QUARANTINED"
+        )
+        resolve_on_evidence(session, connector, code="QUARANTINED_DUPLICATE_SERIAL",
+                            kind="SERIAL_NO_LONGER_DUPLICATED")
+        if connector.lifecycle_state == "QUARANTINED_DUPLICATE_SERIAL":
+            connector.lifecycle_state = "ONLINE" if connector.connected else "OFFLINE"
+        if zkt.certification_state == "QUARANTINED" and zkt.writes_disabled_reason == "DUPLICATE_SERIAL":
+            zkt.certification_state = "READ_ONLY"
+            zkt.writes_disabled_reason = None
+        if zkt.online:
+            auto_certify_zkt(session, connector, zkt)
+        if was_quarantined:
+            cleared.append(connector.id)
+    return cleared
