@@ -110,6 +110,8 @@ POLICY = {
         90, False, "POSITIVE", "Clears when the journal reports valid ADD delivery authority.", WARNING),
     # No health effect; listed under other_active_alerts.
     "ESP_OFFLINE": Policy(100, False, "TRANSPORT", "Clears when ADD accepts a heartbeat."),
+    # A -DUP backup going quiet: its main device still reads the terminal.
+    "BACKUP_OFFLINE": Policy(100, False, "TRANSPORT", "Clears when ADD accepts a heartbeat from the backup."),
     "TERMINAL_LINK_DOWN": Policy(
         101, False, "POSITIVE", "Clears when the terminal link is connected or stabilizing."),
     "ZKT_CLOCK_DRIFT": Policy(
@@ -1071,11 +1073,13 @@ def health_telemetry(health: Health, connector: Connector) -> dict:
 
 
 def duplicate_serial_claimed(session: Session, connector: Connector) -> bool:
+    """The shared serial-claim rule: removed boards and linked -DUP partners never count."""
+    from zk_add.redundancy import serial_conflicts
+
     zkt = connector.zkt_device
     if zkt is None or not zkt.serial:
         return False
-    return session.scalar(select(ZKTDevice.id).where(
-        ZKTDevice.serial == zkt.serial, ZKTDevice.id != zkt.id).limit(1)) is not None
+    return bool(serial_conflicts(session, zkt))
 
 
 def coverage(connector: Connector) -> list[dict]:

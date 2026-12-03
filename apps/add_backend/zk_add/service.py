@@ -706,6 +706,12 @@ def onboard_connector(
             "generation": connector.onboarding_generation,
         },
     )
+    # -DUP backups link to their main device as soon as they are set up. A
+    # re-flashed board an operator had unlinked keeps that decision.
+    from zk_add.redundancy import link_by_name
+
+    session.flush()
+    link_by_name(session, connector, ip_address=ip_address)
     return connector, raw_token, created
 
 
@@ -760,6 +766,15 @@ def auto_certify_zkt(session: Session, connector: Connector, zkt: ZKTDevice) -> 
                 message=claimant.last_error_message,
                 details={"serial": zkt.serial},
             )
+        return
+
+    # One writer per terminal: a -DUP backup reads attendance and users but
+    # never writes, so it never races its main device (zk_add.redundancy).
+    backup = connector.redundancy_role == "BACKUP"
+    if backup and (connector.firmware_family or "zkt") != "zkt":
+        from zk_add.redundancy import make_backup_read_only
+
+        make_backup_read_only(zkt)
         return
 
     if connector.firmware_family == "hikvision":
@@ -842,6 +857,12 @@ def auto_certify_zkt(session: Session, connector: Connector, zkt: ZKTDevice) -> 
         zkt.certification_observations = 1
     else:
         zkt.certification_observations = min(zkt.certification_observations + 1, 1000)
+    if backup:
+        # Observations keep counting, so a promoted backup certifies promptly.
+        from zk_add.redundancy import make_backup_read_only
+
+        make_backup_read_only(zkt)
+        return
     if not zkt.stability_since:
         return
     stability_since = ensure_utc(zkt.stability_since)
@@ -1180,6 +1201,7 @@ def update_heartbeat(
     # transport.  The maintenance loop opens this alert when heartbeats go
     # stale, so resolve it immediately when the connector reports again.
     resolve_alert(session, connector, code="ESP_OFFLINE")
+    resolve_alert(session, connector, code="BACKUP_OFFLINE")
     zkt = connector.zkt_device
     if zkt is not None:
         # The accepted-heartbeat marker: a connector that stays connected but
@@ -1467,6 +1489,13 @@ def update_heartbeat(
             not zkt.expected_serial or zkt_payload.get("serial") == zkt.expected_serial
         ):
             resolve_on_evidence(session, connector, code="ZKT_SERIAL_MISMATCH")
+        # A -DUP board that is not linked yet (boards set up before this
+        # release, or one whose main device was set up after it). Existing
+        # links are never changed here.
+        from zk_add.redundancy import dup_base, link_by_name
+
+        if dup_base(connector) is not None:
+            link_by_name(session, connector)
         if connector.lifecycle_state != "QUARANTINED_DUPLICATE_SERIAL":
             auto_certify_zkt(session, connector, zkt)
         history = zkt_payload.get("history_backfill")
@@ -4623,6 +4652,25 @@ def ingest_attendance(
             )
         ).all()
     }
+    # A -DUP backup reads the same terminal as its main device. When its own
+    # roster has not caught up with a user yet, the main device's roster of
+    # that terminal is the same people, so its punch is not held as unknown.
+    from zk_add.redundancy import partner_ids, roster_partner_zkt
+
+    roster_zkt_by_user: dict[str, ZKTDevice] = {}
+    missing_user_ids = user_ids - set(users_by_id)
+    partner_zkt = roster_partner_zkt(session, connector) if missing_user_ids else None
+    if partner_zkt is not None:
+        for row in session.scalars(
+            select(DeviceUser).where(
+                DeviceUser.zkt_device_id == partner_zkt.id,
+                DeviceUser.user_id.in_(missing_user_ids),
+                DeviceUser.lifecycle_state == "ACTIVE",
+            )
+        ).all():
+            users_by_id[row.user_id] = row
+            roster_zkt_by_user[row.user_id] = partner_zkt
+    receipt_partners = partner_ids(session, connector)
     tombstones_by_id: dict[str, list[IdentityTombstone]] = {}
     if user_ids:
         for row in session.scalars(
@@ -4713,11 +4761,14 @@ def ingest_attendance(
             if len(matching_tombstones) == 1:
                 tombstone = matching_tombstones[0]
         identity_resolution = None
+        # The terminal row whose roster supplied the user: the main device's
+        # row for a backup's fallback user, otherwise this board's own.
+        roster_zkt = roster_zkt_by_user.get(user.user_id, zkt) if user is not None else zkt
         if user and user.identity_conflict_code and user.cnic_lookup_hash:
             lookup = user.cnic_lookup_hash
             if lookup not in identity_resolution_cache:
                 identity_resolution_cache[lookup] = valid_resolution_for_user(
-                    session, zkt=zkt, user=user
+                    session, zkt=roster_zkt, user=user
                 )
             identity_resolution = identity_resolution_cache[lookup]
         usable_user_identity = bool(
@@ -4725,13 +4776,13 @@ def ingest_attendance(
                       or captured_cnic_matches_user or live_synced_user)
         )
         snapshot_verified = bool(
-            zkt.identity_snapshot_stable
-            and zkt.identity_snapshot_id
-            and zkt.identity_snapshot_observed_at
+            roster_zkt.identity_snapshot_stable
+            and roster_zkt.identity_snapshot_id
+            and roster_zkt.identity_snapshot_observed_at
             and (
                 live_synced_user
                 or captured_cnic_matches_user
-                or ensure_utc(zkt.identity_snapshot_observed_at)
+                or ensure_utc(roster_zkt.identity_snapshot_observed_at)
                 >= ensure_utc(incoming.captured_at)
                 - timedelta(seconds=settings.identity_snapshot_capture_tolerance_seconds)
             )
@@ -4786,8 +4837,8 @@ def ingest_attendance(
                 fingerprint=incoming.terminal_identity_fingerprint,
                 expected_fingerprint=user.terminal_identity_fingerprint if user else None,
                 event_time=incoming.device_event_time,
-                continuity_started=zkt.last_identity_change_at,
-                snapshot_observed=zkt.identity_snapshot_observed_at,
+                continuity_started=roster_zkt.last_identity_change_at,
+                snapshot_observed=roster_zkt.identity_snapshot_observed_at,
                 snapshot_stable=snapshot_verified,
                 tolerance_seconds=settings.identity_snapshot_capture_tolerance_seconds,
                 allow_user_id_only=source_attested,
@@ -4806,7 +4857,13 @@ def ingest_attendance(
         receipt_matches_connector = bool(
             receipt is not None and receipt.connector_id == connector.id
         )
-        if receipt is not None and not receipt_matches_connector:
+        # A -DUP sibling reads the same terminal, so it may report Oracle
+        # acceptance of the same punch first. That is a duplicate, not a
+        # foreign receipt: it is kept but not applied, and raises nothing.
+        sibling_receipt = bool(
+            receipt is not None and receipt.connector_id in receipt_partners
+        )
+        if receipt is not None and not receipt_matches_connector and not sibling_receipt:
             upsert_alert(
                 session,
                 connector,
@@ -5009,7 +5066,15 @@ def record_oracle_receipts(
     Receipts are independent of attendance arrival order.  A receipt that reaches
     ADD before its attendance batch is retained and applied by ``ingest_attendance``
     when that immutable event later arrives.
+
+    A -DUP sibling (zk_add.redundancy) reads the same terminal, so its punches
+    carry the same event_uid. Its receipt for an event another member of the
+    group owns is a sibling duplicate: not applied, not rejected (the board must
+    not keep retrying it) and no alert. When the owner reports the event that a
+    sibling's receipt already names, the receipt moves to the owner and applies.
+    Sibling duplicates are not counted in the returned tuple.
     """
+    from zk_add.redundancy import partner_ids
 
     observed_at = ensure_utc(batch.oracle_observed_at)
     now = utc_now()
@@ -5051,16 +5116,20 @@ def record_oracle_receipts(
         else {}
     )
 
+    partners = partner_ids(session, connector)
     for event_uid in batch.event_uids:
         receipt = receipts_by_uid.get(event_uid)
         event = events_by_uid.get(event_uid)
-        if (
-            receipt is not None
-            and receipt.connector_id != connector.id
-        ) or (
-            event is not None
-            and event.connector_id != connector.id
-        ):
+        foreign_receipt = receipt is not None and receipt.connector_id != connector.id
+        foreign_event = event is not None and event.connector_id != connector.id
+        if (foreign_receipt or foreign_event) and partners and (
+            not foreign_receipt or receipt.connector_id in partners
+        ) and (not foreign_event or event.connector_id in partners):
+            if foreign_event or event is None:
+                continue  # sibling duplicate: the owning board settles this event
+            receipt.connector_id = connector.id  # the owner confirms what its sibling saw
+            foreign_receipt = False
+        if foreign_receipt or foreign_event:
             rejected += 1
             upsert_alert(
                 session,
@@ -5301,6 +5370,11 @@ def create_command(
     )
     if existing:
         return existing
+    # Removed boards take no requests; a -DUP backup never writes to the
+    # terminal (409 NOT_IN_SERVICE / BACKUP_READ_ONLY / GROUPED_TERMINAL_KEY).
+    from zk_add.redundancy import require_command_allowed
+
+    require_command_allowed(connector, command_type, payload)
     if (
         command_type in MUTATING_COMMANDS
         and connector.lifecycle_state == "QUARANTINED_DUPLICATE_SERIAL"
@@ -5402,6 +5476,9 @@ def user_profile_is_writable(connector: Connector, zkt: ZKTDevice) -> bool:
 
 
 def require_writable_user_profile(connector: Connector, capability: str) -> ZKTDevice:
+    from zk_add.redundancy import require_terminal_writer
+
+    require_terminal_writer(connector)
     zkt = connector.zkt_device
     if zkt is None:
         raise ValueError("No assigned ZKT device.")
@@ -6368,9 +6445,14 @@ def serialize_connector(
     keeps the full fields it already has.
     """
     from zk_add import device_names, public_status
+    from zk_add.redundancy import redundancy_summary
 
     zkt = connector.zkt_device
     now = utc_now()
+
+    def iso(value: datetime | None) -> str | None:
+        return ensure_utc(value).isoformat() if value is not None else None
+
     row = {
         "snapshot_at": now,
         "boot_id": connector.boot_id,
@@ -6405,6 +6487,14 @@ def serialize_connector(
         "last_error_code": connector.last_error_code,
         "last_error_message": connector.last_error_message,
         "is_spare": connector.is_spare,
+        # "Remove from ADD" (zk_add.device_removal): null while in service.
+        "removed_at": iso(connector.removed_at),
+        "removed_by": connector.removed_by,
+        "removed_reason": connector.removed_reason,
+        "original_hardware_id": connector.original_hardware_id,
+        # -DUP backups (zk_add.redundancy). Queries only for grouped or
+        # DUP-named boards; a standalone board's block is built from the row.
+        "redundancy": redundancy_summary(connector),
         "zkt": None
         if zkt is None
         else {
@@ -6837,32 +6927,59 @@ def resolve_message_rejection(
 
 
 def fleet_counts(session: Session) -> dict:
-    from sqlalchemy.orm import selectinload
+    """Fleet totals for the overview.
+
+    Only in-service boards count (a board removed from ADD is history). A -DUP
+    backup is not a site of its own, so backups are left out of total, online
+    and offline and reported as backups_total/backups_online, plus
+    sites_on_backup: main devices offline while one of their backups is online.
+    """
+    from sqlalchemy.orm import aliased, selectinload
 
     now = utc_now()
+    in_service = (Connector.active.is_(True), Connector.removed_at.is_(None))
+    not_backup = Connector.redundancy_role != "BACKUP"
     terminal_attention = sum(
         terminal_link(connector, now)["state"] in {"DISCONNECTED", "FLAPPING", "ERROR"}
         for connector in session.scalars(
             select(Connector).options(selectinload(Connector.zkt_device))
-            .where(Connector.active.is_(True), Connector.is_spare.is_(False))
+            .where(*in_service, Connector.is_spare.is_(False), not_backup)
         ).all()
     )
     rows = session.execute(
         select(Connector.lifecycle_state, func.count(Connector.id))
-        .where(Connector.is_spare.is_(False))
+        .where(*in_service, Connector.is_spare.is_(False), not_backup)
         .group_by(Connector.lifecycle_state)
     ).all()
     counts = {state.lower(): count for state, count in rows}
     counts["total"] = sum(counts.values())
     counts["terminal_attention"] = terminal_attention
     counts["spares"] = (
-        session.scalar(select(func.count(Connector.id)).where(Connector.is_spare.is_(True))) or 0
+        session.scalar(
+            select(func.count(Connector.id)).where(*in_service, Connector.is_spare.is_(True))
+        ) or 0
     )
+    backups = (*in_service, Connector.is_spare.is_(False), Connector.redundancy_role == "BACKUP")
+    counts["backups_total"] = session.scalar(select(func.count(Connector.id)).where(*backups)) or 0
+    counts["backups_online"] = session.scalar(
+        select(func.count(Connector.id)).where(*backups, Connector.connected.is_(True))
+    ) or 0
+    backup = aliased(Connector)
+    counts["sites_on_backup"] = session.scalar(
+        select(func.count(func.distinct(Connector.id)))
+        .join(backup, backup.primary_connector_id == Connector.id)
+        .where(
+            *in_service, Connector.is_spare.is_(False), Connector.redundancy_role == "PRIMARY",
+            Connector.connected.is_(False),
+            backup.redundancy_role == "BACKUP", backup.active.is_(True), backup.removed_at.is_(None),
+            backup.connected.is_(True),
+        )
+    ) or 0
     counts["open_alerts"] = (
         session.scalar(
             select(func.count(DeviceAlert.id))
             .join(Connector, Connector.id == DeviceAlert.connector_id)
-            .where(DeviceAlert.state == "OPEN", Connector.is_spare.is_(False))
+            .where(DeviceAlert.state == "OPEN", *in_service, Connector.is_spare.is_(False))
         )
         or 0
     )
@@ -6873,6 +6990,7 @@ def fleet_counts(session: Session) -> dict:
             .where(
                 DeviceAlert.state == "OPEN",
                 DeviceAlert.acknowledged_at.is_(None),
+                *in_service,
                 Connector.is_spare.is_(False),
             )
         )
@@ -6884,6 +7002,7 @@ def fleet_counts(session: Session) -> dict:
             .join(ZKTDevice, ZKTDevice.id == TemporaryAdminLease.zkt_device_id)
             .join(Connector, Connector.id == ZKTDevice.connector_id)
             .where(
+                *in_service,
                 Connector.is_spare.is_(False),
                 TemporaryAdminLease.state.in_(
                     ["REQUESTED", "GRANTING", "ACTIVE", "REVOKING", "OVERDUE"]

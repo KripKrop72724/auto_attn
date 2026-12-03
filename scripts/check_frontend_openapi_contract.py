@@ -150,6 +150,11 @@ def main() -> None:
     download = paths["/api/v1/installer/apps/{version}/{filename}"]["get"]
     assert {row["name"] for row in download["parameters"] if row["in"] == "path"} == {"version", "filename"}
     assert "requestBody" not in download
+    # -DUP backups: link, unlink and promote are one click (no password or reason).
+    redundancy = request_schema(spec, "/api/v1/devices/{connector_id}/redundancy", "post")
+    assert {"action", "primary_connector_id", "idempotency_key"} == set(redundancy["properties"])
+    assert set(redundancy.get("required", [])) == {"action", "idempotency_key"}
+    assert set(redundancy["properties"]["action"]["enum"]) == {"LINK", "UNLINK", "PROMOTE"}
     print("Frontend OpenAPI safety contracts are synchronized.")
 
 

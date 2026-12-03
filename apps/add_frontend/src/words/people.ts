@@ -25,6 +25,7 @@ export const WRITES_OFF: Record<string, string> = {
   DUPLICATE_SERIAL: 'Another device reports the same machine. Ask IT.',
   RECOVERY_SERIAL_PENDING_PROOF: 'This machine was reset or replaced. IT has to confirm it first.',
   DEVICE_NOT_WRITE_CERTIFIED: "This machine isn't approved for changes from the dashboard.",
+  REDUNDANT_BACKUP: 'This is the backup link box. Make changes on the main device for this machine.',
 }
 export const WRITES_OFF_FALLBACK = 'Changes are off for this machine right now. Ask IT.'
 
