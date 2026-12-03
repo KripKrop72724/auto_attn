@@ -5,6 +5,7 @@ import { useForm } from 'react-hook-form'
 import { z } from 'zod'
 import { ApiError } from '../api'
 import { Icon } from '../Icon'
+import { LOGO_SRC } from '../lib/appBase'
 
 export const LOGIN_WORDS = {
   title: 'State Life Attendance',
@@ -68,7 +69,7 @@ export default function Login({ onLogin, notice }: { onLogin: (username: string,
   return (
     <main className="login-shell">
       <form ref={cardRef} className={`login-card${shake ? ' is-shaking' : ''}`} onSubmit={(event) => void submit(event)} noValidate aria-labelledby="login-title">
-        <img src="/state-life-logo.png" alt="State Life Insurance Corporation" />
+        <img src={LOGO_SRC} alt="State Life Insurance Corporation" />
         <h1 id="login-title">{LOGIN_WORDS.title}</h1>
         <p className="supporting">{LOGIN_WORDS.intro}</p>
         {notice && (

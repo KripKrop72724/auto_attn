@@ -23,6 +23,7 @@ import type {
   SourceExceptionList,
 } from '../types'
 import { chipTone } from './recover/tones'
+import { appHref } from '../lib/appBase'
 
 type RecoveryDelivery = AttendanceRecoverySummary['delivery']
 
@@ -57,7 +58,7 @@ function SummaryRow({ label, value, sentence, tone = 'neutral', link }: { label:
       <span className="recover-held-text">
         {sentence}
         {link && (link.href
-          ? <a className="text-button" href={link.href}>{link.label} ›</a>
+          ? <a className="text-button" href={appHref(link.href)}>{link.label} ›</a>
           : <button type="button" className="text-button" onClick={link.onClick}>{link.label} ›</button>)}
       </span>
     </li>

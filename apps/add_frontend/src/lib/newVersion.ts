@@ -1,7 +1,8 @@
 // After a deploy the server serves new page files and the old ones are gone.
-// This notices a newer dashboard (the start file `/assets/index-*.js` named in
-// `/` differs from the running one) and handles the one case that used to break
-// an open page: a page file that no longer exists.
+// This notices a newer dashboard (the start file `assets/index-*.js` named in
+// this app's own index page, BASE_URL such as `/new/`, differs from the running
+// one) and handles the one case that used to break an open page: a page file
+// that no longer exists.
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 export const NEW_VERSION_CHECK_MS = 10 * 60_000
@@ -31,7 +32,7 @@ export async function checkForNewVersion(
 ): Promise<'new' | 'same' | 'unknown'> {
   if (!running) return 'unknown'
   try {
-    const response = await load('/', { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'text/html' } })
+    const response = await load(import.meta.env.BASE_URL, { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'text/html' } })
     if (!response.ok) return 'unknown'
     const served = servedStartFile(await response.text())
     if (!served) return 'unknown'

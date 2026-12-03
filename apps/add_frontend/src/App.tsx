@@ -27,10 +27,12 @@ import { useRealtime, type RealtimeEvent, type RealtimeTopic } from './realtime'
 import { documentTitle, routeTable } from './routeTable'
 import type { DashboardRoute, Device, Overview } from './types'
 import { NewVersionNotice } from './ui/NewVersionNotice'
+import { PreviewNotice } from './shell/PreviewNotice'
 import { PageErrorBoundary, RouteErrorBoundary } from './ui/PageError'
 import { ToastProvider, useToast as useKitToast, type Toast } from './ui/Toast'
 import { TechnicalDetailsProvider } from './ui/TechnicalDetailsContext'
 import { usePrefs } from './lib/prefs'
+import { APP_BASE, LOGO_SRC } from './lib/appBase'
 
 // Moved modules, re-exported so the pages that import from '../App' keep working.
 export * from './lib/dashboardTypes'
@@ -474,7 +476,7 @@ function DashboardApp() {
   if (authState === 'loading') {
     return (
       <main className="boot-screen">
-        <img src="/state-life-logo.png" alt="State Life Insurance Corporation" />
+        <img src={LOGO_SRC} alt="State Life Insurance Corporation" />
         <span className="boot-spinner" aria-hidden="true" />
         <p role="status">Opening…</p>
         {bootSlow && <><p>Still connecting… Check the internet connection.</p><button type="button" className="button secondary" onClick={retrySession}>Try again</button></>}
@@ -484,12 +486,12 @@ function DashboardApp() {
   if (authState === 'unreachable') {
     return (
       <main className="boot-screen">
-        <img src="/state-life-logo.png" alt="State Life Insurance Corporation" />
+        <img src={LOGO_SRC} alt="State Life Insurance Corporation" />
         <ErrorState title="Couldn't connect" message="Check the internet and try again." onRetry={retrySession} headingLevel={2} />
       </main>
     )
   }
-  if (authState === 'anonymous') return <Suspense fallback={<main className="boot-screen"><img src="/state-life-logo.png" alt="State Life Insurance Corporation" /><span className="boot-spinner" aria-hidden="true" /><p role="status">Opening sign-in…</p></main>}><Login onLogin={login} notice={sessionEnded ? LOGIN_NOTICE : null} /></Suspense>
+  if (authState === 'anonymous') return <Suspense fallback={<main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><span className="boot-spinner" aria-hidden="true" /><p role="status">Opening sign-in…</p></main>}><Login onLogin={login} notice={sessionEnded ? LOGIN_NOTICE : null} /></Suspense>
 
   const entry = routeTable[pageRoute]
   const Page = entry.Page
@@ -498,6 +500,7 @@ function DashboardApp() {
   return (
     <AppDataProvider value={appData}>
       <AppShell workspaceRef={workspaceRef} username={username} route={pageRoute} openAlertCount={openAlertCount} onNavigate={setView} onLogout={logout} realtimeState={realtime.state} lastSyncAt={realtime.lastSyncAt} fetchFailed={Boolean(devicesError) && devicesLoaded} onTryNow={refreshFleet}>
+        <PreviewNotice />
         <NewVersionNotice available={newVersion} />
         <PageErrorBoundary key={pageRoute}>
           <Suspense fallback={<PageSkeleton title={entry.title} />}><Page /></Suspense>
@@ -513,7 +516,7 @@ export default function App() {
     path: '*',
     element: <DashboardApp />,
     errorElement: <RouteErrorBoundary />,
-  }]), [])
+  }], { basename: APP_BASE || '/' }), [])
   const [prefs] = usePrefs()
   // ToastProvider shows messages in #overlay-root for the whole app (FND-6);
   // "Show technical details" (Settings, add.prefs) opens every Technical details box.

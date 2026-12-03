@@ -16,7 +16,8 @@ export default defineConfig({
   },
   webServer: {
     command: 'pnpm run preview:test',
-    url: 'http://127.0.0.1:4173/',
+    // The build's base is /new/ (vite.config.ts), so the server is ready there.
+    url: 'http://127.0.0.1:4173/new/',
     reuseExistingServer: !process.env.CI,
     timeout: 30_000,
   },

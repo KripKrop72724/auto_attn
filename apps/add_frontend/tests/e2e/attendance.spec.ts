@@ -65,8 +65,9 @@ test('Attendance list is not clipped and the first check-in is near the top on a
   if ((page.viewportSize()?.width || 0) <= 760) {
     // Plan target is about 370 px under the shell's compact header; this bound catches a regression
     // to the old ~1,200 px stack until the shell's phone header lands (see the PR notes).
+    // It allows for the one-line preview note the new screens show under /new/.
     const box = await row.boundingBox()
-    expect(box?.y || 0).toBeLessThanOrEqual(640)
+    expect(box?.y || 0).toBeLessThanOrEqual(700)
   }
   await expect(page.getByText(/Phone notifications|phone messages/i)).toHaveCount(0)
 })

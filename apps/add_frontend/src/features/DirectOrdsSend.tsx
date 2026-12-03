@@ -7,6 +7,7 @@ import { GROUP_CHIP, rowGroup, rowTime } from './attendance/attendanceWords'
 import type { AttendanceEvent, DirectOrdsCnicChoice, DirectOrdsCnicDecision, DirectOrdsPreview, DirectOrdsPreviewRow } from '../types'
 import { plainErrorText } from '../lib/plainApiError'
 import { STEP_UP } from '../words/glossary'
+import { appHref } from '../lib/appBase'
 
 export type DirectRun = {
   job_id: string; status: string; created_at: string; actor: string; selected: number;
@@ -255,7 +256,7 @@ export function DirectOrdsSend({ selected, clearSelection, refresh, openRequest,
     } catch (failure) { setError(message(failure)) }
     finally { setRechecking(false) }
   }
-  const runLink = run ? `${window.location.origin}/attendance?direct_run=${encodeURIComponent(run.job_id)}` : ''
+  const runLink = run ? `${window.location.origin}${appHref(`/attendance?direct_run=${encodeURIComponent(run.job_id)}`)}` : ''
   const copyLink = async () => {
     try { await navigator.clipboard?.writeText(runLink); onCopied?.('Link copied') } catch { onCopied?.('Copy the link from the address bar.') }
   }

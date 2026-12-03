@@ -13,6 +13,7 @@ import {
 } from './attendanceWords'
 import { canSelect } from './AttendanceList'
 import type { AttendanceJourney, AttendanceRow } from './types'
+import { appHref } from '../../lib/appBase'
 
 type Toast = { notice: (text: string) => void; error: (text: string) => void }
 
@@ -110,11 +111,11 @@ export function AttendanceSheet({ row, missing, onClose, onSend, onChanged, toas
   const action = canSelect(row)
     ? <div className="attendance-sheet-action"><button type="button" className="button primary" onClick={() => onSend(row)}>Send to HR system</button><p>You'll confirm with your password.</p></div>
     : exclusion === 'IDENTITY_CONFLICT_UNRESOLVED' && row.source_connector
-      ? <div className="attendance-sheet-action"><a className="button secondary" href={peopleLink}>Open on People page</a><p>Two people share this CNIC. Fix it on the People page first.</p></div>
+      ? <div className="attendance-sheet-action"><a className="button secondary" href={appHref(peopleLink)}>Open on People page</a><p>Two people share this CNIC. Fix it on the People page first.</p></div>
       : note === NOTES.noCnic && row.source_connector
-        ? <div className="attendance-sheet-action"><a className="button secondary" href={peopleLink}>Open on People page</a><p>Add this person's CNIC on the People page, then send it.</p></div>
+        ? <div className="attendance-sheet-action"><a className="button secondary" href={appHref(peopleLink)}>Open on People page</a><p>Add this person's CNIC on the People page, then send it.</p></div>
         : note === NOTES.wrongTime
-          ? <div className="attendance-sheet-action"><a className="button secondary" href="/recover?tab=held">Fix the time in Recover attendance</a><p>{never || 'The machine had the wrong time, so this check-in is not sent until the time is fixed.'}</p></div>
+          ? <div className="attendance-sheet-action"><a className="button secondary" href={appHref('/recover?tab=held')}>Fix the time in Recover attendance</a><p>{never || 'The machine had the wrong time, so this check-in is not sent until the time is fixed.'}</p></div>
           : never ? <div className="attendance-sheet-action"><p>{never}</p></div> : null
 
   return (

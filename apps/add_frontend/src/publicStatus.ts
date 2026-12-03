@@ -39,7 +39,9 @@ export const PUBLIC_STATUS_PATH = '/api/public/v1/status'
 export const PUBLIC_STATUS_STREAM_PATH = '/events/public/v1/status'
 const TIME_ZONE = 'Asia/Karachi'
 
-export const isPublicStatusPath = (pathname: string) => /^\/status\/?$/.test(pathname)
+// nginx answers /status and /status/ with this app's index page; under
+// `vite preview` (the browser tests) the page is at /new/status.
+export const isPublicStatusPath = (pathname: string) => /^\/(?:new\/)?status\/?$/.test(pathname)
 
 const dayKey = new Intl.DateTimeFormat('en-CA', { timeZone: TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit' })
 const clock = new Intl.DateTimeFormat('en-US', { timeZone: TIME_ZONE, hour: 'numeric', minute: '2-digit' })

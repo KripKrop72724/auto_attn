@@ -17,6 +17,7 @@ import { deviceDivision, devicePlace, isHikvision } from './deviceNaming'
 import { DeviceTechnicalDetails } from './DeviceTechnicalDetails'
 import { fetchActivity, itemKey, itemTime, type ActivityItem } from './activityData'
 import { useSpareToggle } from './SpareTool'
+import { appHref } from '../../lib/appBase'
 
 /** " · Update undone" when the link box's update state needs a word (WORDS-9 device part). */
 const updateNote = (state: string | null | undefined) => {
@@ -113,9 +114,9 @@ function KeyFacts({ device, detailQuery }: { device: DeviceDetail; detailQuery: 
             <span>{SUMMARY_WORDS.sentOf(formatNumber(value.sent_to_hr_today), formatNumber(value.checkins_today))}</span>
             {(value.waiting_to_send > 0 || value.not_matched_today > 0) && (
               <span className="dv-fact-sub">
-                {value.waiting_to_send > 0 && <a href={filtered}>{SUMMARY_WORDS.waiting(formatNumber(value.waiting_to_send))}</a>}
+                {value.waiting_to_send > 0 && <a href={appHref(filtered)}>{SUMMARY_WORDS.waiting(formatNumber(value.waiting_to_send))}</a>}
                 {value.waiting_to_send > 0 && value.not_matched_today > 0 && ' · '}
-                {value.not_matched_today > 0 && <a href={`${filtered}&status=not_matched`}>{SUMMARY_WORDS.notMatched(formatNumber(value.not_matched_today))}</a>}
+                {value.not_matched_today > 0 && <a href={appHref(`${filtered}&status=not_matched`)}>{SUMMARY_WORDS.notMatched(formatNumber(value.not_matched_today))}</a>}
               </span>
             )}
           </>
