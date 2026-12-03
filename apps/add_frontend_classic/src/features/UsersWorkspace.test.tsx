@@ -824,7 +824,13 @@ describe('Users workspace regressions', () => {
 
   it('marks a backup ESP read-only and offers its main device', async () => {
     const main: Device = { ...device, connector_id: 'connector-main', hardware_id: 'hw-main', display_name: 'SLICTOWER · Main' }
-    const backup = { ...device, redundancy: { role: 'BACKUP', primary: { connector_id: 'connector-main', name: 'SLICTOWER · Main' } } } as Device
+    const backup: Device = {
+      ...device,
+      redundancy: {
+        role: 'BACKUP', primary_connector_id: 'connector-main', primary_display_name: 'SLICTOWER · Main',
+        backup_connector_ids: [], group_state: 'OK', dup_name: true,
+      },
+    }
     const onSelectDevice = vi.fn()
     vi.stubGlobal('fetch', workspaceFetch({ selectedDevice: backup }))
     render(<UsersHarness selectedDevice={backup} devices={[backup, main]} onSelectDevice={onSelectDevice} />)
