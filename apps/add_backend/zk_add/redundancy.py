@@ -1,0 +1,121 @@
+"""-DUP backup ESPs: the name rule, redundancy roles, and the serial-claim rule.
+
+A zone may run a second ESP on the same terminal for redundancy. It is named
+like its main device plus a DUP suffix ("LF-ZONE-SWAT-01-DUP"). ADD links it
+to the main device (redundancy_role BACKUP, primary_connector_id), and the two
+boards then stop counting as a duplicate-serial conflict.
+
+Every check that asks "does another board claim this terminal serial?" must go
+through serial_conflicts(), so removed boards and linked partners are ignored
+the same way everywhere.
+"""
+from __future__ import annotations
+
+import re
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from zk_add.models import Connector, ZKTDevice
+
+ROLE_STANDALONE = "STANDALONE"
+ROLE_PRIMARY = "PRIMARY"
+ROLE_BACKUP = "BACKUP"
+ROLES = (ROLE_STANDALONE, ROLE_PRIMARY, ROLE_BACKUP)
+
+# "<base>-DUP", "<base>_dup", "<base> DUP", "<base>-DUP2" (case-insensitive).
+_DUP_SUFFIX = re.compile(r"^(?P<base>.*?\S)[ _-]+DUP(?P<number>\d{0,2})$", re.IGNORECASE)
+
+
+def parse_dup(value: str | None) -> tuple[str, int] | None:
+    """Return (base name, backup number) when the value carries a DUP suffix.
+
+    "LF-ZONE-SWAT-01-DUP" -> ("LF-ZONE-SWAT-01", 1); "LF-ZONE-SWAT-01-DUP2" -> 2.
+    Anything without the suffix (or a bare "DUP") returns None.
+    """
+    match = _DUP_SUFFIX.match((value or "").strip())
+    if match is None:
+        return None
+    number = int(match.group("number") or 1)
+    return match.group("base").strip(), max(number, 1)
+
+
+def dup_base(connector: Connector) -> str | None:
+    """The main device's name a -DUP board points at (zone_name first, then zone_id)."""
+    for value in (connector.zone_name, connector.zone_id):
+        parsed = parse_dup(value)
+        if parsed is not None:
+            return parsed[0]
+    return None
+
+
+def in_service(connector: Connector | None) -> bool:
+    """True for a connector that is part of the fleet (not removed from ADD)."""
+    return bool(connector is not None and connector.active and connector.removed_at is None)
+
+
+def group_root_id(connector: Connector) -> int:
+    """The id of the main device of the connector's redundancy group (itself when not a backup)."""
+    if connector.redundancy_role == ROLE_BACKUP and connector.primary_connector_id:
+        return connector.primary_connector_id
+    return connector.id
+
+
+def same_group(left: Connector, right: Connector) -> bool:
+    """True when both connectors are linked into one main-plus-backups group."""
+    if left.id == right.id:
+        return True
+    if ROLE_BACKUP not in (left.redundancy_role, right.redundancy_role):
+        return False
+    return group_root_id(left) == group_root_id(right)
+
+
+def pair_supported(left: Connector, right: Connector) -> bool:
+    """Backups are supported only for legacy ZKT capture.
+
+    Both boards must compute the same event_uid for the same punch, which holds
+    for the legacy ZKT path (terminal time + serial + punch + user). Hikvision
+    ids carry a per-board source epoch and 2.7 custody ids a per-board journal
+    epoch, so such pairs would deliver every punch twice and stay quarantined.
+    """
+    for connector in (left, right):
+        if (connector.firmware_family or "zkt") != "zkt" or connector.zkt_custody_enabled:
+            return False
+    return True
+
+
+def partners_exempt(left: Connector, right: Connector) -> bool:
+    """True when two connectors may share a terminal serial without quarantine."""
+    return same_group(left, right) and pair_supported(left, right)
+
+
+def serial_conflicts(session: Session, zkt: ZKTDevice, serial: str | None = None) -> list[ZKTDevice]:
+    """Other in-service terminal rows that claim this serial and are not linked partners.
+
+    Removed (or otherwise inactive) connectors never conflict: their rows keep
+    the serial so undelivered punches keep their terminal provenance.
+    """
+    value = serial if serial is not None else zkt.serial
+    if not value:
+        return []
+    rows = session.scalars(
+        select(ZKTDevice)
+        .join(Connector, Connector.id == ZKTDevice.connector_id)
+        .where(
+            ZKTDevice.serial == value,
+            ZKTDevice.id != zkt.id,
+            Connector.active.is_(True),
+            Connector.removed_at.is_(None),
+        )
+        .order_by(ZKTDevice.id.asc())
+    ).all()
+    me = session.get(Connector, zkt.connector_id)
+    if me is None:
+        return list(rows)
+    conflicts: list[ZKTDevice] = []
+    for row in rows:
+        other = session.get(Connector, row.connector_id)
+        if other is not None and partners_exempt(me, other):
+            continue
+        conflicts.append(row)
+    return conflicts
