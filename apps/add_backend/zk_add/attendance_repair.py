@@ -58,6 +58,7 @@ from zk_add.reconciliation import (
     TERMINAL_JOB_STATES as RECONCILIATION_TERMINAL_STATES,
     active_coverage,
     create_reconciliation_job,
+    redundancy_blockers,
 )
 from zk_add.settings import settings
 from zk_add.time_utils import ensure_utc, utc_now
@@ -1563,7 +1564,8 @@ def _source_certificate(
 def _terminal_eligibility(
     session: Session, connector: Connector
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    hard: list[dict[str, str]] = []
+    # A removed board or a backup is refused: the main device repairs the place.
+    hard: list[dict[str, str]] = redundancy_blockers(connector)
     waitable: list[dict[str, str]] = []
     zkt = connector.zkt_device
     if not settings.attendance_repair_preview_enabled:

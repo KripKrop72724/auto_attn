@@ -529,7 +529,10 @@ def tail_operator_status(job, data: dict) -> tuple[str, str] | None:
 def preflight(session, connector, scope=None):
     from zk_add.settings import settings
 
-    hard, waiting = [], []
+    from zk_add.reconciliation import redundancy_blockers
+
+    # A removed board or a backup never starts its own terminal read.
+    hard, waiting = redundancy_blockers(connector), []
     terminal = connector.zkt_device
     policy = session.get(HikvisionPolicy, connector.id)
     if not settings.reconciliation_enabled or not connector.active:

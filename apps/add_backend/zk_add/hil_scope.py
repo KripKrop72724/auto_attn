@@ -43,6 +43,7 @@ def target_matches(target: HilTarget, connector: Any) -> bool:
     terminal = connector.zkt_device
     return bool(
         connector.active
+        and getattr(connector, "removed_at", None) is None
         and not connector.is_spare
         and connector.connector_id == target.connector_id
         and connector.hardware_id.lower() == target.mac

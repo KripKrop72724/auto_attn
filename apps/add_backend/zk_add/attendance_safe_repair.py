@@ -161,6 +161,14 @@ def create_check(
     query = select(Connector).order_by(Connector.id)
     if ids:
         query = query.where(Connector.connector_id.in_(ids))
+    else:
+        # "All devices" means the fleet in service: boards removed from ADD are
+        # left out. Backups stay in: each punch belongs to the one board that
+        # delivered it first, so a backup's saved punches are checked only
+        # through the backup and would otherwise never be checked. This check
+        # reads saved punches only and never asks the terminal for anything,
+        # so keeping the backup does not add a second terminal reader.
+        query = query.where(Connector.active.is_(True), Connector.removed_at.is_(None))
     connectors = session.scalars(query).all()
     if ids and len(connectors) != len(ids):
         raise RecoveryError(
