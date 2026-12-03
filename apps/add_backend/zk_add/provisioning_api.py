@@ -986,10 +986,15 @@ async def confirm_terminal_binding(
             status_code=409,
             detail="Observed terminal serial changed; refresh the authenticated terminal evidence.",
         )
+    # A board removed from ADD keeps its serials (for its undelivered punches'
+    # provenance), so it never pins the terminal against its replacement.
     collision = db.scalar(
-        select(ZKTDevice).where(
+        select(ZKTDevice)
+        .join(Connector, Connector.id == ZKTDevice.connector_id)
+        .where(
             ZKTDevice.confirmed_serial == body.observed_serial,
             ZKTDevice.id != zkt.id,
+            Connector.removed_at.is_(None),
         )
     )
     if collision:

@@ -44,6 +44,7 @@ from zk_add import attendance_direct_ords as direct_ords
 from zk_add import checkin_notify
 from zk_add import dashboard_cache
 from zk_add import device_names
+from zk_add import device_removal
 from zk_add import people_read
 from zk_add import public_status
 from zk_add import source_newest_slot as newest_slot
@@ -1509,14 +1510,21 @@ def list_devices(
     state: str | None = None,
     q: str | None = None,
     view: Literal["full", "list"] = "full",
+    include_removed: bool = False,
     auth: tuple[Session, AdminContext] = Depends(require_admin),
 ):
-    """Every device. view=list returns the slim rows (serialize_connector)."""
+    """Every device. view=list returns the slim rows (serialize_connector).
+
+    Boards removed from ADD are left out unless include_removed=true; their
+    detail page (GET /api/v1/devices/{connector_id}) keeps working for history.
+    """
     db, _context = auth
     # serialize_connector reads connector.zkt_device: load them in one query.
     statement = (
         select(Connector).options(selectinload(Connector.zkt_device)).order_by(Connector.display_name.asc())
     )
+    if not include_removed:
+        statement = statement.where(Connector.removed_at.is_(None))
     if state:
         statement = statement.where(Connector.lifecycle_state == state.upper())
     if q:
@@ -1534,6 +1542,12 @@ def list_devices(
         # Every connector is loaded: refresh the remembered fleet for names.
         device_names.remember_fleet(rows)
     healths = evaluate_health_batch(db, rows)
+    if include_removed:
+        return {"rows": [
+            {**serialize_connector(row, health=healths[row.id], view=view),
+             **device_removal.removal_fields(row)}
+            for row in rows
+        ]}
     return {"rows": [serialize_connector(row, health=healths[row.id], view=view) for row in rows]}
 
 
@@ -1578,6 +1592,8 @@ def get_device(connector_id: str, auth: tuple[Session, AdminContext] = Depends(r
         "attendance_today": device_attendance_today(db, connector),
         "status_since": status.get("since"),
         "offline_reason": status.get("reason_code"),
+        # A removed board's page stays reachable from attendance history.
+        **device_removal.removal_fields(connector),
     }
 
 
@@ -4744,7 +4760,12 @@ def global_alerts(
         resolved_window = alert_list.date_condition(DeviceAlert.resolved_at, from_time, to_time)
     except (ValueError, alert_list.AlertFilterError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    scope_filters = [Connector.is_spare.is_(False)]
+    # A removed board's alerts were all resolved at removal: they stay in the
+    # Fixed history only, never in an open queue or its counts.
+    scope_filters = [
+        Connector.is_spare.is_(False),
+        or_(Connector.removed_at.is_(None), DeviceAlert.state == "RESOLVED"),
+    ]
     state_filter = alert_queue_filters(queue)
     state_only: list = []
     if state:
@@ -5713,6 +5734,11 @@ async def handle_device_envelope(
     except TransportInterrupted:
         await session.close(1013, "Controlled ADD interruption")
         return False
+    except device_removal.ConnectorNotInService:
+        # Never an alert or a rejection record: the board is no longer ours.
+        device_removal.log_refused_message(connector_id)
+        await session.close(device_removal.AUTH_REVOKED_CLOSE_CODE, "Removed from ADD")
+        return False
     except Exception as exc:
         # All device payloads can contain attendance or credential
         # evidence. Tracebacks from validation/database drivers can
@@ -5920,6 +5946,10 @@ def persist_envelope(connector_pk: int, envelope: Envelope) -> EnvelopeOutcome |
         )
         if connector is None:
             return
+        if not connector.active or connector.removed_at is not None:
+            # Removed from ADD (or switched off): this socket may have opened
+            # before the removal, or on another worker. Drop the message.
+            raise device_removal.ConnectorNotInService(connector.connector_id)
         enforce_transport(db, connector, transport="WEBSOCKET")
         sequence_replay = connector.boot_id == envelope.boot_id and envelope.seq <= connector.last_sequence
         # Custody ACKs must carry the original durable receipt on replay. A
@@ -6320,7 +6350,12 @@ def persist_envelope(connector_pk: int, envelope: Envelope) -> EnvelopeOutcome |
 async def handle_envelope(
     connector_pk: int, envelope: Envelope, websocket: WebSocket | DeviceStreamSession
 ) -> None:
-    outcome = await accept_envelope(connector_pk, envelope, websocket)
+    try:
+        outcome = await accept_envelope(connector_pk, envelope, websocket)
+    except device_removal.ConnectorNotInService:
+        device_removal.log_refused_message(envelope.connector_id)
+        await websocket.close(device_removal.AUTH_REVOKED_CLOSE_CODE, "Removed from ADD")
+        return
     if outcome is not None:
         await send_envelope_follow_ups(envelope, outcome, websocket)
 
@@ -7712,6 +7747,113 @@ async def revoke_firmware_release(
         "firmware", {"release_id": release_id, "state": state}
     )
     return {"release_id": release_id, "state": state}
+
+
+# ------------------------------------------------------------------ Remove from ADD
+# zk_add/device_removal.py: a soft removal that frees the terminal and the MAC,
+# and Restore. No password (owner, Oct 2026): the typed device name and a reason
+# guard removal; restore is one click. Nothing blocks a removal; what it stops
+# is listed by the preview.
+
+
+def _removal_http_error(error: device_removal.RemovalError) -> HTTPException:
+    return HTTPException(status_code=error.status_code,
+                         detail={"code": error.code, "message": error.message})
+
+
+async def _after_removal_change(result: dict, *, removed: bool) -> None:
+    """Work after commit: drop the board's socket, tell browsers, refresh cached totals."""
+    connector_id = result["connector_id"]
+    if removed:
+        await device_removal.close_live_session(connector_id)
+    dashboard_cache.invalidate(PEOPLE_SUMMARY_KEY)
+    await browser_events.publish("device", {
+        "connector_id": connector_id, "removed": removed, "restored": not removed,
+    })
+    others = [row for row in [result.get("promoted"), *(result.get("cleared_quarantine") or [])] if row]
+    for row in others:
+        if row["connector_id"] != connector_id:
+            await browser_events.publish("device", {"connector_id": row["connector_id"]})
+
+
+@app.get("/api/v1/devices/{connector_id}/removal-preview")
+def device_removal_preview(
+    connector_id: str,
+    auth: tuple[Session, AdminContext] = Depends(require_admin),
+):
+    """What removing (or restoring) this board stops and changes. Read-only."""
+    db, _context = auth
+    return device_removal.preview(db, connector_or_404(db, connector_id))
+
+
+@app.post("/api/v1/devices/{connector_id}/remove")
+async def remove_device_from_add(
+    request: Request,
+    connector_id: str,
+    body: device_removal.DeviceRemoveRequest,
+    auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
+):
+    db, context = auth
+    ip_address = client_ip(request)
+
+    def persist() -> dict:
+        # Off the event loop: the row locks may wait up to the lock timeout.
+        connector = connector_or_404(db, connector_id)
+        result = device_removal.remove(
+            db, connector, typed_confirmation=body.typed_confirmation, reason=body.reason,
+            actor=context.username, idempotency_key=body.idempotency_key, ip_address=ip_address,
+        )
+        if not result.get("replayed"):
+            invalidate_dashboard_metrics_after_commit(db)
+            db.commit()
+        return result
+
+    try:
+        result = await run_in_threadpool(persist)
+    except device_removal.RemovalError as error:
+        db.rollback()
+        raise _removal_http_error(error) from error
+    if not result.get("replayed"):
+        await _after_removal_change(result, removed=True)
+    return result
+
+
+@app.post("/api/v1/devices/{connector_id}/restore")
+async def restore_device_to_add(
+    request: Request,
+    connector_id: str,
+    body: device_removal.DeviceRestoreRequest,
+    auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
+):
+    db, context = auth
+    ip_address = client_ip(request)
+
+    def persist() -> dict:
+        connector = connector_or_404(db, connector_id)
+        result = device_removal.restore(
+            db, connector, reason=body.reason, actor=context.username,
+            idempotency_key=body.idempotency_key, ip_address=ip_address,
+        )
+        if not result.get("replayed"):
+            invalidate_dashboard_metrics_after_commit(db)
+            db.commit()
+        return result
+
+    try:
+        result = await run_in_threadpool(persist)
+    except device_removal.RemovalError as error:
+        db.rollback()
+        raise _removal_http_error(error) from error
+    if not result.get("replayed"):
+        await _after_removal_change(result, removed=False)
+    return result
+
+
+@app.get("/api/v1/removed-devices")
+def list_removed_devices(auth: tuple[Session, AdminContext] = Depends(require_admin)):
+    """Fleet > Removed: who removed each board, when and why (newest first)."""
+    db, _context = auth
+    return {"rows": device_removal.removed_devices(db)}
 
 
 # Physical provisioning is isolated in an additive router so the existing
