@@ -114,6 +114,37 @@ describe('firmware lists and counts', () => {
     expect(await screen.findByText(/48 of 60 matching campaigns/)).toBeTruthy()
   })
 
+  it('lets Load older campaigns finish when a live refresh arrives, then refreshes the whole window', async () => {
+    const all = Array.from({ length: 60 }, (_, index) => campaign({ campaign_id: `c-${index}`, zone_id: `ZONE-${index}`, zone_name: `Zone ${index}`, status: 'COMPLETED' }))
+    let releasePage = () => {}
+    const pageGate = new Promise<void>((resolve) => { releasePage = resolve })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost')
+      if (url.pathname === '/api/v1/firmware/releases') return releases()
+      if (url.pathname === '/api/v1/firmware/campaigns') {
+        if (url.searchParams.get('cursor')) await pageGate
+        const start = Number(url.searchParams.get('cursor') || 0)
+        const end = Math.min(all.length, start + Number(url.searchParams.get('limit')))
+        return response({ enabled: true, hil_enabled: true, rows: all.slice(start, end), next_cursor: end < all.length ? end : null, filtered_total: all.length, totals: campaignTotals })
+      }
+      return response({ detail: `Unexpected ${url.pathname}` }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const campaignCalls = () => requests(fetchMock, (url) => url.pathname === '/api/v1/firmware/campaigns')
+    const { rerender } = render(<FirmwareView devices={[] as Device[]} revision={0} toast={toast} section="campaigns" onSection={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Load older campaigns' }))
+    await waitFor(() => expect(campaignCalls().at(-1)?.searchParams.get('cursor')).toBe('24'))
+    const before = campaignCalls().length
+    rerender(<FirmwareView devices={[] as Device[]} revision={1} toast={toast} section="campaigns" onSection={vi.fn()} />)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(campaignCalls().length).toBe(before)
+    releasePage()
+    expect(await screen.findByText(/48 of 60 matching campaigns/)).toBeTruthy()
+    await waitFor(() => expect(campaignCalls().length).toBe(before + 1))
+    expect(campaignCalls().at(-1)?.searchParams.get('limit')).toBe('48')
+    expect(await screen.findByText(/48 of 60 matching campaigns/)).toBeTruthy()
+  })
+
   it('counts OTA readiness over the live fleet only', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), 'http://localhost')

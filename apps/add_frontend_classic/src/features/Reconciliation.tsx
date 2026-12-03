@@ -10,7 +10,7 @@ import {
 import './Reconciliation.css'
 import { api, queryString } from '../api'
 import { liveDevices } from '../lib/opsFleet'
-import { mergeWindow, windowLimit } from '../lib/pagedWindow'
+import { createWindowLoadGate, mergeWindow, windowLimit } from '../lib/pagedWindow'
 import {
   Dialog,
   Metric,
@@ -1549,8 +1549,10 @@ export function ReconciliationView({
     job_id: initial.get('job_id') || '',
     device_id: initial.get('device_id') || '',
   })
-  const jobAbortRef = useRef<AbortController | null>(null)
-  const exceptionAbortRef = useRef<AbortController | null>(null)
+  // Each list orders its own loads: a live refresh never cancels a first load,
+  // a filter change or "Load more" (see createWindowLoadGate).
+  const [jobGate] = useState(createWindowLoadGate)
+  const [exceptionGate] = useState(createWindowLoadGate)
   const exceptionWindowRef = useRef({
     rows: [] as SourceException[],
     cursor: null as number | null,
@@ -1667,15 +1669,17 @@ export function ReconciliationView({
       quiet?: boolean
       refresh?: boolean
     } = {}) => {
+      const key = JSON.stringify([jobQuery.trim(), jobZone, jobStatus])
+      const controller = jobGate.begin(append ? 'append' : refresh ? 'refresh' : 'replace')
+      if (!controller) return
       if (append) setJobLoadingMore(true)
       else if (!quiet) setJobLoading(true)
       setJobError('')
-      jobAbortRef.current?.abort()
-      const controller = new AbortController()
-      jobAbortRef.current = controller
       // A refresh re-reads the whole loaded window instead of page 1, so the
-      // rows the operator paged in stay put.
-      const limit = refresh
+      // rows the operator paged in stay put. Rows of another filter are
+      // replaced, never merged.
+      const inPlace = refresh && jobGate.loadedKey === key && rowsRef.current.length > 0
+      const limit = inPlace
         ? Math.min(500, Math.max(JOB_PAGE, rowsRef.current.length))
         : JOB_PAGE
       try {
@@ -1684,24 +1688,28 @@ export function ReconciliationView({
           { signal: controller.signal },
         )
         let nextCursor = response.next_cursor
+        let nextRows = response.rows
         if (append) {
-          setRows((current) => [
+          nextRows = [
             ...new Map(
-              [...current, ...response.rows].map((row) => [row.job_id, row]),
+              [...rowsRef.current, ...response.rows].map((row) => [row.job_id, row]),
             ).values(),
-          ])
-        } else if (refresh) {
+          ]
+        } else if (inPlace) {
           const merged = mergeJobWindow(
             rowsRef.current,
             response.rows,
             response.next_cursor != null,
           )
           if (merged.keptTail) nextCursor = jobCursorRef.current
-          rowsRef.current = merged.rows
-          setRows(merged.rows)
-        } else {
-          setRows(response.rows)
+          nextRows = merged.rows
         }
+        if (!append) jobGate.loadedKey = key
+        // The refs move now, so a refresh that waited for this load reads the
+        // window it produced, before React re-renders.
+        rowsRef.current = nextRows
+        jobCursorRef.current = nextCursor
+        setRows(nextRows)
         setEnabled(response.enabled)
         setScheduler(response.scheduler || emptyScheduler)
         setJobTotals(response.totals || emptyJobTotals)
@@ -1715,14 +1723,18 @@ export function ReconciliationView({
               : 'Reconciliation jobs could not be loaded.',
           )
       } finally {
-        if (jobAbortRef.current === controller) {
+        const settled = jobGate.settle(controller)
+        if (settled.current) {
           setJobLoading(false)
           setJobLoadingMore(false)
         }
+        if (settled.rerun) void loadJobsRef.current({ quiet: true, refresh: true })
       }
     },
-    [jobQuery, jobStatus, jobZone],
+    [jobQuery, jobStatus, jobZone], // eslint-disable-line react-hooks/exhaustive-deps
   )
+  const loadJobsRef = useRef(loadJobs)
+  loadJobsRef.current = loadJobs
 
   const loadExceptions = useCallback(
     async ({
@@ -1731,16 +1743,17 @@ export function ReconciliationView({
       quiet = false,
       refresh = false,
     }: { cursor?: number; append?: boolean; quiet?: boolean; refresh?: boolean } = {}) => {
+      const key = JSON.stringify(exceptionFilters)
+      const controller = exceptionGate.begin(append ? 'append' : refresh ? 'refresh' : 'replace')
+      if (!controller) return
       if (append) setExceptionLoadingMore(true)
       else if (!quiet) setExceptionLoading(true)
       setExceptionError('')
-      exceptionAbortRef.current?.abort()
-      const controller = new AbortController()
-      exceptionAbortRef.current = controller
       // A refresh re-reads the loaded window in place, so rows added with
-      // "Load older exceptions" stay.
+      // "Load older exceptions" stay. Rows of another filter are replaced.
       const loaded = exceptionWindowRef.current
-      const limit = refresh
+      const inPlace = refresh && exceptionGate.loadedKey === key && loaded.rows.length > 0
+      const limit = inPlace
         ? windowLimit(loaded.rows.length, EXCEPTION_PAGE, EXCEPTION_LIMIT_CAP)
         : EXCEPTION_PAGE
       try {
@@ -1749,13 +1762,14 @@ export function ReconciliationView({
           { signal: controller.signal },
         )
         let nextCursor = response.next_cursor
+        let nextRows = response.rows
         if (append) {
-          setExceptionRows((current) => [
+          nextRows = [
             ...new Map(
-              [...current, ...response.rows].map((row) => [row.id, row]),
+              [...exceptionWindowRef.current.rows, ...response.rows].map((row) => [row.id, row]),
             ).values(),
-          ])
-        } else if (refresh) {
+          ]
+        } else if (inPlace) {
           const merged = mergeWindow(
             loaded.rows,
             response.rows,
@@ -1763,10 +1777,13 @@ export function ReconciliationView({
             (row) => row.id,
           )
           if (merged.keptTail) nextCursor = loaded.cursor
-          setExceptionRows(merged.rows)
-        } else {
-          setExceptionRows(response.rows)
+          nextRows = merged.rows
         }
+        if (!append) exceptionGate.loadedKey = key
+        // The window ref moves now, so a refresh that waited for this load
+        // reads the window it produced, before React re-renders.
+        exceptionWindowRef.current = { rows: nextRows, cursor: nextCursor }
+        setExceptionRows(nextRows)
         setExceptionTotals(response.totals)
         setExceptionScope(response.scope || null)
         setExceptionFilteredTotal(
@@ -1781,14 +1798,18 @@ export function ReconciliationView({
               : 'Terminal source exceptions could not be loaded.',
           )
       } finally {
-        if (exceptionAbortRef.current === controller) {
+        const settled = exceptionGate.settle(controller)
+        if (settled.current) {
           setExceptionLoading(false)
           setExceptionLoadingMore(false)
         }
+        if (settled.rerun) void loadExceptionsRef.current({ quiet: true, refresh: true })
       }
     },
-    [exceptionFilters],
+    [exceptionFilters], // eslint-disable-line react-hooks/exhaustive-deps
   )
+  const loadExceptionsRef = useRef(loadExceptions)
+  loadExceptionsRef.current = loadExceptions
 
   useEffect(() => {
     const timer = window.setTimeout(() => void loadJobs(), 250)
@@ -1849,8 +1870,8 @@ export function ReconciliationView({
   }, [applyRecoverySummary])
   useEffect(
     () => () => {
-      jobAbortRef.current?.abort()
-      exceptionAbortRef.current?.abort()
+      jobGate.abort()
+      exceptionGate.abort()
       preflightAbortRef.current?.abort()
     },
     [],

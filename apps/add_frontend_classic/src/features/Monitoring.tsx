@@ -186,6 +186,10 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
   // Every load gets a number; only the newest one may update the list.
   const generationRef = useRef(0)
   const foregroundRef = useRef(false)
+  // A live refresh that arrived during a foreground load runs once that load
+  // settles, so the change it announced is never dropped.
+  const deferredRefreshRef = useRef(false)
+  const runDeferredRefreshRef = useRef<() => void>(() => {})
   const fetchQueue = useCallback((cursor: string | undefined, limit: number, signal: AbortSignal) => api<AlertQueueResponse>(`/api/v1/alerts${queryString({
     queue,
     severity: severity === 'ALL' ? undefined : severity,
@@ -209,7 +213,10 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
    * loading state and gives way to anything the operator started.
    */
   const load = useCallback(async ({ cursor, append = false, keepWindow = false, background = false }: { cursor?: string; append?: boolean; keepWindow?: boolean; background?: boolean } = {}) => {
-    if (background && foregroundRef.current) return
+    if (background && foregroundRef.current) {
+      deferredRefreshRef.current = true
+      return
+    }
     requestRef.current?.abort()
     const controller = new AbortController()
     requestRef.current = controller
@@ -226,7 +233,11 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
       if (append) {
         const response = await fetchQueue(cursor, ALERT_PAGE, controller.signal)
         if (generation !== generationRef.current) return
-        setRows((loaded) => [...new Map([...loaded, ...response.rows].map((row) => [row.id, row])).values()])
+        const next = [...new Map([...windowRef.current.rows, ...response.rows].map((row) => [row.id, row])).values()]
+        // The window ref moves now, so a refresh that waited for this page
+        // re-reads it too, before React re-renders.
+        windowRef.current = { key, rows: next, cursor: response.next_cursor }
+        setRows(next)
         applyTotals(response)
         setNextCursor(response.next_cursor)
       } else {
@@ -236,9 +247,11 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         const merged = inPlace
           ? mergeWindow(current.rows, response.rows, response.next_cursor != null, (row) => row.id)
           : { rows: response.rows, keptTail: false }
+        const cursorAfter = merged.keptTail ? current.cursor : response.next_cursor
+        windowRef.current = { key, rows: merged.rows, cursor: cursorAfter }
         setRows(merged.rows)
         applyTotals(response)
-        setNextCursor(merged.keptTail ? current.cursor : response.next_cursor)
+        setNextCursor(cursorAfter)
         setLoadedKey(key)
       }
       if (background) setError('')
@@ -251,6 +264,10 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
       if (generation === generationRef.current) {
         foregroundRef.current = false
         setLoading(false)
+        if (deferredRefreshRef.current) {
+          deferredRefreshRef.current = false
+          runDeferredRefreshRef.current()
+        }
       }
     }
   }, [fetchQueue, viewKey])
@@ -295,6 +312,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
     () => Promise.all([latest.current.load({ background: true }), latest.current.loadQuarantine()]),
     ALERT_REFRESH_MS,
   )
+  runDeferredRefreshRef.current = () => void backgroundRefresh.runNow()
   const seenRevision = useRef(revision)
   useEffect(() => {
     if (seenRevision.current === revision) return

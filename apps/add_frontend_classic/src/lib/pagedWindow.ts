@@ -28,3 +28,60 @@ export function mergeWindow<T>(
   const tail = boundary < 0 ? [] : current.slice(boundary + 1).filter((row) => !freshKeys.has(key(row)))
   return { rows: [...fresh, ...tail], keptTail: tail.length > 0 }
 }
+
+export type WindowLoadKind = 'replace' | 'append' | 'refresh'
+
+export type WindowLoadGate = {
+  /**
+   * Starts a load and returns its abort controller, or null when a refresh
+   * must wait. A refresh never cancels a first load, a filter change or
+   * "Load more": it is remembered and runs once that load settles. "Load
+   * more" may cancel a refresh in flight; the refresh then runs again after
+   * it, so it covers the page the operator added.
+   */
+  begin: (kind: WindowLoadKind) => AbortController | null
+  /**
+   * Call in `finally`. `current` says this was the newest load (clear the
+   * loading state); `rerun` says a refresh waited and should run now.
+   */
+  settle: (controller: AbortController) => { current: boolean; rerun: boolean }
+  /** Cancels everything, for example on unmount. */
+  abort: () => void
+  /** The filter key of the rows on screen; a refresh for another key reloads page 1. */
+  loadedKey: string | null
+}
+
+export function createWindowLoadGate(): WindowLoadGate {
+  let kind: WindowLoadKind | null = null
+  let controller: AbortController | null = null
+  let deferred = false
+  const gate: WindowLoadGate = {
+    loadedKey: null,
+    begin(next) {
+      if (next === 'refresh' && kind !== null && kind !== 'refresh') {
+        deferred = true
+        return null
+      }
+      if (next === 'append' && kind === 'refresh') deferred = true
+      controller?.abort()
+      controller = new AbortController()
+      kind = next
+      return controller
+    },
+    settle(settled) {
+      if (settled !== controller) return { current: false, rerun: false }
+      controller = null
+      kind = null
+      const rerun = deferred
+      deferred = false
+      return { current: true, rerun }
+    },
+    abort() {
+      controller?.abort()
+      controller = null
+      kind = null
+      deferred = false
+    },
+  }
+  return gate
+}

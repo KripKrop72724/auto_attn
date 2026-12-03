@@ -301,6 +301,39 @@ describe('Alerts queue refreshes', () => {
     expect(screen.getByText('Load more alerts')).toBeTruthy()
   }, 30_000)
 
+  it('runs a live refresh that arrived during a foreground load once that load settles', async () => {
+    let release = () => {}
+    queueGate = new Promise((resolve) => { release = resolve })
+    const { rerender } = render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+    await waitFor(() => expect(alertRequests().length).toBe(1))
+    rerender(<AlertsView devices={[device]} toast={toast()} revision={1} />)
+    // The live refresh gives way to the first page load in flight…
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(alertRequests().length).toBe(1)
+    release()
+    expect(await screen.findByText('100 alerts loaded')).toBeTruthy()
+    // …and then runs, instead of being dropped.
+    await waitFor(() => expect(alertRequests().length).toBe(2))
+  })
+
+  it('keeps a page added with Load more when a live refresh arrives while it loads', async () => {
+    const { rerender } = render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
+    expect(await screen.findByText('100 alerts loaded')).toBeTruthy()
+    let release = () => {}
+    queueGate = new Promise((resolve) => { release = resolve })
+    fireEvent.click(screen.getByText('Load more alerts'))
+    await waitFor(() => expect(alertRequests().at(-1)?.searchParams.get('cursor')).toBe('100'))
+    const before = alertRequests().length
+    rerender(<AlertsView devices={[device]} toast={toast()} revision={1} />)
+    release()
+    expect(await screen.findByText('200 alerts loaded')).toBeTruthy()
+    await waitFor(() => expect(alertRequests().length).toBe(before + 1))
+    expect(alertRequests().at(-1)?.searchParams.get('limit')).toBe('200')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(screen.getByText('200 alerts loaded')).toBeTruthy()
+    expect(screen.getByText('Alert 199')).toBeTruthy()
+  })
+
   it('shows a loading state instead of the previous tab\'s rows while a new tab loads', async () => {
     render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
     expect(await screen.findByRole('heading', { name: 'Alert 0' })).toBeTruthy()

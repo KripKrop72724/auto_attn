@@ -1017,6 +1017,44 @@ describe('Live fleet and source exception lists', () => {
     expect(listCalls.at(-1)?.get('cursor')).toBeNull()
     expect(await screen.findByText(/^100 of 120 matching/)).toBeTruthy()
   }, 20_000)
+
+  it('never lets a live refresh cancel Load older exceptions; it runs after the page lands', async () => {
+    window.history.replaceState(null, '', '/reconciliation?tab=source-exceptions')
+    const fallback = reconciliationFetch()
+    const listCalls: URLSearchParams[] = []
+    let releasePage = () => {}
+    const pageGate = new Promise<void>((resolve) => { releasePage = resolve })
+    const rows = (start: number, end: number) => Array.from({ length: end - start }, (_, index) => ({ ...sourceException, id: 5000 - start - index }))
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://add.test')
+      if (url.pathname === '/api/v1/source-exceptions') {
+        listCalls.push(url.searchParams)
+        if (url.searchParams.get('cursor')) await pageGate
+        const start = Number(url.searchParams.get('cursor') || 0)
+        const end = Math.min(120, start + Number(url.searchParams.get('limit')))
+        return json({ totals: { all: 120, open: 120, reviewed: 0, invalid_time: 120, malformed: 0, affected_terminals: 1 },
+          rows: rows(start, end), next_cursor: end < 120 ? end : null, filtered_total: 120 })
+      }
+      if (url.pathname === '/api/v2/attendance-recovery/summary')
+        return json({ delivery: { safe_retryable: 0, identity_held: 0, permanent_review: 0 } })
+      return fallback(input, init)
+    }))
+    const view = render(<Harness revision={0} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Load older exceptions' }))
+    await waitFor(() => expect(listCalls.at(-1)?.get('cursor')).toBe('50'))
+    const before = listCalls.length
+    view.rerender(<Harness revision={1} />)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // The refresh waits for the page the operator asked for.
+    expect(listCalls.length).toBe(before)
+    releasePage()
+    expect(await screen.findByText(/^100 of 120 matching/)).toBeTruthy()
+    // Then it re-reads the whole loaded window, so the added page stays.
+    await waitFor(() => expect(listCalls.length).toBe(before + 1))
+    expect(listCalls.at(-1)?.get('limit')).toBe('100')
+    expect(listCalls.at(-1)?.get('cursor')).toBeNull()
+    expect(await screen.findByText(/^100 of 120 matching/)).toBeTruthy()
+  }, 20_000)
 })
 
 describe('Recovery tab count', () => {

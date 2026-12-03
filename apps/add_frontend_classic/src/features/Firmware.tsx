@@ -14,7 +14,7 @@ import { hilAllowedTargets, hilDevice, hilScopeLabel } from './hilTargets'
 import { RetryTargetDialog, RollbackEvidence, StabilityWarnings } from './FirmwareRetry'
 import { api, queryString } from '../api'
 import { liveDevices } from '../lib/opsFleet'
-import { mergeWindow, windowLimit } from '../lib/pagedWindow'
+import { createWindowLoadGate, mergeWindow, windowLimit } from '../lib/pagedWindow'
 import {
   Dialog,
   Metric,
@@ -887,8 +887,9 @@ export function FirmwareView({
   const [revokePassword, setRevokePassword] = useState('')
   const [revokeBusy, setRevokeBusy] = useState(false)
   const [revokeError, setRevokeError] = useState('')
-  const releaseAbortRef = useRef<AbortController | null>(null)
-  const campaignAbortRef = useRef<AbortController | null>(null)
+  // A live refresh never cancels a first load, a filter change or "Load more".
+  const [releaseGate] = useState(createWindowLoadGate)
+  const [campaignGate] = useState(createWindowLoadGate)
   // OTA counts cover the live fleet: spare and removed boards are not offered
   // firmware, so counting them would make a healthy fleet look short.
   const fleetDevices = useMemo(() => liveDevices(devices), [devices])
@@ -929,38 +930,43 @@ export function FirmwareView({
       quiet = false,
       refresh = false,
     }: { cursor?: number; append?: boolean; quiet?: boolean; refresh?: boolean } = {}) => {
+      const key = JSON.stringify([releaseQuery.trim(), releaseState, showOlderReleases])
+      const controller = releaseGate.begin(append ? 'append' : refresh ? 'refresh' : 'replace')
+      if (!controller) return
       if (append) setReleaseLoadingMore(true)
       else if (!quiet) setReleaseLoading(true)
       setReleaseError('')
-      releaseAbortRef.current?.abort()
-      const controller = new AbortController()
-      releaseAbortRef.current = controller
       // A refresh re-reads the loaded window in place, so rows added with
       // "Load more" stay.
       const loaded = releaseWindowRef.current
-      const limit = refresh ? windowLimit(loaded.rows.length, FIRMWARE_PAGE, FIRMWARE_LIMIT_CAP) : FIRMWARE_PAGE
+      const inPlace = refresh && releaseGate.loadedKey === key && loaded.rows.length > 0
+      const limit = inPlace ? windowLimit(loaded.rows.length, FIRMWARE_PAGE, FIRMWARE_LIMIT_CAP) : FIRMWARE_PAGE
       try {
         const response = await api<ReleaseResponse>(
           `/api/v1/firmware/releases${queryString({ q: releaseQuery.trim() || undefined, state: releaseState || undefined, scope: showOlderReleases ? undefined : 'current', cursor, limit })}`,
           { signal: controller.signal },
         )
         let nextCursor = response.next_cursor
+        let nextRows = response.rows
         if (append) {
-          setReleaseRows((current) => [
+          nextRows = [
             ...new Map(
-              [...current, ...response.rows].map((row) => [
+              [...releaseWindowRef.current.rows, ...response.rows].map((row) => [
                 row.release_id,
                 row,
               ]),
             ).values(),
-          ])
-        } else if (refresh) {
+          ]
+        } else if (inPlace) {
           const merged = mergeWindow(loaded.rows, response.rows, response.next_cursor != null, (row) => row.release_id)
           if (merged.keptTail) nextCursor = loaded.cursor
-          setReleaseRows(merged.rows)
-        } else {
-          setReleaseRows(response.rows)
+          nextRows = merged.rows
         }
+        if (!append) releaseGate.loadedKey = key
+        // The window ref moves now, so a refresh that waited for this load
+        // reads the window it produced.
+        releaseWindowRef.current = { rows: nextRows, cursor: nextCursor }
+        setReleaseRows(nextRows)
         setReleaseTotals(response.totals || emptyReleaseTotals)
         setReleaseFilteredTotal(response.filtered_total)
         setReleaseCursor(nextCursor)
@@ -974,14 +980,18 @@ export function FirmwareView({
               : 'Signed releases could not be loaded.',
           )
       } finally {
-        if (releaseAbortRef.current === controller) {
+        const settled = releaseGate.settle(controller)
+        if (settled.current) {
           setReleaseLoading(false)
           setReleaseLoadingMore(false)
         }
+        if (settled.rerun) void loadReleasesRef.current({ quiet: true, refresh: true })
       }
     },
-    [releaseQuery, releaseState, showOlderReleases],
+    [releaseQuery, releaseState, showOlderReleases], // eslint-disable-line react-hooks/exhaustive-deps
   )
+  const loadReleasesRef = useRef(loadReleases)
+  loadReleasesRef.current = loadReleases
   const loadCampaigns = useCallback(
     async ({
       cursor,
@@ -989,36 +999,41 @@ export function FirmwareView({
       quiet = false,
       refresh = false,
     }: { cursor?: number; append?: boolean; quiet?: boolean; refresh?: boolean } = {}) => {
+      const key = JSON.stringify([campaignQuery.trim(), campaignStatus, campaignZone, campaignRelease, showArchived])
+      const controller = campaignGate.begin(append ? 'append' : refresh ? 'refresh' : 'replace')
+      if (!controller) return
       if (append) setCampaignLoadingMore(true)
       else if (!quiet) setCampaignLoading(true)
       setCampaignError('')
-      campaignAbortRef.current?.abort()
-      const controller = new AbortController()
-      campaignAbortRef.current = controller
       const loaded = campaignWindowRef.current
-      const limit = refresh ? windowLimit(loaded.rows.length, FIRMWARE_PAGE, FIRMWARE_LIMIT_CAP) : FIRMWARE_PAGE
+      const inPlace = refresh && campaignGate.loadedKey === key && loaded.rows.length > 0
+      const limit = inPlace ? windowLimit(loaded.rows.length, FIRMWARE_PAGE, FIRMWARE_LIMIT_CAP) : FIRMWARE_PAGE
       try {
         const response = await api<CampaignResponse>(
           `/api/v1/firmware/campaigns${queryString({ view: 'summary', q: campaignQuery.trim() || undefined, status: campaignStatus || undefined, zone_id: campaignZone || undefined, release_id: campaignRelease || undefined, include_archived: showArchived || undefined, cursor, limit })}`,
           { signal: controller.signal },
         )
         let nextCursor = response.next_cursor
+        let nextRows = response.rows
         if (append) {
-          setCampaignRows((current) => [
+          nextRows = [
             ...new Map(
-              [...current, ...response.rows].map((row) => [
+              [...campaignWindowRef.current.rows, ...response.rows].map((row) => [
                 row.campaign_id,
                 row,
               ]),
             ).values(),
-          ])
-        } else if (refresh) {
+          ]
+        } else if (inPlace) {
           const merged = mergeWindow(loaded.rows, response.rows, response.next_cursor != null, (row) => row.campaign_id)
           if (merged.keptTail) nextCursor = loaded.cursor
-          setCampaignRows(merged.rows)
-        } else {
-          setCampaignRows(response.rows)
+          nextRows = merged.rows
         }
+        if (!append) campaignGate.loadedKey = key
+        // The window ref moves now, so a refresh that waited for this load
+        // reads the window it produced.
+        campaignWindowRef.current = { rows: nextRows, cursor: nextCursor }
+        setCampaignRows(nextRows)
         setCampaignTotals(response.totals || emptyCampaignTotals)
         setCampaignFilteredTotal(response.filtered_total)
         setCampaignCursor(nextCursor)
@@ -1032,14 +1047,18 @@ export function FirmwareView({
               : 'Firmware campaigns could not be loaded.',
           )
       } finally {
-        if (campaignAbortRef.current === controller) {
+        const settled = campaignGate.settle(controller)
+        if (settled.current) {
           setCampaignLoading(false)
           setCampaignLoadingMore(false)
         }
+        if (settled.rerun) void loadCampaignsRef.current({ quiet: true, refresh: true })
       }
     },
-    [campaignQuery, campaignStatus, campaignZone, campaignRelease, showArchived],
+    [campaignQuery, campaignStatus, campaignZone, campaignRelease, showArchived], // eslint-disable-line react-hooks/exhaustive-deps
   )
+  const loadCampaignsRef = useRef(loadCampaigns)
+  loadCampaignsRef.current = loadCampaigns
 
   useEffect(() => {
     void loadCatalog()
@@ -1064,8 +1083,8 @@ export function FirmwareView({
   }, [revision]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(
     () => () => {
-      releaseAbortRef.current?.abort()
-      campaignAbortRef.current?.abort()
+      releaseGate.abort()
+      campaignGate.abort()
     },
     [],
   )
