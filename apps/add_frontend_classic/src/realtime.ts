@@ -38,6 +38,14 @@ export const normalizeTopic = (name: string): RealtimeTopic => {
   return name as RealtimeTopic
 }
 
+// A healthy stream delivers every change as a named event, so the timer and
+// window focus only add a 'resync' (which refreshes every screen) as a safety
+// net for missed events: at most once a minute, or every 30 s while the stream
+// is stale. A resync on every tick made paged lists and panels reload all the
+// time.
+export const RESYNC_SAFETY_NET_MS = 60_000
+const STALE_AFTER_MS = 30_000
+
 export function useRealtime(
   enabled: boolean,
   onTopics: (topics: ReadonlySet<RealtimeTopic>) => void,
@@ -52,6 +60,9 @@ export function useRealtime(
     let active = true
     let lastSuccess = Date.now()
     let lastAttempt = lastSuccess
+    // The screens load themselves when they open; the first safety-net
+    // resync is due a minute later.
+    let lastResync = lastSuccess
     let flushTimer = 0
     let stream: EventSource | null = null
     const pending = new Set<RealtimeTopic>()
@@ -81,6 +92,7 @@ export function useRealtime(
           lastSuccess = Date.now()
           setLastSyncAt(new Date(lastSuccess))
           setState('live')
+          if (topic === 'resync') lastResync = lastSuccess
           if (topic) enqueue(topic)
         }
         candidate.onopen = () => markHealthy('resync')
@@ -91,7 +103,7 @@ export function useRealtime(
         candidate.addEventListener('keepalive', () => markHealthy())
         candidate.onerror = () => {
           if (!active || stream !== candidate) return
-          setState(Date.now() - lastSuccess >= 30_000 ? 'stale' : 'reconnecting')
+          setState(Date.now() - lastSuccess >= STALE_AFTER_MS ? 'stale' : 'reconnecting')
         }
       } catch {
         // A browser that cannot construct EventSource must retain the polling
@@ -101,8 +113,12 @@ export function useRealtime(
     }
     const resync = () => {
       const now = Date.now()
-      if (now - lastSuccess >= 30_000) setState('stale')
-      enqueue('resync')
+      const stale = now - lastSuccess >= STALE_AFTER_MS
+      if (stale) setState('stale')
+      if (stale || now - lastResync >= RESYNC_SAFETY_NET_MS) {
+        lastResync = now
+        enqueue('resync')
+      }
       // Native EventSource retries transient errors. Replace a permanently
       // CLOSED connection after 30 s, or a silent OPEN/CONNECTING one after
       // 60 s. Focus events cannot create a rapid reconnect loop.

@@ -1004,6 +1004,14 @@ function DashboardApp() {
     return () => window.removeEventListener('add:session-expired', handleSessionExpired)
   }, [invalidateFleetRequests])
 
+  // An alert action on the Alerts page (track C): bring the nav Alerts badge
+  // up to date now instead of at the next background overview refresh.
+  useEffect(() => {
+    const handleAlertsChanged = () => { void overviewRefresh.runNow() }
+    window.addEventListener('add:alerts-changed', handleAlertsChanged)
+    return () => window.removeEventListener('add:alerts-changed', handleAlertsChanged)
+  }, [overviewRefresh])
+
   useEffect(() => {
     if (authState !== 'authenticated') return
     setLoading(true)

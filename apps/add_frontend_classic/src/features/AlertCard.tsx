@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { Link, useInRouterContext, useLocation } from 'react-router-dom'
 import { StatusBadge, dateTime, formatAlertDiagnostics, relativeTime, statusIcon } from '../App'
 import { Icon } from '../Icon'
 import { routePath } from '../routing'
@@ -6,6 +7,22 @@ import { alertStatePattern, normalizedStatus } from '../status'
 import type { Alert, HealthOperatorPolicy } from '../types'
 import './DeviceHealth.css'
 import { withBase } from '../classic'
+
+function RouterLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
+  const location = useLocation()
+  // `from` lets the device drawer return to this page (with its filters) on close.
+  return <Link to={to} className={className} state={{ from: `${location.pathname}${location.search}` }}>{children}</Link>
+}
+
+/**
+ * An in-app link. Inside the router it navigates without reloading the app, so
+ * the page keeps its filters, session and live connection. Outside a router
+ * (isolated component tests) it is a plain link.
+ */
+export function AppLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
+  if (useInRouterContext()) return <RouterLink to={to} className={className}>{children}</RouterLink>
+  return <a href={withBase(to)} className={className}>{children}</a>
+}
 
 const text = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : null
 
@@ -72,7 +89,7 @@ export function AlertCard({
         <div className="alert-meta">
           <StatusBadge state={alert.severity} />
           {acknowledged && <span className="status-badge pattern-notice" data-pattern="notice"><Icon name={statusIcon.notice} /><span>Acknowledged</span></span>}
-          {device && <a href={withBase(routePath('fleet', device.connector_id))}>{device.display_name} · {device.zone_id}</a>}
+          {device && <AppLink to={routePath('fleet', device.connector_id)}>{device.display_name} · {device.zone_id}</AppLink>}
         </div>
         <Heading id={titleId}>{alert.message}</Heading>
         <p>{alert.code} · First {dateTime(alert.first_seen_at)} · Last {relativeTime(alert.last_seen_at)}</p>
