@@ -637,9 +637,10 @@ describe('Users workspace regressions', () => {
     .map(([input]) => new URL(String(input), 'https://add.test'))
     .filter((url) => url.pathname === '/api/v2/devices/connector-one/users')
 
-  it('keeps loaded pages when a live update arrives (users-1)', async () => {
+  it('keeps loaded pages when a live update arrives, with one light request (users-1)', async () => {
     const older = user({ id: 2, user_key: 'user-two', uid: '8', user_id: '1008', display_name: 'Bilal Ahmed' })
-    const fetchMock = workspaceFetch({ nextCursor: 10, pageRows: [older] })
+    // The server cursor is the id of the last row on the page.
+    const fetchMock = workspaceFetch({ nextCursor: 1, pageRows: [older] })
     vi.stubGlobal('fetch', fetchMock)
     const view = render(<UsersHarness revision={0} />)
     await screen.findByRole('article', { name: /Ayesha Khan/i })
@@ -648,11 +649,71 @@ describe('Users workspace regressions', () => {
     const before = usersUrls(fetchMock).length
 
     view.rerender(<UsersHarness revision={1} />)
-    // The refresh re-reads every loaded page (first page, then the cursor).
+    // A live update reads only the first page and merges it by id.
+    await waitFor(() => expect(usersUrls(fetchMock).length).toBe(before + 1))
+    expect(usersUrls(fetchMock).slice(before).every((url) => !url.searchParams.has('cursor'))).toBe(true)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    expect(usersUrls(fetchMock).length).toBe(before + 1)
+    expect(screen.getByText(/2 loaded · changes apply/)).toBeTruthy()
+    expect(screen.getByRole('article', { name: /Bilal Ahmed/i })).toBeTruthy()
+    expect(screen.getByRole('article', { name: /Ayesha Khan/i })).toBeTruthy()
+  })
+
+  it('re-reads every loaded page when the operator presses Refresh view (users-1)', async () => {
+    const older = user({ id: 2, user_key: 'user-two', uid: '8', user_id: '1008', display_name: 'Bilal Ahmed' })
+    const fetchMock = workspaceFetch({ nextCursor: 1, pageRows: [older] })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<UsersHarness />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.click(screen.getByRole('button', { name: /Load more terminal users/i }))
+    expect(await screen.findByRole('article', { name: /Bilal Ahmed/i })).toBeTruthy()
+    const before = usersUrls(fetchMock).length
+    fireEvent.click(screen.getByRole('button', { name: /Refresh view/i }))
     await waitFor(() => expect(usersUrls(fetchMock).length).toBeGreaterThanOrEqual(before + 2))
     await waitFor(() => expect(screen.getByText(/2 loaded · changes apply/)).toBeTruthy())
     expect(screen.getByRole('article', { name: /Bilal Ahmed/i })).toBeTruthy()
-    expect(screen.getByRole('article', { name: /Ayesha Khan/i })).toBeTruthy()
+  })
+
+  const hangingLoadMore = (base: ReturnType<typeof workspaceFetch>, release?: { current: (() => void) | null }) => vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://add.test')
+    if (url.pathname === '/api/v2/devices/connector-one/users' && url.searchParams.has('cursor')) {
+      return new Promise<Response>((resolve, reject) => {
+        if (release) release.current = () => { void base(input, init).then(resolve) }
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))
+      })
+    }
+    return base(input, init)
+  })
+
+  it('frees "Load more" when a search replaces a page that is still loading', async () => {
+    const older = user({ id: 2, user_key: 'user-two', uid: '8', user_id: '1008', display_name: 'Bilal Ahmed' })
+    vi.stubGlobal('fetch', hangingLoadMore(workspaceFetch({ nextCursor: 1, pageRows: [older] })))
+    render(<UsersHarness />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.click(screen.getByRole('button', { name: /Load more terminal users/i }))
+    expect(await screen.findByRole('button', { name: /Loading more users/i })).toBeTruthy()
+    fireEvent.change(screen.getByLabelText(/Search user name, user ID, or UID/i), { target: { value: 'Ay' } })
+    expect(await screen.findByRole('button', { name: /Load more terminal users/i }, { timeout: 2000 })).toBeTruthy()
+  })
+
+  it('runs a refresh asked for during "Load more" once that page arrives', async () => {
+    const older = user({ id: 2, user_key: 'user-two', uid: '8', user_id: '1008', display_name: 'Bilal Ahmed' })
+    const base = workspaceFetch({ nextCursor: 1, pageRows: [older] })
+    const release: { current: (() => void) | null } = { current: null }
+    const fetchMock = hangingLoadMore(base, release)
+    vi.stubGlobal('fetch', fetchMock)
+    render(<UsersHarness />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.click(screen.getByRole('button', { name: /Load more terminal users/i }))
+    await screen.findByRole('button', { name: /Loading more users/i })
+    const before = usersUrls(base).length
+    fireEvent.click(screen.getByRole('button', { name: /Refresh view/i }))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    // Nothing is cancelled and no directory read starts while the page loads.
+    expect(usersUrls(base).length).toBe(before)
+    await act(async () => { release.current?.() })
+    expect(await screen.findByRole('article', { name: /Bilal Ahmed/i })).toBeTruthy()
+    await waitFor(() => expect(usersUrls(base).length).toBeGreaterThan(before + 1))
   })
 
   it('keeps the running command and its card when the slim directory answer lands last (users-2)', async () => {
@@ -739,7 +800,8 @@ describe('Users workspace regressions', () => {
     fireEvent.click(screen.getByLabelText(/Select Ayesha Khan for bulk deletion/i))
     fireEvent.click(screen.getByRole('button', { name: /Delete selected/i }))
     const alert = await screen.findByRole('alert')
-    expect(alert.textContent).toMatch(/Select at most 500 users and try again\. Nothing was deleted\./)
+    expect(alert.textContent).toMatch(/The selection could not be checked\. Clear the selection, refresh the view and select the users again\. Nothing was deleted\./)
+    expect(alert.textContent).not.toMatch(/at most 500/)
     expect(alert.textContent).not.toMatch(/List should have/)
   })
 
@@ -774,6 +836,32 @@ describe('Users workspace regressions', () => {
     expect((screen.getByLabelText(/Select Ayesha Khan for bulk deletion/i) as HTMLInputElement).disabled).toBe(true)
     fireEvent.click(within(note).getByRole('button', { name: /Open main device/i }))
     expect(onSelectDevice).toHaveBeenCalledWith('connector-main')
+  })
+
+  it('names the main device from primary_display_name and drops the name when unknown', async () => {
+    const named = { ...device, redundancy: { role: 'BACKUP', primary_connector_id: 'connector-gone', primary_display_name: 'Quetta · Main' } } as Device
+    vi.stubGlobal('fetch', workspaceFetch({ selectedDevice: named }))
+    const view = render(<UsersHarness selectedDevice={named} />)
+    expect((await screen.findByRole('note', { name: 'Backup ESP' })).textContent).toContain('Manage users on its main device Quetta · Main.')
+    view.unmount()
+    const unnamed = { ...device, redundancy: { role: 'BACKUP' } } as Device
+    vi.stubGlobal('fetch', workspaceFetch({ selectedDevice: unnamed }))
+    render(<UsersHarness selectedDevice={unnamed} />)
+    const note = await screen.findByRole('note', { name: 'Backup ESP' })
+    expect(note.textContent).toContain('This is a backup ESP. Manage users on its main device.')
+    expect(note.textContent).not.toMatch(/device \./)
+    expect(within(note).queryByRole('button', { name: /Open main device/i })).toBeNull()
+  })
+
+  it('warns when the capped CNIC search may have missed this terminal', async () => {
+    const elsewhere = Array.from({ length: 20 }, (_, index) => ({ connector_id: `connector-${index + 10}`, user_id: String(index) }))
+    vi.stubGlobal('fetch', workspaceFetch({ cnicMatches: elsewhere }))
+    render(<UsersHarness />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.change(screen.getByLabelText(/Exact CNIC search/i), { target: { value: '3520212345671' } })
+    expect((await screen.findByText(/This CNIC is on many devices and the search may be incomplete/)).textContent).toMatch(/Search by name or user ID instead\./)
+    fireEvent.change(screen.getByLabelText(/Exact CNIC search/i), { target: { value: '' } })
+    await waitFor(() => expect(screen.queryByText(/This CNIC is on many devices/)).toBeNull())
   })
 
   it('rebuilds the terminal-name preview from the new name and shift choice (users-6)', () => {

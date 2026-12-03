@@ -59,7 +59,8 @@ const bulkLimitText = `One deletion job can remove at most ${MAX_BULK_DELETE} us
 // A background directory refresh runs at most this often.
 const BACKGROUND_REFRESH_MS = 10_000
 
-type PeopleSearchResponse = { rows: Array<{ connector_id: string; user_id: string }> }
+type PeopleSearchResponse = { rows: Array<{ connector_id: string; user_id: string }>; limit?: number | null }
+const CNIC_SEARCH_INCOMPLETE = 'This CNIC is on many devices and the search may be incomplete. Search by name or user ID instead.'
 
 // A backup (-DUP) ESP reads the same terminal as its main device but may not
 // write to it; the server refuses writes with BACKUP_READ_ONLY. The payload
@@ -69,6 +70,7 @@ type DeviceRedundancy = {
   role?: string | null
   primary?: RedundancyPartner | null
   primary_connector_id?: string | null
+  primary_display_name?: string | null
   primary_name?: string | null
   partners?: RedundancyPartner[] | null
 }
@@ -81,7 +83,7 @@ function backupMainDevice(device: Device | undefined, devices: Device[]) {
     || null
   const connectorId = partner?.connector_id || redundancy?.primary_connector_id || null
   const known = connectorId ? devices.find((item) => item.connector_id === connectorId) : undefined
-  const name = known?.display_name || partner?.display_name || partner?.name || redundancy?.primary_name || ''
+  const name = known?.display_name || partner?.display_name || partner?.name || redundancy?.primary_display_name || redundancy?.primary_name || ''
   return { connectorId, name }
 }
 
@@ -392,6 +394,7 @@ export function UsersView({
   const [loadingMore, setLoadingMore] = useState(false)
   const [loadingDiagnostics, setLoadingDiagnostics] = useState(false)
   const [directoryError, setDirectoryError] = useState('')
+  const [cnicNotice, setCnicNotice] = useState('')
   const [diagnosticErrors, setDiagnosticErrors] = useState<Partial<Record<DiagnosticKey, string>>>({})
   const [dialog, setDialog] = useState<UserDialogState>(null)
   const [resolutionDialog, setResolutionDialog] = useState<IdentityResolutionDialogState>(null)
@@ -408,6 +411,11 @@ export function UsersView({
   const backgroundRequest = useRef<AbortController | null>(null)
   const rowsRef = useRef<DeviceUser[]>([])
   rowsRef.current = rows
+  // A refresh asked for while a load is in flight runs once that load settles.
+  const pendingRefresh = useRef<'full' | 'light' | null>(null)
+  const nextCursorRef = useRef<number | null>(null)
+  nextCursorRef.current = nextCursor
+  const refreshInPlaceRef = useRef<(mode: 'full' | 'light') => Promise<void>>(async () => {})
   const [directoryReady, setDirectoryReady] = useState(false)
   const [enrichingKey, setEnrichingKey] = useState('')
   const [pollRetry, setPollRetry] = useState(0)
@@ -470,15 +478,19 @@ export function UsersView({
   // An exact CNIC never goes into a URL (URLs land in the proxy and API access
   // logs). The people search takes it in a POST body and returns the user IDs
   // on each device; the rows are then read by user ID.
-  const findByCnic = useCallback(async (signal: AbortSignal): Promise<UsersDirectoryResponse> => {
+  const findByCnic = useCallback(async (signal: AbortSignal): Promise<UsersDirectoryResponse & { incomplete: boolean }> => {
     const search = await api<PeopleSearchResponse>('/api/v2/people/search', {
       method: 'POST',
       body: JSON.stringify({ q: cnicQuery }),
       signal,
     })
-    const userIds = [...new Set((search.rows || [])
+    const searchRows = search.rows || []
+    const userIds = [...new Set(searchRows
       .filter((row) => row.connector_id === selectedDeviceId)
       .map((row) => row.user_id))]
+    // The people search is capped fleet-wide. A CNIC enrolled on many devices
+    // may be cut off before this terminal: say so instead of "no match".
+    const incomplete = !userIds.length && Boolean(search.limit) && searchRows.length >= Number(search.limit)
     const text = query.trim().toLowerCase()
     const matchesQuery = (row: DeviceUser) => !text
       || `${row.display_name} ${row.user_id} ${row.uid}`.toLowerCase().includes(text)
@@ -495,7 +507,7 @@ export function UsersView({
         cursor = response.next_cursor
       }
     }
-    return { rows: [...found.values()], next_cursor: null, device: last?.device, identity_integrity: last?.identity_integrity }
+    return { rows: [...found.values()], next_cursor: null, device: last?.device, identity_integrity: last?.identity_integrity, incomplete }
   }, [cnicQuery, fetchUsersPage, query, selectedDeviceId])
 
   // Explicit load: the first page for new filters (replace) or the next page (append).
@@ -509,9 +521,14 @@ export function UsersView({
     backgroundRequest.current = null
     if (!append) {
       directoryRequest.current?.abort()
-      appendRequest.current?.abort()
-      appendRequest.current = null
+      if (appendRequest.current) {
+        // The aborted "Load more" can no longer clear its own spinner.
+        appendRequest.current.abort()
+        appendRequest.current = null
+        setLoadingMore(false)
+      }
       setDirectoryReady(false)
+      setCnicNotice('')
     } else if (directoryRequest.current) {
       return
     }
@@ -528,8 +545,13 @@ export function UsersView({
         : await fetchUsersPage(query, cursor, 200, controller.signal)
       if (controller.signal.aborted || owner.current !== controller) return
       pruneSelection(response.rows)
-      if (append) setRows((current) => [...current, ...response.rows.filter((row) => !current.some((item) => item.user_key === row.user_key))])
-      else setRows(response.rows)
+      // rowsRef is kept current here so a refresh that runs right after this
+      // load (see finally) counts the rows just added.
+      const current = rowsRef.current
+      const known = new Set(current.map((row) => row.user_key))
+      rowsRef.current = append ? [...current, ...response.rows.filter((row) => !known.has(row.user_key))] : response.rows
+      setRows(rowsRef.current)
+      if (!append) setCnicNotice('incomplete' in response && response.incomplete ? CNIC_SEARCH_INCOMPLETE : '')
       setNextCursor(response.next_cursor ?? null)
       if (response.identity_integrity) setIntegrity(response.identity_integrity)
       mergeDirectoryDevice(response.device)
@@ -542,17 +564,27 @@ export function UsersView({
         owner.current = null
         if (append) setLoadingMore(false)
         else setLoadingDirectory(false)
+        const pending = pendingRefresh.current
+        if (pending && !directoryRequest.current && !appendRequest.current) {
+          pendingRefresh.current = null
+          void refreshInPlaceRef.current(pending)
+        }
       }
     }
   }, [cnicError, cnicQuery, fetchUsersPage, findByCnic, mergeDirectoryDevice, pruneSelection, query, selectedDeviceId])
 
-  // Background refresh (live updates, finished commands, "Refresh view"):
-  // re-read the rows already on screen in place. Loaded pages, scroll
-  // position and selection stay; only a filter or terminal change resets.
-  const refreshDirectoryInPlace = useCallback(async () => {
+  // Background refresh: re-read the rows already on screen in place. Loaded
+  // pages, scroll position and selection stay; only a filter or terminal
+  // change resets. "full" (Refresh view, a finished command or job) re-reads
+  // every loaded row. "light" (live updates) reads one page and merges it,
+  // so a big loaded list does not cost a full directory scan per page.
+  const refreshDirectoryInPlace = useCallback(async (mode: 'full' | 'light' = 'full') => {
     if (!selectedDeviceId || cnicError) return
-    // A reset or "Load more" in flight brings fresh rows itself; never cancel it.
-    if (directoryRequest.current || appendRequest.current) return
+    // A reset or "Load more" in flight is never cancelled: run this after it.
+    if (directoryRequest.current || appendRequest.current) {
+      if (pendingRefresh.current !== 'full') pendingRefresh.current = mode
+      return
+    }
     backgroundRequest.current?.abort()
     const controller = new AbortController()
     backgroundRequest.current = controller
@@ -560,9 +592,28 @@ export function UsersView({
       let collected: DeviceUser[] = []
       let next: number | null = null
       let last: UsersDirectoryResponse | null = null
+      let incomplete = false
       if (cnicQuery) {
-        last = await findByCnic(controller.signal)
-        collected = last.rows
+        const found = await findByCnic(controller.signal)
+        last = found
+        collected = found.rows
+        incomplete = found.incomplete
+      } else if (mode === 'light') {
+        const loaded = rowsRef.current
+        const response = await fetchUsersPage(query, undefined, Math.min(500, Math.max(200, loaded.length)), controller.signal)
+        last = response
+        next = response.next_cursor ?? null
+        if (next == null) {
+          collected = response.rows
+        } else {
+          // Rows are in id order and the cursor is the last id read: the fresh
+          // page replaces every loaded row up to that id; later rows stay.
+          const covered = next
+          const fresh = new Set(response.rows.map((row) => row.user_key))
+          collected = [...response.rows, ...loaded.filter((row) => row.id > covered && !fresh.has(row.user_key))]
+          const loadedTail = loaded.length ? loaded[loaded.length - 1].id : covered
+          next = loadedTail > covered ? nextCursorRef.current : covered
+        }
       } else {
         const target = Math.max(rowsRef.current.length, 1)
         const seen = new Set<string>()
@@ -582,9 +633,11 @@ export function UsersView({
       }
       if (controller.signal.aborted || backgroundRequest.current !== controller) return
       pruneSelection(collected)
+      rowsRef.current = collected
       setRows(collected)
       setNextCursor(next)
       setDirectoryError('')
+      if (cnicQuery) setCnicNotice(incomplete ? CNIC_SEARCH_INCOMPLETE : '')
       if (last?.identity_integrity) setIntegrity(last.identity_integrity)
       mergeDirectoryDevice(last?.device)
     } catch (reason) {
@@ -595,6 +648,7 @@ export function UsersView({
       if (backgroundRequest.current === controller) backgroundRequest.current = null
     }
   }, [cnicError, cnicQuery, fetchUsersPage, findByCnic, mergeDirectoryDevice, pruneSelection, query, selectedDeviceId])
+  refreshInPlaceRef.current = refreshDirectoryInPlace
 
   const loadDiagnostics = useCallback(async () => {
     if (!selectedDeviceId) return
@@ -618,9 +672,12 @@ export function UsersView({
   }, [selectedDeviceId])
 
   const refreshWorkspace = useCallback(async () => {
-    await Promise.all([refreshDirectoryInPlace(), loadDiagnostics()])
+    await Promise.all([refreshDirectoryInPlace('full'), loadDiagnostics()])
   }, [loadDiagnostics, refreshDirectoryInPlace])
-  const liveRefresh = useThrottledRunner(refreshWorkspace, BACKGROUND_REFRESH_MS)
+  const liveRefreshWorkspace = useCallback(async () => {
+    await Promise.all([refreshDirectoryInPlace('light'), loadDiagnostics()])
+  }, [loadDiagnostics, refreshDirectoryInPlace])
+  const liveRefresh = useThrottledRunner(liveRefreshWorkspace, BACKGROUND_REFRESH_MS)
 
   useEffect(() => {
     directoryRequest.current?.abort()
@@ -631,6 +688,10 @@ export function UsersView({
     backgroundRequest.current = null
     diagnosticsRequest.current?.abort()
     liveRefresh.cancel()
+    pendingRefresh.current = null
+    setLoadingMore(false)
+    setLoadingDirectory(false)
+    setCnicNotice('')
     setSection('directory')
     setPickerOpen(!selectedDeviceId)
     setRows([])
@@ -891,7 +952,7 @@ export function UsersView({
       setBulkDialogOpen(true)
     } catch (reason) {
       toast.error(reason instanceof ApiError && reason.status === 422
-        ? `The selection could not be checked. Select at most ${MAX_BULK_DELETE} users and try again. Nothing was deleted.`
+        ? 'The selection could not be checked. Clear the selection, refresh the view and select the users again. Nothing was deleted.'
         : requestError(reason, 'Selected users could not be validated. Nothing was deleted.'))
     } finally {
       setValidatingSelection(false)
@@ -1062,6 +1123,7 @@ export function UsersView({
         <label><span className="sr-only">User role</span><select value={role} onChange={(event) => setRole(event.target.value)}><option value="ALL">All roles</option><option value="0">Regular users</option><option value="14">Administrators</option></select></label>
       </div>
       {activeFilters.length > 0 && <div className="active-filter-bar" aria-label="Active user filters"><span>{activeFilters.length} active</span>{activeFilters.map((filter) => <button type="button" key={filter.key} onClick={() => clearFilter(filter.key)}>{filter.label}<Icon name="x" /></button>)}<button className="text-button" type="button" onClick={clearFilters}>Clear all</button></div>}
+      {cnicNotice && <div className="message pattern-waiting" role="status"><Icon name="alert" /><span>{cnicNotice}</span></div>}
       {directoryError && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{directoryError}</span><button className="button secondary" type="button" onClick={() => void loadDirectory()}>Retry directory</button></div>}
       <div className="users-selection-row">
         <label><input ref={selectEligibleRowsRef} type="checkbox" checked={allVisibleEligibleSelected} disabled={!canDeleteProfile || activeDeletionJob || validatingSelection || !eligibleRows.length} onChange={(event) => toggleEligibleRows(event.target.checked)} /><span>Select eligible users in this view</span></label>
@@ -1104,7 +1166,7 @@ export function UsersView({
       <PageHeader title="Users" description="Terminal identities for one selected device. Every change is scoped to that terminal and audited." action={selected && <div className="page-action-stack"><button className="button primary" type="button" disabled={!canCreate} title={!canCreate ? createReason : undefined} aria-describedby={!canCreate ? 'create-user-disabled-reason' : undefined} onClick={() => setDialog({ mode: 'create' })}><Icon name="userPlus" /> Add user</button>{!canCreate && <small id="create-user-disabled-reason">{createReason}</small>}</div>} />
       <TerminalPicker devices={devices} selectedDeviceId={selectedDeviceId} detail={selected} open={pickerOpen} onOpenChange={setPickerOpen} onSelect={onSelectDevice} />
       {!selected ? !pickerOpen && <section className="panel empty-state users-select-empty"><Icon name="users" /><h2>Choose a terminal to manage its users</h2><p>Every change, lease, and identity review applies to exactly one authorized terminal.</p></section> : <>
-        {isBackup && <section className="capability-banner pattern-waiting" aria-label="Backup ESP" role="note"><Icon name="shield" /><div><strong>This is a backup ESP. Manage users on its main device {backupOf?.name || ''}.</strong><span>Both ESPs read the same terminal. Only the main device may change its users, so changes are switched off here.</span></div>{backupOf?.connectorId && <button className="button secondary" type="button" onClick={() => onSelectDevice(backupOf.connectorId!)}><Icon name="server" /> Open main device</button>}</section>}
+        {isBackup && <section className="capability-banner pattern-waiting" aria-label="Backup ESP" role="note"><Icon name="shield" /><div><strong>{backupOf?.name ? `This is a backup ESP. Manage users on its main device ${backupOf.name}.` : 'This is a backup ESP. Manage users on its main device.'}</strong><span>Both ESPs read the same terminal. Only the main device may change its users, so changes are switched off here.</span></div>{backupOf?.connectorId && <button className="button secondary" type="button" onClick={() => onSelectDevice(backupOf.connectorId!)}><Icon name="server" /> Open main device</button>}</section>}
         {writeException && <section className="capability-banner pattern-waiting" aria-label="Terminal write exception"><Icon name="shield" /><div><strong>{capabilities.write_exception_permanent ? 'Permanent device write exception' : capabilities.write_exception_pending_firmware ? 'Permanent write approval · firmware update pending' : 'Temporary write exception'}</strong><span>{capabilities.write_exception_permanent ? 'No automatic expiry. Applies only to this device and terminal.' : `Expires ${dateTime(String(capabilities.write_exception_expires_at))}.${capabilities.write_exception_pending_firmware ? ' Install BLD1 permanent firmware to remove this limit.' : ''}`} This model is not qualified. Administrator-role changes remain disabled.</span></div><StatusBadge state="PROFILE_EXCEPTION" /></section>}
         {selected.firmware_family === 'hikvision' && selected.zkt?.terminal_binding_state === 'CONFIRMED' && <section className="capability-banner pattern-confirmed" aria-label="Terminal identity verified"><Icon name="check" /><div><strong>Terminal identity verified</strong><span>Serial <code>{selected.zkt.serial}</code> is bound to this ESP. No further terminal confirmation is required.</span></div><StatusBadge state="CONFIRMED" /></section>}
         {terminalBindingNeedsAction ? <section className="terminal-confirmation-card pattern-waiting" aria-labelledby="terminal-confirmation-heading"><span className="terminal-confirmation-symbol"><Icon name="shield" /></span><div className="terminal-confirmation-card-copy"><p className="eyebrow">ONE-TIME TERMINAL SAFETY CHECK</p><h2 id="terminal-confirmation-heading">Confirm this physical terminal</h2><p>ADD has authenticated the device and observed ZKT serial <code>{selected.zkt?.serial}</code>. An administrator can bind it here with the normal ADD password—no provisioning session is required.</p><div className="terminal-confirmation-meta"><span><Icon name="server" />{selected.zkt?.model || (selected.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'ZKT terminal')}</span><span><Icon name={selected.connected ? 'check' : 'alert'} />{selected.connected ? 'Ready for verification' : 'Offline · confirmation will queue'}</span></div></div><div className="terminal-confirmation-card-action"><StatusBadge state="ACTION REQUIRED" /><button className="button primary" type="button" onClick={() => setSerialConfirmationOpen(true)}><Icon name="shield" /> Confirm terminal serial</button><small>User writes stay read-only until device acknowledgement.</small></div></section>
