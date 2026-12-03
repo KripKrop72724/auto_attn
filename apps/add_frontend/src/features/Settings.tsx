@@ -1,17 +1,16 @@
 // Settings (`/settings`, 01-foundation K, FND-13): show technical details,
 // check-in phone messages (moved here from Attendance; the settings dialog and
-// its password step stay exactly as they are), contact IT, the old screens
-// fallback and the account. No Division switch on this page.
+// its password step stay exactly as they are), contact IT, a link to the main
+// screens at / (these screens are a preview at /new/) and the account. No Division switch on this page.
 import { useState } from 'react'
 import { useAppData } from '../AppData'
 import { Icon } from '../Icon'
+import { MAIN_SCREENS_PATH } from '../lib/appBase'
 import { usePrefs } from '../lib/prefs'
 import { PageHeader } from '../ui/PageHeader'
 import { FRAME_WORDS, SETTINGS_WORDS } from '../words/home'
 import { CheckinNotifySettingsCard } from './CheckinNotification'
 import './Settings.css'
-
-export const CLASSIC_PATH = '/classic/'
 
 export function SettingsView() {
   const app = useAppData()
@@ -42,11 +41,11 @@ export function SettingsView() {
         <p className="settings-help">{SETTINGS_WORDS.contactBody}</p>
       </section>
 
-      <section className="panel settings-section" aria-labelledby="settings-classic">
-        <h2 id="settings-classic">{SETTINGS_WORDS.oldScreens}</h2>
-        <p className="settings-help">{SETTINGS_WORDS.oldScreensBody}</p>
-        <a className="button secondary settings-classic-link" href={CLASSIC_PATH}>
-          {SETTINGS_WORDS.oldScreensLink} <Icon name="external" size="sm" />
+      <section className="panel settings-section" aria-labelledby="settings-main-screens">
+        <h2 id="settings-main-screens">{SETTINGS_WORDS.mainScreens}</h2>
+        <p className="settings-help">{SETTINGS_WORDS.mainScreensBody}</p>
+        <a className="button secondary settings-main-link" href={MAIN_SCREENS_PATH}>
+          {SETTINGS_WORDS.mainScreensLink}
         </a>
       </section>
 

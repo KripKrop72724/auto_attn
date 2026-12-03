@@ -22,6 +22,7 @@ import {
 import type { ReconciliationJob } from '../../types'
 import type { Place } from './names'
 import { chipTone } from './tones'
+import { appHref } from '../../lib/appBase'
 
 export type JobControl = 'pause' | 'resume' | 'cancel' | 'retry'
 export type JobAction = JobControl | 'archive' | 'cancel-and-archive'
@@ -214,7 +215,7 @@ export function RecoveryCard({ job, place, queuePosition, running, busy, highlig
       </p>
       <footer className="recover-card-actions">
         {words.action === 'attendance' ? (
-          <a className="button primary" href="/attendance?status=problem">{words.actionLabel}</a>
+          <a className="button primary" href={appHref('/attendance?status=problem')}>{words.actionLabel}</a>
         ) : primaryAllowed && words.action ? (
           <Button
             ref={words.action === 'details' ? detailsRef : undefined}

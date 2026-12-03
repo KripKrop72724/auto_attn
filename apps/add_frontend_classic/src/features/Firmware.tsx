@@ -13,6 +13,8 @@ import './Firmware.css'
 import { hilAllowedTargets, hilDevice, hilScopeLabel } from './hilTargets'
 import { RetryTargetDialog, RollbackEvidence, StabilityWarnings } from './FirmwareRetry'
 import { api, queryString } from '../api'
+import { liveDevices } from '../lib/opsFleet'
+import { createWindowLoadGate, mergeWindow, windowLimit } from '../lib/pagedWindow'
 import {
   Dialog,
   Metric,
@@ -140,6 +142,10 @@ function FirmwareTabs({
     </div>
   )
 }
+
+// Releases and campaigns per page, and the server's cap on one request.
+const FIRMWARE_PAGE = 24
+const FIRMWARE_LIMIT_CAP = 200
 
 // The server accepts at most this many zones per one-click request; more are sent in turn.
 const BULK_ZONE_LIMIT = 30
@@ -385,8 +391,13 @@ function UpdateFirmwareDialog({
   )
 }
 
+// While a campaign is live its drawer re-reads the rollout this often, in case
+// a realtime event was missed.
+const CAMPAIGN_DRAWER_POLL_MS = 5_000
+
 function CampaignDetailDrawer({
   seed,
+  revision,
   onClose,
   onControl,
   onArchive,
@@ -394,6 +405,7 @@ function CampaignDetailDrawer({
   toast,
 }: {
   seed: FirmwareCampaign
+  revision: number
   onClose: () => void
   onControl: (campaign: FirmwareCampaign, action: CampaignAction) => Promise<boolean>
   onArchive: (campaign: FirmwareCampaign) => Promise<boolean>
@@ -404,31 +416,61 @@ function CampaignDetailDrawer({
   const [retryTarget, setRetryTarget] = useState<FirmwareDeployment | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError('')
+  const requestRef = useRef<AbortController | null>(null)
+  // A quiet load refreshes what is on screen: no skeleton, and a failure keeps
+  // the last evidence shown.
+  const load = useCallback(async ({ quiet = false }: { quiet?: boolean } = {}) => {
+    requestRef.current?.abort()
+    const controller = new AbortController()
+    requestRef.current = controller
+    if (!quiet) {
+      setLoading(true)
+      setError('')
+    }
     try {
-      setCampaign(
-        await api<FirmwareCampaign>(
-          `/api/v1/firmware/campaigns/${seed.campaign_id}`,
-        ),
+      const fresh = await api<FirmwareCampaign>(
+        `/api/v1/firmware/campaigns/${seed.campaign_id}`,
+        { signal: controller.signal },
       )
+      if (requestRef.current !== controller) return
+      setCampaign(fresh)
+      setError('')
     } catch (reason) {
+      if (reason instanceof DOMException && reason.name === 'AbortError') return
+      if (requestRef.current !== controller) return
       setError(
         reason instanceof Error
           ? reason.message
           : 'Campaign evidence could not be loaded.',
       )
     } finally {
-      setLoading(false)
+      if (requestRef.current === controller && !quiet) setLoading(false)
     }
   }, [seed.campaign_id])
   useEffect(() => {
     void load()
+    return () => requestRef.current?.abort()
   }, [load])
+  // Firmware realtime events (and the resync) refresh the open drawer.
+  const seenRevision = useRef(revision)
+  useEffect(() => {
+    if (seenRevision.current === revision) return
+    seenRevision.current = revision
+    void load({ quiet: true })
+  }, [load, revision])
+  const status = (campaign || seed).status
+  const live = liveCampaignStates.includes(status)
+  useEffect(() => {
+    if (!live) return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return
+      void load({ quiet: true })
+    }, CAMPAIGN_DRAWER_POLL_MS)
+    return () => window.clearInterval(timer)
+  }, [live, load])
   // One click; the drawer re-reads the campaign once the action succeeded.
   const act = async (run: () => Promise<boolean>) => {
-    if (await run()) await load()
+    if (await run()) await load({ quiet: true })
   }
   const row = campaign || seed
   return (
@@ -845,8 +887,17 @@ export function FirmwareView({
   const [revokePassword, setRevokePassword] = useState('')
   const [revokeBusy, setRevokeBusy] = useState(false)
   const [revokeError, setRevokeError] = useState('')
-  const releaseAbortRef = useRef<AbortController | null>(null)
-  const campaignAbortRef = useRef<AbortController | null>(null)
+  // A live refresh never cancels a first load, a filter change or "Load more".
+  const [releaseGate] = useState(createWindowLoadGate)
+  const [campaignGate] = useState(createWindowLoadGate)
+  // OTA counts cover the live fleet: spare and removed boards are not offered
+  // firmware, so counting them would make a healthy fleet look short.
+  const fleetDevices = useMemo(() => liveDevices(devices), [devices])
+  // What is loaded now, so a quiet refresh can re-read the same window.
+  const releaseWindowRef = useRef({ rows: [] as FirmwareRelease[], cursor: null as number | null })
+  releaseWindowRef.current = { rows: releaseRows, cursor: releaseCursor }
+  const campaignWindowRef = useRef({ rows: [] as FirmwareCampaign[], cursor: null as number | null })
+  campaignWindowRef.current = { rows: campaignRows, cursor: campaignCursor }
   const zones = useMemo(
     () =>
       [
@@ -877,33 +928,48 @@ export function FirmwareView({
       cursor,
       append = false,
       quiet = false,
-    }: { cursor?: number; append?: boolean; quiet?: boolean } = {}) => {
+      refresh = false,
+    }: { cursor?: number; append?: boolean; quiet?: boolean; refresh?: boolean } = {}) => {
+      const key = JSON.stringify([releaseQuery.trim(), releaseState, showOlderReleases])
+      const controller = releaseGate.begin(append ? 'append' : refresh ? 'refresh' : 'replace')
+      if (!controller) return
       if (append) setReleaseLoadingMore(true)
       else if (!quiet) setReleaseLoading(true)
       setReleaseError('')
-      releaseAbortRef.current?.abort()
-      const controller = new AbortController()
-      releaseAbortRef.current = controller
+      // A refresh re-reads the loaded window in place, so rows added with
+      // "Load more" stay.
+      const loaded = releaseWindowRef.current
+      const inPlace = refresh && releaseGate.loadedKey === key && loaded.rows.length > 0
+      const limit = inPlace ? windowLimit(loaded.rows.length, FIRMWARE_PAGE, FIRMWARE_LIMIT_CAP) : FIRMWARE_PAGE
       try {
         const response = await api<ReleaseResponse>(
-          `/api/v1/firmware/releases${queryString({ q: releaseQuery.trim() || undefined, state: releaseState || undefined, scope: showOlderReleases ? undefined : 'current', cursor, limit: 24 })}`,
+          `/api/v1/firmware/releases${queryString({ q: releaseQuery.trim() || undefined, state: releaseState || undefined, scope: showOlderReleases ? undefined : 'current', cursor, limit })}`,
           { signal: controller.signal },
         )
-        setReleaseRows((current) =>
-          append
-            ? [
-                ...new Map(
-                  [...current, ...response.rows].map((row) => [
-                    row.release_id,
-                    row,
-                  ]),
-                ).values(),
-              ]
-            : response.rows,
-        )
+        let nextCursor = response.next_cursor
+        let nextRows = response.rows
+        if (append) {
+          nextRows = [
+            ...new Map(
+              [...releaseWindowRef.current.rows, ...response.rows].map((row) => [
+                row.release_id,
+                row,
+              ]),
+            ).values(),
+          ]
+        } else if (inPlace) {
+          const merged = mergeWindow(loaded.rows, response.rows, response.next_cursor != null, (row) => row.release_id)
+          if (merged.keptTail) nextCursor = loaded.cursor
+          nextRows = merged.rows
+        }
+        if (!append) releaseGate.loadedKey = key
+        // The window ref moves now, so a refresh that waited for this load
+        // reads the window it produced.
+        releaseWindowRef.current = { rows: nextRows, cursor: nextCursor }
+        setReleaseRows(nextRows)
         setReleaseTotals(response.totals || emptyReleaseTotals)
         setReleaseFilteredTotal(response.filtered_total)
-        setReleaseCursor(response.next_cursor)
+        setReleaseCursor(nextCursor)
         setEnabled(response.enabled)
         setHilEnabled(response.hil_enabled)
       } catch (reason) {
@@ -914,46 +980,63 @@ export function FirmwareView({
               : 'Signed releases could not be loaded.',
           )
       } finally {
-        if (releaseAbortRef.current === controller) {
+        const settled = releaseGate.settle(controller)
+        if (settled.current) {
           setReleaseLoading(false)
           setReleaseLoadingMore(false)
         }
+        if (settled.rerun) void loadReleasesRef.current({ quiet: true, refresh: true })
       }
     },
-    [releaseQuery, releaseState, showOlderReleases],
+    [releaseQuery, releaseState, showOlderReleases], // eslint-disable-line react-hooks/exhaustive-deps
   )
+  const loadReleasesRef = useRef(loadReleases)
+  loadReleasesRef.current = loadReleases
   const loadCampaigns = useCallback(
     async ({
       cursor,
       append = false,
       quiet = false,
-    }: { cursor?: number; append?: boolean; quiet?: boolean } = {}) => {
+      refresh = false,
+    }: { cursor?: number; append?: boolean; quiet?: boolean; refresh?: boolean } = {}) => {
+      const key = JSON.stringify([campaignQuery.trim(), campaignStatus, campaignZone, campaignRelease, showArchived])
+      const controller = campaignGate.begin(append ? 'append' : refresh ? 'refresh' : 'replace')
+      if (!controller) return
       if (append) setCampaignLoadingMore(true)
       else if (!quiet) setCampaignLoading(true)
       setCampaignError('')
-      campaignAbortRef.current?.abort()
-      const controller = new AbortController()
-      campaignAbortRef.current = controller
+      const loaded = campaignWindowRef.current
+      const inPlace = refresh && campaignGate.loadedKey === key && loaded.rows.length > 0
+      const limit = inPlace ? windowLimit(loaded.rows.length, FIRMWARE_PAGE, FIRMWARE_LIMIT_CAP) : FIRMWARE_PAGE
       try {
         const response = await api<CampaignResponse>(
-          `/api/v1/firmware/campaigns${queryString({ view: 'summary', q: campaignQuery.trim() || undefined, status: campaignStatus || undefined, zone_id: campaignZone || undefined, release_id: campaignRelease || undefined, include_archived: showArchived || undefined, cursor, limit: 24 })}`,
+          `/api/v1/firmware/campaigns${queryString({ view: 'summary', q: campaignQuery.trim() || undefined, status: campaignStatus || undefined, zone_id: campaignZone || undefined, release_id: campaignRelease || undefined, include_archived: showArchived || undefined, cursor, limit })}`,
           { signal: controller.signal },
         )
-        setCampaignRows((current) =>
-          append
-            ? [
-                ...new Map(
-                  [...current, ...response.rows].map((row) => [
-                    row.campaign_id,
-                    row,
-                  ]),
-                ).values(),
-              ]
-            : response.rows,
-        )
+        let nextCursor = response.next_cursor
+        let nextRows = response.rows
+        if (append) {
+          nextRows = [
+            ...new Map(
+              [...campaignWindowRef.current.rows, ...response.rows].map((row) => [
+                row.campaign_id,
+                row,
+              ]),
+            ).values(),
+          ]
+        } else if (inPlace) {
+          const merged = mergeWindow(loaded.rows, response.rows, response.next_cursor != null, (row) => row.campaign_id)
+          if (merged.keptTail) nextCursor = loaded.cursor
+          nextRows = merged.rows
+        }
+        if (!append) campaignGate.loadedKey = key
+        // The window ref moves now, so a refresh that waited for this load
+        // reads the window it produced.
+        campaignWindowRef.current = { rows: nextRows, cursor: nextCursor }
+        setCampaignRows(nextRows)
         setCampaignTotals(response.totals || emptyCampaignTotals)
         setCampaignFilteredTotal(response.filtered_total)
-        setCampaignCursor(response.next_cursor)
+        setCampaignCursor(nextCursor)
         setEnabled(response.enabled)
         setHilEnabled(response.hil_enabled)
       } catch (reason) {
@@ -964,14 +1047,18 @@ export function FirmwareView({
               : 'Firmware campaigns could not be loaded.',
           )
       } finally {
-        if (campaignAbortRef.current === controller) {
+        const settled = campaignGate.settle(controller)
+        if (settled.current) {
           setCampaignLoading(false)
           setCampaignLoadingMore(false)
         }
+        if (settled.rerun) void loadCampaignsRef.current({ quiet: true, refresh: true })
       }
     },
-    [campaignQuery, campaignStatus, campaignZone, campaignRelease, showArchived],
+    [campaignQuery, campaignStatus, campaignZone, campaignRelease, showArchived], // eslint-disable-line react-hooks/exhaustive-deps
   )
+  const loadCampaignsRef = useRef(loadCampaigns)
+  loadCampaignsRef.current = loadCampaigns
 
   useEffect(() => {
     void loadCatalog()
@@ -984,15 +1071,20 @@ export function FirmwareView({
     const timer = window.setTimeout(() => void loadCampaigns(), 250)
     return () => window.clearTimeout(timer)
   }, [loadCampaigns])
+  // Revisions refresh in place. The debounced loads above are the mount's
+  // first load, so a refresh never races them (or a quick 'Load more').
+  const listRevisionRef = useRef(revision)
   useEffect(() => {
-    if (section === 'releases') void loadReleases({ quiet: true })
+    if (listRevisionRef.current === revision) return
+    listRevisionRef.current = revision
+    if (section === 'releases') void loadReleases({ quiet: true, refresh: true })
     if (section === 'campaigns' || section === 'overview')
-      void loadCampaigns({ quiet: true })
+      void loadCampaigns({ quiet: true, refresh: true })
   }, [revision]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(
     () => () => {
-      releaseAbortRef.current?.abort()
-      campaignAbortRef.current?.abort()
+      releaseGate.abort()
+      campaignGate.abort()
     },
     [],
   )
@@ -1021,8 +1113,8 @@ export function FirmwareView({
       setRevokeRelease(null)
       await Promise.all([
         loadCatalog(),
-        loadReleases({ quiet: true }),
-        loadCampaigns({ quiet: true }),
+        loadReleases({ quiet: true, refresh: true }),
+        loadCampaigns({ quiet: true, refresh: true }),
       ])
     } catch (reason) {
       setRevokePassword('')
@@ -1046,7 +1138,7 @@ export function FirmwareView({
       toast.notice(
         `${campaign.zone_name || campaign.zone_id}: campaign ${action === 'pause' ? 'paused' : action === 'resume' ? 'resumed' : 'cancelled'}.`,
       )
-      await loadCampaigns({ quiet: true })
+      await loadCampaigns({ quiet: true, refresh: true })
       return true
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : 'Campaign control failed.')
@@ -1060,7 +1152,7 @@ export function FirmwareView({
     try {
       await api(`/api/v1/firmware/campaigns/${campaign.campaign_id}/archive`, { method: 'POST' })
       toast.notice(`${campaign.zone_name || campaign.zone_id}: campaign archived.`)
-      await loadCampaigns({ quiet: true })
+      await loadCampaigns({ quiet: true, refresh: true })
       return true
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : 'The campaign could not be archived.')
@@ -1080,7 +1172,7 @@ export function FirmwareView({
           ? `${result.archived} cancelled or completed campaign${result.archived === 1 ? '' : 's'} archived.`
           : 'No cancelled or completed campaign to archive.',
       )
-      await loadCampaigns({ quiet: true })
+      await loadCampaigns({ quiet: true, refresh: true })
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : 'Campaigns could not be archived.')
     } finally {
@@ -1097,7 +1189,7 @@ export function FirmwareView({
       toast.notice(
         `Firmware history cleared: ${result.cancelled} cancelled, ${result.deleted} removed, ${result.archived} archived.`,
       )
-      await Promise.all([loadCatalog(), loadCampaigns({ quiet: true })])
+      await Promise.all([loadCatalog(), loadCampaigns({ quiet: true, refresh: true })])
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : 'Firmware history could not be cleared.')
     } finally {
@@ -1117,7 +1209,7 @@ export function FirmwareView({
     catalogReleases.find((release) => release.state === 'AVAILABLE') || null
   const hilRelease =
     catalogReleases.find((release) => release.state === 'HIL_ONLY') || null
-  const otaReady = devices.filter(
+  const otaReady = fleetDevices.filter(
     (device) => device.ota_state === 'OTA_READY',
   ).length
   const activeDeployments = sumStates(
@@ -1127,7 +1219,7 @@ export function FirmwareView({
   const attentionItems =
     (campaignTotals.campaigns.paused || 0) +
     sumStates(campaignTotals.deployments, attentionDeploymentStates) +
-    devices.filter((device) =>
+    fleetDevices.filter((device) =>
       ['ROLLBACK_REQUIRED', 'OTA_BLOCKED'].includes(device.ota_state || ''),
     ).length
   const canCreate = catalogReleases.some((release) =>
@@ -1159,8 +1251,8 @@ export function FirmwareView({
               onClick={() =>
                 void Promise.all([
                   loadCatalog(),
-                  loadReleases({ quiet: true }),
-                  loadCampaigns({ quiet: true }),
+                  loadReleases({ quiet: true, refresh: true }),
+                  loadCampaigns({ quiet: true, refresh: true }),
                 ])
               }
             >
@@ -1229,11 +1321,11 @@ export function FirmwareView({
             />
             <Metric
               label="OTA-ready fleet"
-              value={`${otaReady}/${devices.length}`}
+              value={`${otaReady}/${fleetDevices.length}`}
               detail="Devices reporting OTA ready"
               icon="server"
               tone={
-                otaReady === devices.length && devices.length
+                otaReady === fleetDevices.length && fleetDevices.length
                   ? 'positive'
                   : 'warning'
               }
@@ -1306,18 +1398,18 @@ export function FirmwareView({
               <div className="firmware-readiness-bar">
                 <i
                   style={{
-                    width: `${devices.length ? Math.round((otaReady / devices.length) * 100) : 0}%`,
+                    width: `${fleetDevices.length ? Math.round((otaReady / fleetDevices.length) * 100) : 0}%`,
                   }}
                 />
               </div>
               <p>
                 {
-                  devices.filter((device) => device.ota_state === 'UPDATING')
+                  fleetDevices.filter((device) => device.ota_state === 'UPDATING')
                     .length
                 }{' '}
                 updating ·{' '}
                 {
-                  devices.filter((device) =>
+                  fleetDevices.filter((device) =>
                     ['ROLLBACK_REQUIRED', 'OTA_BLOCKED'].includes(
                       device.ota_state || '',
                     ),
@@ -1325,7 +1417,7 @@ export function FirmwareView({
                 }{' '}
                 blocked ·{' '}
                 {
-                  devices.filter(
+                  fleetDevices.filter(
                     (device) => device.ota_state === 'LEGACY_MANUAL_UPDATE',
                   ).length
                 }{' '}
@@ -2010,7 +2102,7 @@ export function FirmwareView({
           showOlder={showOlderReleases}
           onClose={() => setUpdateOpen(false)}
           onDone={async () => {
-            await Promise.all([loadCatalog(), loadCampaigns({ quiet: true })])
+            await Promise.all([loadCatalog(), loadCampaigns({ quiet: true, refresh: true })])
           }}
           toast={toast}
         />
@@ -2018,6 +2110,7 @@ export function FirmwareView({
       {campaignDrawer && (
         <CampaignDetailDrawer
           seed={campaignDrawer}
+          revision={revision}
           onClose={() => setCampaignDrawer(null)}
           onControl={controlCampaign}
           onArchive={archiveCampaign}

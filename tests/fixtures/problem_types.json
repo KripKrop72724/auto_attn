@@ -31,6 +31,7 @@
     "ATTENDANCE_REPAIR_NEEDS_ATTENTION": "checkins",
     "ATTENDANCE_REPAIR_STALLED": "checkins",
     "ATTENDANCE_TIMESTAMP_QUARANTINED": "checkins",
+    "BACKUP_OFFLINE": "link_box",
     "CHECKIN_NOTIFY_DEGRADED": "phone",
     "DELIVERY_AUTHORITY_UNKNOWN": "link_box",
     "DEVICE_MESSAGE_REJECTED": "link_box",

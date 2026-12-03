@@ -57,7 +57,8 @@ test('public status page needs no sign-in, fits every screen and is accessible',
     dashboardCalls.push(url.pathname)
     return route.fulfill({ status: 401, json: { detail: 'Authentication required.' } })
   })
-  await page.goto('/status')
+  // nginx serves this page at /status; `vite preview` serves the build at /new/.
+  await page.goto('/new/status')
 
   await expect(page.getByRole('heading', { level: 1, name: 'Attendance Device Status' })).toBeVisible()
   const life = page.getByRole('region', { name: 'Life' })

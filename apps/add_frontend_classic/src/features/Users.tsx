@@ -11,6 +11,12 @@ import type {
   Command, Device, DeviceUser, IdentityConflictReport, UserCommandResponse, UserDeletionJob,
 } from '../types'
 
+// "*****-****567-1" -> "*********5671": 13 ASCII characters like a real CNIC.
+function storedCnicPlaceholder(masked: string | null | undefined) {
+  const compact = (masked || '').replace(/[^0-9*]/g, '')
+  return compact.length === 13 ? compact : '*'.repeat(13)
+}
+
 export function UserOperationDialog({
   state,
   device,
@@ -51,11 +57,19 @@ export function UserOperationDialog({
   const permanentElevation = state.mode === 'edit' && user?.privilege !== 14 && privilege === 14
   const elevationConfirmation = user ? `ELEVATE ${user.user_id} ON ${device.device_id}` : ''
   const nameByteLimit = Number(device.zkt?.capabilities.name_bytes || 24)
+  // A kept CNIC is never sent to the browser. Build the preview from the
+  // current name and shift choice with a 13-character mask in its place: the
+  // same byte length, so the name is shortened exactly as the server will.
+  const storedCnicMask = user?.cnic_available ? storedCnicPlaceholder(user.cnic_masked) : ''
   const preview = cnic
     ? buildMachinePreview(displayName, cnic, shiftWorker, nameByteLimit)
     : editRequiresCnic
       ? 'Enter the verified CNIC to generate a safe terminal preview.'
-      : user?.machine_name_preview || 'CNIC is preserved and never returned to the browser.'
+      : storedCnicMask
+        ? buildMachinePreview(displayName, storedCnicMask, shiftWorker, nameByteLimit)
+        : user?.machine_name_preview || 'CNIC is preserved and never returned to the browser.'
+  const previewBuilt = Boolean(cnic || (!editRequiresCnic && storedCnicMask))
+  const nameShortened = previewBuilt && !preview.startsWith(`${displayName.trim().replace(/\s+/g, ' ')}-`)
   const hasEditChange = Boolean(
     user && (
       displayName.trim() !== user.display_name ||
@@ -193,7 +207,7 @@ export function UserOperationDialog({
               {state.mode === 'edit' && <label>Terminal role<select value={privilege} disabled={device.firmware_family === 'hikvision' && device.zkt?.capabilities.user_role_write === false} onChange={(event) => { setPrivilege(Number(event.target.value) as 0 | 14); setConfirmation(''); setElevationReason('') }}><option value={0}>Regular user</option><option value={14}>Permanent administrator</option></select><small>{device.firmware_family === 'hikvision' ? device.zkt?.capabilities.user_role_write === false ? 'Administrator-role changes are disabled for this terminal.' : 'Changes local terminal administrator access. Temporary enrollment leases are unavailable on Hikvision.' : 'Prefer the separate 10-minute enrollment lease for routine fingerprint enrollment.'}</small></label>}
             </div>
             <label className="check-field"><input type="checkbox" checked={shiftWorker} onChange={(event) => setShiftWorker(event.target.checked)} /><span><strong>Shift worker</strong><small>Adds the -S- identity marker used for raw-punch handling.</small></span></label>
-            <div className="preview-box"><span>Exact terminal name preview ({nameByteLimit} bytes)</span><code>{preview}</code><small>{cnic ? `${utf8Length(preview)} / ${nameByteLimit} UTF-8 bytes` : editRequiresCnic ? 'Verified CNIC is required before this update can be queued.' : 'Stored CNIC remains write-only.'}</small></div>
+            <div className="preview-box"><span>Exact terminal name preview ({nameByteLimit} bytes)</span><code>{preview}</code><small>{previewBuilt ? `${utf8Length(preview)} / ${nameByteLimit} UTF-8 bytes${cnic ? '' : ' · stored CNIC kept (shown masked)'}${nameShortened ? ' · the name is shortened to fit the terminal' : ''}` : editRequiresCnic ? 'Verified CNIC is required before this update can be queued.' : 'Stored CNIC remains write-only.'}</small></div>
           </>
         )}
         {state.mode === 'delete' && (

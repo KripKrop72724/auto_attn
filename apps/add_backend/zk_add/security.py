@@ -170,7 +170,12 @@ def authenticate_connector_body(
         raise HTTPException(status_code=401, detail="Missing connector credentials.")
     token = authorization.removeprefix("Bearer ").strip()
     connector = session.scalar(
-        select(Connector).where(Connector.connector_id == connector_id, Connector.active == True)  # noqa: E712
+        select(Connector).where(
+            Connector.connector_id == connector_id,
+            Connector.active == True,  # noqa: E712
+            # A board removed from ADD is refused even if a later edit set active.
+            Connector.removed_at.is_(None),
+        )
     )
     if connector is None:
         raise HTTPException(status_code=401, detail="Invalid connector credentials.")
@@ -243,7 +248,12 @@ def authenticate_connector_body(
 
 def authenticate_websocket_token(session: Session, connector_id: str, token: str) -> Connector:
     connector = session.scalar(
-        select(Connector).where(Connector.connector_id == connector_id, Connector.active == True)  # noqa: E712
+        select(Connector).where(
+            Connector.connector_id == connector_id,
+            Connector.active == True,  # noqa: E712
+            # A board removed from ADD is refused even if a later edit set active.
+            Connector.removed_at.is_(None),
+        )
     )
     if connector is None:
         raise ValueError("Unknown connector")

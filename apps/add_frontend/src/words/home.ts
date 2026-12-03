@@ -244,6 +244,12 @@ export const DEVICES_WORDS = {
   announceWorking: (name: string) => `${name} is working again.`,
 } as const
 
+/** The note on every page while the new screens are a preview at /new/. */
+export const PREVIEW_WORDS = {
+  notice: 'You are trying the new screens (preview).',
+  back: 'Back to the main screens',
+} as const
+
 export const SETTINGS_WORDS = {
   title: 'Settings',
   description: 'Choices for how the dashboard shows things to you.',
@@ -252,8 +258,8 @@ export const SETTINGS_WORDS = {
   technicalHelp: 'Opens every "Technical details" box on every page. For IT. Remembered in this browser.',
   contact: 'Contact IT',
   contactBody: 'For help with a device, a check-in or this dashboard, contact IT.',
-  oldScreens: 'Use the old screens for now',
-  oldScreensBody: 'The old screens stay available for a short time while everyone gets used to the new ones.',
-  oldScreensLink: 'Open the old screens',
+  mainScreens: 'Main screens',
+  mainScreensBody: 'These are the new screens, still a preview. The main screens are the usual ones.',
+  mainScreensLink: 'Open the main screens',
   account: 'Account',
 } as const

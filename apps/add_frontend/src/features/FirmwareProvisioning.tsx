@@ -24,6 +24,7 @@ import {
 } from '../App'
 import { Icon } from '../Icon'
 import type { FirmwareSection } from '../types'
+import { appHref } from '../lib/appBase'
 
 type Toast = ReturnType<typeof useToast>
 
@@ -1907,7 +1908,7 @@ export default function FirmwareProvisioning({
                 {current.state === 'VERIFIED_ONLINE' && (
                   <a
                     className="button primary"
-                    href={`/devices/${current.result.connector_id || ''}`}
+                    href={appHref(`/devices/${current.result.connector_id || ''}`)}
                   >
                     View device
                   </a>

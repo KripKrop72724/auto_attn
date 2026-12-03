@@ -313,6 +313,15 @@ export default function FirmwareProvisioning({
   const [typedMac, setTypedMac] = useState('')
   const [labelAcknowledged, setLabelAcknowledged] = useState(false)
   const [firmwareFamily, setFirmwareFamily] = useState<'zkt' | 'hikvision'>('zkt')
+  // The bundle and can_start depend on the terminal vendor. This records which
+  // vendor the capabilities on screen belong to, so a vendor change shows
+  // "Checking bundle…" until that vendor's answer arrives.
+  const [capabilitiesFamily, setCapabilitiesFamily] = useState<'zkt' | 'hikvision' | null>(null)
+  // The vendor whose capabilities request last failed; cleared on success.
+  const [capabilitiesFailedFamily, setCapabilitiesFailedFamily] = useState<'zkt' | 'hikvision' | null>(null)
+  const [capabilitiesRetry, setCapabilitiesRetry] = useState(0)
+  const familyRef = useRef(firmwareFamily)
+  familyRef.current = firmwareFamily
   const [hikvision, setHikvision] = useState(initialHikvision)
   const family = current?.bundle?.firmware_family ?? firmwareFamily
   const [showWifi, setShowWifi] = useState(false)
@@ -353,7 +362,12 @@ export default function FirmwareProvisioning({
         .parse(rawCompanions).rows
       const sessionResponse = sessionListSchema.parse(rawSessions)
       const nextSessions = sessionResponse.rows
-      setCapabilities(nextCapabilities)
+      // A vendor change while this was loading has its own request.
+      if (familyRef.current === firmwareFamily) {
+        setCapabilities(nextCapabilities)
+        setCapabilitiesFamily(firmwareFamily)
+        setCapabilitiesFailedFamily(null)
+      }
       setLiveRefreshFailed(false)
       setCompanions(nextCompanions)
       setSessions(nextSessions)
@@ -427,6 +441,34 @@ export default function FirmwareProvisioning({
   useEffect(() => {
     void load()
   }, [revision]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Choosing another terminal vendor re-reads that vendor's capabilities.
+  // A failed request never leaves the previous vendor's bundle on show as
+  // current: the card says the check failed and Connect stays disabled.
+  const loadedFamily = useRef(`${firmwareFamily}:0`)
+  useEffect(() => {
+    const key = `${firmwareFamily}:${capabilitiesRetry}`
+    if (loadedFamily.current === key) return
+    loadedFamily.current = key
+    let cancelled = false
+    setCapabilitiesFamily(null)
+    setCapabilitiesFailedFamily(null)
+    api<unknown>(`/api/v1/provisioning/capabilities?firmware_family=${firmwareFamily}`)
+      .then((raw) => {
+        if (cancelled) return
+        setCapabilities(capabilitiesSchema.parse(raw))
+        setCapabilitiesFamily(firmwareFamily)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setCapabilitiesFailedFamily(firmwareFamily)
+      })
+    return () => { cancelled = true }
+  }, [firmwareFamily, capabilitiesRetry]) // eslint-disable-line react-hooks/exhaustive-deps
+  const vendorName = firmwareFamily === 'hikvision' ? 'Hikvision' : 'ZKT'
+  const bundleCurrent = capabilitiesFamily === firmwareFamily
+  const bundleCheckFailed =
+    capabilities !== null && !bundleCurrent && capabilitiesFailedFamily === firmwareFamily
+  const checkingBundle = capabilities !== null && !bundleCurrent && !bundleCheckFailed
   useEffect(() => {
     if (!current || terminalStates.has(current.state)) return
     // SSE drives normal updates. This narrow fallback polls only live companion
@@ -893,20 +935,34 @@ export default function FirmwareProvisioning({
           />
         </article>
         <article
-          className={`pattern-${capabilities?.latest_bundle ? 'confirmed' : 'blocked'}`}
+          className={`pattern-${capabilities?.latest_bundle && !bundleCheckFailed ? 'confirmed' : 'blocked'}`}
         >
           <Icon name="shield" />
           <span>
             <strong>Approved factory bundle</strong>
-            <small>
-              {capabilities?.latest_bundle
-                ? `Zone Lite ${capabilities.latest_bundle.version} · signed manifest`
-                : 'No available signed bundle'}
+            <small role={bundleCheckFailed ? 'alert' : undefined}>
+              {bundleCheckFailed
+                ? `The bundle for ${vendorName} could not be checked.`
+                : checkingBundle
+                  ? 'Checking bundle…'
+                  : capabilities?.latest_bundle
+                    ? `Zone Lite ${capabilities.latest_bundle.version} (${vendorName}) · signed manifest`
+                    : 'No available signed bundle'}
             </small>
           </span>
-          <StatusBadge
-            state={capabilities?.latest_bundle?.state || 'UNAVAILABLE'}
-          />
+          {bundleCheckFailed ? (
+            <button
+              type="button"
+              className="button secondary"
+              onClick={() => setCapabilitiesRetry((value) => value + 1)}
+            >
+              Retry
+            </button>
+          ) : (
+            <StatusBadge
+              state={capabilities?.latest_bundle?.state || 'UNAVAILABLE'}
+            />
+          )}
         </article>
         <article
           className={`pattern-${online ? 'confirmed' : readyCompanions.length ? 'waiting' : 'blocked'}`}
@@ -1232,7 +1288,7 @@ export default function FirmwareProvisioning({
                 </ul>
                 <button
                   className="button primary large"
-                  disabled={!online || !capabilities.can_start || busy}
+                  disabled={!online || !capabilities.can_start || busy || !bundleCurrent}
                   onClick={() => void start()}
                 >
                   <Icon name="power" />{' '}

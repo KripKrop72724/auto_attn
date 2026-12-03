@@ -792,7 +792,9 @@ def _campaign_scope(
     connectors = list(
         session.scalars(
             select(Connector)
-            .where(Connector.zone_id == zone_id, Connector.active == True)  # noqa: E712
+            # Backups stay eligible (they are not spares); removed boards never are.
+            .where(Connector.zone_id == zone_id, Connector.active == True,  # noqa: E712
+                   Connector.removed_at.is_(None))
             .order_by(Connector.display_name.asc(), Connector.connector_id.asc())
         ).all()
     )
@@ -1213,6 +1215,29 @@ def _validated_firmware_public_base(public_base: str) -> str:
     return urlunsplit(("https", parsed.netloc, "", "", ""))
 
 
+def zone_queue_head(session: Session, zone_id: str) -> tuple[FirmwareDeployment | None, bool]:
+    """The deployment the zone's OTA queue serves now, and whether it is still PENDING.
+
+    The queue serves one board per zone at a time: the zone's lowest-id active
+    deployment, else its lowest-id PENDING one. A board removed from ADD never
+    polls again, so its deployment (if removal has not cancelled it yet) is
+    skipped instead of holding the queue for every other board in the zone.
+    Backups stay in the queue: sharing their main device's zone keeps the two
+    boards of one place from updating at the same time.
+    """
+    in_service = FirmwareDeployment.connector_id.in_(
+        select(Connector.id).where(Connector.active.is_(True), Connector.removed_at.is_(None)))
+    active = session.scalar(select(FirmwareDeployment).join(FirmwareCampaign).where(
+        FirmwareCampaign.zone_id == zone_id, FirmwareCampaign.status == "ACTIVE",
+        FirmwareDeployment.status.in_(ACTIVE_DEPLOYMENT_STATES), in_service).order_by(FirmwareDeployment.id))
+    if active is not None:
+        return active, False
+    pending = session.scalar(select(FirmwareDeployment).join(FirmwareCampaign).where(
+        FirmwareCampaign.zone_id == zone_id, FirmwareCampaign.status == "ACTIVE",
+        FirmwareDeployment.status == "PENDING", in_service).order_by(FirmwareDeployment.id))
+    return pending, pending is not None
+
+
 def assignment_for_connector(session: Session, *, connector: Connector, public_base: str) -> dict[str, Any] | None:
     from zk_add.zkt_ota_admission import pending_offer_hold, try_assignment_lock
 
@@ -1221,20 +1246,9 @@ def assignment_for_connector(session: Session, *, connector: Connector, public_b
         return None
     if not try_assignment_lock(session, connector):
         return None
-    active = session.scalar(select(FirmwareDeployment).join(FirmwareCampaign).where(
-        FirmwareCampaign.zone_id == connector.zone_id, FirmwareCampaign.status == "ACTIVE",
-        FirmwareDeployment.status.in_(ACTIVE_DEPLOYMENT_STATES)).order_by(FirmwareDeployment.id))
-    if active is not None and active.connector_id != connector.id:
+    deployment, pending_offer = zone_queue_head(session, connector.zone_id)
+    if deployment is None or deployment.connector_id != connector.id:
         return None
-    deployment = active
-    pending_offer = False
-    if deployment is None:
-        deployment = session.scalar(select(FirmwareDeployment).join(FirmwareCampaign).where(
-            FirmwareCampaign.zone_id == connector.zone_id, FirmwareCampaign.status == "ACTIVE",
-            FirmwareDeployment.status == "PENDING").order_by(FirmwareDeployment.id))
-        if deployment is None or deployment.connector_id != connector.id:
-            return None
-        pending_offer = True
     held, serialized = None, False
     if not pending_offer:
         from zk_add.ota_interruption import assignment_needs_serializing, awaiting_retry_offer, lock_for_assignment

@@ -114,6 +114,7 @@
         "ATTENDANCE_REPAIR_NEEDS_ATTENTION",
         "ATTENDANCE_REPAIR_STALLED",
         "ATTENDANCE_TIMESTAMP_QUARANTINED",
+        "BACKUP_OFFLINE",
         "CHECKIN_NOTIFY_DEGRADED",
         "DELIVERY_AUTHORITY_UNKNOWN",
         "DEVICE_MESSAGE_REJECTED",
@@ -337,6 +338,7 @@
       "description": "Temporary admin access state",
       "backend": [
         "ACTIVE",
+        "CANCELLED",
         "FAILED",
         "GRANTING",
         "OVERDUE",

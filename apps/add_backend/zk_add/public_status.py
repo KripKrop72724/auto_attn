@@ -27,7 +27,14 @@ restart never makes a device flicker or resets its "since". Pending changes
 live in memory, so after a restart the grace starts again. A device seen for
 the first time is saved only after offline_startup_grace_seconds of process
 uptime, when the ESPs dropped by the restart have reconnected. Spare
-connectors are not listed.
+connectors and boards removed from ADD are not listed.
+
+One row per place: a -DUP backup ESP reads the same terminal as its main
+device, so it is folded into the main device's row (same name and code, which
+APEX's ADD_DEVICE_STATUS keys on and collapses with Offline winning). The row
+is Online while any of its boards is Online, each after its own grace period,
+and carries an optional "backup": {"status", "since"}. A backup whose main
+device is not listed stands in for the place under the main device's code.
 
 Names: "LF-" marks a State Life Life zone device and anything else is Health;
 "LF-ZONE-BLD9-03" reads "Building 9 · Device 3".
@@ -40,7 +47,7 @@ import threading
 from datetime import datetime, timedelta
 from typing import AsyncIterator
 
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from zk_add.db import session_scope
@@ -54,6 +61,7 @@ from zk_add.device_names import (  # noqa: F401  (re-exported: /status names liv
 )
 from zk_add.device_names import natural as _natural
 from zk_add.models import Connector, PublicDeviceStatus
+from zk_add.redundancy import ROLE_BACKUP, parse_dup
 from zk_add.settings import settings
 from zk_add.time_utils import ensure_utc, iso_utc, utc_now
 
@@ -150,6 +158,8 @@ class StatusTracker:
         self._online_seen: dict[int, datetime] = {}
         # connector pk -> the latest offline_reason seen
         self._reason: dict[int, str] = {}
+        # place key -> (status, since) of a folded main-plus-backup row
+        self._sites: dict = {}
         self._lock = threading.Lock()
 
     def refresh(self, now: datetime | None = None) -> dict:
@@ -159,7 +169,8 @@ class StatusTracker:
     def refresh_in(self, session: Session, now: datetime) -> dict:
         connectors = session.scalars(
             select(Connector)
-            .where(Connector.active.is_(True), Connector.is_spare.is_(False))
+            .where(Connector.active.is_(True), Connector.is_spare.is_(False),
+                   Connector.removed_at.is_(None))
             .options(selectinload(Connector.zkt_device))
             .order_by(Connector.id)
         ).all()
@@ -211,9 +222,28 @@ class StatusTracker:
         current = {connector.id for connector in connectors}
         for tracked in (self._pending, self._online_seen, self._reason):
             for connector_id in set(tracked) - current:
-                del tracked[connector_id]
+                # pop: forget_connector may have dropped it in the meantime.
+                tracked.pop(connector_id, None)
+        _drop_removed_rows(session, set(stored) - current)
         remember_statuses(rows)
-        return build_snapshot(rows, now)
+        return build_snapshot(rows, now, memo=self._sites)
+
+
+def _drop_removed_rows(session: Session, unlisted: set[int]) -> None:
+    """Delete the stored status of boards removed from ADD.
+
+    A removed board must never come back with an old "since" if it is restored
+    later, and the table should hold only devices that can appear. Spares keep
+    their row (unchanged behaviour): they are still in use as inventory.
+    """
+    if not unlisted:
+        return
+    removed = session.scalars(select(Connector.id).where(
+        Connector.id.in_(unlisted),
+        or_(Connector.removed_at.is_not(None), Connector.active.is_(False)),
+    )).all()
+    if removed:
+        session.execute(delete(PublicDeviceStatus).where(PublicDeviceStatus.connector_id.in_(removed)))
 
 
 # The latest /status answer per listed connector (primary key), so signed-in
@@ -235,37 +265,135 @@ def remember_statuses(rows) -> None:
 
 
 def status_for(connector) -> dict | None:
-    """The device's /status Online/Offline, since and reason_code; None when not listed."""
-    if connector.is_spare or not connector.active:
+    """The device's /status Online/Offline, since and reason_code; None when not listed.
+
+    A backup keeps its own answer here (its device row shows its own board);
+    only the public page folds it into the main device's row.
+    """
+    if connector.is_spare or not connector.active or getattr(connector, "removed_at", None) is not None:
         return None
     value = _latest.get(connector.id)
     return dict(value) if value is not None else None
 
 
-def build_snapshot(rows, now: datetime) -> dict:
-    named = [(device_name(connector.display_name or connector.zone_id), connector, status, since, reason)
-             for connector, status, since, reason in rows]
-    numbered = device_names.numbered_places(name for name, *_ in named)
+def build_snapshot(rows, now: datetime, *, memo: dict | None = None) -> dict:
+    """The /status answer: one row per place, backups folded into their main device.
+
+    ``memo`` keeps each folded row's (status, since) between refreshes, so a
+    failover from the main device to its backup does not move "since".
+    """
+    sites = fold_sites(rows, now, {} if memo is None else memo)
+    named = [(device_name(site["name_code"]), site) for site in sites]
+    numbered = device_names.numbered_places(name for name, _site in named)
     zone_rank = {key: rank for rank, (key, _title) in enumerate(ZONES)}
     devices = []
-    for name, connector, status, since, reason in sorted(named, key=lambda item: (
+    for name, site in sorted(named, key=lambda item: (
             zone_rank[item[0].zone], _natural(item[0].location), _natural(item[0].unit or ""),
-            item[1].display_name or "")):
+            item[1]["code"] or "")):
+        reason = site["reason"]
         heading, detail = REASONS.get(reason, (None, None))
         shown = device_names.unit_shown(name, numbered)
-        devices.append({
+        device = {
             "name": device_names.friendly_name(name, numbered),
             "location": name.location,
             "unit": name.unit if shown else None,
             "zone": name.zone,
-            "code": connector.display_name,
-            "status": status,
-            "since": iso_utc(since),
+            "code": site["code"],
+            "status": site["status"],
+            "since": iso_utc(site["since"]),
             "reason_code": reason if heading else None,
             "reason": heading,
             "reason_detail": detail,
-        })
+        }
+        if site["backup"] is not None:
+            device["backup"] = site["backup"]
+        devices.append(device)
     return _summarize(devices, iso_utc(now))
+
+
+def _base(code: str | None) -> str | None:
+    parsed = parse_dup(code)
+    return parsed[0] if parsed is not None else code
+
+
+def _site_code(connector) -> str | None:
+    """The code a place is shown and keyed under: the main device's code, without any DUP suffix."""
+    return _base(connector.display_name)
+
+
+def fold_sites(rows, now: datetime, memo: dict) -> list[dict]:
+    """Group listed boards into places: each main device with its linked backups.
+
+    A backup is folded into the main device it is linked to; failing that (not
+    linked yet, or its main device is not listed) into the listed main device
+    whose code is its name without the DUP suffix; failing that it stands in
+    for the place itself under that base code, so the place is never missing.
+    """
+    def key_of(connector) -> tuple:
+        value = getattr(connector, "id", None)
+        return ("main", value if value is not None else id(connector))
+
+    mains = {key_of(row[0]): row for row in rows if device_names.backup_number(row[0]) is None}
+    main_by_code: dict[str, tuple] = {}
+    for key, row in mains.items():
+        main_by_code.setdefault((_site_code(row[0]) or "").upper(), key)
+    groups: dict[tuple, list] = {key: [row] for key, row in mains.items()}
+    for row in rows:
+        connector = row[0]
+        if device_names.backup_number(connector) is None:
+            continue
+        linked = ("main", getattr(connector, "primary_connector_id", None))
+        if getattr(connector, "redundancy_role", None) == ROLE_BACKUP and linked in mains:
+            key = linked
+        else:
+            code = (_site_code(connector) or "").upper()
+            key = main_by_code.get(code, ("place", code))
+        groups.setdefault(key, []).append(row)
+
+    sites = []
+    used = {}
+    for key, members in groups.items():
+        main = members[0] if key[0] == "main" else None
+        backups = sorted((row for row in members if row is not main), key=lambda row: (
+            device_names.backup_number(row[0]) or 0, getattr(row[0], "id", 0) or 0))
+        lead = main if main is not None else backups[0]
+        if not backups:
+            status, since, reason = lead[1], lead[2], lead[3]
+        else:
+            status, since = _combined(members, memo.get(key), now)
+            offline = [row for row in ([main] if main else []) + backups if row[1] == OFFLINE]
+            reason = offline[0][3] if status == OFFLINE and offline else None
+        used[key] = (status, since)
+        backup = None
+        if backups:
+            backup_status, backup_since = _combined(backups, None, now)
+            backup = {"status": backup_status, "since": iso_utc(backup_since)}
+        sites.append({"code": _site_code(lead[0]),
+                      "name_code": _base(lead[0].display_name or lead[0].zone_id) or "",
+                      "status": status, "since": since, "reason": reason, "backup": backup})
+    memo.clear()
+    memo.update(used)
+    return sites
+
+
+def _combined(members, previous: tuple[str, datetime] | None, now: datetime) -> tuple[str, datetime]:
+    """Online while any member is Online; "since" kept from the previous refresh while unchanged.
+
+    Online since the earliest Online member's "since" (it has been delivering
+    without a break since then); Offline since the last member went Offline.
+    """
+    online = [ensure_utc(row[2]) for row in members if row[1] == ONLINE and row[2] is not None]
+    if any(row[1] == ONLINE for row in members):
+        status, since = ONLINE, min(online) if online else now
+    else:
+        times = [ensure_utc(row[2]) for row in members if row[2] is not None]
+        status, since = OFFLINE, max(times) if times else now
+    if previous is not None:
+        if previous[0] == status:
+            since = min(since, ensure_utc(previous[1]))
+        else:
+            since = max(since, ensure_utc(previous[1]))
+    return status, min(since, now)
 
 
 def _summarize(devices: list[dict], updated_at: str) -> dict:
@@ -350,3 +478,24 @@ async def public_status_loop(stop: asyncio.Event) -> None:
 
 tracker = StatusTracker()
 hub = StatusHub()
+
+
+def forget_connector(session: Session, connector_id: int) -> None:
+    """Forget a board removed from ADD in this process's memory, so it leaves /status at once.
+
+    Called by "Remove from ADD" inside the removal transaction. It changes
+    memory only, on purpose:
+    - it takes no tracker lock: a refresh holds that lock while it waits on
+      database rows the removal transaction may hold, so locking here could
+      deadlock the two;
+    - it does not delete the stored status row: a refresh running at that
+      moment may already have loaded the row and would fail to update a row
+      deleted under it. The next refresh deletes it (_drop_removed_rows),
+      because a removed board is no longer listed.
+    ``session`` is accepted so callers pass the removal transaction, and so a
+    later version can do database work without changing the call.
+    """
+    del session  # memory only, see above
+    for tracked in (tracker._pending, tracker._online_seen, tracker._reason):
+        tracked.pop(connector_id, None)
+    _latest.pop(connector_id, None)

@@ -88,8 +88,34 @@ class Connector(Base):
     last_onboarded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     is_spare: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    # "Remove from ADD" (zk_add.device_removal). The row stays for history; a
+    # removed connector is never active, and hardware_id is renamed so the same
+    # board can be set up again as a new device. original_hardware_id keeps the MAC.
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    removed_by: Mapped[str | None] = mapped_column(String(120))
+    removed_reason: Mapped[str | None] = mapped_column(Text)
+    original_hardware_id: Mapped[str | None] = mapped_column(String(120), index=True)
+    # -DUP backup ESPs (zk_add.redundancy): a BACKUP reads the same terminal as
+    # its PRIMARY. STANDALONE is every ordinary connector.
+    redundancy_role: Mapped[str] = mapped_column(
+        String(16), default="STANDALONE", server_default="STANDALONE", nullable=False, index=True)
+    primary_connector_id: Mapped[int | None] = mapped_column(
+        ForeignKey("add_connectors.id", name="fk_add_connectors_primary_connector_id"), index=True)
+    redundancy_linked_by: Mapped[str | None] = mapped_column(String(120))
+    redundancy_linked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = utc_column()
     updated_at: Mapped[datetime] = utc_column()
+
+    __table_args__ = (
+        CheckConstraint(
+            "redundancy_role IN ('STANDALONE', 'PRIMARY', 'BACKUP')",
+            name="ck_add_connectors_redundancy_role",
+        ),
+        CheckConstraint(
+            "primary_connector_id IS NULL OR primary_connector_id <> id",
+            name="ck_add_connectors_primary_not_self",
+        ),
+    )
 
     site: Mapped[Site | None] = relationship()
     zkt_device: Mapped["ZKTDevice | None"] = relationship(back_populates="connector", uselist=False)

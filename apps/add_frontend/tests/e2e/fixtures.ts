@@ -3,7 +3,22 @@
 // violation: `vite preview` serves the production policy (FND-1).
 import { expect, test as base, type Page } from '@playwright/test'
 
+/** The new screens are a preview under /new/ (the main screens own /). */
+export const APP_PREFIX = '/new'
+
+/** '/home' becomes '/new/home'; full URLs and /new/… paths stay as they are. */
+export function appPath(url: string): string {
+  return url.startsWith('/') && !url.startsWith(`${APP_PREFIX}/`) && url !== APP_PREFIX ? `${APP_PREFIX}${url}` : url
+}
+
 export const test = base.extend<{ cspViolations: string[] }>({
+  // Specs keep writing page.goto('/home'): `vite preview` serves the build at
+  // /new/, as nginx does, so every root path opens under /new/.
+  page: async ({ page }, use) => {
+    const goto = page.goto.bind(page)
+    page.goto = (url, options) => goto(appPath(url), options)
+    await use(page)
+  },
   cspViolations: [async ({ page }, use) => {
     const violations: string[] = []
     // Playwright's own screenshot step in WebKit adds and removes an inline

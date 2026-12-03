@@ -13,6 +13,7 @@ import './SafeAttendanceRepair.css'
 import './ManualForceRelease.css'
 import { plainErrorText } from '../lib/plainApiError'
 import { ERROR_FALLBACK } from '../words/errors'
+import { appHref } from '../lib/appBase'
 
 type Toast = { notice: (text: string) => void; error: (text: string) => void }
 type Counts = { checked: number; ready: number; review: number; attention?: number; waiting: number; confirmed: number; stopped: number; skipped: number; already_confirmed: number; already_delivering: number; unavailable_devices: number }
@@ -165,7 +166,7 @@ export function ManualForceRelease({ devices, toast, initialConnectorId }: { dev
       {disconnected && <p role="status" className="message pattern-waiting">Connection lost. Sending continues; reconnecting…</p>}
       {error && !confirm && <p className="message pattern-blocked" role="alert">{error}</p>}
       {run && <div className="safe-repair-run">
-        <div className="safe-repair-heading"><h3 aria-live="polite">{run.status === 'RUNNING' && syncInProgress ? 'Refreshing machines' : label[run.status] || 'In progress'}</h3><a href={`/attendance?view=fix-tools&tool=held-staff&force_run=${run.job_id}`}>Link to this check</a></div>
+        <div className="safe-repair-heading"><h3 aria-live="polite">{run.status === 'RUNNING' && syncInProgress ? 'Refreshing machines' : label[run.status] || 'In progress'}</h3><a href={appHref(`/attendance?view=fix-tools&tool=held-staff&force_run=${run.job_id}`)}>Link to this check</a></div>
         <ol className="safe-repair-steps" aria-label="Progress">{['Check', 'Review', 'Refresh machines', 'Get ready', 'Waiting for HR system', 'Done'].map((name, i) => <li key={name} aria-current={step === i ? 'step' : undefined}>{name}</li>)}</ol>
         <div className="safe-repair-counts"><Metric label="Can be sent" value={run.counts.ready} icon="shield" detail="Same person and CNIC on the machine now" /><Metric label="Can't be sent" value={run.counts.review} icon="alert" detail="Set aside for checking" tone={run.counts.review ? 'warning' : 'neutral'} /><Metric label="Already sent" value={run.counts.already_confirmed} icon="check" detail="Left out of this one" /><Metric label="Machines offline" value={run.counts.unavailable_devices} icon="server" detail="The others can go ahead" /></div>
         {!['CHECKING', 'CHECKED'].includes(run.status) && <p role="status">{run.counts.confirmed.toLocaleString()} sent · {(run.counts.waiting - ((run.counts.attention ?? run.counts.review) - run.counts.review)).toLocaleString()} waiting · {run.counts.skipped.toLocaleString()} not sent · {run.counts.stopped.toLocaleString()} stopped · {(run.counts.attention ?? run.counts.review).toLocaleString()} need checking</p>}

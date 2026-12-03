@@ -76,6 +76,7 @@ from zk_add.models import (
     ZKTDevice,
 )
 from zk_add.ords_states import ORDS_ACKNOWLEDGED_STATUSES
+from zk_add.redundancy import provenance_hardware_id
 from zk_add.service import oracle_payload
 from zk_add.time_utils import ensure_utc, utc_now
 
@@ -178,7 +179,7 @@ def _source_digest(event: AttendanceEvent, connector: Connector) -> str:
     return _digest([
         _immutable_facts(event), event.raw_event, event.connector_id,
         event.zkt_device_id, event.device_user_id, event.cnic_encrypted,
-        event.display_name, connector.hardware_id,
+        event.display_name, provenance_hardware_id(connector),
     ])
 
 
@@ -1251,7 +1252,7 @@ def _queue(session, job, item):
         item_id=item.id, attendance_event_id=event.id, job_id=job.id,
         actor=job.actor, reason_encrypted=job.scope["approval"]["reason_encrypted"],
         proof={"policy": POLICY, "source_digest": item.expected_state_digest,
-               "immutable_facts": _immutable_facts(event), "hardware_id": connector.hardware_id,
+               "immutable_facts": _immutable_facts(event), "hardware_id": provenance_hardware_id(connector),
                "terminal": event.device_serial,
                **_identity_proof(resolution, legacy=legacy),
                "auto_release_override": bool(item.result.get("auto_release_override"))},

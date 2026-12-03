@@ -40,6 +40,7 @@ from zk_add.ords_states import (
     classify_ords_assurance_status,
     normalize_ords_status,
 )
+from zk_add.redundancy import ROLE_BACKUP, in_service, partners_exempt
 from zk_add.rejection import EvidenceRejected
 from zk_add.schemas import (
     ReconciliationAssignmentReleaseRequest,
@@ -253,6 +254,40 @@ def _generation_preflight(connector: Connector, coverage: ReconciliationCoverage
             "next_job_generation": connector_generation, "state": state, "message": message}
 
 
+BACKUP_READ_ONLY = "BACKUP_READ_ONLY"
+BACKUP_READ_ONLY_MESSAGE = (
+    "This is a backup ESP that reads the main device's terminal. Run this on the main device."
+)
+
+
+class ReconciliationBlocked(ValueError):
+    """A start refused by a hard blocker that has a stable code the caller can show.
+
+    It is still a ValueError with the plain message as its text, so every
+    existing caller (bulk start, repair) keeps working unchanged; the single
+    start route also returns the code (for example BACKUP_READ_ONLY).
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def redundancy_blockers(connector: Connector) -> list[dict[str, str]]:
+    """Hard blockers for terminal reads and repairs started on a removed board or a backup.
+
+    A backup reads the same terminal as its main device, so reconciling or
+    repairing through it would run the same work twice against one terminal
+    and race the main device's own reads. The main device covers the place.
+    """
+    blockers = []
+    if getattr(connector, "removed_at", None) is not None:
+        blockers.append({"code": "CONNECTOR_REMOVED", "message": "This device was removed from ADD."})
+    if getattr(connector, "redundancy_role", None) == ROLE_BACKUP:
+        blockers.append({"code": BACKUP_READ_ONLY, "message": BACKUP_READ_ONLY_MESSAGE})
+    return blockers
+
+
 def preflight_reconciliation(
     session: Session, connector: Connector, *, include_active_job: bool = True, scope: str | None = None,
 ) -> dict:
@@ -261,7 +296,7 @@ def preflight_reconciliation(
     if connector.firmware_family == "hikvision":
         from zk_add.hikvision_reconciliation import preflight
         return preflight(session, connector, scope)
-    hard: list[dict[str, str]] = []
+    hard: list[dict[str, str]] = redundancy_blockers(connector)
     waitable: list[dict[str, str]] = []
     zkt = connector.zkt_device
     if not settings.reconciliation_enabled:
@@ -486,7 +521,10 @@ def create_reconciliation_job(
         return existing
     preflight = preflight_reconciliation(session, connector, scope=scope)
     if preflight["hard_blockers"]:
-        raise ValueError(preflight["hard_blockers"][0]["message"])
+        blocker = preflight["hard_blockers"][0]
+        if blocker["code"] in {BACKUP_READ_ONLY, "CONNECTOR_REMOVED"}:
+            raise ReconciliationBlocked(blocker["code"], blocker["message"])
+        raise ValueError(blocker["message"])
     active = session.scalar(
         select(ReconciliationJob).where(
             ReconciliationJob.connector_id == connector.id,
@@ -1195,12 +1233,17 @@ def _owner_still_bound(session, rows, *, zkt, terminal_serial: str) -> bool:
 
     Heartbeats record a terminal serial without a collision check, so two ESPs
     can read one terminal at once. Only a terminal its previous connector no
-    longer reports, expects or has confirmed has moved.
+    longer reports, expects or has confirmed has moved. A board removed from
+    ADD is not bound (it keeps its serials only for provenance), and a linked
+    backup or main device of this connector reads the same terminal on
+    purpose: its rows are the same punches, checked fact by fact afterwards.
     """
     connector_ids = {row.connector_id for row in rows}
     zkt_device_ids = {row.zkt_device_id for row in rows}
-    return session.scalar(
-        select(ZKTDevice.id).where(
+    claimants = session.scalars(
+        select(ZKTDevice.connector_id)
+        .join(Connector, Connector.id == ZKTDevice.connector_id)
+        .where(
             or_(ZKTDevice.connector_id.in_(connector_ids), ZKTDevice.id.in_(zkt_device_ids)),
             ZKTDevice.id != zkt.id,
             or_(
@@ -1208,8 +1251,41 @@ def _owner_still_bound(session, rows, *, zkt, terminal_serial: str) -> bool:
                 ZKTDevice.confirmed_serial == terminal_serial,
                 ZKTDevice.expected_serial == terminal_serial,
             ),
-        ).limit(1)
-    ) is not None
+            Connector.active.is_(True),
+            Connector.removed_at.is_(None),
+        )
+    ).all()
+    me = session.get(Connector, zkt.connector_id)
+    for claimant_id in claimants:
+        claimant = session.get(Connector, claimant_id)
+        if me is not None and claimant is not None and claimant.id != me.id and partners_exempt(me, claimant):
+            continue
+        return True
+    return False
+
+
+def _still_foreign(session, connector, rows, events, *, terminal_serial: str) -> list:
+    """Retained rows a tail must still refuse: not the same punch from a partner or a removed board.
+
+    A linked backup (or main device) reads this terminal too, and ingest keeps
+    whichever board delivered a punch first, so its rows are this tail's
+    punches already present. So are a removed board's rows: it read this
+    terminal before it was replaced. Either counts only when every fact the
+    event UID covers agrees; anything else stays SOURCE_TAIL_FOREIGN_OWNER.
+    """
+    by_uid = {event.event_uid: event for event in events}
+    foreign = []
+    for row in rows:
+        owner = session.get(Connector, row.connector_id)
+        incoming = by_uid.get(row.event_uid)
+        exempt = (
+            owner is not None and incoming is not None and owner.id != connector.id
+            and (not in_service(owner) or partners_exempt(connector, owner))
+            and _replay_conflict(row, incoming, terminal_serial=terminal_serial, owned=False) is None
+        )
+        if not exempt:
+            foreign.append(row)
+    return foreign
 
 
 def _bound_source_attendance(
@@ -1221,7 +1297,9 @@ def _bound_source_attendance(
     an earlier binding of this terminal) already owns for the same punches.
     A baseline links such rows once the terminal has provably moved here. A
     tail passes ``link_retained_elsewhere=False``: rows owned elsewhere are
-    then returned unchecked, before anything is changed, for it to refuse.
+    then returned unchecked, before anything is changed, for it to refuse,
+    except the same punches owned by a linked partner or a removed board
+    (_still_foreign), which count as already present.
     """
     zkt = connector.zkt_device
     if not terminal_serial or not zkt or terminal_serial != zkt.serial:
@@ -1264,7 +1342,13 @@ def _bound_source_attendance(
             else:
                 retained_elsewhere.append(row)
         if retained_elsewhere and not link_retained_elsewhere:
-            return events, retained_elsewhere
+            # The same punches from a linked partner or a removed board are
+            # already present; only other owners are returned to refuse.
+            foreign = _still_foreign(session, connector, retained_elsewhere, events,
+                                     terminal_serial=terminal_serial)
+            if foreign:
+                return events, foreign
+            retained_elsewhere = []
         if retained_elsewhere and _owner_still_bound(
             session, retained_elsewhere, zkt=zkt, terminal_serial=terminal_serial,
         ):

@@ -421,6 +421,9 @@ details > summary { cursor: pointer; }
 .nav-count { min-width: 20px; height: 20px; display: inline-grid; place-items: center; margin-left: auto; padding: 0 6px; border-radius: var(--radius-full); color: #fff; background: var(--critical); font-size: 11px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
 .sidebar-footer { display: grid; gap: 2px; margin: 12px; padding: 12px 10px 0; border-top: 1px solid var(--border); color: var(--text-tertiary); font-size: 12px; }
 .sidebar-footer strong { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.sidebar-footer .new-screens-link { margin-top: 8px; }
+.new-screens-link { color: var(--accent); font-size: 12px; font-weight: 600; }
+.mobile-more-sheet .new-screens-link { min-height: 48px; display: flex; align-items: center; padding: 0 4px; border-top: 1px solid var(--border); font-size: 14px; }
 .mobile-more-trigger { display: none; }
 
 .app-workspace {
@@ -1100,3 +1103,41 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
 
 .custody-work-group { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
 .custody-work-group summary { cursor: pointer; font-size: 13px; overflow-wrap: anywhere; }
+
+/* Device lifecycle: remove, restore and backup (-DUP) pairs --------------- */
+.device-chip { display: inline-flex; align-items: center; margin-left: 8px; padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); background: var(--surface-sunken); font-size: 11px; font-weight: 600; vertical-align: middle; }
+.device-card.is-backup .device-card-main { padding-left: 40px; }
+.device-card.is-backup { background: var(--surface-subtle); }
+.device-card .device-backup-line { color: var(--text-secondary); }
+.fleet-location-device.is-backup { margin-left: 16px; }
+.inventory-assignment-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.remove-device-list { margin: 4px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
+.remove-device-list li + li { margin-top: 2px; }
+.remove-device-phrase { padding: 0 4px; border-radius: var(--radius-sm); background: var(--surface-sunken); font-family: var(--font-mono, monospace); }
+.remove-device-preview-error { display: grid; gap: 8px; justify-items: start; margin-bottom: 16px; }
+.remove-device-online strong { display: block; }
+.remove-device-online p { margin: 2px 0 0; }
+.redundancy-card h3 { margin: 0 0 4px; font-size: 14px; }
+.redundancy-card p:not(.eyebrow) { margin: 0 0 8px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.redundancy-list { display: grid; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; font-size: 13px; }
+.redundancy-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.redundancy-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.quarantine-resolution h3 { margin: 0 0 6px; font-size: 14px; }
+.quarantine-resolution p:not(.eyebrow) { margin: 0 0 8px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.quarantine-resolution-other + .quarantine-resolution-other { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.quarantine-resolution-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.quarantine-resolution-options section { display: grid; align-content: start; justify-items: start; gap: 4px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+.quarantine-resolution-options h4 { margin: 0; font-size: 13px; }
+.fleet-load-error { display: flex; align-items: flex-start; gap: 10px; }
+.fleet-load-error > div { flex: 1; min-width: 0; }
+.fleet-load-error p { margin: 2px 0 0; }
+.removed-device-list { margin: 0; padding: 0; list-style: none; }
+.removed-device-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.5fr) auto; align-items: center; gap: 14px; padding: 12px 20px; border-top: 1px solid var(--border); }
+.removed-device-row:first-child { border-top: 0; }
+.removed-device-identity, .removed-device-meta { min-width: 0; display: grid; gap: 2px; font-size: 13px; }
+.removed-device-identity small, .removed-device-meta small { color: var(--text-tertiary); font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .quarantine-resolution-options { grid-template-columns: minmax(0, 1fr); }
+  .removed-device-row { grid-template-columns: minmax(0, 1fr); }
+  .inventory-assignment-actions { grid-column: 1 / -1; justify-content: stretch; }
+}

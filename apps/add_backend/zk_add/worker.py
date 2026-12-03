@@ -14,7 +14,7 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from zk_add.db import session_scope
-from zk_add.crypto import decrypt_cnic
+from zk_add.crypto import decrypt_cnic, decrypt_json
 from zk_add.models import (
     AttendanceEvent,
     AttendanceDeliverySweep,
@@ -39,6 +39,7 @@ from zk_add.ords_states import (
 from zk_add.identity_states import VERIFIED_IDENTITY_RESOLUTION_STATUSES
 from zk_add.ords_outbox_coverage import ords_outbox_coverage
 from zk_add.realtime import browser_events, connector_hub
+from zk_add.redundancy import command_refusal
 from zk_add.provisioning import (
     TERMINAL_STATES as PROVISIONING_TERMINAL_STATES,
     ProvisioningCompanionNonce,
@@ -543,7 +544,7 @@ def mark_stale_connectors(now: datetime) -> list[dict]:
         silent_for = now - timedelta(seconds=settings.esp_offline_alert_after_seconds)
         disconnected_since = silent_for - timedelta(seconds=settings.esp_offline_alert_window_seconds)
         open_offline = select(DeviceAlert.connector_id).where(
-            DeviceAlert.code == "ESP_OFFLINE", DeviceAlert.state == "OPEN")
+            DeviceAlert.code.in_(OFFLINE_ALERT_CODES), DeviceAlert.state == "OPEN")
         for connector in session.scalars(
             select(Connector).where(
                 Connector.active == True, Connector.connected == False,  # noqa: E712
@@ -552,9 +553,11 @@ def mark_stale_connectors(now: datetime) -> list[dict]:
                 Connector.id.not_in(open_offline),
             ).order_by(Connector.id).with_for_update(key_share=True, skip_locked=True)
         ).all():
-            upsert_alert(session, connector, code="ESP_OFFLINE", severity="HIGH",
-                         message="ESP heartbeat is stale.",
+            code, severity, message = offline_alert(session, connector)
+            upsert_alert(session, connector, code=code, severity=severity, message=message,
                          details={"last_seen_at": ensure_utc(connector.last_seen_at).isoformat()})
+        session.flush()
+        refresh_main_offline_severity(session)
     if enforced:
         # Separate, so a failure here never undoes the offline marking above.
         try:
@@ -562,6 +565,82 @@ def mark_stale_connectors(now: datetime) -> list[dict]:
         except Exception:
             logger.exception("Stale heartbeat sweep failed")
     return updates
+
+
+OFFLINE_ALERT_CODES = ("ESP_OFFLINE", "BACKUP_OFFLINE")
+UNSENT_COMMAND_STATES = frozenset({"QUEUED", "WAITING_FOR_DEVICE", "WAITING_FOR_ZKT"})
+MAIN_COVERED_MESSAGE = "Main device offline; the backup is reading the terminal."
+MAIN_OFFLINE_MESSAGE = "ESP heartbeat is stale."
+
+
+def _backup_online(session: Session, primary: Connector) -> bool:
+    from zk_add.redundancy import group_backups
+
+    return any(backup.connected for backup in group_backups(session, primary))
+
+
+def offline_alert(session: Session, connector: Connector) -> tuple[str, str, str]:
+    """(code, severity, message) for a silent ESP.
+
+    A -DUP backup going quiet is a WARNING (BACKUP_OFFLINE): its main device
+    still reads the terminal. A main device going quiet while a backup is
+    online is ESP_OFFLINE at WARNING, because attendance still flows; with no
+    backup online it stays the HIGH outage it always was.
+    """
+    if connector.redundancy_role == "BACKUP":
+        return ("BACKUP_OFFLINE", "WARNING",
+                "Backup ESP heartbeat is stale; the main device still reads the terminal.")
+    if connector.redundancy_role == "PRIMARY" and _backup_online(session, connector):
+        return "ESP_OFFLINE", "WARNING", MAIN_COVERED_MESSAGE
+    return "ESP_OFFLINE", "HIGH", MAIN_OFFLINE_MESSAGE
+
+
+def refresh_main_offline_severity(session: Session) -> int:
+    """Keep an open main-device ESP_OFFLINE in step with its backups.
+
+    It drops to WARNING while a backup is online and returns to HIGH when no
+    backup is left online, so a site that lost both boards still pages.
+    """
+    changed = 0
+    for row in session.scalars(
+        select(DeviceAlert).join(Connector, Connector.id == DeviceAlert.connector_id).where(
+            DeviceAlert.code == "ESP_OFFLINE", DeviceAlert.state == "OPEN",
+            Connector.active.is_(True), Connector.removed_at.is_(None),
+            or_(Connector.redundancy_role == "PRIMARY", DeviceAlert.severity == "WARNING"),
+        )
+    ).all():
+        connector = session.get(Connector, row.connector_id)
+        if connector is None or connector.connected:
+            continue
+        _code, severity, message = offline_alert(session, connector)
+        if (row.severity, row.message) != (severity, message):
+            row.severity = severity
+            row.message = message
+            row.last_seen_at = utc_now()
+            changed += 1
+    return changed
+
+
+def _end_command(session: Session, command: DeviceCommand, connector: Connector | None, *,
+                 now: datetime, code: str, message: str) -> None:
+    """End an active command as EXPIRED and settle what it owned (user rows, leases, COMM key)."""
+    command.status = "EXPIRED"
+    command.completed_at = now
+    command.error_code = code
+    command.error_message = message
+    if command.command_type == "APPLY_CONFIG" and connector is not None:
+        from zk_add.comm_keys import reconcile_comm_key_command
+
+        reconcile_comm_key_command(
+            session,
+            connector=connector,
+            command=command,
+            status="EXPIRED",
+            result={},
+            error_code=command.error_code,
+        )
+    apply_user_command_terminal_state(session, command=command, status="EXPIRED")
+    reconcile_admin_lease_command(session, command=command, now=now)
 
 
 def _mark_stale_heartbeats(now: datetime, stale: datetime) -> list[dict]:
@@ -662,6 +741,17 @@ def prepare_maintenance_tick(
             .order_by(DeviceCommand.created_at.asc())
         ):
             connector = session.get(Connector, command.connector_id)
+            # Same gate as command creation: a removed board gets nothing and a
+            # backup never receives a terminal write queued before it became
+            # one. A command the board may already be running is not ended
+            # here (its own result or expiry settles it); it is only not resent.
+            refusal = None if connector is None else command_refusal(
+                connector, command.command_type,
+                decrypt_json(command.payload_encrypted) if command.command_type == "APPLY_CONFIG" else None)
+            if refusal is not None and command.status in UNSENT_COMMAND_STATES:
+                _end_command(session, command, connector, now=now, code=refusal.code,
+                             message=refusal.message)
+                continue
             if command.command_type == "ESP_REBOOT":
                 from zk_add.hil_reboot import advance_reboot_command, reboot_transport_allowed
 
@@ -672,23 +762,8 @@ def prepare_maintenance_tick(
                     dispatch.append((connector.connector_id, serialize_command(command)))
                 continue
             if command.expires_at and command.expires_at <= now:
-                command.status = "EXPIRED"
-                command.completed_at = now
-                command.error_code = "COMMAND_EXPIRED"
-                command.error_message = "Command expired before verified completion."
-                if command.command_type == "APPLY_CONFIG" and connector is not None:
-                    from zk_add.comm_keys import reconcile_comm_key_command
-
-                    reconcile_comm_key_command(
-                        session,
-                        connector=connector,
-                        command=command,
-                        status="EXPIRED",
-                        result={},
-                        error_code=command.error_code,
-                    )
-                apply_user_command_terminal_state(session, command=command, status="EXPIRED")
-                reconcile_admin_lease_command(session, command=command, now=now)
+                _end_command(session, command, connector, now=now, code="COMMAND_EXPIRED",
+                             message="Command expired before verified completion.")
                 continue
             if connector is None:
                 continue
@@ -724,6 +799,8 @@ def prepare_maintenance_tick(
                 + timedelta(seconds=settings.command_redispatch_seconds)
                 > now
             ):
+                continue
+            if refusal is not None:
                 continue
             if command.attempt_count > 0:
                 command.status = "RETRYING"

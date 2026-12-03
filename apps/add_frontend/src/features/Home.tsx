@@ -31,6 +31,7 @@ import { autoSendingLine } from './home/autoSendingLine'
 import { MenuChangeNote } from './home/MenuChangeNote'
 import { useUnknownAutoReleaseStatus } from './unknownAutoRelease'
 import './Home.css'
+import { appHref } from '../lib/appBase'
 
 const DIVISION_WORD: Record<DivisionKey, string> = { life: 'Life', health: 'Health' }
 
@@ -159,7 +160,7 @@ export function HomeView() {
   const footer = (
     <div className="home-footer-lines">
       {loaded && spares.length > 0 && (
-        <a className="home-line-link" href={withQuery('/devices', { spare: '1', division: divisionParam })} onClick={link(withQuery('/devices', { spare: '1', division: divisionParam }))}>
+        <a className="home-line-link" href={appHref(withQuery('/devices', { spare: '1', division: divisionParam }))} onClick={link(withQuery('/devices', { spare: '1', division: divisionParam }))}>
           {division === 'all'
             ? HOME_WORDS.spares(spares.length, spares.filter((view) => view.division === 'life').length, spares.filter((view) => view.division === 'health').length)
             : HOME_WORDS.sparesOne(spares.length)}
@@ -167,7 +168,7 @@ export function HomeView() {
         </a>
       )}
       {leases > 0 && (
-        <a className="home-line-link" href={withQuery('/people', { division: divisionParam })} onClick={link(withQuery('/people', { division: divisionParam }))}>
+        <a className="home-line-link" href={appHref(withQuery('/people', { division: divisionParam }))} onClick={link(withQuery('/people', { division: divisionParam }))}>
           {HOME_WORDS.leases(leases)}
           <Icon name="chevron" size="sm" />
         </a>
@@ -243,7 +244,7 @@ function DivisionPanel({ division, views, loaded, limit, now, changed }: {
                   <li key={view.id} className="home-device" data-changed={changed.has(view.id) ? '' : undefined} data-group={view.status.group}>
                     <a
                       className="home-device-link"
-                      href={href}
+                      href={appHref(href)}
                       aria-label={HOME_WORDS.openDevice(view.name, view.status.chip, view.status.heading, view.status.since ? sinceText(view.status.since, now) : null)}
                       onClick={(event) => {
                         if (event.metaKey || event.ctrlKey || event.shiftKey || event.button === 1) return
@@ -267,12 +268,12 @@ function DivisionPanel({ division, views, loaded, limit, now, changed }: {
       {loaded && (
         <footer className="home-panel-footer">
           {rows.length > shown.length && (
-            <a className="home-line-link" href={allHref} onClick={link(allHref)}>{HOME_WORDS.panelMore(rows.length - shown.length)}</a>
+            <a className="home-line-link" href={appHref(allHref)} onClick={link(allHref)}>{HOME_WORDS.panelMore(rows.length - shown.length)}</a>
           )}
           {counts.withNote > 0 && (
-            <a className="home-line-link" href={notesHref} onClick={link(notesHref)}>{HOME_WORDS.panelNotes(counts.withNote)} <Icon name="chevron" size="sm" /></a>
+            <a className="home-line-link" href={appHref(notesHref)} onClick={link(notesHref)}>{HOME_WORDS.panelNotes(counts.withNote)} <Icon name="chevron" size="sm" /></a>
           )}
-          <a className="home-line-link" href={allHref} onClick={link(allHref)}>{HOME_WORDS.panelShowAll(word)} <Icon name="chevron" size="sm" /></a>
+          <a className="home-line-link" href={appHref(allHref)} onClick={link(allHref)}>{HOME_WORDS.panelShowAll(word)} <Icon name="chevron" size="sm" /></a>
         </footer>
       )}
     </section>
@@ -333,7 +334,7 @@ function AttendanceToday({ division }: { division: DivisionChoice }) {
   const cellHref = (row: DivisionChoice, status?: string) =>
     withQuery('/attendance', { when: 'today', division: row === 'all' ? undefined : row, status })
   const number = (row: DivisionChoice, value: number, status: 'sent' | 'waiting' | 'not_matched' | undefined): ReactNode => (
-    <a className="home-number-link" href={cellHref(row, status)} onClick={link(cellHref(row, status))} aria-label={AT.numberLabel(row === 'all' ? AT.all : DIVISION_WORD[row as DivisionKey], value, status || 'received')}>
+    <a className="home-number-link" href={appHref(cellHref(row, status))} onClick={link(cellHref(row, status))} aria-label={AT.numberLabel(row === 'all' ? AT.all : DIVISION_WORD[row as DivisionKey], value, status || 'received')}>
       {formatCount(value)}
     </a>
   )
@@ -399,7 +400,7 @@ function AttendanceToday({ division }: { division: DivisionChoice }) {
           {lastSentAt && <p>{AT.lastSent(clock(lastSentAt), ago(lastSentAt, now))}</p>}
           {refused && (
             <p>
-              <a className="home-line-link" href={refusedHref} onClick={link(refusedHref)}>
+              <a className="home-line-link" href={appHref(refusedHref)} onClick={link(refusedHref)}>
                 {AT.refused(scopedBucket?.problem || 0, scopedBucket?.set_aside || 0)} <Icon name="chevron" size="sm" />
               </a>
             </p>
@@ -408,9 +409,9 @@ function AttendanceToday({ division }: { division: DivisionChoice }) {
       )}
       <footer className="home-block-footer">
         {auto && (
-          <a className={`home-auto-line tone-${auto.tone}`} href="/attendance" onClick={link('/attendance')}>{auto.text}</a>
+          <a className={`home-auto-line tone-${auto.tone}`} href={appHref('/attendance')} onClick={link('/attendance')}>{auto.text}</a>
         )}
-        <a className="home-line-link" href={withQuery('/attendance', { division: division === 'all' ? undefined : division })} onClick={link(withQuery('/attendance', { division: division === 'all' ? undefined : division }))}>
+        <a className="home-line-link" href={appHref(withQuery('/attendance', { division: division === 'all' ? undefined : division }))} onClick={link(withQuery('/attendance', { division: division === 'all' ? undefined : division }))}>
           {AT.seeAttendance} <Icon name="chevron" size="sm" />
         </a>
       </footer>
@@ -461,7 +462,7 @@ function NewProblems({ division }: { division: DivisionChoice }) {
     body = (
       <p className="home-panel-fine">
         <Icon name="check" size="sm" /> {PW.empty}
-        {seen > 0 && <> <a className="home-line-link" href={seenHref} onClick={link(seenHref)}>{PW.seenStillOpen(seen)} <span aria-hidden="true">›</span></a></>}
+        {seen > 0 && <> <a className="home-line-link" href={appHref(seenHref)} onClick={link(seenHref)}>{PW.seenStillOpen(seen)} <span aria-hidden="true">›</span></a></>}
       </p>
     )
   } else {
@@ -493,7 +494,7 @@ function NewProblems({ division }: { division: DivisionChoice }) {
       </header>
       {body}
       <footer className="home-block-footer">
-        <a className="home-line-link" href={problemsHref} onClick={link(problemsHref)}>{PW.seeAll} <Icon name="chevron" size="sm" /></a>
+        <a className="home-line-link" href={appHref(problemsHref)} onClick={link(problemsHref)}>{PW.seeAll} <Icon name="chevron" size="sm" /></a>
       </footer>
     </section>
   )

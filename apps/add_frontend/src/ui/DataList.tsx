@@ -3,6 +3,7 @@ import { Icon } from '../Icon'
 import { useIsPhone } from './useMediaQuery'
 import { cx } from './cx'
 import './datalist.css'
+import { appHref } from '../lib/appBase'
 
 export type DataColumn<T> = {
   id: string
@@ -80,7 +81,7 @@ export function DataList<T>({
   const rowLink = (row: T, content: ReactNode) => {
     const href = getHref?.(row)
     const name = rowLabel?.(row)
-    if (href) return <a className="ui-row-link" href={href} aria-label={name} onClick={onRowClick ? (event) => onRowClick(row, event) : undefined}>{content}</a>
+    if (href) return <a className="ui-row-link" href={appHref(href)} aria-label={name} onClick={onRowClick ? (event) => onRowClick(row, event) : undefined}>{content}</a>
     if (onRowClick) return <button type="button" className="ui-row-link" aria-label={name} onClick={(event) => onRowClick(row, event)}>{content}</button>
     return content
   }

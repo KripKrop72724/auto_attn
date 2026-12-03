@@ -51,6 +51,7 @@ from zk_add.models import (
     TerminalRecordManifest,
 )
 from zk_add.ords_states import ORDS_ACKNOWLEDGED_STATUSES
+from zk_add.redundancy import ROLE_BACKUP, provenance_hardware_id
 from zk_add.service import attendance_device_time_is_plausible, create_command, oracle_payload
 from zk_add.settings import settings
 from zk_add.time_utils import ensure_utc, utc_now
@@ -136,14 +137,23 @@ def _lock_scheduler(session):
 
 
 def _binding(task, connector):
+    """Whether the task's device still reads the terminal it was checked against.
+
+    A board removed from ADD keeps its terminal serials for provenance, so it
+    still counts as bound to its history (it reads nothing new); its MAC is
+    freed on removal, so the one it was checked under may now be
+    original_hardware_id. A check that needs a fresh roster read from the
+    board still stops at DEVICE_OFFLINE, which is the true reason.
+    """
     terminal = connector.zkt_device if connector else None
+    removed = bool(connector and connector.removed_at is not None)
     return bool(
         connector
-        and connector.active
+        and (connector.active or removed)
         and not connector.is_spare
         and terminal
         and terminal.terminal_binding_state == "CONFIRMED"
-        and task.hardware_id == connector.hardware_id
+        and task.hardware_id == provenance_hardware_id(connector)
         and task.terminal_serial
         and task.terminal_serial == terminal.serial == terminal.confirmed_serial
     )
@@ -177,7 +187,14 @@ def create_check(session, *, actor, request):
         return old
     query = select(Connector).order_by(Connector.id)
     if request.scope == "ALL_PAKISTAN":
-        query = query.where(Connector.active.is_(True), Connector.is_spare.is_(False))
+        # Every in-service main device. A -DUP backup is left out: a check
+        # asks the device to re-read its terminal's users (REFRESH_USERS), and
+        # the main device already reads that terminal, so the terminal keeps
+        # one reader. A punch a backup delivered first can still be checked by
+        # choosing that backup on its own (SELECTED).
+        query = query.where(Connector.active.is_(True), Connector.is_spare.is_(False),
+                            Connector.removed_at.is_(None),
+                            Connector.redundancy_role != ROLE_BACKUP)
     else:
         query = query.where(Connector.connector_id.in_(scope["connector_ids"]))
     connectors = session.scalars(query).all()
@@ -210,7 +227,7 @@ def create_check(session, *, actor, request):
                 job_id=job.id,
                 connector_id=connector.id,
                 terminal_serial=terminal.confirmed_serial if terminal else None,
-                hardware_id=connector.hardware_id,
+                hardware_id=provenance_hardware_id(connector),
                 high_water_id=boundaries.get(connector.id, 0),
                 baseline_revision=(terminal.identity_snapshot_revision or 0) if terminal else 0,
             )
@@ -678,7 +695,7 @@ def identity_proof(session, event, connector, task=None, *, scan_cache=None):
         "device_user_id": user.id,
         "cnic_hash": user.cnic_lookup_hash,
         "terminal": event.device_serial,
-        "hardware_id": connector.hardware_id,
+        "hardware_id": provenance_hardware_id(connector),
     }, None
 
 

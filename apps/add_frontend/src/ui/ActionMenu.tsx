@@ -5,6 +5,7 @@ import { IconButton } from './Button'
 import { UI_TEXT } from './uiText'
 import { cx } from './cx'
 import './content.css'
+import { appHref } from '../lib/appBase'
 
 export type ActionMenuItem = {
   id: string
@@ -59,7 +60,7 @@ export function ActionMenu({ items, label = UI_TEXT.moreActions, className }: { 
         <AnchoredLayer anchorRef={triggerRef} preferredWidth={240} onDismiss={(reason) => close(reason === 'escape')}>
           <div ref={menuRef} className="ui-menu" role="menu" aria-label={label} onKeyDown={onKeyDown}>
             {items.map((item) => item.href && !item.disabled
-              ? <a key={item.id} role="menuitem" tabIndex={-1} className={cx('ui-menu-item', item.danger && 'is-danger')} href={item.href} onClick={() => { item.onSelect?.(); close(false) }}>{item.icon && <Icon name={item.icon} size="sm" />}<span>{item.label}</span></a>
+              ? <a key={item.id} role="menuitem" tabIndex={-1} className={cx('ui-menu-item', item.danger && 'is-danger')} href={appHref(item.href)} onClick={() => { item.onSelect?.(); close(false) }}>{item.icon && <Icon name={item.icon} size="sm" />}<span>{item.label}</span></a>
               : <button key={item.id} type="button" role="menuitem" tabIndex={-1} className={cx('ui-menu-item', item.danger && 'is-danger')} aria-disabled={item.disabled || undefined} onClick={() => { if (item.disabled) return; close(true); item.onSelect?.() }}>{item.icon && <Icon name={item.icon} size="sm" />}<span>{item.label}</span></button>)}
           </div>
         </AnchoredLayer>

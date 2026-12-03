@@ -16,6 +16,8 @@ import {
   relativeTime,
 } from '../App'
 import { Icon } from '../Icon'
+import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
+import { useThrottledRunner } from '../lib/throttle'
 import type {
   AttendanceReleaseCandidate,
   AttendanceReleaseCandidates,
@@ -476,7 +478,7 @@ export function AttendanceReleaseReview({
           </header>
           <div className="release-queue-filters">
             <label className="search-field"><span className="sr-only">Search release queue</span><Icon name="search" /><input value={queueQuery} onChange={(event) => setQueueQuery(event.target.value)} placeholder="Search employee, user ID, UID or terminal" /></label>
-            <label><span className="sr-only">Filter release queue by device</span><select value={deviceId} onChange={(event) => { setDeviceId(event.target.value); setGroup(null); setCandidates(null) }}><option value="">All terminals</option>{devices.map((device) => <option key={device.connector_id} value={device.connector_id}>{device.display_name}</option>)}</select></label>
+            <label><span className="sr-only">Filter release queue by device</span><select value={deviceId} onChange={(event) => { setDeviceId(event.target.value); setGroup(null); setCandidates(null) }}><option value="">All terminals</option>{pickerDevices(devices, { keepId: deviceId }).map((device) => <option key={device.connector_id} value={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select></label>
           </div>
           <div className="release-queue-list" aria-busy={loading && !group}>
             {queueRows.map((row) => (
@@ -599,6 +601,8 @@ const controlCopy: Record<ControlAction, string> = {
   retry: 'Retry safe work',
 }
 
+export const RELEASE_HISTORY_REFRESH_MS = 3000
+
 export function AttendanceReleaseHistory({
   devices,
   revision,
@@ -623,8 +627,16 @@ export function AttendanceReleaseHistory({
   const [controlReason, setControlReason] = useState('')
   const [controlPassword, setControlPassword] = useState('')
   const deepLinkOpened = useRef(false)
+  const jobsRequest = useRef<AbortController | null>(null)
+  const jobsRequestId = useRef(0)
 
+  // Only the newest request may change the list: a slow answer for an older
+  // filter is cancelled and ignored.
   const loadJobs = useCallback(async () => {
+    jobsRequest.current?.abort()
+    const controller = new AbortController()
+    jobsRequest.current = controller
+    const requestId = ++jobsRequestId.current
     setLoading(true)
     setError('')
     try {
@@ -635,15 +647,21 @@ export function AttendanceReleaseHistory({
           q: query.trim() || undefined,
           limit: 100,
         })}`,
+        { signal: controller.signal },
       )
+      if (requestId !== jobsRequestId.current) return
       setList(result)
       setJobs(result.rows)
     } catch (reasonValue) {
+      if (requestId !== jobsRequestId.current || (reasonValue instanceof DOMException && reasonValue.name === 'AbortError')) return
       setError(reasonValue instanceof Error ? reasonValue.message : 'Release history could not be loaded.')
     } finally {
-      setLoading(false)
+      if (requestId === jobsRequestId.current) setLoading(false)
     }
   }, [deviceId, query, status])
+  // Punch batches arrive in bursts during a release: reload at most every 3 s,
+  // never two at once, and always once more after the last batch.
+  const jobsRefresh = useThrottledRunner(loadJobs, RELEASE_HISTORY_REFRESH_MS)
 
   const openJob = useCallback(async (jobId: string) => {
     setLoading(true)
@@ -660,7 +678,19 @@ export function AttendanceReleaseHistory({
   useEffect(() => {
     const timer = window.setTimeout(() => void loadJobs(), 250)
     return () => window.clearTimeout(timer)
-  }, [loadJobs, revision])
+  }, [loadJobs])
+
+  const historyRevision = useRef(revision)
+  useEffect(() => {
+    if (historyRevision.current === revision) return
+    historyRevision.current = revision
+    jobsRefresh.schedule()
+  }, [jobsRefresh, revision])
+
+  useEffect(() => () => {
+    jobsRequestId.current += 1
+    jobsRequest.current?.abort()
+  }, [])
 
   useEffect(() => {
     if (!initialJobId || deepLinkOpened.current) return
@@ -746,7 +776,7 @@ export function AttendanceReleaseHistory({
           <header className="panel-header"><div><h2>Release history</h2><p>Search durable jobs by employee, terminal, user ID or job ID.</p></div></header>
           <div className="release-history-filters">
             <label className="search-field"><span className="sr-only">Search release history</span><Icon name="search" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search releases" /></label>
-            <select aria-label="Filter release history by terminal" value={deviceId} onChange={(event) => setDeviceId(event.target.value)}><option value="">All terminals</option>{devices.map((device) => <option value={device.connector_id} key={device.connector_id}>{device.display_name}</option>)}</select>
+            <select aria-label="Filter release history by terminal" value={deviceId} onChange={(event) => setDeviceId(event.target.value)}><option value="">All terminals</option>{pickerDevices(devices, { includeSpares: true }).map((device) => <option value={device.connector_id} key={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select>
             <select aria-label="Filter release history by status" value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All states</option><option value="PREPARING_SOURCE">Preparing</option><option value="AWAITING_APPROVAL">Awaiting approval</option><option value="QUEUED">Queued</option><option value="RUNNING">Processing</option><option value="PAUSED">Paused</option><option value="COMPLETED">Released</option><option value="COMPLETED_WITH_ATTENTION">Completed with attention</option><option value="CANCELLED">Cancelled</option></select>
           </div>
           <div className="release-history-list" aria-busy={loading && !job}>

@@ -1,7 +1,11 @@
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 
-export default defineConfig({
+// The new screens are a preview under /new/ (the main screens own /). Vitest
+// runs in mode 'test' and keeps the root base, so router-based unit tests
+// render paths like /home with no prefix (docs/add-ui-paths.md).
+export default defineConfig(({ mode }) => ({
+  base: mode === 'test' ? '/' : '/new/',
   plugins: [react()],
   build: {
     chunkSizeWarningLimit: 350,
@@ -45,4 +49,4 @@ export default defineConfig({
       '/health': 'http://localhost:8096',
     },
   },
-})
+}))

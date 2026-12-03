@@ -150,6 +150,24 @@ def main() -> None:
     download = paths["/api/v1/installer/apps/{version}/{filename}"]["get"]
     assert {row["name"] for row in download["parameters"] if row["in"] == "path"} == {"version", "filename"}
     assert "requestBody" not in download
+    # Remove from ADD: the typed device name and a reason guard it, no password
+    # (owner, Oct 2026); restore is one click. The removed list is its own path,
+    # because /api/v1/devices/removed would be read as a connector id.
+    remove = "/api/v1/devices/{connector_id}/remove"
+    assert request_required(spec, remove, "post") == {"typed_confirmation", "reason", "idempotency_key"}
+    assert "password" not in request_properties(spec, remove, "post")
+    restore = "/api/v1/devices/{connector_id}/restore"
+    assert request_required(spec, restore, "post") == {"idempotency_key"}
+    assert not {"password", "typed_confirmation"} & request_properties(spec, restore, "post")
+    assert "get" in paths["/api/v1/devices/{connector_id}/removal-preview"]
+    assert "get" in paths["/api/v1/removed-devices"]
+    device_list = {row["name"] for row in paths["/api/v1/devices"]["get"]["parameters"]}
+    assert "include_removed" in device_list
+    # -DUP backups: link, unlink and promote are one click (no password or reason).
+    redundancy = request_schema(spec, "/api/v1/devices/{connector_id}/redundancy", "post")
+    assert {"action", "primary_connector_id", "idempotency_key"} == set(redundancy["properties"])
+    assert set(redundancy.get("required", [])) == {"action", "idempotency_key"}
+    assert set(redundancy["properties"]["action"]["enum"]) == {"LINK", "UNLINK", "PROMOTE"}
     print("Frontend OpenAPI safety contracts are synchronized.")
 
 

@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { api, ApiError } from '../api'
+import { api, ApiError, SESSION_CHANGED_CODE } from '../api'
 import { Dialog, idempotency, type useToast } from '../App'
 import { Icon } from '../Icon'
 import { humanizeStatus } from '../status'
@@ -24,6 +24,11 @@ const refusals: Record<string, string> = {
   DEVICE_ERROR_STILL_BACKED: 'An active alert still backs this device error, so it stays until that alert resolves.',
 }
 
+// A 403 is a rejected password (or step-up). A changed session is also a 403,
+// but the password was never checked, so it is kept for the retry.
+const passwordRejected = (error: unknown) =>
+  error instanceof ApiError && error.status === 403 && error.code !== SESSION_CHANGED_CODE
+
 export function explainOperatorError(error: unknown, fallback: string): OperatorFailure {
   if (!(error instanceof ApiError)) {
     return { code: null, summary: error instanceof Error && error.message ? error.message : fallback, details: [] }
@@ -39,7 +44,7 @@ export function explainOperatorError(error: unknown, fallback: string): Operator
     const ids = extra.alert_ids.filter((id): id is number => typeof id === 'number')
     details.push(`Backing alert${ids.length === 1 ? '' : 's'}: ${ids.map((id) => `#${id}`).join(', ')}.`)
   }
-  if (error.status === 403) details.push('The password field was cleared. Enter it again to retry.')
+  if (passwordRejected(error)) details.push('The password field was cleared. Enter it again to retry.')
   return { code: error.code, summary: known || error.message || fallback, details }
 }
 
@@ -61,8 +66,9 @@ interface StepUpBody {
   idempotency_key: string
 }
 
-// Reason, password step-up and one idempotency key per dialog. The password is
-// cleared after every attempt; a refused key is replaced before the next try.
+// Reason, password step-up and one idempotency key per dialog. On a refusal the
+// dialog stays open with the error and keeps what was typed, except a rejected
+// password, which is cleared. A refused key is replaced before the next try.
 function StepUpReasonDialog({
   titleId,
   title,
@@ -94,14 +100,13 @@ function StepUpReasonDialog({
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!canSubmit) return
-    const secret = password
-    setPassword('')
     setBusy(true)
     setFailure(null)
     try {
-      await onSubmit({ reason: trimmed, password: secret, idempotency_key: key.current })
+      await onSubmit({ reason: trimmed, password, idempotency_key: key.current })
     } catch (error) {
       if (error instanceof ApiError && error.code === 'IDEMPOTENCY_KEY_REUSED') key.current = idempotency(keyPrefix)
+      if (passwordRejected(error)) setPassword('')
       setFailure(explainOperatorError(error, 'The action could not be completed.'))
     } finally {
       setBusy(false)

@@ -83,6 +83,10 @@ def enable_custody(session, connector_id, *, release_id, actor, idempotency_key)
     from zk_add.zkt_writer_contract import writer_predecessor_hold
 
     if not connector.zkt_custody_enabled:
+        # Custody ids carry a per-board journal epoch, so two boards on one
+        # terminal would deliver every punch twice (zk_add.redundancy).
+        if connector.redundancy_role != "STANDALONE":
+            raise ValueError("HANDOFF_REDUNDANCY_GROUP")
         error = writer_predecessor_hold(session, connector, release)
         if error:
             raise ValueError(error)
