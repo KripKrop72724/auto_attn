@@ -6,7 +6,7 @@
 > `/new/` (for example `/new/home`); `/status` stays where it is. See
 > [add-ui-paths.md](add-ui-paths.md).
 
-The Attendance Device Dashboard is the single administrator interface for State Life's attendance devices. **Home** is the first page; **Devices**, **Attendance**, **Problems** and **People** are the everyday pages, and **Advanced tools** holds **Recover attendance**, **Software updates**, **Set up a device** and **Settings**. Old addresses (`/fleet`, `/users`, `/alerts`, `/reconciliation`, `/firmware`) redirect to the new pages with their filters kept. The same safety and audit boundaries apply on desktop and mobile.
+The Attendance Device Dashboard is the single administrator interface for State Life's attendance devices. **Home** is the first page; **Devices**, **Attendance**, **Problems** and **People** are the everyday pages, and **Advanced tools** holds **Recover attendance**, **Software updates**, **Set up a device** and **Settings**. Inside the preview, old addresses (`/new/fleet`, `/new/users`, `/new/alerts`, `/new/reconciliation`, `/new/firmware`) redirect to the new pages with their filters kept. At the root, `/fleet`, `/users`, `/attendance`, `/reconciliation`, `/firmware` and `/alerts` are the main screens' own pages, not the new ones. The same safety and audit boundaries apply on desktop and mobile.
 
 ## Navigation and live state
 
@@ -95,10 +95,12 @@ The dashboard pages are `/home` (the default), `/devices` and `/devices/{connect
 `/attendance`, `/problems`, `/people` and `/people/{connector}`, `/recover` (`?tab=recoveries | unreadable | held`),
 `/updates` (`?tab=overview | updates | versions`), `/setup` and `/settings`, all under `/new/` while these screens
 are a preview (`/new/home`, …; nginx sends a bookmark such as `/home` to `/new/home`). `/status` is the public page and
-is separate. Old addresses keep working: `/fleet` opens Home, `/fleet/{connector}` the device, `/users` People,
-`/alerts` Problems, `/reconciliation` Recover attendance (old tab names are translated, `job_id` and `device_id`
-kept), `/firmware` Software updates and `/firmware?tab=prepare` Set up a device; very old `#users`-style links work
-too. Every redirect keeps the query string and `?division=`; `routing.ts` `legacyRedirect()` holds the table and
+is separate. Inside the preview, old addresses keep working: `/new/fleet` opens Home, `/new/fleet/{connector}` the
+device, `/new/users` People, `/new/alerts` Problems, `/new/reconciliation` Recover attendance (old tab names are
+translated, `job_id` and `device_id` kept), `/new/firmware` Software updates and `/new/firmware?tab=prepare` Set up a
+device; very old `#users`-style links under `/new/` work too. The same addresses at the root (`/fleet`, `/users`,
+`/attendance`, `/reconciliation`, `/firmware`, `/alerts`) are the main screens' own pages, so nginx does not send
+them to `/new/`. Every redirect keeps the query string and `?division=`; `routing.ts` `legacyRedirect()` holds the table and
 `routing.test.ts` tests every row.
 
 Each page is mounted by one module in `src/routes/` that reads the shared app data (`src/AppData.tsx`) and passes
