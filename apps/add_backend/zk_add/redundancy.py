@@ -121,6 +121,58 @@ def serial_conflicts(session: Session, zkt: ZKTDevice, serial: str | None = None
     return conflicts
 
 
+def group_backups(session: Session, primary: Connector) -> list[Connector]:
+    """In-service backups linked to this main device, oldest link first."""
+    rows = session.scalars(
+        select(Connector).where(
+            Connector.primary_connector_id == primary.id,
+            Connector.redundancy_role == ROLE_BACKUP,
+            Connector.active.is_(True),
+            Connector.removed_at.is_(None),
+        )
+    ).all()
+    return sorted(rows, key=lambda row: (row.redundancy_linked_at is None, row.redundancy_linked_at
+                                         or row.created_at, row.id))
+
+
+def detach_member(session: Session, connector: Connector, *, actor: str) -> Connector | None:
+    """Take a connector out of its redundancy group (it is being removed or unlinked).
+
+    - A backup is unlinked; a main device left without backups becomes STANDALONE.
+    - A main device hands over to its oldest backup, which becomes the main
+      device; any other backups are re-pointed to it.
+    Returns the connector that became the main device, if any.
+    """
+    promoted: Connector | None = None
+    if connector.redundancy_role == ROLE_BACKUP:
+        primary = session.get(Connector, connector.primary_connector_id) if connector.primary_connector_id else None
+        connector.redundancy_role = ROLE_STANDALONE
+        connector.primary_connector_id = None
+        connector.redundancy_linked_by = None
+        connector.redundancy_linked_at = None
+        session.flush()
+        if primary is not None and primary.redundancy_role == ROLE_PRIMARY and not group_backups(session, primary):
+            primary.redundancy_role = ROLE_STANDALONE
+    elif connector.redundancy_role == ROLE_PRIMARY:
+        from zk_add.time_utils import utc_now
+
+        now = utc_now()
+        backups = group_backups(session, connector)
+        connector.redundancy_role = ROLE_STANDALONE
+        if backups:
+            promoted = backups[0]
+            promoted.redundancy_role = ROLE_PRIMARY if len(backups) > 1 else ROLE_STANDALONE
+            promoted.primary_connector_id = None
+            promoted.redundancy_linked_by = actor
+            promoted.redundancy_linked_at = now
+            for other in backups[1:]:
+                other.primary_connector_id = promoted.id
+                other.redundancy_linked_by = actor
+                other.redundancy_linked_at = now
+    session.flush()
+    return promoted
+
+
 def reevaluate_serial(session: Session, serial: str | None) -> list[int]:
     """Lift the duplicate-serial quarantine from claimants that no longer conflict.
 

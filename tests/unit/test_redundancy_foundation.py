@@ -123,3 +123,48 @@ def test_removing_the_old_board_lifts_the_quarantine_of_the_replacement(session)
     assert [alert.connector_id for alert in open_alerts] == [old.id]
     # The removed board keeps its serial so its undelivered punches keep their provenance.
     assert old_zkt.serial == "PGB1261300035"
+
+
+def link(backup: Connector, main: Connector) -> None:
+    main.redundancy_role = ROLE_PRIMARY
+    backup.redundancy_role = ROLE_BACKUP
+    backup.primary_connector_id = main.id
+
+
+def test_removing_a_backup_leaves_a_lone_main_standalone(session):
+    from zk_add.redundancy import detach_member
+
+    main, _ = board(session, 1, "LF-ZONE-SWAT-01", "S1")
+    backup, _ = board(session, 2, "LF-ZONE-SWAT-01-DUP", "S1")
+    link(backup, main)
+    session.flush()
+    assert detach_member(session, backup, actor="tester") is None
+    assert (backup.redundancy_role, backup.primary_connector_id) == ("STANDALONE", None)
+    assert main.redundancy_role == "STANDALONE"
+
+
+def test_removing_a_main_device_hands_over_to_its_oldest_backup(session):
+    from zk_add.redundancy import detach_member
+
+    main, _ = board(session, 1, "LF-ZONE-SWAT-01", "S1")
+    first, _ = board(session, 2, "LF-ZONE-SWAT-01-DUP", "S1")
+    second, _ = board(session, 3, "LF-ZONE-SWAT-01-DUP2", "S1")
+    link(first, main)
+    link(second, main)
+    session.flush()
+    promoted = detach_member(session, main, actor="tester")
+    assert promoted is first
+    assert main.redundancy_role == "STANDALONE"
+    assert (first.redundancy_role, first.primary_connector_id) == ("PRIMARY", None)
+    assert (second.redundancy_role, second.primary_connector_id) == ("BACKUP", first.id)
+
+
+def test_a_single_backup_becomes_a_standalone_main_device(session):
+    from zk_add.redundancy import detach_member
+
+    main, _ = board(session, 1, "LF-ZONE-SWAT-01", "S1")
+    backup, _ = board(session, 2, "LF-ZONE-SWAT-01-DUP", "S1")
+    link(backup, main)
+    session.flush()
+    assert detach_member(session, main, actor="tester") is backup
+    assert (backup.redundancy_role, backup.primary_connector_id) == ("STANDALONE", None)
