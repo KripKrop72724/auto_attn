@@ -9,7 +9,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from zk_add import device_names
@@ -21,6 +21,7 @@ from zk_add.models import (
     TemporaryAdminLease,
     ZKTDevice,
 )
+from zk_add.redundancy import ROLE_BACKUP
 from zk_add.time_utils import ensure_utc, utc_now
 
 ADMIN_PRIVILEGE = 14
@@ -116,10 +117,12 @@ def people_summary(db: Session, integrity_for) -> dict:
     """Per device: totals for the People picker. Never contains a CNIC or a hash.
 
     ``integrity_for(db, zkt)`` is web.device_user_identity_integrity, so the
-    numbers equal what each device's People list shows.
+    numbers equal what each device's People list shows. Boards removed from
+    ADD are left out: their terminal is gone or read by the replacement.
     """
     connectors = db.scalars(
-        select(Connector).options(selectinload(Connector.zkt_device)).order_by(Connector.id)
+        select(Connector).where(Connector.active.is_(True), Connector.removed_at.is_(None))
+        .options(selectinload(Connector.zkt_device)).order_by(Connector.id)
     ).all()
     zkts = {connector.zkt_device.id: connector for connector in connectors if connector.zkt_device is not None}
     leases = db.scalars(
@@ -166,29 +169,38 @@ def people_summary(db: Session, integrity_for) -> dict:
 
 
 def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[dict]:
-    """At most 20 people across every device by name, Employee ID or CNIC (hash)."""
+    """At most 20 people across every device by name, Employee ID or CNIC (hash).
+
+    Removed boards are skipped. A backup ESP reads its main device's terminal,
+    so its copy of a person the main device also lists (same user ID) is
+    dropped, and its other people rank after the main devices' people.
+    """
     statement = active_users().join(ZKTDevice, ZKTDevice.id == DeviceUser.zkt_device_id).join(
-        Connector, Connector.id == ZKTDevice.connector_id)
+        Connector, Connector.id == ZKTDevice.connector_id).where(
+        Connector.active.is_(True), Connector.removed_at.is_(None))
     if cnic_hash is not None:
         statement = statement.where(DeviceUser.cnic_lookup_hash == cnic_hash)
     else:
         text = (q or "").strip()
         like = f"%{text}%"
         statement = statement.where(or_(DeviceUser.display_name.ilike(like), DeviceUser.user_id.ilike(like)))
-    users = db.scalars(statement.order_by(Connector.is_spare.asc(), DeviceUser.id.asc()).limit(200)).all()
+    backup_last = case((Connector.redundancy_role == ROLE_BACKUP, 1), else_=0)
+    users = db.scalars(statement.order_by(Connector.is_spare.asc(), backup_last.asc(),
+                                          DeviceUser.id.asc()).limit(200)).all()
     zkt_ids = {user.zkt_device_id for user in users}
     connectors = {
         zkt.id: zkt.connector for zkt in db.scalars(
             select(ZKTDevice).where(ZKTDevice.id.in_(list(zkt_ids) or [-1])).options(selectinload(ZKTDevice.connector))
         )
     }
+    users = _without_backup_copies(db, users, connectors)
     text = (q or "").strip().casefold()
 
     def rank(user: DeviceUser) -> tuple:
         exact = (user.user_id or "").casefold() == text or (user.display_name or "").casefold() == text
         connector = connectors[user.zkt_device_id]
-        return (0 if exact else 1, bool(connector.is_spare), (user.display_name or "").casefold(),
-                _natural(user.user_id), user.id)
+        return (0 if exact else 1, bool(connector.is_spare), _is_backup(connector),
+                (user.display_name or "").casefold(), _natural(user.user_id), user.id)
 
     from zk_add.identity import suspect_cnic_name
     from zk_add.crypto import decrypt_text
@@ -213,3 +225,46 @@ def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[
             "needs": needs,
         })
     return result
+
+
+def _is_backup(connector: Connector) -> bool:
+    return device_names.backup_number(connector) is not None
+
+
+def _without_backup_copies(db: Session, users: list[DeviceUser],
+                           connectors: dict[int, Connector]) -> list[DeviceUser]:
+    """Drop a linked backup's users whose user ID its main device's terminal also lists.
+
+    Both boards read one terminal, so the two rows are one person; the main
+    device's row is the one people act on (user changes go through it).
+    """
+    primaries = {
+        connector.primary_connector_id for connector in connectors.values()
+        if connector.redundancy_role == ROLE_BACKUP and connector.primary_connector_id
+    }
+    if not primaries:
+        return users
+    main_zkt = dict(db.execute(
+        select(ZKTDevice.connector_id, ZKTDevice.id).where(ZKTDevice.connector_id.in_(primaries))
+    ).all())
+    asked = {
+        (main_zkt[connector.primary_connector_id], user.user_id)
+        for user in users
+        if (connector := connectors[user.zkt_device_id]).redundancy_role == ROLE_BACKUP
+        and connector.primary_connector_id in main_zkt
+    }
+    if not asked:
+        return users
+    present = set(db.execute(
+        active_users({zkt_id for zkt_id, _user_id in asked})
+        .with_only_columns(DeviceUser.zkt_device_id, DeviceUser.user_id)
+        .where(DeviceUser.user_id.in_({user_id for _zkt_id, user_id in asked}))
+    ).all())
+    kept = []
+    for user in users:
+        connector = connectors[user.zkt_device_id]
+        main = main_zkt.get(connector.primary_connector_id) if connector.redundancy_role == ROLE_BACKUP else None
+        if main is not None and (main, user.user_id) in present:
+            continue
+        kept.append(user)
+    return kept

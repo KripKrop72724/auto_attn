@@ -4324,8 +4324,10 @@ def attendance(
         raise HTTPException(status_code=422, detail="Choose 50 places or fewer.")
     if device_ids:
         # Repeated device_id values are OR-ed; one value keeps its old meaning.
+        # A main device also brings its backups' punches: each punch belongs
+        # to whichever board of the place delivered it first.
         statement = statement.where(AttendanceEvent.connector_id.in_(
-            [connector_or_404(db, value).id for value in dict.fromkeys(device_ids)]
+            _place_connector_ids(db, dict.fromkeys(device_ids))
         ))
     if chosen_division is not None:
         statement = statement.where(AttendanceEvent.connector_id.in_(
@@ -4443,6 +4445,23 @@ def attendance(
     }
 
 
+def _place_connector_ids(db: Session, device_ids) -> list[int]:
+    """Connector pks for chosen devices, each main device with its linked backups.
+
+    A backup reads its main device's terminal and keeps the punches it
+    delivered first, so filtering by the main device alone would hide part of
+    the place's attendance. Choosing a backup itself still shows only its own.
+    """
+    from zk_add.redundancy import group_backups
+
+    ids: list[int] = []
+    for value in device_ids:
+        connector = connector_or_404(db, value)
+        ids.append(connector.id)
+        ids.extend(backup.id for backup in group_backups(db, connector))
+    return list(dict.fromkeys(ids))
+
+
 @app.get("/api/v1/attendance/summary")
 def attendance_summary_totals(
     from_time: str,
@@ -4468,7 +4487,7 @@ def attendance_summary_totals(
     if len(device_ids) > 50:
         raise HTTPException(status_code=422, detail={
             "code": "TOO_MANY_PLACES", "message": "Choose 50 places or fewer."})
-    connector_ids = [connector_or_404(db, value).id for value in device_ids] or None
+    connector_ids = _place_connector_ids(db, device_ids) or None
     use_cache = _dashboard_cache_applies(db)
     if use_cache:
         # End the request's transaction before a possible wait on the cache.

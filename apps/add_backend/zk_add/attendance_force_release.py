@@ -136,14 +136,23 @@ def _lock_scheduler(session):
 
 
 def _binding(task, connector):
+    """Whether the task's device still reads the terminal it was checked against.
+
+    A board removed from ADD keeps its terminal serials for provenance, so it
+    still counts as bound to its history (it reads nothing new); its MAC is
+    freed on removal, so the one it was checked under may now be
+    original_hardware_id. A check that needs a fresh roster read from the
+    board still stops at DEVICE_OFFLINE, which is the true reason.
+    """
     terminal = connector.zkt_device if connector else None
+    removed = bool(connector and connector.removed_at is not None)
     return bool(
         connector
-        and connector.active
+        and (connector.active or removed)
         and not connector.is_spare
         and terminal
         and terminal.terminal_binding_state == "CONFIRMED"
-        and task.hardware_id == connector.hardware_id
+        and task.hardware_id in {connector.hardware_id, connector.original_hardware_id if removed else None}
         and task.terminal_serial
         and task.terminal_serial == terminal.serial == terminal.confirmed_serial
     )
@@ -177,7 +186,11 @@ def create_check(session, *, actor, request):
         return old
     query = select(Connector).order_by(Connector.id)
     if request.scope == "ALL_PAKISTAN":
-        query = query.where(Connector.active.is_(True), Connector.is_spare.is_(False))
+        # Every in-service device, backups included: each punch belongs to the
+        # one board that delivered it first, so a backup's held punches can
+        # be released only through the backup.
+        query = query.where(Connector.active.is_(True), Connector.is_spare.is_(False),
+                            Connector.removed_at.is_(None))
     else:
         query = query.where(Connector.connector_id.in_(scope["connector_ids"]))
     connectors = session.scalars(query).all()

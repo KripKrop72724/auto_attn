@@ -11,6 +11,10 @@ signed-in dashboard rows all name a device from its code here.
   place with one device reads just "Swat".
 * A spare adds " · Spare", which also tells apart a spare that shares its code
   with a device in use.
+* A -DUP backup ESP reads its terminal for the same place, so it is named after
+  its main device plus " · Backup" ("LF-ZONE-SWAT-01-DUP" reads "Swat · Backup",
+  "-DUP2" reads "Swat · Backup 2"). Backups are never counted as numbered
+  devices, so adding a backup does not turn "Swat" into "Swat · Device 1".
 
 No database access here: the listed fleet is remembered in memory by whoever
 already loads it (the /status refresh and the device list), and naming_for
@@ -20,8 +24,10 @@ from __future__ import annotations
 
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Literal, Mapping
+
+from zk_add.redundancy import ROLE_BACKUP, ROLE_PRIMARY, parse_dup
 
 ZONES = (("life", "Life"), ("health", "Health"))
 LOCATIONS = {"SLICTOWER": "SLIC Tower"}
@@ -39,6 +45,7 @@ class DeviceName:
     location: str
     unit: str | None  # "Device 3" or "13th Floor"
     number: int | None  # a numbered unit is named only when its location has several
+    backup: int | None = None  # 1 for a "-DUP" backup ESP, 2 for "-DUP2"; None for a main device
 
 
 def _ordinal(value: int) -> str:
@@ -58,6 +65,10 @@ def _location(code: str) -> str:
 
 
 def device_name(code: str) -> DeviceName:
+    dup = parse_dup(code)
+    if dup is not None:
+        # The backup reads the main device's terminal: same place and unit.
+        return replace(device_name(dup[0]), backup=dup[1])
     value = (code or "").strip().upper()
     life = re.match(r"LF[\s_-]+", value)
     zone = "life" if life else "health"
@@ -82,6 +93,32 @@ def device_code(connector) -> str:
     return connector.display_name or connector.zone_id or ""
 
 
+def backup_number(connector) -> int | None:
+    """1, 2, ... when the connector is a backup ESP; None for a main or standalone device.
+
+    The stored role wins over the name: a linked BACKUP is a backup whatever it
+    is called, and a board promoted to PRIMARY is the main device even while
+    it still carries its "-DUP" name. An unlinked board named "-DUP" is still
+    a backup for naming, so it never takes its main device's number.
+    """
+    role = getattr(connector, "redundancy_role", None)
+    if role == ROLE_PRIMARY:
+        return None
+    for value in (getattr(connector, "display_name", None), getattr(connector, "zone_name", None),
+                  getattr(connector, "zone_id", None)):
+        parsed = parse_dup(value)
+        if parsed is not None:
+            return parsed[1]
+    return 1 if role == ROLE_BACKUP else None
+
+
+def connector_name(connector) -> DeviceName:
+    """The device's name with its backup number taken from backup_number()."""
+    name = device_name(device_code(connector))
+    number = backup_number(connector)
+    return name if name.backup == number else replace(name, backup=number)
+
+
 def division(code: str) -> Division:
     return device_name(code).zone  # type: ignore[return-value]
 
@@ -91,7 +128,7 @@ def numbered_places(codes: Iterable[str]) -> dict[tuple[str, str], int]:
     numbered: dict[tuple[str, str], int] = {}
     for code in codes:
         name = code if isinstance(code, DeviceName) else device_name(code)
-        if name.number is not None:
+        if name.number is not None and name.backup is None:
             key = (name.zone, name.location)
             numbered[key] = numbered.get(key, 0) + 1
     return numbered
@@ -116,8 +153,11 @@ def unit_shown(name: DeviceName, numbered: Mapping[tuple[str, str], int] | None,
 def friendly_name(name: DeviceName, numbered: Mapping[tuple[str, str], int] | None, *,
                   spare: bool = False, listed: bool = True) -> str:
     # A spare is never counted and never counts itself: "Building 1 · Spare".
-    shown = unit_shown(name, numbered, listed=listed or spare)
+    # A backup is named exactly like its main device, which is the one counted.
+    shown = unit_shown(name, numbered, listed=listed or spare or name.backup is not None)
     text = f"{name.location} · {name.unit}" if shown else name.location
+    if name.backup is not None:
+        text = f"{text} · Backup" + (f" {name.backup}" if name.backup > 1 else "")
     return f"{text} · Spare" if spare else text
 
 
@@ -138,12 +178,14 @@ _fleet_lock = threading.Lock()
 def remember_fleet(connectors: Iterable) -> None:
     """Remember the listed fleet from connectors the caller already loaded.
 
-    Inactive and spare connectors in the iterable are skipped, so a caller can
-    pass every row it has.
+    Inactive, removed, spare and backup connectors in the iterable are skipped,
+    so a caller can pass every row it has.
     """
     global _fleet
-    listed = [row for row in connectors if row.active and not row.is_spare]
-    value = (numbered_places(device_code(row) for row in listed), frozenset(row.id for row in listed))
+    listed = [row for row in connectors
+              if row.active and not row.is_spare and getattr(row, "removed_at", None) is None
+              and backup_number(row) is None]
+    value = (numbered_places(connector_name(row) for row in listed), frozenset(row.id for row in listed))
     with _fleet_lock:
         _fleet = value
 
@@ -158,7 +200,7 @@ def forget_fleet() -> None:
 def naming_for(connector) -> dict:
     """The plain naming fields of one device row. Never queries."""
     fleet = _fleet
-    name = device_name(device_code(connector))
+    name = connector_name(connector)
     spare = bool(connector.is_spare)
     if fleet is None:
         numbered, listed = None, True
