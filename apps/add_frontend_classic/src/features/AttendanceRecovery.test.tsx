@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AttendanceRecoverySummary } from '../types'
 import { AttendanceRecovery, withoutOutboxDetail, withoutOutboxTone } from './AttendanceRecovery'
@@ -151,5 +151,50 @@ describe('recovery summary refresh budget', () => {
     } finally {
       delete summary.metrics_computed_at
     }
+  })
+})
+
+describe('recovery times are Pakistan time', () => {
+  const toast = { toast: null, notice: vi.fn(), error: vi.fn(), dismiss: vi.fn() }
+  const summary: AttendanceRecoverySummary = {
+    schema_version: '1',
+    preview_enabled: true,
+    execution_enabled: false,
+    delivery: delivery({}),
+    source: { zkt_invalid_time: 0, zkt_malformed: 0, hikvision: {} },
+  }
+  const respond = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+  // Node reads TZ on every date conversion; the browser-only type config has no `process`.
+  const env = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env
+  const savedZone = env.TZ
+
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+    env.TZ = savedZone
+  })
+
+  it('sends From and To as Pakistan time even when the browser runs in another time zone', async () => {
+    // A browser in UTC used to send 09:00 as 09:00Z, five hours late.
+    env.TZ = 'UTC'
+    const previews: Array<{ filters: { from_at?: string; to_at?: string } }> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), 'https://add.test').pathname
+      if (path === '/api/v2/attendance-recovery/summary') return respond(summary)
+      if (path === '/api/v2/attendance-recovery/preview') {
+        previews.push(JSON.parse(String(init?.body)))
+        return respond({ detail: 'Preview checked in test.' }, 422)
+      }
+      if (path === '/api/v1/source-exceptions') return respond({ rows: [], totals: { open: 0 }, filtered_total: 0, next_cursor: null })
+      return respond({ rows: [] })
+    }))
+    render(<AttendanceRecovery revision={0} toast={toast} />)
+    fireEvent.change(screen.getByLabelText('From (Pakistan time)'), { target: { value: '2026-12-01T09:00' } })
+    fireEvent.change(screen.getByLabelText('To (Pakistan time)'), { target: { value: '2026-12-01T17:30' } })
+    fireEvent.change(screen.getByLabelText('Audit reason'), { target: { value: 'Check the morning deliveries' } })
+    fireEvent.click(screen.getByRole('button', { name: /Preview filtered rows/ }))
+    await waitFor(() => expect(previews).toHaveLength(1))
+    expect(previews[0].filters.from_at).toBe('2026-12-01T04:00:00.000Z')
+    expect(previews[0].filters.to_at).toBe('2026-12-01T12:30:00.000Z')
   })
 })

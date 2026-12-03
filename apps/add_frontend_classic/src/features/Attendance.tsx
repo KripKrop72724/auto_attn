@@ -16,6 +16,7 @@ import {
 } from '../App'
 import { Icon } from '../Icon'
 import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
+import { useThrottledRunner } from '../lib/throttle'
 import { humanizeStatus } from '../status'
 import type { RealtimeState } from '../realtime'
 import type { AttendanceEvent, CheckinNotificationOverview, CheckinNotificationStatus, Device } from '../types'
@@ -83,21 +84,82 @@ const displayIdentity = (row: AttendanceEvent) => ({
   cnic_masked: row.cnic_masked || row.force_release?.approved_identity?.cnic_masked,
 })
 
-const pktInputValue = (value: Date) => {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).formatToParts(value)
-  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value || ''
-  return `${part('year')}-${part('month')}-${part('day')}T${part('hour')}:${part('minute')}`
+/** Pakistan has no daylight saving time: it is always UTC+5. */
+const PKT_OFFSET_MS = 5 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+/** Realtime events arrive in bursts; the live list reads at most once per this interval. */
+export const LIVE_REFRESH_MS = 2500
+/** The phone-notification summary is a heavier query; live refreshes repeat it at most this often. */
+const NOTIFY_SUMMARY_REFRESH_MS = 60_000
+/** A page left open keeps at most this many punches; older ones stay one "Load older events" away. */
+export const LIVE_ROW_CAP = 1000
+
+/** The Pakistan calendar day (YYYY-MM-DD) at this moment. */
+export const pktDay = (now: Date) => new Date(now.getTime() + PKT_OFFSET_MS).toISOString().slice(0, 10)
+const pktMidnight = (day: string) => new Date(`${day}T00:00:00+05:00`)
+/** The end of a chosen PKT minute, as an exclusive bound, so every punch in that minute is included. */
+const pktMinuteEndUtc = (value: string) => value
+  ? new Date(new Date(`${value.slice(0, 16)}:00+05:00`).getTime() + 60_000).toISOString()
+  : ''
+
+type TimeBounds = { from_time?: string; to_time?: string; to_exclusive?: boolean }
+/**
+ * Time bounds for one request, worked out when the request is made, so a page
+ * left open keeps receiving new punches. "Today" is the Pakistan day up to the
+ * next PKT midnight (exclusive); "24 hours" has no upper bound.
+ */
+export function attendanceTimeBounds(
+  range: AttendanceRange,
+  times: Pick<AttendanceFilters, 'from_time' | 'to_time'>,
+  now = new Date(),
+): TimeBounds {
+  if (range === 'today') {
+    const start = pktMidnight(pktDay(now))
+    return { from_time: start.toISOString(), to_time: new Date(start.getTime() + DAY_MS).toISOString(), to_exclusive: true }
+  }
+  if (range === 'last24') return { from_time: new Date(now.getTime() - DAY_MS).toISOString() }
+  return {
+    from_time: pktInputToUtc(times.from_time) || undefined,
+    to_time: pktMinuteEndUtc(times.to_time) || undefined,
+    to_exclusive: times.to_time ? true : undefined,
+  }
 }
 
-const mergeByEventUid = (first: AttendanceEvent[], second: AttendanceEvent[]) => {
+/**
+ * Connectors whose punches belong under one device choice. A replaced board
+ * stays in ADD as a spare with the same terminal serial, or the same name in the
+ * same zone; its punches from before the swap are still this terminal's punches.
+ */
+export function attendanceConnectorIds(devices: readonly Device[], chosenId: string): string[] {
+  if (!chosenId) return []
+  const chosen = devices.find((device) => device.connector_id === chosenId)
+  if (!chosen || chosen.is_spare) return [chosenId]
+  const serial = chosen.zkt?.serial
+  const replaced = devices.filter((device) => device.connector_id !== chosenId && device.is_spare && (
+    (serial && device.zkt?.serial === serial) ||
+    (device.zone_id === chosen.zone_id && device.display_name === chosen.display_name)
+  ))
+  return [chosenId, ...replaced.map((device) => device.connector_id)].slice(0, 50)
+}
+
+const mergeByEventUid = (...lists: AttendanceEvent[][]) => {
   const rows = new Map<string, AttendanceEvent>()
-  ;[...first, ...second].forEach((row) => {
+  lists.flat().forEach((row) => {
     if (!rows.has(row.event_uid)) rows.set(row.event_uid, row)
   })
   return [...rows.values()]
+}
+
+/**
+ * Keeps the newest `cap` punches. The cursor reaches every punch that was
+ * dropped (the backend reads ids below the cursor), so nothing is lost: it is
+ * one "Load older events" away.
+ */
+export function capNewest(list: AttendanceEvent[], cap: number): { rows: AttendanceEvent[]; cursor: number | null } {
+  if (list.length <= cap) return { rows: list, cursor: null }
+  const sorted = [...list].sort((left, right) => right.id - left.id)
+  const dropped = sorted.slice(cap)
+  return { rows: sorted.slice(0, cap), cursor: Math.max(...dropped.map((row) => row.id)) + 1 }
 }
 
 function AttendanceSkeleton() {
@@ -128,15 +190,22 @@ function AllAttendanceEvents({
   const [rows, setRows] = useState<AttendanceEvent[]>([])
   const [notifySummary, setNotifySummary] = useState<CheckinNotificationOverview | null>(null)
   const rowsRef = useRef(rows)
-  rowsRef.current = rows
   const [pendingRows, setPendingRows] = useState<AttendanceEvent[]>([])
+  const pendingRef = useRef(pendingRows)
+  // Set when the queued punches do not join up with the list: revealing them
+  // replaces the list, and this cursor reaches the punches in between.
+  const [pendingCursor, setPendingCursor] = useState<number | null>(null)
+  const pendingCursorRef = useRef(pendingCursor)
   const [nextCursor, setNextCursor] = useState<number | null>(null)
+  const nextCursorRef = useRef(nextCursor)
   const [filters, setFilters] = useState<AttendanceFilters>(emptyFilters)
   const [pageSize, setPageSize] = useState(100)
   const [selected, setSelected] = useState<Map<number, AttendanceEvent>>(new Map())
+  const [singleSend, setSingleSend] = useState<AttendanceEvent | null>(null)
   const [singleSendRequest, setSingleSendRequest] = useState(0)
   const [statusOptions, setStatusOptions] = useState<string[]>([])
   const [range, setRange] = useState<AttendanceRange>('latest')
+  const [today, setToday] = useState(() => pktDay(new Date()))
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -144,14 +213,33 @@ function AllAttendanceEvents({
   const liveRef = useRef(live)
   liveRef.current = live
   const [topVisible, setTopVisible] = useState(true)
+  const topVisibleRef = useRef(topVisible)
+  topVisibleRef.current = topVisible
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [error, setError] = useState('')
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null)
   const [announcement, setAnnouncement] = useState('Live attendance is starting.')
-  const latestRequest = useRef<AbortController | null>(null)
+  // One query owns the list. Every new query bumps the generation; a response
+  // from an older generation is never applied.
+  const generation = useRef(0)
+  const firstPageLoading = useRef(true)
+  const firstPageRequest = useRef<AbortController | null>(null)
+  const refreshRequest = useRef<AbortController | null>(null)
   const pageRequest = useRef<AbortController | null>(null)
+  const lastSummaryAt = useRef(0)
+  const revealNext = useRef(false)
+  const summaryNext = useRef(false)
   const topSentinel = useRef<HTMLDivElement>(null)
   const initialRevision = useRef(revision)
+  const rowCap = Math.max(LIVE_ROW_CAP, pageSize * 2)
+
+  // State and its ref change together, so back-to-back refreshes never read a stale list.
+  const commitRows = (next: AttendanceEvent[]) => { rowsRef.current = next; setRows(next) }
+  const commitPending = (next: AttendanceEvent[], cursor: number | null) => {
+    pendingRef.current = next; setPendingRows(next)
+    pendingCursorRef.current = cursor; setPendingCursor(cursor)
+  }
+  const commitNextCursor = (next: number | null) => { nextCursorRef.current = next; setNextCursor(next) }
 
   const validationError = useMemo(() => {
     if (filters.cnic && !/^\d{13}$/.test(filters.cnic)) return 'Enter an exact 13-digit CNIC before querying.'
@@ -160,151 +248,245 @@ function AllAttendanceEvents({
     }
     return ''
   }, [filters.cnic, filters.from_time, filters.to_time])
+  const validationRef = useRef(validationError)
+  validationRef.current = validationError
 
-  const requestPath = useCallback((cursor?: number) => {
-    const { ords_statuses, notify_statuses, cnic_presence, unknown_synced, ...singleFilters } = filters
+  const connectorIds = useMemo(() => attendanceConnectorIds(devices, filters.device_id), [devices, filters.device_id])
+  const connectorKey = connectorIds.join('|')
+  const replacedBoards = Math.max(0, connectorIds.length - 1)
+  // Everything that decides which punches belong in the list. "24 hours" moves
+  // with time but is the same query; "Today" becomes a new query at PKT midnight.
+  const queryKey = JSON.stringify([filters, pageSize, range, range === 'today' ? today : '', connectorKey])
+
+  const requestPath = useCallback((cursor?: number, summary = true) => {
+    const {
+      ords_statuses, notify_statuses, cnic_presence, unknown_synced,
+      device_id: _device, from_time: _from, to_time: _to, ...singleFilters
+    } = filters
     const params = new URLSearchParams(queryString({
       ...singleFilters,
-      from_time: pktInputToUtc(filters.from_time),
-      to_time: pktInputToUtc(filters.to_time),
+      ...attendanceTimeBounds(range, filters),
       cursor,
       limit: pageSize,
     }).slice(1))
+    connectorKey.split('|').filter(Boolean).forEach((id) => params.append('device_id', id))
     ords_statuses.forEach((status) => params.append('ords_status', status))
     notify_statuses.forEach((status) => params.append('notify_status', status))
     if (cnic_presence) params.set('cnic_present', String(cnic_presence === 'present'))
     if (unknown_synced) params.set('unknown_synced_cnic', 'true')
+    if (!summary && !cursor) params.set('notify_summary', 'false')
     return `/api/v1/attendance?${params.toString()}`
-  }, [filters, pageSize])
+  }, [connectorKey, filters, pageSize, range])
+  const requestPathRef = useRef(requestPath)
+  requestPathRef.current = requestPath
 
-  const replaceFeed = useCallback(async () => {
-    if (validationError) {
-      latestRequest.current?.abort()
+  /** Starts a new query: older responses are dropped and live merges wait for its first page. */
+  const beginQuery = () => {
+    generation.current += 1
+    firstPageRequest.current?.abort()
+    refreshRequest.current?.abort()
+    pageRequest.current?.abort()
+    firstPageLoading.current = true
+    setLoading(true)
+    setLoadingMore(false)
+    return generation.current
+  }
+
+  const loadFirstPage = async (owner: number) => {
+    if (owner !== generation.current) return
+    if (validationRef.current) {
+      firstPageLoading.current = false
       setLoading(false)
-      setError(validationError)
+      setError(validationRef.current)
       return
     }
-    latestRequest.current?.abort()
-    pageRequest.current?.abort()
     const controller = new AbortController()
-    latestRequest.current = controller
-    setLoading(true)
+    firstPageRequest.current = controller
     setError('')
-    setPendingRows([])
+    commitRows([])
+    commitNextCursor(null)
+    commitPending([], null)
     try {
-      const response = await api<AttendanceResponse>(requestPath(), { signal: controller.signal })
-      if (controller.signal.aborted || latestRequest.current !== controller) return
-      setRows(response.rows)
-      setNextCursor(response.next_cursor ?? null)
+      const response = await api<AttendanceResponse>(requestPathRef.current(), { signal: controller.signal })
+      if (owner !== generation.current) return
+      lastSummaryAt.current = Date.now()
+      commitRows(response.rows)
+      commitNextCursor(response.next_cursor ?? null)
       if (response.status_options) setStatusOptions(response.status_options)
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
       setLastUpdatedAt(new Date())
       setAnnouncement(`${response.rows.length} attendance events loaded.`)
     } catch (reason) {
-      if (reason instanceof DOMException && reason.name === 'AbortError') return
+      if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
       setError(reason instanceof Error ? reason.message : 'Attendance could not be loaded.')
     } finally {
-      if (latestRequest.current === controller) setLoading(false)
+      if (owner === generation.current) {
+        firstPageLoading.current = false
+        setLoading(false)
+      }
     }
-  }, [requestPath, validationError])
+  }
 
-  const refreshFeed = useCallback(async (reveal = false) => {
-    if (validationError) {
-      setError(validationError)
+  const replaceFeed = () => { void loadFirstPage(beginQuery()) }
+
+  /** Reads the newest page of the current query and merges it without losing or skipping punches. */
+  const refreshTask = async () => {
+    const reveal = revealNext.current
+    const wantSummary = summaryNext.current
+    revealNext.current = false
+    summaryNext.current = false
+    // Paused: only an explicit refresh reads. A first page in flight already brings the newest punches.
+    if ((!liveRef.current && !reveal) || firstPageLoading.current || validationRef.current) return
+    if (range === 'today' && pktDay(new Date()) !== today) {
+      // The Pakistan day changed: "Today" is now a new day and a new query.
+      setToday(pktDay(new Date()))
       return
     }
-    latestRequest.current?.abort()
+    const owner = generation.current
+    const summary = wantSummary || Date.now() - lastSummaryAt.current >= NOTIFY_SUMMARY_REFRESH_MS
     const controller = new AbortController()
-    latestRequest.current = controller
+    refreshRequest.current = controller
     setRefreshing(true)
-    setError('')
     try {
-      const response = await api<AttendanceResponse>(requestPath(), { signal: controller.signal })
-      if (controller.signal.aborted || latestRequest.current !== controller) return
-      const current = rowsRef.current
-      const currentIds = new Set(current.map((row) => row.event_uid))
-      const unseen = response.rows.filter((row) => !currentIds.has(row.event_uid))
-      const newestById = new Map(response.rows.map((row) => [row.event_uid, row]))
+      const response = await api<AttendanceResponse>(requestPathRef.current(undefined, summary), { signal: controller.signal })
+      if (owner !== generation.current || controller.signal.aborted) return
+      setError('')
+      if (summary) lastSummaryAt.current = Date.now()
       if (response.status_options) setStatusOptions(response.status_options)
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
-      const refreshedCurrent = current.map((row) => newestById.get(row.event_uid) || row)
-      if (reveal || topVisible) {
-        setRows(mergeByEventUid(unseen, refreshedCurrent))
-        setPendingRows([])
-        setAnnouncement(unseen.length ? `${unseen.length} new attendance events added.` : 'Live attendance is up to date.')
-      } else {
-        setRows(refreshedCurrent)
-        setPendingRows((queued) => mergeByEventUid(unseen, queued))
-        setAnnouncement(unseen.length ? `${unseen.length} new attendance events are ready to review.` : 'Live attendance is up to date.')
-      }
+      mergeRefresh(response, reveal || topVisibleRef.current)
       setLastUpdatedAt(new Date())
     } catch (reason) {
-      if (reason instanceof DOMException && reason.name === 'AbortError') return
+      if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
       setError(reason instanceof Error ? reason.message : 'Live attendance could not be refreshed.')
     } finally {
-      if (latestRequest.current === controller) setRefreshing(false)
+      if (refreshRequest.current === controller) {
+        refreshRequest.current = null
+        setRefreshing(false)
+      }
     }
-  }, [requestPath, topVisible, validationError])
+  }
+
+  const mergeRefresh = (response: AttendanceResponse, showNow: boolean) => {
+    const current = rowsRef.current
+    const queued = pendingRef.current
+    const known = new Set([...current, ...queued].map((row) => row.event_uid))
+    const unseen = response.rows.filter((row) => !known.has(row.event_uid))
+    const newestById = new Map(response.rows.map((row) => [row.event_uid, row]))
+    const refreshedCurrent = current.map((row) => newestById.get(row.event_uid) || row)
+    const refreshedQueued = queued.map((row) => newestById.get(row.event_uid) || row)
+    // Every punch on the newest page is new and there are more: punches between
+    // this page and the list were not read. Never join them as if there were no gap.
+    const gap = response.next_cursor != null && response.rows.length > 0 && unseen.length === response.rows.length
+    if (gap) {
+      if (showNow) {
+        commitRows(response.rows)
+        commitNextCursor(response.next_cursor)
+        commitPending([], null)
+        setAnnouncement(`Showing the newest ${response.rows.length} attendance events. Earlier ones are under Load older events.`)
+      } else {
+        commitRows(refreshedCurrent)
+        commitPending(response.rows, response.next_cursor)
+        setAnnouncement(`More than ${response.rows.length} new attendance events are ready to review.`)
+      }
+      return
+    }
+    if (showNow) {
+      if (pendingCursorRef.current != null) {
+        // The queue already does not join the list: show the queue and page back from it.
+        commitRows(mergeByEventUid(unseen, refreshedQueued))
+        commitNextCursor(pendingCursorRef.current)
+      } else {
+        const capped = capNewest(mergeByEventUid(unseen, refreshedQueued, refreshedCurrent), rowCap)
+        commitRows(capped.rows)
+        if (capped.cursor != null) commitNextCursor(capped.cursor)
+      }
+      const added = unseen.length + refreshedQueued.length
+      commitPending([], null)
+      setAnnouncement(added ? `${added} new attendance events added.` : 'Live attendance is up to date.')
+    } else {
+      commitRows(refreshedCurrent)
+      const capped = capNewest(mergeByEventUid(unseen, refreshedQueued), rowCap)
+      commitPending(capped.rows, capped.cursor ?? pendingCursorRef.current)
+      setAnnouncement(unseen.length ? `${unseen.length} new attendance events are ready to review.` : 'Live attendance is up to date.')
+    }
+  }
+
+  const refreshRunner = useThrottledRunner(refreshTask, LIVE_REFRESH_MS)
+  /** An explicit refresh: runs now (or right after the one in flight). */
+  const refreshNow = useCallback((options: { reveal?: boolean; summary?: boolean } = {}) => {
+    if (options.reveal) revealNext.current = true
+    if (options.summary) summaryNext.current = true
+    return refreshRunner.runNow()
+  }, [refreshRunner])
 
   const loadOlder = async () => {
-    if (!nextCursor || validationError) return
+    const cursor = nextCursorRef.current
+    if (!cursor || validationError || firstPageLoading.current) return
     pageRequest.current?.abort()
+    const owner = generation.current
     const controller = new AbortController()
     pageRequest.current = controller
     setLoadingMore(true)
     setError('')
     try {
-      const response = await api<AttendanceResponse>(requestPath(nextCursor), { signal: controller.signal })
-      if (controller.signal.aborted || pageRequest.current !== controller) return
-      setRows((current) => mergeByEventUid(current, response.rows))
-      setNextCursor(response.next_cursor ?? null)
+      const response = await api<AttendanceResponse>(requestPath(cursor), { signal: controller.signal })
+      if (owner !== generation.current || pageRequest.current !== controller) return
+      commitRows(mergeByEventUid(rowsRef.current, response.rows))
+      commitNextCursor(response.next_cursor ?? null)
       if (response.status_options) setStatusOptions(response.status_options)
       setAnnouncement(`${response.rows.length} older attendance events loaded.`)
     } catch (reason) {
-      if (reason instanceof DOMException && reason.name === 'AbortError') return
+      if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
       setError(reason instanceof Error ? reason.message : 'Older attendance could not be loaded.')
     } finally {
       if (pageRequest.current === controller) setLoadingMore(false)
     }
   }
 
+  // A new query always loads, live or paused. Selected punches belong to the
+  // old query, so the selection is cleared rather than sent unseen.
   useEffect(() => {
-    const timeout = window.setTimeout(() => { if (liveRef.current) void replaceFeed() }, 300)
+    const owner = beginQuery()
+    setSelected(new Map())
+    const timeout = window.setTimeout(() => void loadFirstPage(owner), 300)
     return () => window.clearTimeout(timeout)
-  }, [replaceFeed])
+    // beginQuery and loadFirstPage read refs; the query key is the only trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queryKey])
 
   useEffect(() => () => {
-    latestRequest.current?.abort()
+    generation.current += 1
+    firstPageRequest.current?.abort()
+    refreshRequest.current?.abort()
     pageRequest.current?.abort()
   }, [])
 
   useEffect(() => {
     if (revision === initialRevision.current) return
     initialRevision.current = revision
-    if (live) void refreshFeed(false)
-  }, [live, refreshFeed, revision])
+    if (liveRef.current) refreshRunner.schedule()
+  }, [refreshRunner, revision])
+
+  useEffect(() => {
+    if (range !== 'today') return
+    const timer = window.setInterval(() => setToday(pktDay(new Date())), 30_000)
+    return () => window.clearInterval(timer)
+  }, [range])
 
   useEffect(() => {
     if (!topSentinel.current || typeof IntersectionObserver === 'undefined') return
     const observer = new IntersectionObserver(([entry]) => setTopVisible(entry.isIntersecting), { threshold: 0.7 })
     observer.observe(topSentinel.current)
     return () => observer.disconnect()
-  }, [rows.length])
+  }, [])
 
   const setRangePreset = (value: AttendanceRange) => {
     setRange(value)
-    if (value === 'latest') {
+    if (value === 'latest' || value === 'today' || value === 'last24') {
+      // Presets are worked out when each request is made, never frozen at the click.
+      if (value === 'today') setToday(pktDay(new Date()))
       setFilters((current) => ({ ...current, from_time: '', to_time: '' }))
-    } else if (value === 'today') {
-      const bounds = pktTodayBounds()
-      setFilters((current) => ({ ...current, from_time: bounds.from, to_time: bounds.to }))
-    } else if (value === 'last24') {
-      const now = new Date()
-      setFilters((current) => ({
-        ...current,
-        from_time: pktInputValue(new Date(now.getTime() - 24 * 60 * 60 * 1000)),
-        to_time: pktInputValue(now),
-      }))
     } else if (!filters.from_time && !filters.to_time) {
       const bounds = pktTodayBounds()
       setFilters((current) => ({ ...current, from_time: bounds.from, to_time: bounds.to }))
@@ -323,27 +505,34 @@ function AllAttendanceEvents({
   }
 
   const revealPending = () => {
-    setRows((current) => mergeByEventUid(pendingRows, current))
-    setAnnouncement(`${pendingRows.length} new attendance events added.`)
-    setPendingRows([])
+    const queued = pendingRef.current
+    if (pendingCursorRef.current != null) {
+      commitRows(queued)
+      commitNextCursor(pendingCursorRef.current)
+    } else {
+      const capped = capNewest(mergeByEventUid(queued, rowsRef.current), rowCap)
+      commitRows(capped.rows)
+      if (capped.cursor != null) commitNextCursor(capped.cursor)
+    }
+    setAnnouncement(`${queued.length} new attendance events added.`)
+    commitPending([], null)
     topSentinel.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })
   }
 
   const toggleLive = () => {
     if (live) {
+      // Pause stops live merges only; filter and page-size changes still load.
       liveRef.current = false
-      latestRequest.current?.abort()
-      pageRequest.current?.abort()
-      setLoading(false)
+      refreshRunner.cancel()
+      refreshRequest.current?.abort()
       setRefreshing(false)
-      setLoadingMore(false)
       setLive(false)
       setAnnouncement('Live attendance updates paused.')
     } else {
       liveRef.current = true
       setLive(true)
       setAnnouncement('Live attendance resumed.')
-      void refreshFeed(false)
+      void refreshNow()
     }
   }
 
@@ -354,21 +543,25 @@ function AllAttendanceEvents({
   const canSelect = (row: AttendanceEvent) => (row.direct_ords_identity?.eligible ?? Boolean(row.cnic_masked)) &&
     !row.oracle_confirmed_at && !row.ords_status.startsWith('ACK') &&
     row.ords_status !== 'IN_FLIGHT' && !row.force_release
-  const selectableRows = rows.filter(canSelect)
+  const selectableRows = useMemo(() => rows.filter(canSelect), [rows])
   const toggleSelection = (row: AttendanceEvent) => setSelected((current) => {
     const next = new Map(current)
     if (next.has(row.id)) next.delete(row.id)
     else if (next.size < 500) next.set(row.id, row)
     return next
   })
-  const refreshDirectProgress = useCallback(() => { void refreshFeed(true) }, [refreshFeed])
-  const confirmed = rows.filter((row) => Boolean(row.oracle_confirmed_at) || row.ords_status.startsWith('ACK')).length
-  const dataQualityAttention = rows.filter((row) => {
-    const identity = displayIdentity(row)
-    return !identity.display_name || !identity.cnic_masked || row.clock_quality !== 'OK'
-  }).length
+  const refreshDirectProgress = useCallback(() => { void refreshNow({ reveal: true }) }, [refreshNow])
+  const refreshNotifications = useCallback(() => { void refreshNow({ reveal: true, summary: true }) }, [refreshNow])
+  const { confirmed, dataQualityAttention } = useMemo(() => ({
+    confirmed: rows.filter((row) => Boolean(row.oracle_confirmed_at) || row.ords_status.startsWith('ACK')).length,
+    dataQualityAttention: rows.filter((row) => {
+      const identity = displayIdentity(row)
+      return !identity.display_name || !identity.cnic_masked || row.clock_quality !== 'OK'
+    }).length,
+  }), [rows])
   const filtered = Object.entries(filters).filter(([key, value]) => key !== 'ords_statuses' && key !== 'notify_statuses' && Boolean(value)) as Array<[keyof AttendanceFilters, string]>
-  const activeFilterCount = filtered.length + filters.ords_statuses.length + filters.notify_statuses.length
+  const rangeLabel = range === 'today' ? 'Today (Pakistan time)' : range === 'last24' ? 'Last 24 hours' : ''
+  const activeFilterCount = filtered.length + filters.ords_statuses.length + filters.notify_statuses.length + (rangeLabel ? 1 : 0)
   const filterLabels: Partial<Record<keyof AttendanceFilters, string>> = {
     device_id: 'Device', q: 'Search', cnic: 'Exact CNIC', punch: 'Punch',
     clock_quality: 'Clock', source: 'Capture', from_time: 'From', to_time: 'To',
@@ -397,7 +590,7 @@ function AllAttendanceEvents({
           <div className="attendance-live-actions">
             <span className={`attendance-live-state ${live ? 'is-live' : 'is-paused'}`} title={realtimeLastSyncAt ? `Realtime last synchronized ${realtimeLastSyncAt.toLocaleString('en-PK', { timeZone: 'Asia/Karachi' })} PKT` : connectionLabel}><i /> {live ? connectionLabel : 'Updates paused'}</span>
             <button className="button secondary" type="button" onClick={toggleLive}><Icon name={live ? 'pause' : 'pulse'} /> {live ? 'Pause' : 'Resume'}</button>
-            <button className="button secondary" type="button" disabled={refreshing} onClick={() => void refreshFeed(true)}><Icon name="refresh" /> {refreshing ? 'Refreshing…' : 'Refresh'}</button>
+            <button className="button secondary" type="button" onClick={() => void refreshNow({ reveal: true, summary: true })}><Icon name="refresh" /> {refreshing ? 'Refreshing…' : 'Refresh'}</button>
           </div>
         </header>
 
@@ -445,20 +638,21 @@ function AllAttendanceEvents({
         {activeFilterCount > 0 && (
           <div className="active-filter-bar" aria-label="Active attendance filters">
             <span>{activeFilterCount} active</span>
-            {filtered.map(([key, value]) => <button type="button" key={key} onClick={() => removeFilter(key)}>{filterLabels[key]}: {key === 'device_id' ? devices.find((device) => device.connector_id === value)?.display_name || value : key === 'source' ? captureLabel(value) : key === 'punch' ? punchLabel(value) : key === 'cnic_presence' ? value === 'missing' ? 'Missing' : 'Present' : key === 'unknown_synced' ? 'CNIC on synced user' : value}<Icon name="x" /></button>)}
+            {rangeLabel && <button type="button" onClick={() => setRangePreset('latest')}>Range: {rangeLabel}<Icon name="x" /></button>}
+            {filtered.map(([key, value]) => <button type="button" key={key} onClick={() => removeFilter(key)}>{filterLabels[key]}: {key === 'device_id' ? `${devices.find((device) => device.connector_id === value)?.display_name || value}${replacedBoards ? ` and ${replacedBoards} replaced board${replacedBoards === 1 ? '' : 's'}` : ''}` : key === 'source' ? captureLabel(value) : key === 'punch' ? punchLabel(value) : key === 'cnic_presence' ? value === 'missing' ? 'Missing' : 'Present' : key === 'unknown_synced' ? 'CNIC on synced user' : value}<Icon name="x" /></button>)}
             {filters.ords_statuses.map((status) => <button type="button" key={status} onClick={() => setFilters({ ...filters, ords_statuses: filters.ords_statuses.filter((item) => item !== status) })}>Oracle: {humanizeStatus(status)}<Icon name="x" /></button>)}
             {filters.notify_statuses.map((status) => <button type="button" key={`notify-${status}`} onClick={() => setFilters({ ...filters, notify_statuses: filters.notify_statuses.filter((item) => item !== status) })}>Phone: {notifyStatusLabels[status]}<Icon name="x" /></button>)}
             <button className="text-button" type="button" onClick={resetFilters}>Clear all</button>
           </div>
         )}
 
-        {notifySummary && <CheckinNotifySummary summary={notifySummary} toast={toast} onChanged={() => void refreshFeed(true)} />}
-        {(error || validationError) && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{validationError || error}</span><button className="button secondary" type="button" onClick={() => void replaceFeed()}>Retry</button></div>}
+        {notifySummary && <CheckinNotifySummary summary={notifySummary} toast={toast} onChanged={refreshNotifications} />}
+        {(error || validationError) && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{validationError || error}</span><button className="button secondary" type="button" onClick={replaceFeed}>Retry</button></div>}
         <UnknownSyncedRelease active={Boolean(filters.unknown_synced)} onToggle={() => { setSelected(new Map()); setFilters((current) => ({ ...current, unknown_synced: current.unknown_synced ? '' : 'true' })) }} selectedIds={[...selected.keys()]} clearSelection={() => setSelected(new Map())} refresh={refreshDirectProgress} toast={toast} />
-        <DirectOrdsSend selected={[...selected.values()]} clearSelection={() => setSelected(new Map())} refresh={refreshDirectProgress} openRequest={singleSendRequest} selectControl={<label className="attendance-select-all"><input type="checkbox" checked={selectableRows.length > 0 && selectableRows.every((row) => selected.has(row.id))} disabled={!selectableRows.length || selected.size >= 500 && !selectableRows.every((row) => selected.has(row.id))} onChange={(event) => setSelected((current) => { const next = new Map(current); selectableRows.forEach((row) => { if (event.target.checked && next.size < 500) next.set(row.id, row); else if (!event.target.checked) next.delete(row.id) }); return next })} /> Select loaded punches</label>} />
+        <DirectOrdsSend selected={[...selected.values()]} single={singleSend} clearSelection={() => setSelected(new Map())} refresh={refreshDirectProgress} openRequest={singleSendRequest} selectControl={<label className="attendance-select-all"><input type="checkbox" checked={selectableRows.length > 0 && selectableRows.every((row) => selected.has(row.id))} disabled={!selectableRows.length || selected.size >= 500 && !selectableRows.every((row) => selected.has(row.id))} onChange={(event) => setSelected((current) => { const next = new Map(current); selectableRows.forEach((row) => { if (event.target.checked && next.size < 500) next.set(row.id, row); else if (!event.target.checked) next.delete(row.id) }); return next })} /> Select loaded punches</label>} />
         <div className="sr-only" aria-live="polite">{announcement}</div>
         <div ref={topSentinel} className="attendance-top-sentinel" aria-hidden="true" />
-        {pendingRows.length > 0 && <button className="attendance-new-events" type="button" onClick={revealPending}><Icon name="pulse" /> {pendingRows.length} new event{pendingRows.length === 1 ? '' : 's'} · Show newest</button>}
+        {pendingRows.length > 0 && <button className="attendance-new-events" type="button" onClick={revealPending}><Icon name="pulse" /> {pendingCursor != null ? `More than ${pendingRows.length.toLocaleString()} new events` : `${pendingRows.length.toLocaleString()} new event${pendingRows.length === 1 ? '' : 's'}`} · Show newest</button>}
 
         <div className="attendance-event-list" aria-busy={loading || refreshing} aria-label="Live attendance events">
           <div className="attendance-event-head" aria-hidden="true"><span /><span>Employee</span><span>Event</span><span>Terminal</span><span>Capture</span><span>Oracle delivery</span><span /></div>
@@ -482,11 +676,11 @@ function AllAttendanceEvents({
                   <StatusBadge state={row.force_release?.needs_attention ? 'Needs attention' : row.force_release && ['PENDING', 'IN_FLIGHT', 'FAILED_RETRYABLE'].includes(row.ords_status) ? 'Waiting for Oracle' : row.ords_status} />
                   {(row.cnic_not_linked ?? (!identity.cnic_masked && !row.direct_ords_identity?.cnic_source)) && <StatusBadge state="CNIC_NOT_LINKED" />}
                   {row.force_release && <ForcedPill evidence={row.force_release} />}
-                  <CheckinNotifyPill row={row} toast={toast} onChanged={() => void refreshFeed(true)} />
+                  <CheckinNotifyPill row={row} toast={toast} onChanged={refreshNotifications} />
                   {row.release_state && row.release_state !== 'NOT_APPLICABLE' && <StatusBadge state={row.release_state_label || row.release_state} />}
                   <small>{row.release_state === 'RELEASED' && row.effective_identity_downstream_confirmed_at ? `Oracle and downstream verified ${relativeTime(row.effective_identity_downstream_confirmed_at)}` : row.oracle_confirmed_at ? `${row.release_state && row.release_state !== 'NOT_APPLICABLE' ? 'Original disposition confirmed' : 'Confirmed'} ${relativeTime(row.oracle_confirmed_at)}` : row.release_lock_reason ? explainReleaseLock(row.release_lock_reason) : 'Confirmation pending'}</small>
                   {row.release_state === 'ELIGIBLE' && row.release_target_user_key && row.release_connector_id && <button className="text-button" type="button" onClick={() => onReviewEmployee(row)}>Review employee</button>}
-                  {canSelect(row) && <button className="text-button" type="button" onClick={() => { setSelected(new Map([[row.id, row]])); setSingleSendRequest((value) => value + 1) }}>Send to ORDS</button>}
+                  {canSelect(row) && <button className="text-button" type="button" onClick={() => { setSingleSend(row); setSingleSendRequest((value) => value + 1) }}>Send to ORDS</button>}
                   {row.direct_ords_identity?.exclusion === 'INVALID_EVENT_UID' && !row.oracle_confirmed_at && <small className="attention-copy">Older punch ID needs repair before Oracle can accept it.</small>}
                   {(row.direct_ords_identity?.exclusion === 'CLOCK_INVALID' || row.direct_ords_identity?.exclusion === 'TIME_IMPOSSIBLE') && !row.oracle_confirmed_at && <small className="attention-copy">Invalid punch time; it is never sent to Oracle.</small>}
                   {row.direct_ords_identity?.punch_time_cnic === 'DIFFERS' && !row.oracle_confirmed_at && <small className="attention-copy">CNIC changed since this punch; sending asks which CNIC to use.</small>}
@@ -498,9 +692,9 @@ function AllAttendanceEvents({
               </article>
             )
           })}
-          {!loading && !rows.length && !error && !validationError && <div className="empty-state"><Icon name={filtered.length ? 'search' : 'clock'} /><h3>{filtered.length ? 'No attendance matches these filters' : 'No attendance events yet'}</h3><p>{filtered.length ? 'Remove filters or choose a wider PKT range.' : 'Live events will appear here without changing terminal history.'}</p>{filtered.length > 0 && <button className="button secondary" type="button" onClick={resetFilters}>Clear filters</button>}</div>}
+          {!loading && !rows.length && !error && !validationError && <div className="empty-state"><Icon name={activeFilterCount ? 'search' : 'clock'} /><h3>{activeFilterCount ? 'No attendance matches these filters' : 'No attendance events yet'}</h3><p>{activeFilterCount ? 'Remove filters or choose a wider PKT range.' : 'Live events will appear here without changing terminal history.'}</p>{activeFilterCount > 0 && <button className="button secondary" type="button" onClick={resetFilters}>Clear filters</button>}</div>}
         </div>
-        <div className="load-more attendance-pagination"><label>Rows per load<select value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setRows([]); setNextCursor(null) }}><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="250">250</option><option value="500">500</option></select></label>{nextCursor && <button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadOlder()}>{loadingMore ? 'Loading older events…' : 'Load older events'}</button>}<small>{rows.length.toLocaleString()} events loaded in this browser</small></div>
+        <div className="load-more attendance-pagination"><label>Rows per load<select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value))}><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="250">250</option><option value="500">500</option></select></label>{nextCursor != null && !loading && <button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadOlder()}>{loadingMore ? 'Loading older events…' : 'Load older events'}</button>}<small>{rows.length.toLocaleString()} events loaded in this browser</small></div>
       </section>
     </div>
   )
