@@ -1,5 +1,5 @@
 // The classic dashboard is the main app again and is served at /.
-// The new screens are a preview at /new/ (see docs/add-classic-screens.md).
+// The new screens are a preview at /new/ (see docs/add-ui-paths.md).
 
 /** Router basename and URL prefix of this app. Empty because it is served at /; matches `base` in vite.config.ts. */
 export const CLASSIC_BASE = ''
