@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session
 
 from zk_add.audit import append_audit
 from zk_add.db import SessionLocal
-from zk_add.models import Connector, ZKTDevice
+from zk_add.models import Connector
 from zk_add.provisioning import (
     HARDWARE_PROFILE,
     TERMINAL_STATES,
@@ -986,18 +986,9 @@ async def confirm_terminal_binding(
             status_code=409,
             detail="Observed terminal serial changed; refresh the authenticated terminal evidence.",
         )
-    # A board removed from ADD keeps its serials (for its undelivered punches'
-    # provenance), so it never pins the terminal against its replacement.
-    collision = db.scalar(
-        select(ZKTDevice)
-        .join(Connector, Connector.id == ZKTDevice.connector_id)
-        .where(
-            ZKTDevice.confirmed_serial == body.observed_serial,
-            ZKTDevice.id != zkt.id,
-            Connector.removed_at.is_(None),
-        )
-    )
-    if collision:
+    from zk_add.redundancy import binding_conflicts
+
+    if binding_conflicts(db, zkt, body.observed_serial, ("confirmed_serial",)):
         raise HTTPException(status_code=409, detail="That terminal serial is already pinned.")
     zkt.expected_serial = body.observed_serial
     zkt.confirmed_serial = body.observed_serial

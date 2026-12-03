@@ -140,6 +140,11 @@ WORDS: dict[str, tuple[str, str, str, str]] = {'ADD_MESSAGE_PROCESSING_FAILED': 
                  "isn't working.",
                  'Ask someone at the place to check the link box has power and the internet works. Check-ins stay '
                  'saved on the machine.'),
+ 'BACKUP_OFFLINE': ('link_box',
+                    'Backup link box not reporting',
+                    'The backup link box at this place has stopped reporting. The main link box still sends '
+                    'check-ins.',
+                    'Ask someone at the place to check the backup link box has power and the internet works.'),
  'ESP_PRESERVATION_UNVERIFIED': ('storage',
                                  'Link box memory not checked yet',
                                  'A memory problem was closed by hand, but the link box has not yet shown its '

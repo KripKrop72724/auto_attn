@@ -10,7 +10,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from zk_add.audit import append_audit
@@ -187,7 +187,13 @@ def serialize_comm_key_state(session: Session, connector: Connector) -> dict:
         and (zkt.confirmed_serial or zkt.expected_serial)
     )
     terminal_write_reason = None
-    if not connector.comm_key_capable:
+    from zk_add.redundancy import is_grouped
+
+    if is_grouped(connector):
+        # A key written through one board would lock the other board out.
+        terminal_write = False
+        terminal_write_reason = "GROUPED_TERMINAL_KEY"
+    elif not connector.comm_key_capable:
         terminal_write_reason = "FIRMWARE_UPDATE_REQUIRED"
     elif not zkt or not (zkt.confirmed_serial or zkt.expected_serial):
         terminal_write_reason = "TERMINAL_SERIAL_REQUIRED"
@@ -224,17 +230,9 @@ def _validate_expected_terminal(
     known = zkt.confirmed_serial or zkt.expected_serial or zkt.serial
     if known and expected_serial != known:
         raise ValueError("Expected terminal serial does not match the connector binding evidence.")
-    collision = session.scalar(
-        select(ZKTDevice).where(
-            ZKTDevice.id != zkt.id,
-            or_(
-                ZKTDevice.serial == expected_serial,
-                ZKTDevice.expected_serial == expected_serial,
-                ZKTDevice.confirmed_serial == expected_serial,
-            ),
-        )
-    )
-    if collision:
+    from zk_add.redundancy import binding_conflicts
+
+    if binding_conflicts(session, zkt, expected_serial):
         raise ValueError("Expected terminal serial is already associated with another connector.")
     return zkt, known is None
 
@@ -355,6 +353,10 @@ def create_comm_key_change(
     if command_active:
         raise ValueError(f"Device already has active command {command_active.command_id}.")
     if mode == "ESP_AND_TERMINAL":
+        from zk_add.redundancy import grouped_terminal_key, is_grouped
+
+        if is_grouped(connector):
+            raise grouped_terminal_key()
         if not connector.comm_key_capable:
             raise ValueError("ESP and terminal rotation requires capable firmware first.")
         if not zkt or not zkt.online or zkt.connection_state != "ONLINE":

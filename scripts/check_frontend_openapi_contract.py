@@ -163,6 +163,11 @@ def main() -> None:
     assert "get" in paths["/api/v1/removed-devices"]
     device_list = {row["name"] for row in paths["/api/v1/devices"]["get"]["parameters"]}
     assert "include_removed" in device_list
+    # -DUP backups: link, unlink and promote are one click (no password or reason).
+    redundancy = request_schema(spec, "/api/v1/devices/{connector_id}/redundancy", "post")
+    assert {"action", "primary_connector_id", "idempotency_key"} == set(redundancy["properties"])
+    assert set(redundancy.get("required", [])) == {"action", "idempotency_key"}
+    assert set(redundancy["properties"]["action"]["enum"]) == {"LINK", "UNLINK", "PROMOTE"}
     print("Frontend OpenAPI safety contracts are synchronized.")
 
 

@@ -1624,6 +1624,13 @@ async def update_device_spare_state(
     db, context = auth
     connector = connector_or_404(db, connector_id)
     previous = connector.is_spare
+    if previous != body.spare and connector.redundancy_role != "STANDALONE":
+        # A spare is out of the fleet; a main device or backup must leave its
+        # -DUP group first so the other board is not left half-linked.
+        raise HTTPException(status_code=409, detail={
+            "code": "UNLINK_FIRST",
+            "message": "This device is linked as a main device or backup. Unlink it first (UNLINK_FIRST).",
+        })
     if previous != body.spare:
         connector.is_spare = body.spare
         connector.updated_at = utc_now()
@@ -1643,6 +1650,50 @@ async def update_device_spare_state(
             "device",
             {"connector_id": connector.connector_id, "is_spare": connector.is_spare},
         )
+    return serialize_connector(connector)
+
+
+from pydantic import BaseModel as _RedundancyModel, Field as _RedundancyField  # noqa: E402
+
+
+class DeviceRedundancyRequest(_RedundancyModel):
+    """LINK this board as a backup of a main device, UNLINK it, or PROMOTE it to main."""
+
+    action: Literal["LINK", "UNLINK", "PROMOTE"]
+    # The main device's connector_id (uuid); LINK only.
+    primary_connector_id: str | None = _RedundancyField(default=None, min_length=1, max_length=100)
+    idempotency_key: str = _RedundancyField(min_length=8, max_length=120)
+
+
+@app.post("/api/v1/devices/{connector_id}/redundancy")
+async def update_device_redundancy(
+    request: Request,
+    connector_id: str,
+    body: DeviceRedundancyRequest,
+    auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
+):
+    """One click, like the spare toggle: no password (owner decision, October).
+
+    Refusals answer {"detail": {"code", "message"}}: 409 SELF_LINK, BACKUP_CHAIN,
+    NOT_IN_SERVICE, IS_SPARE, FAMILY_MISMATCH, UNLINK_FIRST, NOT_A_BACKUP,
+    ADMIN_LEASE_ACTIVE, USER_DELETION_RUNNING, RECONCILIATION_RUNNING; 404/422
+    PRIMARY_NOT_FOUND. A repeat that already holds changes nothing.
+    """
+    from zk_add.redundancy import apply_redundancy_action
+
+    db, context = auth
+    connector = connector_or_404(db, connector_id)
+    changed, members = apply_redundancy_action(
+        db, connector, action=body.action, primary_connector_id=body.primary_connector_id,
+        actor=context.username, ip_address=client_ip(request), idempotency_key=body.idempotency_key,
+    )
+    if changed:
+        db.commit()
+        for member in members:
+            await browser_events.publish("device", {
+                "connector_id": member.connector_id,
+                "redundancy_role": member.redundancy_role,
+            })
     return serialize_connector(connector)
 
 
@@ -1884,13 +1935,11 @@ async def confirm_device_terminal_binding(
             status_code=409,
             detail="Observed terminal serial changed; refresh the authenticated terminal evidence.",
         )
-    collision = db.scalar(
-        select(ZKTDevice).where(
-            ZKTDevice.confirmed_serial == body.observed_serial,
-            ZKTDevice.id != zkt.id,
-        )
-    )
-    if collision:
+    # Removed boards and this board's linked -DUP partner do not count, so a
+    # backup can confirm its own binding to the terminal it shares.
+    from zk_add.redundancy import binding_conflicts
+
+    if binding_conflicts(db, zkt, body.observed_serial, ("confirmed_serial",)):
         raise HTTPException(status_code=409, detail="That terminal serial is already pinned.")
 
     zkt.expected_serial = body.observed_serial
@@ -1988,17 +2037,9 @@ async def replace_device_terminal_binding(
             status_code=409,
             detail="A current authenticated replacement-terminal observation is required.",
         )
-    collision = db.scalar(
-        select(ZKTDevice).where(
-            ZKTDevice.id != zkt.id,
-            or_(
-                ZKTDevice.serial == body.observed_serial,
-                ZKTDevice.expected_serial == body.observed_serial,
-                ZKTDevice.confirmed_serial == body.observed_serial,
-            ),
-        )
-    )
-    if collision:
+    from zk_add.redundancy import binding_conflicts
+
+    if binding_conflicts(db, zkt, body.observed_serial):
         raise HTTPException(
             status_code=409,
             detail="That replacement terminal serial is already associated with another connector.",
