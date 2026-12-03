@@ -180,19 +180,31 @@ describe('Fleet loading and errors', () => {
 })
 
 describe('Device drawer routing', () => {
-  it('closes with replace navigation so Back does not reopen it', async () => {
+  it('closes by stepping back to the fleet entry, so one Back then leaves the fleet', async () => {
     render(<App />)
     await showList()
-    const before = window.history.length
+    const fleetIndex = (window.history.state as { idx?: number } | null)?.idx
     fireEvent.click(screen.getByRole('button', { name: 'Inspect Swat 01' }))
     expect(await screen.findByRole('dialog', { name: 'Swat 01' })).toBeTruthy()
     expect(window.location.pathname).toBe('/fleet/connector-swat')
-    expect(window.history.length).toBe(before + 1)
+    expect((window.history.state as { idx?: number }).idx).toBe((fleetIndex ?? 0) + 1)
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Swat 01' })).getByRole('button', { name: 'Close dialog' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await waitFor(() => expect(window.location.pathname).toBe('/fleet'))
+    // Back to the original /fleet entry: no second /fleet entry was added and
+    // the drawer entry is now ahead of us, so Back cannot reopen it.
+    expect((window.history.state as { idx?: number }).idx).toBe(fleetIndex)
+  })
+
+  it('closes a deep-linked drawer with replace navigation', async () => {
+    window.history.replaceState({}, '', '/fleet/connector-swat')
+    render(<App />)
+    expect(await screen.findByRole('dialog', { name: 'Swat 01' })).toBeTruthy()
+    const before = window.history.length
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Swat 01' })).getByRole('button', { name: 'Close dialog' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     expect(window.location.pathname).toBe('/fleet')
-    // The drawer entry was replaced, not followed by a new /fleet entry.
-    expect(window.history.length).toBe(before + 1)
+    expect(window.history.length).toBe(before)
   })
 
   it('explains a deep link to a device ADD does not have', async () => {
@@ -253,10 +265,35 @@ describe('Device drawer routing', () => {
     const stream = await waitFor(() => EventSourceStub.latest as EventSourceStub)
     for (let index = 0; index < 20; index += 1) {
       fleet = [main, { ...dup, last_seen_at: new Date().toISOString() }, swat]
-      act(() => { stream.emit('heartbeat'); stream.emit('log'); stream.emit('alert') })
+      act(() => { stream.emit('heartbeat'); stream.emit('log') })
       await act(async () => { await vi.advanceTimersByTimeAsync(500) })
     }
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
     expect(detailReads()).toBe(baseline)
+  })
+
+  it('reloads the open drawer for command and alert events, at most once per interval', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    render(<App />)
+    await showList()
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect Swat 01' }))
+    await screen.findByRole('dialog', { name: 'Swat 01' })
+    const detailReads = () => fetchMock.mock.calls.filter(([input]) => String(input) === '/api/v1/devices/connector-swat').length
+    await waitFor(() => expect(detailReads()).toBeGreaterThan(0))
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+    const baseline = detailReads()
+    const stream = await waitFor(() => EventSourceStub.latest as EventSourceStub)
+    // A restart moves through QUEUED -> SENT -> DONE: the drawer must follow it.
+    act(() => stream.emit('command_update'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_500) })
+    expect(detailReads()).toBe(baseline + 1)
+    // A burst of command and alert events is coalesced, not one reload each.
+    for (let index = 0; index < 10; index += 1) {
+      act(() => { stream.emit('command_update'); stream.emit('alert'); stream.emit('heartbeat') })
+      await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+    expect(detailReads()).toBeGreaterThan(baseline + 1)
+    expect(detailReads()).toBeLessThanOrEqual(baseline + 3)
   })
 })

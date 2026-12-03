@@ -139,6 +139,11 @@ describe('FleetMap', () => {
     expect(screen.getByText('Running on backup')).toBeTruthy()
     expect(screen.getByText('Backup · Online')).toBeTruthy()
     expect(screen.getAllByRole('button', { name: /Manage users/ })).toHaveLength(1)
+    // Marker and headline agree with the row: a warning, never critical red.
+    expect(screen.getByRole('button', { name: /Peshawar, 1 device, Needs attention/ })).toBeTruthy()
+    const headline = screen.getByText('1 of 1 device needs attention')
+    expect(headline.className).toContain('pattern-waiting')
+    expect(headline.className).not.toContain('pattern-blocked')
   })
 
   it('renders safe loading and empty states', () => {

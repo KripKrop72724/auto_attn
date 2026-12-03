@@ -107,6 +107,25 @@ describe('fleet location aggregation', () => {
     expect(islamabad).toMatchObject({ total: 2, online: 1, warnings: 1, attention: 1, pattern: 'waiting' })
   })
 
+  it('shows a main device running on its backup as a warning, not critical', () => {
+    const main = device({ connector_id: 'main', zone_id: 'ZONE-PESHAWAR-06', zone_name: 'Peshawar', display_name: 'Peshawar 06', state: 'OFFLINE', connected: false,
+      redundancy: { role: 'PRIMARY', primary_connector_id: null, primary_display_name: null, backup_connector_ids: ['dup'], group_state: 'OK', dup_name: false } })
+    const dup = device({ connector_id: 'dup', zone_id: 'ZONE-PESHAWAR-06-DUP', zone_name: 'Peshawar', display_name: 'Peshawar 06-DUP',
+      redundancy: { role: 'BACKUP', primary_connector_id: 'main', primary_display_name: 'Peshawar 06', backup_connector_ids: [], group_state: 'OK', dup_name: true } })
+    const peshawar = groupFleetLocations([main, dup]).groups.find((group) => group.definition.id === 'peshawar')
+    expect(peshawar).toMatchObject({ total: 1, backups: 1, online: 0, attention: 1, pattern: 'waiting' })
+    // With the backup also down, the site is a critical outage again.
+    const down = groupFleetLocations([main, { ...dup, state: 'OFFLINE', connected: false }]).groups.find((group) => group.definition.id === 'peshawar')
+    expect(down).toMatchObject({ attention: 1, pattern: 'blocked' })
+  })
+
+  it('counts attention with the headline rule: an unknown state needs attention', () => {
+    const result = groupFleetLocations([
+      device({ connector_id: 'peshawar-two', zone_id: 'ZONE-PESHAWAR-02', zone_name: 'Peshawar', display_name: 'Peshawar 02', state: 'UNKNOWN' }),
+    ])
+    expect(result.groups[0]).toMatchObject({ total: 1, online: 0, attention: 1, pattern: 'waiting' })
+  })
+
   it('preserves unknown and nullable device data without inventing a pin', () => {
     const result = groupFleetLocations([
       device({ connector_id: 'unknown', zone_id: 'ZONE-UNKNOWN', zone_name: '', display_name: 'New branch', state: 'UNEXPECTED', last_seen_at: null }),

@@ -1,7 +1,7 @@
 import { deviceActivity } from '../hikvisionHealth'
 import { useEffect, useMemo, useState, type CSSProperties } from 'react'
 import pakistanMapUrl from '../assets/pakistan-operations-map.svg'
-import { deviceNeedsAttention, devicePattern, groupFleetLocations, type FleetLocationGroup, type FleetLocationId } from '../fleetLocations'
+import { deviceNeedsAttention, fleetDevicePattern, fleetPattern, groupFleetLocations, type FleetLocationGroup, type FleetLocationId } from '../fleetLocations'
 import { isBackup, isDeviceOnline, runningOnBackup } from '../lib/redundancy'
 import { Icon } from '../Icon'
 import { firmwareLabel, humanizeStatus, type StatusPattern } from '../status'
@@ -51,7 +51,7 @@ function DeviceRows({
   return <div className="fleet-location-devices">
     {devices.map((device) => {
       const onBackup = runningOnBackup(device, allDevices)
-      const pattern = onBackup ? 'waiting' : devicePattern(device)
+      const pattern = fleetDevicePattern(device, allDevices)
       const backup = isBackup(device)
       return <article className={`fleet-location-device pattern-${pattern} ${backup ? 'is-backup' : ''}`} key={device.connector_id}>
         <button className="fleet-location-device-main" onClick={() => onInspect(device)} aria-label={`Inspect ${device.display_name}`}>
@@ -103,8 +103,10 @@ export function FleetMap({ devices, loading, onInspect, onManageUsers, formatRel
   const attention = counted.filter(deviceNeedsAttention).length
   const unmappedAttention = unmapped.filter((device) => !isBackup(device) && deviceNeedsAttention(device)).length
   const unmappedCount = unmapped.filter((device) => !isBackup(device)).length
+  // Same predicate and pattern rule as each location, so the headline and the
+  // markers agree; a site running on its backup is a warning, not critical.
   const nationalPattern: StatusPattern = attention
-    ? counted.some((device) => devicePattern(device) === 'blocked') ? 'blocked' : 'waiting'
+    ? fleetPattern(counted, devices)
     : counted.length ? 'confirmed' : 'notice'
   const markerStyle = (group: FleetLocationGroup) => ({
     '--marker-x': `${group.definition.mapX}%`,

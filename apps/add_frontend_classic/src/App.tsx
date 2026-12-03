@@ -1137,26 +1137,32 @@ function DashboardApp() {
 
   const inspectDevice = (device: Device) => {
     setDrawer(device)
-    navigate(routePath('fleet', device.connector_id))
+    navigate(routePath('fleet', device.connector_id), { state: { fromFleet: true } })
   }
 
-  // Replace, so Back after closing does not reopen the drawer.
+  // Opened from the fleet: step back to that entry, so the history holds one
+  // /fleet and Back after closing neither reopens the drawer nor stalls.
+  // Opened from a deep link: replace, so Back does not reopen it either.
+  const leaveDrawer = () => {
+    if ((location.state as { fromFleet?: boolean } | null)?.fromFleet) navigate(-1)
+    else navigate('/fleet', { replace: true })
+  }
   const closeDevice = () => {
     setDrawer(null)
-    navigate('/fleet', { replace: true })
+    leaveDrawer()
   }
 
   // Switching between a main device and its backup replaces the entry too.
   const openDeviceById = (connectorId: string) => {
     const match = deviceSnapshots.get(connectorId)
     if (match) setDrawer(match)
-    navigate(routePath('fleet', connectorId), { replace: true })
+    navigate(routePath('fleet', connectorId), { replace: true, state: location.state })
   }
 
   const deviceRemoved = async (device: Device, result: RemoveDeviceResult) => {
     removedHere.current.add(device.connector_id)
     setDrawer(null)
-    navigate('/fleet', { replace: true })
+    leaveDrawer()
     deviceSnapshots.remove(device.connector_id)
     toast.notice(`${device.display_name} was removed from ADD${result.promoted?.display_name ? `. ${result.promoted.display_name} is now the main device` : ''}.`)
     await refreshFleet()
@@ -1180,7 +1186,7 @@ function DashboardApp() {
         {view === 'firmware' && <Suspense fallback={<WorkspaceLoading label="Opening firmware" />}>{firmwareSection(location.search) === 'prepare' ? <FirmwareProvisioning revision={revisions.provisioning} toast={toast} username={username} onSection={(section) => navigate(`/firmware?tab=${section}`)} /> : <FirmwareView devices={devices} revision={revisions.firmware} toast={toast} section={firmwareSection(location.search)} onSection={(section) => navigate(`/firmware?tab=${section}`)} />}</Suspense>}
         {view === 'alerts' && <Suspense fallback={<WorkspaceLoading label="Opening alerts" />}><AlertsView devices={devices.filter((device) => !device.is_spare)} toast={toast} revision={revisions.alert} /></Suspense>}
       </AppShell>
-      {drawer && <Suspense fallback={null}><DeviceDrawer key={drawer.connector_id} seed={drawer} revision={revisions.resync} logRevision={revisions.log} custodyRevision={revisions.attendance + revisions.reconciliation} onClose={closeDevice} onManageUsers={manageUsers} onInventoryChanged={refreshFleet} onRemoved={deviceRemoved} onOpenDevice={openDeviceById} toast={toast} /></Suspense>}
+      {drawer && <Suspense fallback={null}><DeviceDrawer key={drawer.connector_id} seed={drawer} revision={revisions.resync + revisions.command + revisions.alert} logRevision={revisions.log} custodyRevision={revisions.attendance + revisions.reconciliation} onClose={closeDevice} onManageUsers={manageUsers} onInventoryChanged={refreshFleet} onRemoved={deviceRemoved} onOpenDevice={openDeviceById} toast={toast} /></Suspense>}
       {toast.toast && createPortal(
         <div className={`toast pattern-${toast.toast.kind === 'error' ? 'blocked' : 'confirmed'}`} role={toast.toast.kind === 'error' ? 'alert' : 'status'} aria-live={toast.toast.kind === 'error' ? 'assertive' : 'polite'}>
           <Icon name={toast.toast.kind === 'error' ? 'alert' : 'check'} />

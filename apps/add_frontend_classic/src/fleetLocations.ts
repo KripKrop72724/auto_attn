@@ -1,3 +1,4 @@
+import { isBackup, runningOnBackup } from './lib/redundancy'
 import { isOnlineState, normalizedStatus, statusPattern, terminalLinkNeedsAttention, terminalLinkPattern, type StatusPattern } from './status'
 import type { Device } from './types'
 
@@ -123,14 +124,25 @@ export function devicePattern(device: Pick<Device, 'state' | 'terminal_link'>): 
 export const deviceNeedsAttention = (device: Pick<Device, 'state' | 'terminal_link'>) =>
   !isOnlineState(device.state) || terminalLinkNeedsAttention(device.terminal_link?.state)
 
-// Backup (-DUP) boards ride along with their main device: they are listed,
-// but are not counted as devices of their own.
-const isBackupRow = (device: Device) => device.redundancy?.role === 'BACKUP'
+/**
+ * The pattern the fleet shows for one device. A main device that is down while
+ * its backup still sends attendance is a warning, not a critical outage.
+ */
+export const fleetDevicePattern = (device: Device, devices: readonly Device[]): StatusPattern =>
+  runningOnBackup(device, devices) ? 'waiting' : devicePattern(device)
 
-const aggregatePattern = (devices: Device[]) => devices.filter((device) => !isBackupRow(device)).reduce<StatusPattern>((worst, device) => {
-  const current = devicePattern(device)
-  return patternRank[current] > patternRank[worst] ? current : worst
-}, 'confirmed')
+/**
+ * Worst pattern of the counted (non-backup) devices, using the same ATTENTION
+ * rule as the counts: a device that needs attention is never shown calmer than
+ * 'waiting', whatever its state maps to.
+ */
+export function fleetPattern(counted: readonly Device[], devices: readonly Device[]): StatusPattern {
+  return counted.reduce<StatusPattern>((worst, device) => {
+    let current = fleetDevicePattern(device, devices)
+    if (deviceNeedsAttention(device) && patternRank[current] < patternRank.waiting) current = 'waiting'
+    return patternRank[current] > patternRank[worst] ? current : worst
+  }, 'confirmed')
+}
 
 const newestContact = (devices: Device[]) => devices.reduce<string | null>((latest, device) => {
   if (!device.last_seen_at) return latest
@@ -155,8 +167,10 @@ export function groupFleetLocations(devices: Device[]): FleetLocationResult {
   const groups = fleetLocationDefinitions.flatMap((definition) => {
     const rows = grouped.get(definition.id)
     if (!rows?.length) return []
-    const pattern = aggregatePattern(rows)
-    const counted = rows.filter((device) => !isBackupRow(device))
+    // Backup (-DUP) boards ride along with their main device: they are listed,
+    // but are not counted as devices of their own.
+    const counted = rows.filter((device) => !isBackup(device))
+    const pattern = fleetPattern(counted, devices)
     return [{
       definition,
       devices: rows,
@@ -165,8 +179,8 @@ export function groupFleetLocations(devices: Device[]): FleetLocationResult {
       backups: rows.length - counted.length,
       online: counted.filter((device) => isOnlineState(device.state)).length,
       warnings: counted.filter((device) => normalizedStatus(device.state).toUpperCase() === 'ONLINE_WITH_WARNINGS').length,
-      // Warnings rank as 'notice', so they never count as attention.
-      attention: counted.filter((device) => devicePattern(device) === 'blocked' || devicePattern(device) === 'waiting').length,
+      // The headline's rule: online with warnings never counts as attention.
+      attention: counted.filter(deviceNeedsAttention).length,
       lastSeenAt: newestContact(rows),
     }]
   })

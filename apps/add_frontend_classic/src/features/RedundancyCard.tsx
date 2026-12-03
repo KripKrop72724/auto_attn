@@ -1,7 +1,7 @@
-import { useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Dialog, idempotency, relativeTime } from '../App'
 import { Icon } from '../Icon'
-import { changeRedundancy, explainLifecycleError, type LifecycleFailure } from '../lib/deviceLifecycleApi'
+import { changeRedundancy, explainLifecycleError, fetchRemovalPreview, type LifecycleFailure } from '../lib/deviceLifecycleApi'
 import {
   backupsOf, groupProblem, isBackup, isDeviceOnline, isPrimary, offlineLongerThan, primaryOf,
 } from '../lib/redundancy'
@@ -198,6 +198,88 @@ export function sameTerminalDevices(device: Device, devices: readonly Device[]) 
   return devices.filter((row) => row.connector_id !== device.connector_id && row.zkt?.serial === serial)
 }
 
+/** Why "Keep both" cannot be used with this other board, or null when it can. */
+const linkBlockedReason = (other: Device) => other.is_spare
+  ? `${other.display_name} is a spare. Return it to the active fleet first.`
+  : isBackup(other) ? `${other.display_name} is already a backup, so it cannot be a main device.` : null
+
+/**
+ * The other board is not in the device list (for example it was hidden, or the
+ * list is still loading). Asks the server which device claims the terminal.
+ */
+function UnlistedClaimants({
+  device,
+  onOpenDevice,
+  onRemoveDevice,
+  onChanged,
+}: {
+  device: Device
+  onOpenDevice: (connectorId: string) => void
+  onRemoveDevice: (target: DeviceRef & Partial<Device>) => void
+  onChanged: () => Promise<void>
+}) {
+  const [claimants, setClaimants] = useState<DeviceRef[] | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  const [refreshing, setRefreshing] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    setClaimants(null)
+    setFailed(false)
+    fetchRemovalPreview(device.connector_id, controller.signal)
+      .then((preview) => {
+        if (controller.signal.aborted) return
+        setClaimants((preview?.serial_also_claimed_by || []).filter((row) => row?.connector_id && row.connector_id !== device.connector_id))
+      })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true) })
+    return () => controller.abort()
+  }, [device.connector_id, attempt])
+  const refresh = async () => {
+    setRefreshing(true)
+    try { await onChanged() } finally { setRefreshing(false) }
+    setAttempt((value) => value + 1)
+  }
+  const refreshButton = <button type="button" className="button secondary small" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? 'Checking…' : 'Check again'}</button>
+  if (!claimants && !failed) return <p role="status">Finding the other device…</p>
+  if (claimants && claimants.length > 0) {
+    return <>{claimants.map((other) => <div className="quarantine-resolution-other" key={other.connector_id}>
+      <p>
+        <strong>{other.display_name || other.connector_id}</strong> reads the same terminal.{' '}
+        <button type="button" className="text-button" onClick={() => onOpenDevice(other.connector_id)}>Open {other.display_name || 'that device'}</button>
+      </p>
+      <div className="quarantine-resolution-options">
+        <section>
+          <h4>Replace the old board</h4>
+          <p>Use this when {other.display_name || 'that board'} was taken off the terminal. Removing it lets this board send attendance.</p>
+          <button type="button" className="button destructive-outline small" onClick={() => onRemoveDevice({ ...other, display_name: other.display_name || other.connector_id })}>Remove the old board from ADD</button>
+        </section>
+        <section>
+          <h4>Keep both</h4>
+          <p>To keep both boards on the terminal, open {other.display_name || 'that device'} and check it is in the active fleet, then link this board as its backup.</p>
+          {refreshButton}
+        </section>
+      </div>
+    </div>)}</>
+  }
+  return <>
+    <p>{failed
+      ? 'ADD could not check which other device reads this terminal. Check again in a moment.'
+      : 'ADD could not find the other device that reads this terminal. It may have just been removed. Check again to reload the fleet.'}</p>
+    <div className="quarantine-resolution-options">
+      <section>
+        <h4>Check again</h4>
+        <p>Reload the fleet. If the other board was removed, this board is no longer blocked.</p>
+        {refreshButton}
+      </section>
+      <section>
+        <h4>This board is not used any more</h4>
+        <p>Only if this board was taken off the terminal. Removing it does not get attendance flowing.</p>
+        <button type="button" className="button destructive-outline small" onClick={() => onRemoveDevice(device)}>Remove this board from ADD</button>
+      </section>
+    </div>
+  </>
+}
+
 /**
  * A board blocked because another device reads the same terminal. Offers the
  * two real fixes side by side: remove the old board, or keep both as a pair.
@@ -228,13 +310,11 @@ export function QuarantineResolution({
     <article className="detail-card wide pattern-waiting quarantine-resolution" aria-labelledby={`quarantine-${device.connector_id}`}>
       <p className="eyebrow">BLOCKED AS A DUPLICATE</p>
       <h3 id={`quarantine-${device.connector_id}`}>Another device reads the same terminal{device.zkt?.serial ? ` (${device.zkt.serial})` : ''}</h3>
-      {others.length === 0 && <>
-        <p>ADD blocked this board because another device claims the same terminal, but that device is not in the fleet list. It may be a spare or not loaded yet.</p>
-        <div className="redundancy-actions">
-          <button type="button" className="button destructive-outline small" onClick={() => onRemoveDevice(device)}>Remove this board from ADD</button>
-        </div>
-      </>}
-      {others.map((other) => <div className="quarantine-resolution-other" key={other.connector_id}>
+      {others.length === 0 && <UnlistedClaimants device={device} onOpenDevice={onOpenDevice} onRemoveDevice={onRemoveDevice} onChanged={onChanged} />}
+      {others.map((other) => {
+        const blockedReason = linkBlockedReason(other)
+        const reasonId = `link-blocked-${device.connector_id}-${other.connector_id}`
+        return <div className="quarantine-resolution-other" key={other.connector_id}>
         <p>
           <strong>{other.display_name}</strong>{other.is_spare ? ' (spare)' : ''} — {onlineWord(other)}, last contact {relativeTime(other.last_seen_at)}.{' '}
           <button type="button" className="text-button" onClick={() => onOpenDevice(other.connector_id)}>Open {other.display_name}</button>
@@ -248,10 +328,12 @@ export function QuarantineResolution({
           <section>
             <h4>Keep both</h4>
             <p>Use this when both boards stay on the terminal. This board becomes the backup for {other.display_name}.</p>
-            <button type="button" className="button secondary small" disabled={other.is_spare || isBackup(other)} onClick={() => setLinkTarget(other)}>Keep both: link as backup</button>
+            <button type="button" className="button secondary small" disabled={Boolean(blockedReason)} aria-describedby={blockedReason ? reasonId : undefined} onClick={() => setLinkTarget(other)}>Keep both: link as backup</button>
+            {blockedReason && <p id={reasonId}>{blockedReason}</p>}
           </section>
         </div>
-      </div>)}
+      </div>
+      })}
       {linkTarget && <RedundancyActionDialog
         device={device}
         action="LINK"

@@ -377,6 +377,53 @@ describe('DeviceDrawer lifecycle and pairing', () => {
     expect(onRemoved).not.toHaveBeenCalled()
     expect(deviceSnapshots.get('connector-main')).toBeUndefined()
   })
+
+  it('says why linking is not possible when the other board is a spare', async () => {
+    const spare: Device = { ...base, is_spare: true }
+    const blocked: Device = { ...base, connector_id: 'connector-new', display_name: 'Peshawar 06 new board', state: 'QUARANTINED_DUPLICATE_SERIAL' }
+    deviceSnapshots.replaceFleet([spare, blocked])
+    details = { 'connector-new': blocked, 'connector-main': spare }
+    open(blocked)
+    const card = (await screen.findByText('BLOCKED AS A DUPLICATE')).closest('article') as HTMLElement
+    const link = within(card).getByRole('button', { name: 'Keep both: link as backup' }) as HTMLButtonElement
+    expect(link.disabled).toBe(true)
+    const reason = within(card).getByText('Peshawar 06 is a spare. Return it to the active fleet first.')
+    expect(link.getAttribute('aria-describedby')).toBe(reason.id)
+  })
+
+  it('names the other board from the server when it is not in the device list', async () => {
+    const blocked: Device = { ...base, connector_id: 'connector-new', display_name: 'Peshawar 06 new board', state: 'QUARANTINED_DUPLICATE_SERIAL' }
+    deviceSnapshots.replaceFleet([blocked])
+    details = { 'connector-new': blocked }
+    handler = (path, init) => path.endsWith('/connector-new/removal-preview')
+      ? json({ ...preview, confirmation_phrase: 'Peshawar 06 new board', serial_also_claimed_by: [{ connector_id: 'connector-old', display_name: 'Peshawar 06 old board', quarantine_lifts: true }] })
+      : serve(path, init)
+    open(blocked)
+    const card = (await screen.findByText('BLOCKED AS A DUPLICATE')).closest('article') as HTMLElement
+    expect(await within(card).findByText('Peshawar 06 old board')).toBeTruthy()
+    expect(within(card).queryByRole('button', { name: 'Remove this board from ADD' })).toBeNull()
+    fireEvent.click(within(card).getByRole('button', { name: 'Remove the old board from ADD' }))
+    expect(await screen.findByRole('dialog', { name: 'Remove Peshawar 06 old board from ADD?' })).toBeTruthy()
+  })
+
+  it('offers to check again, not only to remove this board, when ADD cannot find the other board', async () => {
+    const blocked: Device = { ...base, connector_id: 'connector-new', display_name: 'Peshawar 06 new board', state: 'QUARANTINED_DUPLICATE_SERIAL' }
+    deviceSnapshots.replaceFleet([blocked])
+    details = { 'connector-new': blocked }
+    handler = (path, init) => path.endsWith('/connector-new/removal-preview')
+      ? json({ ...preview, confirmation_phrase: 'Peshawar 06 new board', serial_also_claimed_by: [] })
+      : serve(path, init)
+    const { onInventoryChanged } = open(blocked)
+    const card = (await screen.findByText('BLOCKED AS A DUPLICATE')).closest('article') as HTMLElement
+    expect(await within(card).findByText(/ADD could not find the other device that reads this terminal/)).toBeTruthy()
+    expect(within(card).queryByText(/may be a spare/)).toBeNull()
+    expect(within(card).getByText(/Removing it does not get attendance flowing/)).toBeTruthy()
+    const previews = () => fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/connector-new/removal-preview')).length
+    const before = previews()
+    fireEvent.click(within(card).getByRole('button', { name: 'Check again' }))
+    await waitFor(() => expect(onInventoryChanged).toHaveBeenCalled())
+    await waitFor(() => expect(previews()).toBeGreaterThan(before))
+  })
 })
 
 describe('DeviceDrawer refresh budget', () => {
