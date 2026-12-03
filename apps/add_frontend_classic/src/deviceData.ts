@@ -27,6 +27,14 @@ export class DeviceSnapshots {
     }
     if (changed) this.notify()
   }
+  // A removed device leaves the list and the drawer store at once, before the
+  // next fleet refresh.
+  remove = (id: string) => {
+    const known = this.rows.delete(id)
+    const listed = this.fleetIds.includes(id)
+    if (listed) this.fleetIds = this.fleetIds.filter((value) => value !== id)
+    if (known || listed) this.notify()
+  }
   clear = () => { this.rows.clear(); this.fleetIds = []; this.notify() }
   private notify = () => {
     this.list = this.fleetIds.map(id => this.rows.get(id)!).filter(Boolean)
@@ -37,3 +45,27 @@ export class DeviceSnapshots {
 export const deviceSnapshots = new DeviceSnapshots()
 export const useDevices = () => useSyncExternalStore(deviceSnapshots.subscribe, deviceSnapshots.all)
 export const useDevice = (seed: Device) => useSyncExternalStore(deviceSnapshots.subscribe, () => deviceSnapshots.get(seed.connector_id) || seed)
+
+// Fields a list row and the detail row share. The open drawer reloads its
+// heavy detail only when one of these changes for its own device, never for a
+// heartbeat from another board.
+export const deviceChangeKey = (device: Device | undefined) => device ? [
+  device.state,
+  device.connected,
+  device.is_spare,
+  device.firmware_version,
+  device.last_error_code,
+  device.active_command?.command_id,
+  device.active_command?.status,
+  device.health?.tier,
+  device.health?.primary?.code,
+  device.health?.degraded_count,
+  device.health?.warning_count,
+  device.terminal_link?.state,
+  device.zkt?.serial,
+  device.zkt?.connection_state,
+  device.redundancy?.role,
+  device.redundancy?.group_state,
+  device.redundancy?.primary_connector_id,
+  device.removed_at,
+].map((value) => value ?? '').join('|') : ''

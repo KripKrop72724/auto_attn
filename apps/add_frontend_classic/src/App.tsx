@@ -23,6 +23,9 @@ import { Icon } from './Icon'
 import { dashboardRoute, firmwareSection, routeDeviceId, routePath } from './routing'
 import { useRealtime, type RealtimeTopic } from './realtime'
 import { useThrottledRunner } from './lib/throttle'
+import {
+  backupsOf, countDevicesAndBackups, devicesAndBackupsLabel, isBackup, isDeviceOnline, orderWithBackups, runningOnBackup,
+} from './lib/redundancy'
 import { formatMetricsTime } from './lib/metricsTime'
 import { autoReleaseHeadline, useUnknownAutoReleaseStatus } from './features/unknownAutoRelease'
 import {
@@ -58,6 +61,7 @@ import type {
   SourceExceptionReveal,
   SourceExceptionTotals,
   TerminalLink,
+  RemoveDeviceResult,
   UserCommandResponse,
   UserDeletionJob,
   DashboardRoute,
@@ -480,10 +484,17 @@ function UnknownReleaseMetric({ onOpen }: { onOpen: () => void }) {
   return <Metric label="Unknown-identity release" value={headline.value} detail={headline.detail} icon="refresh" tone={headline.tone} onClick={onOpen} />
 }
 
+export type FleetLoadError = { devices?: string; overview?: string }
+
+const RemovedDevices = lazy(() => import('./features/RemovedDevices').then((module) => ({ default: module.RemovedDevices })))
+
 function FleetView({
   devices,
   overview,
   loading,
+  error = {},
+  onRetry,
+  toast,
   onInspect,
   onManageUsers,
   onNavigateAlerts,
@@ -491,8 +502,12 @@ function FleetView({
   onNavigateUnknownRelease,
 }: {
   devices: Device[]
-  overview: Overview
+  /** Null until the first overview response arrives. */
+  overview: Overview | null
   loading: boolean
+  error?: FleetLoadError
+  onRetry: () => Promise<void>
+  toast: Pick<ReturnType<typeof useToast>, 'notice' | 'error'>
   onInspect: (device: Device) => void
   onManageUsers: (device: Device) => void
   onNavigateAlerts: () => void
@@ -503,10 +518,11 @@ function FleetView({
   const [filter, setFilter] = useState('ALL')
   const [sort, setSort] = useState<'name' | 'last-contact' | 'state'>('last-contact')
   const [mode, setMode] = useState<'map' | 'list'>('map')
-  const [inventory, setInventory] = useState<'fleet' | 'spares'>('fleet')
+  const [inventory, setInventory] = useState<'fleet' | 'spares' | 'removed'>('fleet')
   const activeDevices = devices.filter((device) => !device.is_spare)
   const spareDevices = devices.filter((device) => device.is_spare)
-  const inventoryDevices = inventory === 'fleet' ? activeDevices : spareDevices
+  const inventoryDevices = inventory === 'fleet' ? activeDevices : inventory === 'spares' ? spareDevices : []
+  const activeCounts = countDevicesAndBackups(activeDevices)
   const needle = query.trim().toLowerCase()
   // Online with warnings is still online. A terminal link that is down needs
   // attention even while the ESP itself is online.
@@ -515,7 +531,7 @@ function FleetView({
     || (filter === 'ATTENTION' ? !isOnlineState(device.state) || terminalDown(device)
       : filter === 'TERMINAL_LINK_DOWN' ? terminalDown(device)
         : device.state === filter)
-  const shown = inventoryDevices.filter(
+  const sorted = inventoryDevices.filter(
     (device) =>
       matchesState(device) &&
       `${device.display_name} ${device.zone_name} ${device.zone_id} ${device.hardware_id} ${device.zkt?.serial || ''}`
@@ -526,69 +542,91 @@ function FleetView({
     : sort === 'state'
       ? left.state.localeCompare(right.state) || left.display_name.localeCompare(right.display_name)
       : +new Date(right.last_seen_at || 0) - +new Date(left.last_seen_at || 0))
-  const withWarnings = overview.online_with_warnings || 0
-  const online = (overview.online || 0) + withWarnings
-  const availability = overview.total ? Math.round((online / overview.total) * 100) : 0
+  // Each backup sits directly after its main device, whatever the sort.
+  const shown = orderWithBackups(sorted)
+  // Server counts: total, online and offline do not include backups.
+  const total = overview?.total ?? 0
+  const withWarnings = overview?.online_with_warnings || 0
+  const online = (overview?.online || 0) + withWarnings
+  const availability = total ? Math.round((online / total) * 100) : 0
   const attention =
-    (overview.offline || 0) +
-    (overview.degraded || 0) +
-    (overview.flapping || 0) +
-    (overview.quarantined_duplicate_serial || 0)
-  const terminalAttention = overview.terminal_attention || 0
+    (overview?.offline || 0) +
+    (overview?.degraded || 0) +
+    (overview?.flapping || 0) +
+    (overview?.quarantined_duplicate_serial || 0)
+  const terminalAttention = overview?.terminal_attention || 0
   // Acknowledged alerts stay OPEN; the queue counts only those still needing action.
-  const needsAction = overview.open_unacknowledged_alerts ?? overview.open_alerts
-  const delivery = overview.ords_delivery
-  const recovery = overview.attendance_recovery?.delivery
+  const needsAction = overview ? overview.open_unacknowledged_alerts ?? overview.open_alerts : 0
+  const delivery = overview?.ords_delivery
+  const recovery = overview?.attendance_recovery?.delivery
   const backlogStale = Boolean(delivery?.oldest_backlog_at && Date.now() - +new Date(delivery.oldest_backlog_at) > 15 * 60_000)
-  const metricsAsOf = metricsTime(overview)
-  const filtered = Boolean(needle) || (inventory === 'fleet' && filter !== 'ALL')
+  const metricsAsOf = overview ? metricsTime(overview) : null
+  const backupsTotal = overview?.backups_total ?? activeCounts.backups
+  const backupsOnline = overview?.backups_online
+  const sitesOnBackup = overview?.sites_on_backup || 0
+  // Until the first overview arrives (or while it fails) the tiles show a
+  // dash instead of made-up zeros.
+  const metricsPending = !overview
+  const pendingDetail = error.overview ? 'Metrics unavailable · use Try again below' : 'Loading…'
+  const devicesFailed = Boolean(error.devices) && !devices.length
+  const filtered = inventory !== 'removed' && (Boolean(needle) || (inventory === 'fleet' && filter !== 'ALL'))
   const clearFilters = () => { setQuery(''); setFilter('ALL') }
   const showAttention = () => { setInventory('fleet'); setFilter('ATTENTION'); setMode('list') }
   return (
     <>
       <PageHeader
-        title={inventory === 'fleet' ? 'Fleet' : 'Spare device inventory'}
+        title={inventory === 'fleet' ? 'Fleet' : inventory === 'spares' ? 'Spare device inventory' : 'Removed devices'}
         description={inventory === 'fleet'
           ? 'Live health of every Zone Lite connector and its attendance terminal.'
-          : 'Backup devices, kept apart from fleet health, outages, and the operations queue.'}
+          : inventory === 'spares'
+            ? 'Reserve devices, kept apart from fleet health, outages, and the operations queue.'
+            : 'Boards taken out of ADD. Their history is kept and they can be restored.'}
         action={inventory === 'fleet' && metricsAsOf
           ? <span className="fleet-toolbar-note" title="Time the server computed these fleet metrics"><Icon name="clock" /> Metrics as of {metricsAsOf}</span>
           : undefined}
       />
       <div className="section-tabs fleet-inventory-tabs" role="tablist" aria-label="Device inventory">
-        <button role="tab" aria-selected={inventory === 'fleet'} className={inventory === 'fleet' ? 'active' : ''} onClick={() => setInventory('fleet')}><Icon name="grid" /> Active fleet <span className="tab-count">{activeDevices.length}</span></button>
+        <button role="tab" aria-selected={inventory === 'fleet'} className={inventory === 'fleet' ? 'active' : ''} onClick={() => setInventory('fleet')}><Icon name="grid" /> Active fleet <span className="tab-count">{devicesAndBackupsLabel(activeCounts.devices, activeCounts.backups)}</span></button>
         <button role="tab" aria-selected={inventory === 'spares'} className={inventory === 'spares' ? 'active' : ''} onClick={() => setInventory('spares')}><Icon name="server" /> Spares <span className="tab-count">{spareDevices.length}</span></button>
+        <button role="tab" aria-selected={inventory === 'removed'} className={inventory === 'removed' ? 'active' : ''} onClick={() => setInventory('removed')}><Icon name="trash" /> Removed</button>
       </div>
+      {inventory === 'removed' ? <Suspense fallback={<WorkspaceLoading label="Opening removed devices" />}><RemovedDevices toast={toast} onRestored={onRetry} /></Suspense> : <>
       {inventory === 'fleet' ? <section className="metric-grid" aria-label="Fleet key indicators">
-        <Metric label="Fleet availability" value={`${availability}%`} detail={`${online} of ${overview.total} online${withWarnings ? ` (${withWarnings} with warnings)` : ''}`} icon="pulse" tone={availabilityTone(availability, overview.total)} onClick={attention || terminalAttention || online < overview.total ? showAttention : undefined} />
-        <Metric label="Operations queue" value={needsAction} detail={`${attention} device${attention === 1 ? '' : 's'} degraded or offline${terminalAttention ? ` · ${terminalAttention} terminal link${terminalAttention === 1 ? '' : 's'} down` : ''}`} icon="alert" tone={needsAction ? 'warning' : 'neutral'} onClick={onNavigateAlerts} />
+        <Metric label="Fleet availability" value={metricsPending ? '—' : `${availability}%`} detail={metricsPending ? pendingDetail : `${online} of ${total} online${withWarnings ? ` (${withWarnings} with warnings)` : ''}${backupsTotal ? ` · ${backupsTotal} backup${backupsTotal === 1 ? '' : 's'}${backupsOnline != null ? `, ${backupsOnline} online` : ''}` : ''}`} icon="pulse" tone={metricsPending ? 'neutral' : availabilityTone(availability, total)} onClick={!metricsPending && (attention || terminalAttention || online < total) ? showAttention : undefined} />
+        {sitesOnBackup > 0 && <Metric label="Sites running on backup" value={sitesOnBackup} detail="Main device offline; its backup is still sending attendance" icon="server" tone="warning" onClick={showAttention} />}
+        <Metric label="Operations queue" value={metricsPending ? '—' : needsAction} detail={metricsPending ? pendingDetail : `${attention} device${attention === 1 ? '' : 's'} degraded or offline${terminalAttention ? ` · ${terminalAttention} terminal link${terminalAttention === 1 ? '' : 's'} down` : ''}`} icon="alert" tone={needsAction ? 'warning' : 'neutral'} onClick={onNavigateAlerts} />
         <Metric
           label="ORDS delivery queue"
-          value={delivery?.backlog ?? 0}
-          detail={`${delivery?.retrying ?? 0} retrying · ${delivery?.blocked_identity ?? 0} identity blocked · ${delivery?.quarantined ?? 0} quarantined`}
+          value={metricsPending ? '—' : delivery?.backlog ?? 0}
+          detail={metricsPending ? pendingDetail : `${delivery?.retrying ?? 0} retrying · ${delivery?.blocked_identity ?? 0} identity blocked · ${delivery?.quarantined ?? 0} quarantined`}
           icon="clock"
           tone={(delivery?.retrying ?? 0) > 0 ? 'critical' : (delivery?.backlog ?? 0) > 0 && backlogStale ? 'warning' : 'neutral'}
         />
         <Metric
           label="Attendance recovery"
-          value={recovery?.safe_retryable ?? 0}
-          detail={`${recovery?.identity_held ?? 0} held for identity · ${recovery?.permanent_review ?? 0} for review`}
+          value={metricsPending ? '—' : recovery?.safe_retryable ?? 0}
+          detail={metricsPending ? pendingDetail : `${recovery?.identity_held ?? 0} held for identity · ${recovery?.permanent_review ?? 0} for review`}
           icon="refresh"
           tone={(recovery?.safe_retryable ?? 0) > 0 ? 'warning' : 'neutral'}
           onClick={onNavigateReconciliation}
         />
         <UnknownReleaseMetric onOpen={onNavigateUnknownRelease} />
-        <Metric label="Enrollment leases" value={overview.active_leases} detail="Temporary administrator access" icon="shield" />
+        <Metric label="Enrollment leases" value={metricsPending ? '—' : overview.active_leases} detail="Temporary administrator access" icon="shield" />
       </section> : <section className="spare-inventory-banner" aria-label="Spare inventory monitoring policy">
         <span className="spare-inventory-icon"><Icon name="shield" /></span>
         <div><h2>Ready when the active fleet needs a replacement</h2><p>Spare devices keep their telemetry and management access, but their offline state and alerts do not affect fleet availability or the operations queue.</p></div>
         <div className="spare-inventory-count"><strong>{spareDevices.length}</strong><span>Spare device{spareDevices.length === 1 ? '' : 's'}</span></div>
       </section>}
+      {(error.devices || error.overview) && !devicesFailed && <div className="message pattern-waiting fleet-load-error" role="alert">
+        <Icon name="alert" />
+        <div><strong>{error.devices ? 'Showing the last loaded devices. The latest refresh failed.' : 'Fleet metrics could not be loaded.'}</strong><p>{error.devices || error.overview}</p></div>
+        <button type="button" className="button secondary small" onClick={() => void onRetry()}>Try again</button>
+      </div>}
       <section className="panel">
         <header className="panel-header">
           <div>
             <h2>{inventory === 'fleet' ? 'Devices' : 'Spare devices'}</h2>
-            <p>{filtered ? `${shown.length} of ${inventoryDevices.length} shown` : inventory === 'fleet' ? `${inventoryDevices.length} connector${inventoryDevices.length === 1 ? '' : 's'} · open a device for live logs and controls` : 'Open a device to return it to active service.'}</p>
+            <p>{filtered ? `${shown.length} of ${inventoryDevices.length} shown` : inventory === 'fleet' ? `${devicesAndBackupsLabel(activeCounts.devices, activeCounts.backups)} · open a device for live logs and controls` : 'Open a device to return it to active service.'}</p>
           </div>
           <div className="fleet-panel-actions">
             {inventory === 'fleet' && <span className="fleet-toolbar-note"><Icon name="shield" /> Secure auto-onboarding enabled</span>}
@@ -625,7 +663,14 @@ function FleetView({
           </label>}
           <label><span className="sr-only">Sort fleet</span><select value={sort} onChange={(event) => setSort(event.target.value as typeof sort)}><option value="last-contact">Newest contact first</option><option value="name">Device name</option><option value="state">Operational state</option></select></label>
         </div>
-        {inventory === 'fleet' && mode === 'map' ? (
+        {devicesFailed ? (
+          <div className="empty-state" role="alert">
+            <Icon name="alert" />
+            <h3>Could not load devices</h3>
+            <p>{error.devices}</p>
+            <button type="button" className="button secondary small" onClick={() => void onRetry()}>Try again</button>
+          </div>
+        ) : inventory === 'fleet' && mode === 'map' ? (
           <Suspense fallback={<div className="fleet-map-fallback" role="status"><Icon name="refresh" /> Preparing national map…</div>}>
             <FleetMap
               devices={shown}
@@ -641,21 +686,29 @@ function FleetView({
             {shown.length > 0 && <div className="device-list-head" aria-hidden="true"><span>Device</span><span>Terminal</span><span>Activity</span><span>Firmware</span><span>Status</span></div>}
             {shown.map((device) => {
               const primary = !device.is_spare && device.health?.mode === 'ENFORCED' ? primaryHealthReason(device.health) : null
-              return <article className={`device-card ${device.is_spare ? 'spare-device-card pattern-notice' : `pattern-${statusPattern(device.state)}`}`} key={device.connector_id}>
+              const backup = isBackup(device)
+              const backups = backup ? [] : backupsOf(device, devices)
+              const onBackup = !device.is_spare && runningOnBackup(device, devices)
+              const cardPattern = device.is_spare ? 'notice' : onBackup ? 'waiting' : statusPattern(device.state)
+              return <article className={`device-card ${device.is_spare ? 'spare-device-card' : ''} ${backup ? 'is-backup' : ''} pattern-${cardPattern}`} key={device.connector_id}>
                 <button className="device-card-main" onClick={() => onInspect(device)} aria-label={`Inspect ${device.display_name}`}>
-                  <span className="device-identity"><strong>{device.display_name}</strong><small>{device.zone_id} · {device.hardware_id}</small></span>
+                  <span className="device-identity">
+                    <strong>{device.display_name}{backup && <span className="device-chip">Backup</span>}</strong>
+                    <small>{device.zone_id} · {device.hardware_id}</small>
+                    {backups.map((row) => <small key={row.connector_id} className="device-backup-line">Backup: {row.display_name} · {isDeviceOnline(row) ? 'Online' : 'Offline'}</small>)}
+                  </span>
                   <span className="device-terminal"><strong>{device.zkt?.model || (device.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'Awaiting terminal')}</strong><small>{[device.zkt?.ip_address, device.zkt?.serial].filter(Boolean).join(' · ') || 'Identity pending'}</small></span>
                   <span className="device-activity"><strong>{device.is_spare ? 'Reserve inventory' : deviceActivity(device)}</strong><small>{relativeTime(device.last_seen_at)}</small></span>
                   <span className="device-firmware"><strong>{device.firmware_version ? firmwareLabel(device.firmware_version) : 'Firmware unknown'}</strong><small>{device.ota_capable ? humanizeStatus(device.ota_state || 'OTA_READY') : 'Manual updates'}</small></span>
                   <span className="device-status-stack">
-                    <StatusBadge state={device.is_spare ? 'SPARE' : device.state} live={!device.is_spare && device.connected} />
+                    <StatusBadge state={device.is_spare ? 'SPARE' : onBackup ? 'RUNNING_ON_BACKUP' : device.state} live={!device.is_spare && device.connected} />
                     {!device.is_spare && showsTerminalLinkBadge(device.terminal_link) && <TerminalLinkBadge link={device.terminal_link} />}
                   </span>
                   <Icon name="chevron" />
                   {primary && <span className={`device-health-line pattern-${healthTierPattern(primary.tier)}`}>{healthReasonLine(primary)}</span>}
                 </button>
                 <div className="device-card-actions">
-                  <button className="icon-button" onClick={() => onManageUsers(device)} aria-label={`Manage users on ${device.display_name}`} title="Manage users"><Icon name="users" /></button>
+                  {!backup && <button className="icon-button" onClick={() => onManageUsers(device)} aria-label={`Manage users on ${device.display_name}`} title="Manage users"><Icon name="users" /></button>}
                 </div>
               </article>
             })}
@@ -670,6 +723,7 @@ function FleetView({
           </div>
         )}
       </section>
+      </>}
     </>
   )
 }
@@ -799,7 +853,11 @@ function DashboardApp() {
   const devices = useDevices()
   const deviceRequest = useRef(0)
   const overviewRequest = useRef(0)
-  const [overview, setOverview] = useState<Overview>({ total: 0, open_alerts: 0, active_leases: 0 })
+  const [overview, setOverview] = useState<Overview | null>(null)
+  const [fleetError, setFleetError] = useState<FleetLoadError>({})
+  const [devicesLoaded, setDevicesLoaded] = useState(false)
+  // Ids this tab removed itself: it already said so, the list effect stays quiet.
+  const removedHere = useRef(new Set<string>())
   const [loading, setLoading] = useState(true)
   const [revisions, setRevisions] = useState<Record<RealtimeTopic, number>>({
     attendance: 0, alert: 0, users: 0, reconciliation: 0, command: 0, log: 0,
@@ -896,15 +954,32 @@ function DashboardApp() {
     else if (location.pathname === '/users' && selectedDeviceId) setSelectedDeviceId('')
   }, [location.pathname, selectedDeviceId])
 
+  const notifyNotice = toast.notice
+  const notifyError = toast.error
+  const missingHandled = useRef<string | null>(null)
   useEffect(() => {
     const fleetDevice = routeDeviceId(location.pathname, 'fleet')
     if (!fleetDevice) {
+      missingHandled.current = null
       if (drawer) setDrawer(null)
       return
     }
     const match = devices.find((device) => device.connector_id === fleetDevice)
-    if (match && drawer?.connector_id !== match.connector_id) setDrawer(match)
-  }, [devices, drawer, location.pathname])
+    if (match) {
+      if (drawer?.connector_id !== match.connector_id) setDrawer(match)
+      return
+    }
+    // Only a completed device load can prove a device is gone.
+    if (!devicesLoaded || loading || missingHandled.current === fleetDevice) return
+    // Once per missing id: the route changes a moment after navigate().
+    missingHandled.current = fleetDevice
+    const wasOpen = drawer?.connector_id === fleetDevice
+    setDrawer(null)
+    navigate('/fleet', { replace: true })
+    if (removedHere.current.has(fleetDevice)) return
+    if (wasOpen) notifyNotice('This device was removed from ADD.')
+    else notifyError('ADD has no device at that link. It may have been removed.')
+  }, [devices, devicesLoaded, drawer, loading, location.pathname, navigate, notifyError, notifyNotice])
 
   // Devices and overview refresh apart: heartbeats and commands only change the
   // device list, while the overview aggregates the whole attendance and ORDS
@@ -920,9 +995,18 @@ function DashboardApp() {
     try {
       const fleet = await queryClient.fetchQuery({ queryKey: ['devices'], queryFn: ({ signal }) => api<{ rows: Device[] }>('/api/v1/devices', { signal }), staleTime: 0 })
       if (request !== deviceRequest.current) return
-      deviceSnapshots.replaceFleet(fleet.rows)
+      // Removed devices never belong in the live list, even from a backend
+      // that still returns them.
+      deviceSnapshots.replaceFleet(fleet.rows.filter((row) => !row.removed_at))
+      setDevicesLoaded(true)
+      setFleetError((current) => current.devices ? { ...current, devices: undefined } : current)
     } catch (reason) {
-      if (request === deviceRequest.current) reportFleetError(reason)
+      if (request === deviceRequest.current) {
+        reportFleetError(reason)
+        if (!(reason instanceof ApiError && reason.status === 401)) {
+          setFleetError((current) => ({ ...current, devices: reason instanceof Error ? reason.message : 'Unable to load devices.' }))
+        }
+      }
     } finally {
       if (request === deviceRequest.current) setLoading(false)
     }
@@ -934,8 +1018,14 @@ function DashboardApp() {
       const counts = await queryClient.fetchQuery({ queryKey: ['overview'], queryFn: ({ signal }) => api<Overview>('/api/v1/overview', { signal }), staleTime: 0 })
       if (request !== overviewRequest.current) return
       setOverview(counts)
+      setFleetError((current) => current.overview ? { ...current, overview: undefined } : current)
     } catch (reason) {
-      if (request === overviewRequest.current) reportFleetError(reason)
+      if (request === overviewRequest.current) {
+        reportFleetError(reason)
+        if (!(reason instanceof ApiError && reason.status === 401)) {
+          setFleetError((current) => ({ ...current, overview: reason instanceof Error ? reason.message : 'Unable to load fleet metrics.' }))
+        }
+      }
     }
   }, [reportFleetError])
 
@@ -1050,9 +1140,26 @@ function DashboardApp() {
     navigate(routePath('fleet', device.connector_id))
   }
 
+  // Replace, so Back after closing does not reopen the drawer.
   const closeDevice = () => {
     setDrawer(null)
-    navigate('/fleet')
+    navigate('/fleet', { replace: true })
+  }
+
+  // Switching between a main device and its backup replaces the entry too.
+  const openDeviceById = (connectorId: string) => {
+    const match = deviceSnapshots.get(connectorId)
+    if (match) setDrawer(match)
+    navigate(routePath('fleet', connectorId), { replace: true })
+  }
+
+  const deviceRemoved = async (device: Device, result: RemoveDeviceResult) => {
+    removedHere.current.add(device.connector_id)
+    setDrawer(null)
+    navigate('/fleet', { replace: true })
+    deviceSnapshots.remove(device.connector_id)
+    toast.notice(`${device.display_name} was removed from ADD${result.promoted?.display_name ? `. ${result.promoted.display_name} is now the main device` : ''}.`)
+    await refreshFleet()
   }
 
   const selectUserDevice = (id: string) => {
@@ -1065,15 +1172,15 @@ function DashboardApp() {
 
   return (
     <>
-      <AppShell workspaceRef={workspaceRef} username={username} route={view} openAlertCount={overview.open_unacknowledged_alerts ?? overview.open_alerts} onNavigate={setView} onLogout={() => void logout()} realtimeState={realtime.state} lastSyncAt={realtime.lastSyncAt}>
-        {view === 'fleet' && <FleetView devices={devices} overview={overview} loading={loading} onInspect={inspectDevice} onManageUsers={manageUsers} onNavigateAlerts={() => navigate('/alerts')} onNavigateReconciliation={() => navigate('/reconciliation?tab=recovery')} onNavigateUnknownRelease={() => navigate('/attendance')} />}
+      <AppShell workspaceRef={workspaceRef} username={username} route={view} openAlertCount={overview ? overview.open_unacknowledged_alerts ?? overview.open_alerts : 0} onNavigate={setView} onLogout={() => void logout()} realtimeState={realtime.state} lastSyncAt={realtime.lastSyncAt}>
+        {view === 'fleet' && <FleetView devices={devices} overview={overview} loading={loading} error={fleetError} onRetry={refreshFleet} toast={toast} onInspect={inspectDevice} onManageUsers={manageUsers} onNavigateAlerts={() => navigate('/alerts')} onNavigateReconciliation={() => navigate('/reconciliation?tab=recovery')} onNavigateUnknownRelease={() => navigate('/attendance')} />}
         {view === 'users' && <Suspense fallback={<WorkspaceLoading label="Opening users" />}><UsersView devices={devices} selectedDeviceId={selectedDeviceId} onSelectDevice={selectUserDevice} revision={revisions.users + revisions.identity + revisions.command} toast={toast} refreshFleet={refreshFleet} /></Suspense>}
         {view === 'attendance' && <Suspense fallback={<WorkspaceLoading label="Opening attendance" />}><AttendanceView devices={devices} revision={revisions.attendance} realtimeState={realtime.state} realtimeLastSyncAt={realtime.lastSyncAt} toast={toast} /></Suspense>}
         {view === 'reconciliation' && <Suspense fallback={<WorkspaceLoading label="Opening reconciliation" />}><ReconciliationView devices={devices} revision={revisions.reconciliation + revisions.attendance} toast={toast} /></Suspense>}
         {view === 'firmware' && <Suspense fallback={<WorkspaceLoading label="Opening firmware" />}>{firmwareSection(location.search) === 'prepare' ? <FirmwareProvisioning revision={revisions.provisioning} toast={toast} username={username} onSection={(section) => navigate(`/firmware?tab=${section}`)} /> : <FirmwareView devices={devices} revision={revisions.firmware} toast={toast} section={firmwareSection(location.search)} onSection={(section) => navigate(`/firmware?tab=${section}`)} />}</Suspense>}
         {view === 'alerts' && <Suspense fallback={<WorkspaceLoading label="Opening alerts" />}><AlertsView devices={devices.filter((device) => !device.is_spare)} toast={toast} revision={revisions.alert} /></Suspense>}
       </AppShell>
-      {drawer && <Suspense fallback={null}><DeviceDrawer key={drawer.connector_id} seed={drawer} revision={revisions.device + revisions.command + revisions.log + revisions.alert} custodyRevision={revisions.attendance + revisions.reconciliation} onClose={closeDevice} onManageUsers={manageUsers} onInventoryChanged={refreshFleet} toast={toast} /></Suspense>}
+      {drawer && <Suspense fallback={null}><DeviceDrawer key={drawer.connector_id} seed={drawer} revision={revisions.resync} logRevision={revisions.log} custodyRevision={revisions.attendance + revisions.reconciliation} onClose={closeDevice} onManageUsers={manageUsers} onInventoryChanged={refreshFleet} onRemoved={deviceRemoved} onOpenDevice={openDeviceById} toast={toast} /></Suspense>}
       {toast.toast && createPortal(
         <div className={`toast pattern-${toast.toast.kind === 'error' ? 'blocked' : 'confirmed'}`} role={toast.toast.kind === 'error' ? 'alert' : 'status'} aria-live={toast.toast.kind === 'error' ? 'assertive' : 'polite'}>
           <Icon name={toast.toast.kind === 'error' ? 'alert' : 'check'} />

@@ -1,4 +1,4 @@
-import { isOnlineState, normalizedStatus, statusPattern, type StatusPattern } from './status'
+import { isOnlineState, normalizedStatus, statusPattern, terminalLinkNeedsAttention, terminalLinkPattern, type StatusPattern } from './status'
 import type { Device } from './types'
 
 export type FleetLocationId =
@@ -27,6 +27,8 @@ export interface FleetLocationGroup {
   devices: Device[]
   pattern: StatusPattern
   total: number
+  /** Backup boards at this location; not part of `total`. */
+  backups: number
   online: number
   // Online devices whose tier is ONLINE_WITH_WARNINGS (also counted as online).
   warnings: number
@@ -108,8 +110,25 @@ export function resolveFleetLocation(device: Pick<Device, 'zone_id' | 'zone_name
   return null
 }
 
-const aggregatePattern = (devices: Device[]) => devices.reduce<StatusPattern>((worst, device) => {
-  const current = statusPattern(device.state)
+// The worse of the ESP state and a terminal link that is down: an online ESP
+// whose terminal is disconnected still needs attention.
+export function devicePattern(device: Pick<Device, 'state' | 'terminal_link'>): StatusPattern {
+  const own = statusPattern(device.state)
+  if (!terminalLinkNeedsAttention(device.terminal_link?.state)) return own
+  const link = terminalLinkPattern(device.terminal_link?.state)
+  return patternRank[link] > patternRank[own] ? link : own
+}
+
+/** The list's ATTENTION rule: not online, or its terminal link is down. */
+export const deviceNeedsAttention = (device: Pick<Device, 'state' | 'terminal_link'>) =>
+  !isOnlineState(device.state) || terminalLinkNeedsAttention(device.terminal_link?.state)
+
+// Backup (-DUP) boards ride along with their main device: they are listed,
+// but are not counted as devices of their own.
+const isBackupRow = (device: Device) => device.redundancy?.role === 'BACKUP'
+
+const aggregatePattern = (devices: Device[]) => devices.filter((device) => !isBackupRow(device)).reduce<StatusPattern>((worst, device) => {
+  const current = devicePattern(device)
   return patternRank[current] > patternRank[worst] ? current : worst
 }, 'confirmed')
 
@@ -137,15 +156,17 @@ export function groupFleetLocations(devices: Device[]): FleetLocationResult {
     const rows = grouped.get(definition.id)
     if (!rows?.length) return []
     const pattern = aggregatePattern(rows)
+    const counted = rows.filter((device) => !isBackupRow(device))
     return [{
       definition,
       devices: rows,
       pattern,
-      total: rows.length,
-      online: rows.filter((device) => isOnlineState(device.state)).length,
-      warnings: rows.filter((device) => normalizedStatus(device.state).toUpperCase() === 'ONLINE_WITH_WARNINGS').length,
+      total: counted.length,
+      backups: rows.length - counted.length,
+      online: counted.filter((device) => isOnlineState(device.state)).length,
+      warnings: counted.filter((device) => normalizedStatus(device.state).toUpperCase() === 'ONLINE_WITH_WARNINGS').length,
       // Warnings rank as 'notice', so they never count as attention.
-      attention: rows.filter((device) => statusPattern(device.state) === 'blocked' || statusPattern(device.state) === 'waiting').length,
+      attention: counted.filter((device) => devicePattern(device) === 'blocked' || devicePattern(device) === 'waiting').length,
       lastSeenAt: newestContact(rows),
     }]
   })

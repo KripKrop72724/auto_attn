@@ -112,6 +112,35 @@ describe('FleetMap', () => {
     expect(screen.getByText('Online with warnings', { selector: '.fleet-map-status' })).toBeTruthy()
   })
 
+  it('never says the network is healthy while a device is offline, unmapped, or its terminal link is down', () => {
+    const props = { loading: false, onInspect: vi.fn(), onManageUsers: vi.fn(), formatRelativeTime: () => 'just now' }
+    const healthy = makeDevice({ connector_id: 'peshawar-six', zone_id: 'ZONE-PESHAWAR-06', zone_name: 'Peshawar', display_name: 'Peshawar 06' })
+    const unmappedOffline = makeDevice({ connector_id: 'nowhere', zone_id: 'ZONE-XYZ-01', zone_name: 'Unknown', display_name: 'Unknown site', state: 'OFFLINE', connected: false })
+    const { rerender } = render(<FleetMap {...props} devices={[healthy, unmappedOffline]} />)
+    expect(screen.queryByText('Network healthy')).toBeNull()
+    expect(screen.getByText('1 of 2 devices needs attention')).toBeTruthy()
+    expect(screen.getByText('1 device without a map location · 1 needs attention')).toBeTruthy()
+    expect(screen.queryByText(/remain fully available/)).toBeNull()
+
+    const linkDown = { ...healthy, terminal_link: { state: 'DISCONNECTED', raw_state: 'OFFLINE', since: null, reason: 'LINK_DOWN', message: 'Terminal unreachable' } }
+    rerender(<FleetMap {...props} devices={[linkDown]} />)
+    expect(screen.queryByText('Network healthy')).toBeNull()
+    expect(screen.getByRole('button', { name: /Peshawar, 1 device, Critical attention/ })).toBeTruthy()
+  })
+
+  it('does not count a backup as a device of its own', () => {
+    const props = { loading: false, onInspect: vi.fn(), onManageUsers: vi.fn(), formatRelativeTime: () => 'just now' }
+    const main = makeDevice({ connector_id: 'main', zone_id: 'ZONE-PESHAWAR-06', zone_name: 'Peshawar', display_name: 'Peshawar 06', state: 'OFFLINE', connected: false,
+      redundancy: { role: 'PRIMARY', primary_connector_id: null, primary_display_name: null, backup_connector_ids: ['dup'], group_state: 'OK', dup_name: false } })
+    const dup = makeDevice({ connector_id: 'dup', zone_id: 'ZONE-PESHAWAR-06-DUP', zone_name: 'Peshawar', display_name: 'Peshawar 06-DUP',
+      redundancy: { role: 'BACKUP', primary_connector_id: 'main', primary_display_name: 'Peshawar 06', backup_connector_ids: [], group_state: 'OK', dup_name: true } })
+    render(<FleetMap {...props} devices={[main, dup]} />)
+    fireEvent.click(screen.getByRole('button', { name: /Peshawar, 1 device,/ }))
+    expect(screen.getByText('Running on backup')).toBeTruthy()
+    expect(screen.getByText('Backup · Online')).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: /Manage users/ })).toHaveLength(1)
+  })
+
   it('renders safe loading and empty states', () => {
     const props = {
       devices: [] as Device[],
