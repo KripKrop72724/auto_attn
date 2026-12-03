@@ -1262,11 +1262,17 @@ describe('realtime refresh budget', () => {
       await vi.advanceTimersByTimeAsync(150)
     }
     expect(calls(fetchMock, '/api/v1/devices')).toBe(2)
+    // Device events also refresh the overview, but only once the 15 s Fleet
+    // interval since the first overview read has passed.
+    expect(calls(fetchMock, '/api/v1/overview')).toBe(1)
     await vi.advanceTimersByTimeAsync(3000)
     await waitFor(() => expect(calls(fetchMock, '/api/v1/devices')).toBe(3))
     await vi.advanceTimersByTimeAsync(6000)
     expect(calls(fetchMock, '/api/v1/devices')).toBe(3)
-    expect(calls(fetchMock, '/api/v1/overview')).toBe(1)
+    // One trailing overview read for all ten events, never one per event.
+    await waitFor(() => expect(calls(fetchMock, '/api/v1/overview')).toBe(2))
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(calls(fetchMock, '/api/v1/overview')).toBe(2)
     // The list never falls back to its loading state during a background refresh.
     expect(screen.queryByText(/loading live fleet/i)).toBeNull()
   })
@@ -1289,6 +1295,28 @@ describe('realtime refresh budget', () => {
     await waitFor(() => expect(calls(fetchMock, '/api/v1/overview')).toBe(2))
     // Alerts do not re-read the device list.
     expect(calls(fetchMock, '/api/v1/devices')).toBe(1)
+  })
+
+  it('refreshes the Fleet tiles on device events, throttled to 15 s (classic-integration-3)', async () => {
+    const fetchMock = fetchStub()
+    vi.stubGlobal('fetch', fetchMock)
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Fleet', level: 1 })
+    await waitFor(() => expect(calls(fetchMock, '/api/v1/overview')).toBe(1))
+    const stream = CapturingEventSource.latest as CapturingEventSource
+    const start = Date.now()
+
+    // A board goes offline: the server sends a heartbeat/device event, not 'alert'.
+    for (let index = 0; index < 20; index += 1) {
+      stream.emit('heartbeat')
+      await vi.advanceTimersByTimeAsync(500)
+    }
+    await vi.advanceTimersByTimeAsync(Math.max(0, start + 13_000 - Date.now()))
+    expect(calls(fetchMock, '/api/v1/overview')).toBe(1)
+    await vi.advanceTimersByTimeAsync(Math.max(0, start + 15_500 - Date.now()))
+    await waitFor(() => expect(calls(fetchMock, '/api/v1/overview')).toBe(2))
+    await vi.advanceTimersByTimeAsync(Math.max(0, start + 29_000 - Date.now()))
+    expect(calls(fetchMock, '/api/v1/overview')).toBe(2)
   })
 })
 

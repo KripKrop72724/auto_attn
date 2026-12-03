@@ -56,6 +56,7 @@ let overviewStatus = 200
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const path = String(input)
   if (path.includes('/api/v1/auth/session')) return json({ username: 'StateHealthAdmin', csrf_token: 'csrf' })
+  if (path.includes('/api/v1/auth/login')) return json({ username: 'StateHealthAdmin', csrf_token: 'csrf-2' })
   if (path === '/api/v1/overview') return overviewStatus === 200 ? json(overview) : json({ detail: 'Overview service unavailable' }, overviewStatus)
   if (path === '/api/v1/devices') return fleetStatus === 200 ? json({ rows: fleet }) : json({ detail: 'Device service unavailable' }, fleetStatus)
   if (path.endsWith('/removal-preview')) {
@@ -213,6 +214,41 @@ describe('Device drawer routing', () => {
     expect(await screen.findByText('ADD has no device at that link. It may have been removed.')).toBeTruthy()
     await waitFor(() => expect(window.location.pathname).toBe('/fleet'))
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  const signInAgain = async () => {
+    fireEvent.change(await screen.findByLabelText('Username'), { target: { value: 'StateHealthAdmin' } })
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'test-only-password' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+  }
+
+  it('keeps a deep-linked drawer when the session expires (classic-integration-4)', async () => {
+    window.history.replaceState({}, '', '/fleet/connector-swat')
+    render(<App />)
+    expect(await screen.findByRole('dialog', { name: 'Swat 01' })).toBeTruthy()
+    act(() => { window.dispatchEvent(new Event('add:session-expired')) })
+    await screen.findByLabelText('Username')
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+    expect(window.location.pathname).toBe('/fleet/connector-swat')
+    await signInAgain()
+    expect(await screen.findByRole('dialog', { name: 'Swat 01' })).toBeTruthy()
+    expect(window.location.pathname).toBe('/fleet/connector-swat')
+    expect(screen.queryByText('ADD has no device at that link. It may have been removed.')).toBeNull()
+    expect(screen.queryByText('This device was removed from ADD.')).toBeNull()
+  })
+
+  it('does not call an open device removed after sign out and sign in (classic-integration-4)', async () => {
+    window.history.replaceState({}, '', '/fleet/connector-swat')
+    render(<App />)
+    expect(await screen.findByRole('dialog', { name: 'Swat 01' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }))
+    await screen.findByLabelText('Username')
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+    expect(window.location.pathname).toBe('/fleet/connector-swat')
+    await signInAgain()
+    expect(await screen.findByRole('dialog', { name: 'Swat 01' })).toBeTruthy()
+    expect(screen.queryByText('This device was removed from ADD.')).toBeNull()
+    expect(screen.queryByText('ADD has no device at that link. It may have been removed.')).toBeNull()
   })
 
   it('removes a device: the row leaves the list, the drawer closes and the fleet refreshes', async () => {

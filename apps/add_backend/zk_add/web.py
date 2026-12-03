@@ -1677,24 +1677,41 @@ async def update_device_redundancy(
     Refusals answer {"detail": {"code", "message"}}: 409 SELF_LINK, BACKUP_CHAIN,
     NOT_IN_SERVICE, IS_SPARE, FAMILY_MISMATCH, UNLINK_FIRST, NOT_A_BACKUP,
     ADMIN_LEASE_ACTIVE, USER_DELETION_RUNNING, RECONCILIATION_RUNNING; 404/422
-    PRIMARY_NOT_FOUND. A repeat that already holds changes nothing.
+    PRIMARY_NOT_FOUND, UNSUPPORTED_PAIR, SERIAL_DIFFERS, DEVICE_BUSY. A repeat
+    that already holds changes nothing.
     """
     from zk_add.redundancy import apply_redundancy_action
 
     db, context = auth
-    connector = connector_or_404(db, connector_id)
-    changed, members = apply_redundancy_action(
-        db, connector, action=body.action, primary_connector_id=body.primary_connector_id,
-        actor=context.username, ip_address=client_ip(request), idempotency_key=body.idempotency_key,
-    )
-    if changed:
-        db.commit()
-        for member in members:
-            await browser_events.publish("device", {
-                "connector_id": member.connector_id,
-                "redundancy_role": member.redundancy_role,
-            })
-    return serialize_connector(connector)
+    ip_address = client_ip(request)
+
+    def persist() -> tuple[bool, list[dict], dict]:
+        # Off the event loop: a board's own message holds its row lock, so the
+        # UPDATEs here may wait up to the lock timeout.
+        connector = connector_or_404(db, connector_id)
+        changed, members = apply_redundancy_action(
+            db, connector, action=body.action, primary_connector_id=body.primary_connector_id,
+            actor=context.username, ip_address=ip_address, idempotency_key=body.idempotency_key,
+        )
+        if changed:
+            db.commit()
+        events = [{"connector_id": member.connector_id, "redundancy_role": member.redundancy_role}
+                  for member in members] if changed else []
+        return changed, events, serialize_connector(connector)
+
+    try:
+        _changed, events, payload = await run_in_threadpool(persist)
+    except OperationalError as exc:
+        db.rollback()
+        if not database_busy(exc):
+            raise
+        raise HTTPException(status_code=409, detail={
+            "code": "DEVICE_BUSY",
+            "message": "This device is busy sending data to ADD. Try again in a few seconds (DEVICE_BUSY)",
+        }) from exc
+    for data in events:
+        await browser_events.publish("device", data)
+    return payload
 
 
 @app.get("/api/v1/devices/{connector_id}/comm-key")
@@ -4846,11 +4863,17 @@ def global_alerts(
         resolved_window = alert_list.date_condition(DeviceAlert.resolved_at, from_time, to_time)
     except (ValueError, alert_list.AlertFilterError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    # A removed board's alerts were all resolved at removal: they stay in the
-    # Fixed history only, never in an open queue or its counts.
+    # A removed board's alerts were resolved at removal, so they normally stay in
+    # the Fixed history only. The one exception is ADMIN_REVOKE_OVERDUE, which
+    # removal deliberately leaves open when temporary admin access may still be
+    # live on the terminal and no other board can revoke it: an operator must see it.
     scope_filters = [
         Connector.is_spare.is_(False),
-        or_(Connector.removed_at.is_(None), DeviceAlert.state == "RESOLVED"),
+        or_(
+            Connector.removed_at.is_(None),
+            DeviceAlert.state == "RESOLVED",
+            DeviceAlert.code == "ADMIN_REVOKE_OVERDUE",
+        ),
     ]
     state_filter = alert_queue_filters(queue)
     state_only: list = []
@@ -6546,8 +6569,15 @@ def pending_command_payloads(connector_id: str) -> list[dict]:
             ).order_by(DeviceCommand.created_at.asc())
         ).all()
         from zk_add.hil_reboot import reboot_transport_allowed
+        from zk_add.redundancy import dispatch_refusal
 
-        payloads = [serialize_command(row) for row in rows if reboot_transport_allowed(db, row)]
+        # Same send gate as the worker: a backup never gets a terminal write
+        # and a removed board gets nothing, even if the row was queued (or
+        # already sent) before the change. The worker ends the unsent ones.
+        payloads = [
+            serialize_command(row) for row in rows
+            if dispatch_refusal(connector, row) is None and reboot_transport_allowed(db, row)
+        ]
     return payloads
 
 

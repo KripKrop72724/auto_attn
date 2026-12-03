@@ -834,7 +834,9 @@ export function resolutionSummary(kind: string, actor?: string | null) {
 }
 
 // Realtime refresh bounds. Heartbeats and command updates refresh the device
-// list; alerts and the periodic resync refresh the heavier overview.
+// list. Device events (outages, device-raised alerts), alerts and resyncs also
+// refresh the heavier overview, throttled to once per FLEET_OVERVIEW_REFRESH_MS
+// on the Fleet page and once per BACKGROUND_OVERVIEW_REFRESH_MS elsewhere.
 export const DEVICE_REFRESH_MS = 3_000
 export const FLEET_OVERVIEW_REFRESH_MS = 15_000
 export const BACKGROUND_OVERVIEW_REFRESH_MS = 60_000
@@ -1066,8 +1068,11 @@ function DashboardApp() {
     })
     // Attendance never refreshes the overview directly: a punch release emits
     // thousands of batches, and the periodic resync picks the backlog up.
+    // Device events do: outages and device-raised alerts reach the browser as
+    // 'device', so the Fleet tiles and the Alerts badge follow the list. The
+    // runner bounds this to one overview read per 15 s on Fleet, 60 s elsewhere.
     if (topics.has('device') || topics.has('command') || topics.has('resync')) deviceRefresh.schedule()
-    if (topics.has('alert') || topics.has('resync')) overviewRefresh.schedule()
+    if (topics.has('alert') || topics.has('resync') || topics.has('device')) overviewRefresh.schedule()
   }, [deviceRefresh, overviewRefresh])
   const realtime = useRealtime(authState === 'authenticated', handleRealtimeTopics)
 
@@ -1087,6 +1092,9 @@ function DashboardApp() {
       setAuthState('anonymous')
       invalidateFleetRequests()
       deviceSnapshots.clear()
+      // The cleared list proves nothing: keep the missing-device check off
+      // until a fresh load after sign-in.
+      setDevicesLoaded(false)
       queryClient.clear()
       setDrawer(null)
     }
@@ -1133,6 +1141,7 @@ function DashboardApp() {
       setAuthState('anonymous')
       invalidateFleetRequests()
       deviceSnapshots.clear()
+      setDevicesLoaded(false)
       queryClient.clear()
     }
   }

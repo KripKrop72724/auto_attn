@@ -11,12 +11,27 @@ export const REMOVAL_REASON_MIN = 5
 
 const cancelLabels: Record<string, [string, string]> = {
   commands: ['queued command', 'queued commands'],
-  reconciliation_jobs: ['history check job', 'history check jobs'],
-  user_deletion_jobs: ['user deletion job', 'user deletion jobs'],
+  reconciliations: ['history check job', 'history check jobs'],
+  user_deletions: ['user deletion job', 'user deletion jobs'],
   comm_key_operations: ['COMM Key change', 'COMM Key changes'],
   admin_leases: ['temporary admin access', 'temporary admin accesses'],
-  ota_deployments: ['firmware update', 'firmware updates'],
-  repair_jobs: ['repair job', 'repair jobs'],
+  firmware_updates: ['firmware update', 'firmware updates'],
+  repairs: ['repair job', 'repair jobs'],
+  force_release_checks: ['force release check', 'force release checks'],
+}
+
+type Claimant = NonNullable<RemovalPreview['serial_also_claimed_by']>[number]
+
+/** What removing this board does to another board on the same terminal, from the backend's flags. */
+export function claimantOutcome(row: Claimant, removedRole?: string | null): string {
+  if (row.quarantine_lifted_by_removal) return ' will stop being blocked as a duplicate.'
+  if (row.linked_partner) {
+    if (removedRole === 'BACKUP') return ' is its linked main device and keeps working.'
+    if (removedRole === 'PRIMARY') return ' is its linked backup and keeps working.'
+    return ' is its linked main device or backup and keeps working.'
+  }
+  if (row.quarantined) return ' stays blocked: another board still reads this terminal.'
+  return ' also reads this terminal.'
 }
 
 const plural = (count: number, one: string, many: string) => `${count.toLocaleString()} ${count === 1 ? one : many}`
@@ -170,7 +185,7 @@ export function RemoveDeviceDialog({
             <div>
               <h3 id={`${titleId}-shared`}>Other devices on the same terminal</h3>
               <ul className="remove-device-list">{claimants.map((row) => <li key={row.connector_id}>
-                {row.display_name}{row.quarantine_lifts === false ? ' also reads this terminal.' : ' will stop being blocked as a duplicate.'}
+                {row.display_name}{claimantOutcome(row, preview.redundancy?.role)}
               </li>)}</ul>
             </div>
           </section>}

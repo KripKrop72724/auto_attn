@@ -14,6 +14,15 @@ describe('device lifecycle errors', () => {
     expect(explainLifecycleError(new Error('offline'), 'Fallback').summary).toBe('offline')
   })
 
+  it('says DEVICE_BUSY is a short wait for the row lock, not a running job', () => {
+    const serverText = 'ADD is busy with this device right now (it is sending data or another change is running). Try again in a few seconds.'
+    const failure = explainLifecycleError(new ApiError(409, serverText, {}, null, 'DEVICE_BUSY'), 'x')
+    expect(failure.summary).toBe('ADD is busy with this device right now. Try again in a few seconds.')
+    expect(failure.summary).not.toMatch(/Wait for it to finish|cannot be stopped/)
+    expect(failure.details).toEqual([serverText])
+    expect(explainLifecycleError(new ApiError(409, 'DEVICE_BUSY'), 'x').details).toEqual([])
+  })
+
   it('reads devices and warnings defensively', () => {
     expect(deviceFromResponse({ connector_id: 'a' })).toMatchObject({ connector_id: 'a' })
     expect(deviceFromResponse({ device: { connector_id: 'b' } })).toMatchObject({ connector_id: 'b' })

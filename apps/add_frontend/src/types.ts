@@ -524,6 +524,16 @@ export interface HikvisionHealth {
   qualification_state: string
 }
 
+/** The redundancy block of a device row (backend redundancy.redundancy_summary). */
+export interface DeviceRedundancy {
+  role?: 'STANDALONE' | 'PRIMARY' | 'BACKUP' | string | null
+  primary_connector_id?: string | null
+  primary_display_name?: string | null
+  backup_connector_ids?: string[]
+  group_state?: string | null
+  dup_name?: boolean
+}
+
 export interface Device {
   snapshot_at?: string
   // 'list' marks a slim row from /api/v1/devices?view=list (PR-1a); it leaves
@@ -562,6 +572,9 @@ export interface Device {
   last_error_message?: string | null
   last_error_code: string | null
   is_spare?: boolean
+  // A -DUP backup board; Home counts it apart from the fleet (as /status and
+  // the overview do), so an offline backup is not an outage.
+  redundancy?: DeviceRedundancy | null
   zkt: ZktDevice | null
   active_command?: Command | null
   active_lease?: Lease | null

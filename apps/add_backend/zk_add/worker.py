@@ -14,7 +14,7 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from zk_add.db import session_scope
-from zk_add.crypto import decrypt_cnic, decrypt_json
+from zk_add.crypto import decrypt_cnic
 from zk_add.models import (
     AttendanceEvent,
     AttendanceDeliverySweep,
@@ -39,7 +39,7 @@ from zk_add.ords_states import (
 from zk_add.identity_states import VERIFIED_IDENTITY_RESOLUTION_STATUSES
 from zk_add.ords_outbox_coverage import ords_outbox_coverage
 from zk_add.realtime import browser_events, connector_hub
-from zk_add.redundancy import command_refusal
+from zk_add.redundancy import dispatch_refusal
 from zk_add.provisioning import (
     TERMINAL_STATES as PROVISIONING_TERMINAL_STATES,
     ProvisioningCompanionNonce,
@@ -53,6 +53,7 @@ from zk_add.service import (
     MUTATING_COMMANDS,
     advance_user_deletion_jobs,
     apply_user_command_terminal_state,
+    close_alert_row,
     oracle_payload,
     queue_due_revokes,
     reconcile_admin_lease_command,
@@ -596,27 +597,42 @@ def offline_alert(session: Session, connector: Connector) -> tuple[str, str, str
 
 
 def refresh_main_offline_severity(session: Session) -> int:
-    """Keep an open main-device ESP_OFFLINE in step with its backups.
+    """Keep every open offline alert in step with the board's role and its group.
 
-    It drops to WARNING while a backup is online and returns to HIGH when no
-    backup is left online, so a site that lost both boards still pages.
+    A main device's ESP_OFFLINE drops to WARNING while a backup is online and
+    returns to HIGH when no backup is left online, so a site that lost both
+    boards still pages. When a board changes role while it is silent
+    (PROMOTE, UNLINK, or a group handed over because a board left), its open
+    alert is swapped for the right code: an offline backup that became the
+    main device raises ESP_OFFLINE, and a main demoted to backup drops to
+    BACKUP_OFFLINE.
     """
     changed = 0
+    now = utc_now()
     for row in session.scalars(
         select(DeviceAlert).join(Connector, Connector.id == DeviceAlert.connector_id).where(
-            DeviceAlert.code == "ESP_OFFLINE", DeviceAlert.state == "OPEN",
+            DeviceAlert.code.in_(OFFLINE_ALERT_CODES), DeviceAlert.state == "OPEN",
             Connector.active.is_(True), Connector.removed_at.is_(None),
-            or_(Connector.redundancy_role == "PRIMARY", DeviceAlert.severity == "WARNING"),
-        )
+            or_(Connector.redundancy_role.in_(("PRIMARY", "BACKUP")),
+                DeviceAlert.code == "BACKUP_OFFLINE", DeviceAlert.severity == "WARNING"),
+        ).order_by(DeviceAlert.id)
     ).all():
         connector = session.get(Connector, row.connector_id)
         if connector is None or connector.connected:
             continue
-        _code, severity, message = offline_alert(session, connector)
+        code, severity, message = offline_alert(session, connector)
+        if code != row.code:
+            close_alert_row(row, resolution={"reason": "ROLE_CHANGED", "replaced_by": code}, now=now)
+            session.flush()
+            replacement = upsert_alert(session, connector, code=code, severity=severity,
+                                       message=message, details=dict(row.details or {}))
+            replacement.severity = severity
+            changed += 1
+            continue
         if (row.severity, row.message) != (severity, message):
             row.severity = severity
             row.message = message
-            row.last_seen_at = utc_now()
+            row.last_seen_at = now
             changed += 1
     return changed
 
@@ -745,9 +761,7 @@ def prepare_maintenance_tick(
             # backup never receives a terminal write queued before it became
             # one. A command the board may already be running is not ended
             # here (its own result or expiry settles it); it is only not resent.
-            refusal = None if connector is None else command_refusal(
-                connector, command.command_type,
-                decrypt_json(command.payload_encrypted) if command.command_type == "APPLY_CONFIG" else None)
+            refusal = None if connector is None else dispatch_refusal(connector, command)
             if refusal is not None and command.status in UNSENT_COMMAND_STATES:
                 _end_command(session, command, connector, now=now, code=refusal.code,
                              message=refusal.message)
@@ -756,7 +770,8 @@ def prepare_maintenance_tick(
                 from zk_add.hil_reboot import advance_reboot_command, reboot_transport_allowed
 
                 advance_reboot_command(session, command, now=now)
-                if (connector is not None and reboot_transport_allowed(session, command, now=now)
+                if (connector is not None and refusal is None
+                        and reboot_transport_allowed(session, command, now=now)
                         and (not command.dispatched_at or ensure_utc(command.dispatched_at)
                              + timedelta(seconds=settings.command_redispatch_seconds) <= now)):
                     dispatch.append((connector.connector_id, serialize_command(command)))

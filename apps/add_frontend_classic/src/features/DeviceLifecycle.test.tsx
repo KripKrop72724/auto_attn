@@ -4,7 +4,7 @@ import type { useToast } from '../App'
 import { deviceSnapshots } from '../deviceData'
 import type { Device, RemovalPreview, RemovedDevice } from '../types'
 import { DeviceDrawer, DRAWER_REFRESH_MS } from './DeviceDrawer'
-import { RemoveDeviceDialog } from './RemoveDeviceDialog'
+import { claimantOutcome, RemoveDeviceDialog } from './RemoveDeviceDialog'
 import { RemovedDevices } from './RemovedDevices'
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
@@ -35,11 +35,11 @@ const preview: RemovalPreview = {
   connected: true,
   last_seen_at: '2026-12-03T05:00:00Z',
   warnings: ['A firmware update is waiting for this board.', { message: 'History check paused.' }],
-  will_cancel: { commands: 2, reconciliation_jobs: 1, user_deletion_jobs: 0, comm_key_operations: 0, admin_leases: 1, ota_deployments: 0, repair_jobs: 0 },
+  will_cancel: { commands: 2, reconciliations: 1, user_deletions: 0, comm_key_operations: 0, admin_leases: 1, firmware_updates: 0, repairs: 0, force_release_checks: 0 },
   undelivered_punches: 14,
   identity_held_punches: 3,
   open_alerts: 2,
-  serial_also_claimed_by: [{ connector_id: 'connector-new', display_name: 'Peshawar 06 new board', quarantine_lifts: true }],
+  serial_also_claimed_by: [{ connector_id: 'connector-new', display_name: 'Peshawar 06 new board', friendly_name: 'Peshawar 06 new board', linked_partner: false, quarantined: true, quarantine_lifted_by_removal: true }],
   redundancy: { role: 'PRIMARY', backups: [{ connector_id: 'connector-dup', display_name: 'Peshawar 06-DUP' }], promote_on_remove: { connector_id: 'connector-dup', display_name: 'Peshawar 06-DUP' } },
 }
 
@@ -113,7 +113,7 @@ describe('RemoveDeviceDialog', () => {
         attempt += 1
         if (attempt === 1) return json({ detail: { code: 'DEVICE_BUSY', message: 'DEVICE_BUSY' } }, 409)
         if (attempt === 2) return json({ detail: 'CONFIRMATION_MISMATCH' }, 409)
-        return json({ device: { ...base, removed_at: '2026-12-03T06:00:00Z' }, promoted: { connector_id: 'connector-dup', display_name: 'Peshawar 06-DUP' }, cancelled: {}, cleared_quarantine: ['connector-new'] })
+        return json({ device: { ...base, removed_at: '2026-12-03T06:00:00Z' }, promoted: { connector_id: 'connector-dup', display_name: 'Peshawar 06-DUP' }, cancelled: {}, cleared_quarantine: [{ connector_id: 'connector-new', display_name: 'Peshawar 06 new board', friendly_name: 'Peshawar 06 new board' }] })
       }
       return undefined
     }
@@ -122,7 +122,7 @@ describe('RemoveDeviceDialog', () => {
     await screen.findByText(/This board is online now/)
     fill('Peshawar 06', '  Board replaced on site  ')
     fireEvent.click(screen.getByRole('button', { name: 'Remove from ADD' }))
-    expect(await screen.findByText(/in the middle of a job that cannot be stopped safely/)).toBeTruthy()
+    expect(await screen.findByText(/ADD is busy with this device right now\. Try again in a few seconds\./)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Remove from ADD' }))
     expect(await screen.findByText(/name you typed does not match/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Remove from ADD' }))
@@ -133,6 +133,41 @@ describe('RemoveDeviceDialog', () => {
     expect(bodies[0]).toMatchObject({ typed_confirmation: 'Peshawar 06', reason: 'Board replaced on site' })
     expect(bodies[0]).not.toHaveProperty('password')
     expect(new Set(bodies.map((body) => body.idempotency_key)).size).toBe(1)
+  })
+
+  it('words each board on the terminal from the backend flags and labels every backend work key', async () => {
+    const backupPreview: RemovalPreview = {
+      ...preview,
+      confirmation_phrase: 'Peshawar 06-DUP',
+      warnings: [],
+      will_cancel: { commands: 0, reconciliations: 1, user_deletions: 1, comm_key_operations: 2, admin_leases: 0, firmware_updates: 1, repairs: 1, force_release_checks: 1 },
+      serial_also_claimed_by: [
+        { connector_id: 'connector-main', display_name: 'Peshawar 06', linked_partner: true, quarantined: false, quarantine_lifted_by_removal: false },
+        { connector_id: 'connector-third', display_name: 'Peshawar 06 third board', linked_partner: false, quarantined: true, quarantine_lifted_by_removal: false },
+        { connector_id: 'connector-spare', display_name: 'Peshawar 06 spare', linked_partner: false, quarantined: false, quarantine_lifted_by_removal: false },
+      ],
+      redundancy: { role: 'BACKUP', backups: [], promote_on_remove: null },
+    }
+    handler = (path) => path.endsWith('/removal-preview') ? json(backupPreview) : undefined
+    render(<RemoveDeviceDialog device={{ ...base, connector_id: 'connector-dup', display_name: 'Peshawar 06-DUP' }} onClose={vi.fn()} onRemoved={vi.fn()} />)
+    const dialog = await screen.findByRole('dialog', { name: 'Remove Peshawar 06-DUP from ADD?' })
+    expect(await within(dialog).findByText('Peshawar 06 is its linked main device and keeps working.')).toBeTruthy()
+    expect(within(dialog).getByText('Peshawar 06 third board stays blocked: another board still reads this terminal.')).toBeTruthy()
+    expect(within(dialog).getByText('Peshawar 06 spare also reads this terminal.')).toBeTruthy()
+    expect(within(dialog).queryByText(/stop being blocked as a duplicate\./)).toBeNull()
+    for (const label of ['1 history check job', '1 user deletion job', '2 COMM Key changes', '1 firmware update', '1 repair job', '1 force release check']) {
+      expect(within(dialog).getByText(label)).toBeTruthy()
+    }
+    expect(within(dialog).queryByText(/reconciliations|user deletions|firmware updates|repairs/)).toBeNull()
+  })
+
+  it('names the linked partner by the role of the board being removed', () => {
+    const partner = { connector_id: 'x', display_name: 'X', linked_partner: true, quarantined: false, quarantine_lifted_by_removal: false }
+    expect(claimantOutcome(partner, 'PRIMARY')).toBe(' is its linked backup and keeps working.')
+    expect(claimantOutcome(partner, 'BACKUP')).toBe(' is its linked main device and keeps working.')
+    expect(claimantOutcome(partner, null)).toBe(' is its linked main device or backup and keeps working.')
+    expect(claimantOutcome({ ...partner, linked_partner: false, quarantined: true, quarantine_lifted_by_removal: true })).toBe(' will stop being blocked as a duplicate.')
+    expect(claimantOutcome({ connector_id: 'y', display_name: 'Y' })).toBe(' also reads this terminal.')
   })
 
   it('keeps the button disabled and offers a retry when the preview fails', async () => {
@@ -396,7 +431,7 @@ describe('DeviceDrawer lifecycle and pairing', () => {
     deviceSnapshots.replaceFleet([blocked])
     details = { 'connector-new': blocked }
     handler = (path, init) => path.endsWith('/connector-new/removal-preview')
-      ? json({ ...preview, confirmation_phrase: 'Peshawar 06 new board', serial_also_claimed_by: [{ connector_id: 'connector-old', display_name: 'Peshawar 06 old board', quarantine_lifts: true }] })
+      ? json({ ...preview, confirmation_phrase: 'Peshawar 06 new board', serial_also_claimed_by: [{ connector_id: 'connector-old', display_name: 'Peshawar 06 old board', linked_partner: false, quarantined: true, quarantine_lifted_by_removal: true }] })
       : serve(path, init)
     open(blocked)
     const card = (await screen.findByText('BLOCKED AS A DUPLICATE')).closest('article') as HTMLElement

@@ -1,6 +1,7 @@
 // The device rows Home and Devices show, and the Devices filters (03-home-devices
 // "Filters"). Everything runs in the browser over the device store, so Home's
-// tiles always equal the Devices chips: both count the same rows the same way.
+// tiles equal the Devices chips: both count the same rows the same way, except
+// that Home leaves linked -DUP backups out of its totals (see fleetCounts).
 import { deviceName, friendlyNames, type DivisionKey } from '../../lib/deviceNames'
 import { deviceDivision } from '../../lib/division'
 import type { DivisionChoice } from '../../lib/prefs'
@@ -204,7 +205,14 @@ export function versionOptions(views: readonly DeviceView[], filters: DeviceFilt
   return unknown ? [...rows, { id: 'unknown', version: null, count: unknown, hikvision: false }] : rows
 }
 
-/** Home counts (non-spare rows only), per division and in total. */
+/** A linked -DUP backup board. It covers for its main device, so it is not a site of its own. */
+export const isBackupView = (view: DeviceView) => view.device.redundancy?.role === 'BACKUP'
+
+/**
+ * Home counts (non-spare rows only), per division and in total. Backup boards
+ * are counted apart in `backups`, like /api/v1/overview (backups_total) and
+ * /status: an offline backup is not an outage, and BACKUP_OFFLINE reports it.
+ */
 export interface FleetCounts {
   total: number
   working: number
@@ -213,12 +221,14 @@ export interface FleetCounts {
   offline: number
   setup: number
   spares: number
+  backups: number
 }
 
 export function fleetCounts(views: readonly DeviceView[]): FleetCounts {
-  const counts: FleetCounts = { total: 0, working: 0, withNote: 0, attention: 0, offline: 0, setup: 0, spares: 0 }
+  const counts: FleetCounts = { total: 0, working: 0, withNote: 0, attention: 0, offline: 0, setup: 0, spares: 0, backups: 0 }
   for (const view of views) {
     if (view.spare) { counts.spares += 1; continue }
+    if (isBackupView(view)) { counts.backups += 1; continue }
     const group = view.status.group
     if (group === 'setup') { counts.setup += 1; continue }
     counts.total += 1
@@ -231,7 +241,7 @@ export function fleetCounts(views: readonly DeviceView[]): FleetCounts {
   return counts
 }
 
-/** Home panel rows: everything not Working, worst first (Offline, Needs attention, Setting up), then longest first. */
+/** Home panel rows: everything not Working except spares and backups, worst first (Offline, Needs attention, Setting up), then longest first. */
 export function notWorking(views: readonly DeviceView[]): DeviceView[] {
   const since = (view: DeviceView) => {
     const value = view.status.since || view.device.last_seen_at
@@ -239,6 +249,6 @@ export function notWorking(views: readonly DeviceView[]): DeviceView[] {
     return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY
   }
   return views
-    .filter((view) => !view.spare && view.status.group !== 'working')
+    .filter((view) => !view.spare && !isBackupView(view) && view.status.group !== 'working')
     .sort((left, right) => statusRank(left) - statusRank(right) || since(left) - since(right) || compareNames(left, right))
 }

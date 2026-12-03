@@ -842,7 +842,10 @@ export function UsersView({
   }
 
   const backupOf = backupMainDevice(selected, devices)
-  const isBackup = Boolean(backupOf) || selected?.zkt?.writes_disabled_reason === 'BACKUP_READ_ONLY'
+  // Only the device's current role makes it a backup. A board promoted or unlinked
+  // while offline can still carry REDUNDANT_BACKUP until its next status report;
+  // the reason map below explains that without calling it a backup.
+  const isBackup = Boolean(backupOf)
   const backupMainName = backupOf?.name || 'its main device'
   const baseWritable = !isBackup && Boolean(selected?.zkt?.snapshot_complete && (selected.zkt.certification_state === 'CERTIFIED' || (selected.firmware_family === 'hikvision' && ['PROFILE_PILOT', 'PROFILE_EXCEPTION'].includes(selected.zkt.certification_state))))
   const migratedBindingWithoutPin = Boolean(
@@ -882,6 +885,7 @@ export function UsersView({
     SERIAL_MISMATCH: 'The reported terminal serial does not match the confirmed terminal binding.',
     DUPLICATE_SERIAL: 'This terminal serial is already claimed by another authenticated device.',
     BACKUP_READ_ONLY: `This is a backup ESP. Manage users on ${backupMainName}.`,
+    REDUNDANT_BACKUP: 'This device was a backup and is still read-only. User changes come back after its next status report.',
   } as Record<string, string>)[actionReasonCode]
     || 'This terminal capability is not certified or its complete snapshot is pending.'
   const createReason = !baseWritable ? actionReason : capabilities.create_user !== true ? 'This terminal does not advertise the certified create-user capability.' : ''

@@ -194,6 +194,132 @@ def _admin_leases(session: Session, connector: Connector) -> list[TemporaryAdmin
     ).order_by(TemporaryAdminLease.id)))
 
 
+def _grant_reached_board(command: DeviceCommand | None) -> bool:
+    """True once a GRANT_TEMP_ADMIN command may have run on the terminal."""
+    if command is None:
+        return False
+    return bool(command.dispatched_at is not None or (command.attempt_count or 0) > 0
+                or command.status in ("DISPATCHED", "ACKNOWLEDGED", "RUNNING", "CANCEL_REQUESTED",
+                                      "SUCCEEDED"))
+
+
+def _split_admin_leases(session: Session, connector: Connector
+                        ) -> tuple[list[TemporaryAdminLease], list[TemporaryAdminLease]]:
+    """(leases removal may cancel, leases that may have granted admin on the terminal).
+
+    Only a lease whose grant never reached the board may be cancelled. Any
+    other open lease may have left privilege 14 on the terminal, which stays in
+    service, so removal keeps it open and revocable (_keep_admin_leases).
+    """
+    cancellable: list[TemporaryAdminLease] = []
+    kept: list[TemporaryAdminLease] = []
+    for lease in _admin_leases(session, connector):
+        if lease.state == "REQUESTED" or (lease.state == "GRANTING" and not _grant_reached_board(
+                session.get(DeviceCommand, lease.grant_command_id) if lease.grant_command_id else None)):
+            cancellable.append(lease)
+        else:
+            kept.append(lease)
+    return cancellable, kept
+
+
+def _lease_heir(session: Session, connector: Connector) -> Connector | None:
+    """The in-service board that will revoke this board's open admin leases on the same terminal.
+
+    The backup detach_member promotes comes first; then any other in-service
+    board reading the same terminal serial (non-spare, non-backup, oldest first).
+    """
+    group = _redundancy_info(session, connector)
+    if group["promote_on_remove"]:
+        promoted = session.scalar(select(Connector).where(
+            Connector.connector_id == group["promote_on_remove"]["connector_id"]))
+        if promoted is not None:
+            return promoted
+    zkt = connector.zkt_device
+    if zkt is None or not zkt.serial:
+        return None
+    rows = session.scalars(
+        select(Connector).join(ZKTDevice, ZKTDevice.connector_id == Connector.id).where(
+            ZKTDevice.serial == zkt.serial,
+            Connector.id != connector.id,
+            Connector.active.is_(True),
+            Connector.removed_at.is_(None),
+        ).order_by(Connector.id)).all()
+    rows = sorted(rows, key=lambda row: (bool(row.is_spare),
+                                         row.redundancy_role == redundancy.ROLE_BACKUP, row.id))
+    return rows[0] if rows else None
+
+
+def _lease_user_label(session: Session, lease: TemporaryAdminLease) -> str:
+    from zk_add.models import DeviceUser
+
+    user = session.get(DeviceUser, lease.device_user_id)
+    return f"user ID {user.user_id}" if user is not None else "a user"
+
+
+def _keep_admin_leases(session: Session, connector: Connector, leases: list[TemporaryAdminLease],
+                       *, heir: Connector | None, now: datetime) -> dict[str, int]:
+    """Keep leases that may have granted admin open and revocable (never silently cancelled).
+
+    Runs before the board's commands are expired, so the expiry of a
+    dispatched grant or a pending revoke projects onto the lease as kept here.
+    - With a heir (promoted backup or another board on the same terminal), the
+      lease moves to the heir's terminal row; the lease watchdog
+      (service.queue_due_revokes) then sends REVOKE_TEMP_ADMIN through it.
+    - Without one, the lease stays on the removed board as OVERDUE with its
+      CRITICAL ADMIN_REVOKE_OVERDUE alert left open (remove() does not close
+      it); restoring the board lets the watchdog revoke it.
+    """
+    from zk_add.models import DeviceUser
+    from zk_add.service import upsert_alert
+
+    handed_over = left_open = 0
+    heir_zkt = heir.zkt_device if heir is not None else None
+    for lease in leases:
+        if lease.state == "GRANTING":
+            # The grant may have been applied: treat it as granted and due now,
+            # so the expiry of its command does not turn it into FAILED.
+            lease.state = "ACTIVE"
+            lease.expires_at = now
+        elif lease.state == "REVOKING":
+            # Its revoke command was sent through the removed board and is
+            # expired with it; the watchdog queues a new one.
+            lease.state = "OVERDUE"
+        if lease.expires_at is None:
+            lease.expires_at = now
+        lease.updated_at = now
+        if heir_zkt is not None:
+            old_user = session.get(DeviceUser, lease.device_user_id)
+            if old_user is not None:
+                heir_user = session.scalar(select(DeviceUser).where(
+                    DeviceUser.zkt_device_id == heir_zkt.id,
+                    DeviceUser.uid == old_user.uid,
+                    DeviceUser.user_id == old_user.user_id,
+                    DeviceUser.lifecycle_state == "ACTIVE"))
+                if heir_user is not None:
+                    lease.device_user_id = heir_user.id
+            lease.zkt_device_id = heir_zkt.id
+            lease.last_error = (f"{REMOVED_CODE}: {_name(connector)} was removed from ADD; "
+                                f"ADD revokes this access through {_name(heir)}.")
+            if lease.state == "OVERDUE":
+                upsert_alert(session, heir, code="ADMIN_REVOKE_OVERDUE", severity="CRITICAL",
+                             message=("Temporary administrator given through a removed board "
+                                      "is not verified as revoked yet."),
+                             details={"lease_id": lease.lease_id})
+            handed_over += 1
+        else:
+            lease.state = "OVERDUE"
+            lease.last_error = (f"{REMOVED_CODE}: {_name(connector)} was removed from ADD and no "
+                                "other board reads this terminal, so ADD cannot revoke this access. "
+                                "Remove the administrator right at the terminal.")
+            upsert_alert(session, connector, code="ADMIN_REVOKE_OVERDUE", severity="CRITICAL",
+                         message=("Temporary administrator may still be on the terminal: the board "
+                                  "was removed from ADD before the access was revoked."),
+                         details={"lease_id": lease.lease_id})
+            left_open += 1
+    session.flush()
+    return {"handed_over": handed_over, "left_open": left_open}
+
+
 def _firmware_deployments(session: Session, connector: Connector) -> list:
     from zk_add.ota import TERMINAL_DEPLOYMENT_STATES, FirmwareDeployment
 
@@ -301,6 +427,21 @@ def _serial_claimants(session: Session, connector: Connector) -> list[dict]:
     return claimants
 
 
+def _restore_relinks_to(session: Session, connector: Connector) -> Connector | None:
+    """The main device the -DUP name rule links a removed board to on restore (as link_by_name)."""
+    if redundancy.dup_base(connector) is None or connector.is_spare:
+        return None
+    role = connector.redundancy_role or redundancy.ROLE_STANDALONE
+    if role == redundancy.ROLE_PRIMARY or (role == redundancy.ROLE_BACKUP and connector.primary_connector_id):
+        return None
+    if role == redundancy.ROLE_STANDALONE and connector.redundancy_linked_at is not None:
+        return None  # unlinked by an operator: the name rule leaves it alone
+    candidates = redundancy.primary_candidates(session, connector)
+    if len(candidates) != 1 or not redundancy.pair_supported(connector, candidates[0]):
+        return None
+    return candidates[0]
+
+
 def _redundancy_info(session: Session, connector: Connector) -> dict:
     role = connector.redundancy_role or redundancy.ROLE_STANDALONE
     backups = (redundancy.group_backups(session, connector)
@@ -322,7 +463,7 @@ def _work_counts(session: Session, connector: Connector) -> dict[str, int]:
         "reconciliations": len(_open_reconciliations(session, connector)),
         "user_deletions": len(_user_deletions(session, connector)),
         "comm_key_operations": len(_comm_key_operations(session, connector)),
-        "admin_leases": len(_admin_leases(session, connector)),
+        "admin_leases": len(_split_admin_leases(session, connector)[0]),
         "firmware_updates": len(_firmware_deployments(session, connector)),
         "repairs": len(_repairs(session, connector)),
         "force_release_checks": len(_force_release_work(session, connector)[2]),
@@ -334,7 +475,9 @@ _WORK_WORDS = {
     "reconciliations": "reconciliation",
     "user_deletions": "user deletion job",
     "comm_key_operations": "communication key change",
-    "admin_leases": "temporary administrator access",
+    # Only requests whose grant never reached the board: granted access is
+    # kept open and revoked (see _keep_admin_leases and the ADMIN_ACCESS_KEPT warning).
+    "admin_leases": "unsent temporary administrator access request",
     "firmware_updates": "firmware update",
     "repairs": "attendance repair",
     "force_release_checks": "force release check",
@@ -344,8 +487,6 @@ _WORK_WORDS = {
 def _plural(count: int, words: str) -> str:
     if count == 1:
         return f"1 {words}"
-    if words.endswith("access"):
-        return f"{count} {words} grants"
     return f"{count} {words}s"
 
 
@@ -397,6 +538,23 @@ def preview(session: Session, connector: Connector, *, now: datetime | None = No
     if stopping and connector.removed_at is None:
         warnings.append({"code": "WORK_CANCELLED", "message": (
             "These will be stopped (code CONNECTOR_REMOVED): " + ", ".join(stopping) + ".")})
+    kept_leases = _split_admin_leases(session, connector)[1]
+    if kept_leases:
+        people = ", ".join(_lease_user_label(session, lease) for lease in kept_leases)
+        terminal = f"terminal S/N {zkt.serial}" if zkt is not None and zkt.serial else "the terminal"
+        if connector.removed_at is not None:
+            message = (f"Temporary administrator access ({people}) may still be on {terminal} and "
+                       "was never revoked. Restoring this board lets ADD revoke it; otherwise "
+                       "remove the administrator right at the terminal.")
+        else:
+            heir = _lease_heir(session, connector)
+            message = (f"Temporary administrator access ({people}) may still be on {terminal}. "
+                       "It is not cancelled: " + (
+                           f"ADD will revoke it through {_name(heir)}." if heir is not None else
+                           "no other board reads this terminal, so ADD cannot revoke it after "
+                           "removal. Remove the administrator right at the terminal; it stays "
+                           "open as overdue until then."))
+        warnings.append({"code": "ADMIN_ACCESS_KEPT", "message": message})
     lifted = [row for row in claimants if row["quarantine_lifted_by_removal"]]
     if lifted and connector.removed_at is None:
         warnings.append({"code": "QUARANTINE_LIFTED", "message": (
@@ -406,7 +564,9 @@ def preview(session: Session, connector: Connector, *, now: datetime | None = No
         warnings.append({"code": "BACKUP_PROMOTED", "message": (
             f"Its backup {group['promote_on_remove']['friendly_name']} will become the main device.")})
     if connector.removed_at is not None:
-        conflicting = [row for row in claimants if not row["linked_partner"]]
+        relinks = _restore_relinks_to(session, connector)
+        conflicting = [row for row in claimants if not row["linked_partner"]
+                       and not (relinks is not None and row["connector_id"] == relinks.connector_id)]
         if conflicting:
             warnings.append({"code": "RESTORE_QUARANTINES", "message": (
                 "Another board now reads the same terminal ("
@@ -548,11 +708,14 @@ def _expire_command(session: Session, connector: Connector, command: DeviceComma
 
 
 def _cancel_work(session: Session, connector: Connector, *, now: datetime, actor: str,
-                 idempotency_key: str) -> dict[str, int]:
+                 idempotency_key: str, heir: Connector | None = None,
+                 kept_leases: dict[str, int] | None = None) -> dict[str, int]:
     """Stop everything still running for the board, with code CONNECTOR_REMOVED.
 
-    Commands first, so user, lease and comm-key state follow the same projection
-    the worker's expiry uses; then the jobs that would otherwise queue new ones.
+    Admin leases that may have granted admin are kept first (handed to heir,
+    or left OVERDUE); then commands, so user, lease and comm-key state follow
+    the same projection the worker's expiry uses; then the jobs that would
+    otherwise queue new ones. kept_leases, when given, receives the lease counts.
     """
     from zk_add.attendance_repair import RepairError, control_repair_job
     from zk_add.ota import FirmwareDownloadGrant, FirmwareEvent
@@ -561,6 +724,11 @@ def _cancel_work(session: Session, connector: Connector, *, now: datetime, actor
 
     counts = dict.fromkeys(_WORK_WORDS, 0)
     reason = f"{REMOVED_CODE}: the device was removed from ADD"
+
+    cancellable_leases, granted_leases = _split_admin_leases(session, connector)
+    kept = _keep_admin_leases(session, connector, granted_leases, heir=heir, now=now)
+    if kept_leases is not None:
+        kept_leases.update(kept)
 
     for command in _active_commands(session, connector):
         _expire_command(session, connector, command, now)
@@ -586,9 +754,11 @@ def _cancel_work(session: Session, connector: Connector, *, now: datetime, actor
         operation.updated_at = now
         counts["comm_key_operations"] += 1
 
-    for lease in _admin_leases(session, connector):
-        # No revoke can reach a removed board; CANCELLED leaves every lease
-        # sweep, so nothing queues a command for it again.
+    for lease in cancellable_leases:
+        # The grant never reached the board (or failed with its command just
+        # now): nothing to revoke, and CANCELLED leaves every lease sweep.
+        if lease.state not in ("REQUESTED", "GRANTING", "FAILED"):
+            continue
         lease.state = "CANCELLED"
         lease.last_error = f"{REMOVED_CODE}: {REMOVED_MESSAGE}"
         lease.updated_at = now
@@ -688,8 +858,10 @@ def _remove_locked(session: Session, connector: Connector, *, reason: str, actor
     before = _snapshot(connector)
     preview_before = preview(session, connector, now=now)
 
+    heir = _lease_heir(session, connector)
+    kept_leases: dict[str, int] = {}
     cancelled = _cancel_work(session, connector, now=now, actor=actor,
-                             idempotency_key=idempotency_key)
+                             idempotency_key=idempotency_key, heir=heir, kept_leases=kept_leases)
 
     revoked: list[int] = []
     for credential in session.scalars(select(ConnectorCredential).where(
@@ -719,6 +891,10 @@ def _remove_locked(session: Session, connector: Connector, *, reason: str, actor
     for alert in session.scalars(select(DeviceAlert).where(
             DeviceAlert.connector_id == connector.id,
             DeviceAlert.state.in_(ACTIVE_ALERT_STATES))):
+        if alert.code == "ADMIN_REVOKE_OVERDUE" and kept_leases.get("left_open"):
+            # Admin may still be on the terminal and nothing can revoke it:
+            # this alert is the signal, so removal never resolves it.
+            continue
         close_alert_row(alert, resolution={"kind": REMOVED_ALERT_RESOLUTION, "actor": actor},
                         touch_last_seen=False, now=now)
         resolved_alerts += 1
@@ -744,6 +920,9 @@ def _remove_locked(session: Session, connector: Connector, *, reason: str, actor
         "identity_held_punches": preview_before["identity_held_punches"],
         "promoted": _brief(promoted),
         "cleared_quarantine": [_brief(row) for row in cleared if row is not None],
+        "admin_leases_handed_over": kept_leases.get("handed_over", 0),
+        "admin_leases_left_open": kept_leases.get("left_open", 0),
+        "admin_leases_revoked_by": _brief(heir) if kept_leases.get("handed_over") else None,
         "replayed": False,
     }
     append_audit(
@@ -827,6 +1006,12 @@ def _restore_locked(session: Session, connector: Connector, *, reason: str | Non
     connector.original_hardware_id = None
     connector.updated_at = now
     session.flush()
+    # Removal unlinked a -DUP backup (detach_member). Re-run the name rule
+    # first, so the restored backup rejoins its main device instead of the
+    # check below quarantining that healthy main for a duplicate serial.
+    if redundancy.dup_base(connector) is not None:
+        redundancy.link_by_name(session, connector, actor=actor, ip_address=ip_address)
+        session.flush()
 
     zkt = connector.zkt_device
     requarantined: list[int] = []

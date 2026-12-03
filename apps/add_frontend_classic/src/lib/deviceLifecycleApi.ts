@@ -43,7 +43,7 @@ export const warningText = (warning: RemovalWarning) =>
 const lifecycleRefusals: Record<string, string> = {
   CONFIRMATION_MISMATCH: 'The name you typed does not match the device name. Type it exactly as shown.',
   ALREADY_REMOVED: 'This device was already removed from ADD.',
-  DEVICE_BUSY: 'This device is in the middle of a job that cannot be stopped safely. Wait for it to finish, then try again.',
+  DEVICE_BUSY: 'ADD is busy with this device right now. Try again in a few seconds.',
   REASON_REQUIRED: 'Say why, in at least 5 characters.',
   NOT_REMOVED: 'This device is not removed, so there is nothing to restore.',
   MAC_REUSED: 'This board has already been set up again as a new device, so it cannot be restored.',

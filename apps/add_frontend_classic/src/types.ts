@@ -588,13 +588,23 @@ export interface RemovalPreview {
   last_seen_at?: string | null
   warnings?: RemovalWarning[]
   will_cancel?: Partial<Record<
-    'commands' | 'reconciliation_jobs' | 'user_deletion_jobs' | 'comm_key_operations' | 'admin_leases' | 'ota_deployments' | 'repair_jobs',
+    | 'commands' | 'reconciliations' | 'user_deletions' | 'comm_key_operations' | 'admin_leases'
+    | 'firmware_updates' | 'repairs' | 'force_release_checks',
     number
   >>
   undelivered_punches?: number
   identity_held_punches?: number
   open_alerts?: number
-  serial_also_claimed_by?: Array<DeviceRef & { quarantine_lifts?: boolean }>
+  /** Other in-service boards on the same terminal serial (device_removal._serial_claimants). */
+  serial_also_claimed_by?: Array<DeviceRef & {
+    friendly_name?: string | null
+    /** Linked main/backup partner of the board being removed; never blocked. */
+    linked_partner?: boolean
+    /** Blocked as a duplicate right now. */
+    quarantined?: boolean
+    /** Blocked now and unblocked once this board is removed. */
+    quarantine_lifted_by_removal?: boolean
+  }>
   redundancy?: {
     role?: RedundancyRole
     backups?: DeviceRef[]
@@ -606,7 +616,7 @@ export interface RemoveDeviceResult {
   device?: Device | null
   promoted?: DeviceRef | null
   cancelled?: Record<string, number>
-  cleared_quarantine?: string[]
+  cleared_quarantine?: Array<DeviceRef & { friendly_name?: string | null }>
 }
 
 export interface RemovedDevice {

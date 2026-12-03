@@ -64,6 +64,22 @@ describe('Home', () => {
     expect(plainTextProblems(document.querySelector('.home-page') as HTMLElement)).toEqual([])
   })
 
+  it('counts an offline -DUP backup apart and does not list it as not working (contract-5)', async () => {
+    const withBackup: Device[] = [
+      ...fleet,
+      { ...device, connector_id: 'tower-3-dup', display_name: 'ZONE-SLICTOWER-3FL-DUP', friendly_name: 'SLIC Tower · 3rd Floor (backup)', division: 'health', state: 'OFFLINE', connected: false, last_seen_at: '2026-11-19T12:41:00Z', redundancy: { role: 'BACKUP', primary_connector_id: 'tower-3' } },
+    ]
+    vi.stubGlobal('fetch', fetchStub([user], false, false, false, false, withBackup, { active_leases: 0 }))
+    render(<App />)
+    await appReady()
+    await waitFor(() => expect(tileTexts()[0]).toMatch(/^Devices3/))
+    expect(tileTexts()[0]).toContain('Life 1 · Health 2 · + 1 backup')
+    expect(tileTexts()[3]).toMatch(/^Offline1/)
+    const health = screen.getByRole('region', { name: 'Health' })
+    expect(within(health).queryByRole('link', { name: /^Open SLIC Tower · 3rd Floor \(backup\)/ })).toBeNull()
+    expect(within(health).getByText('1 of 2 working')).toBeTruthy()
+  })
+
   it('shows Life only when the Division switch says so', async () => {
     vi.stubGlobal('fetch', fetchStub([user], false, false, false, false, fleet))
     window.history.replaceState({}, '', '/home?division=life')
