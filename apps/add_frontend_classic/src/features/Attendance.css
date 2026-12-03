@@ -83,7 +83,15 @@
 .attendance-unknown-synced-devices { margin: 0 16px 10px 18px; color: var(--text-secondary); font-size: 12px; }
 .attendance-unknown-synced .message, .attendance-unknown-synced .attendance-direct-progress { margin: 0 16px 12px; }
 
-.attendance-event-head, .attendance-event { display: grid; grid-template-columns: 24px minmax(210px, 1.15fr) minmax(210px, 1.1fr) minmax(170px, 1fr) minmax(130px, .7fr) minmax(170px, .9fr) 32px; align-items: center; gap: 16px; }
+/* Zero track minimums: the columns share the width and never push delivery status or Details out of the clipped panel. */
+.attendance-event-head, .attendance-event { display: grid; grid-template-columns: 24px minmax(0, 1.15fr) minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, .7fr) minmax(0, .9fr) 32px; align-items: center; gap: 16px; }
+/* The filter chips also appear before the Users screen (which defines them) has loaded. */
+.attendance-feed-panel .active-filter-bar { min-height: 48px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.attendance-feed-panel .active-filter-bar > span { margin-right: 4px; color: var(--text-tertiary); font-size: 12px; }
+.attendance-feed-panel .active-filter-bar > button:not(.text-button) { min-height: 28px; display: inline-flex; align-items: center; gap: 6px; padding: 0 8px 0 10px; border: 1px solid var(--accent-border); border-radius: var(--radius-full); color: var(--accent); background: var(--accent-subtle); font-size: 12px; font-weight: 500; }
+.attendance-feed-panel .active-filter-bar > button:not(.text-button):hover { border-color: var(--accent); }
+.attendance-feed-panel .active-filter-bar > button svg { width: 12px; height: 12px; }
+.attendance-feed-panel .active-filter-bar .text-button { min-height: 28px; margin-left: auto; font-size: 13px; }
 .attendance-event-head { min-height: 40px; padding: 0 18px; border-bottom: 1px solid var(--border); color: var(--text-tertiary); background: var(--surface-subtle); font-size: 12px; font-weight: 500; }
 .attendance-event { position: relative; min-height: 72px; padding: 10px 18px; border-top: 1px solid var(--border); background: var(--surface); transition: background-color var(--motion-control) var(--ease-corporate); }
 .attendance-event-head + .attendance-event, .attendance-skeleton + .attendance-event { border-top: 0; }
@@ -229,9 +237,13 @@
 .release-outcome-row small, .release-outcome-row code { margin-top: 1px; color: var(--text-tertiary); font-size: 12px; line-height: 1.4; }
 @keyframes attendance-skeleton-shimmer { to { background-position: -200% 0; } }
 
-@media (max-width: 1199px) {
-  .attendance-event-head, .attendance-event { grid-template-columns: 24px minmax(200px, 1.1fr) minmax(200px, 1.1fr) minmax(160px, 1fr) minmax(170px, .9fr) 32px; gap: 12px; }
+/* 1280 and 1366 px laptops keep the full sidebar: drop the Capture column well before the list gets tight. */
+@media (max-width: 1439px) {
+  .attendance-event-head, .attendance-event { grid-template-columns: 24px minmax(0, 1.1fr) minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, .9fr) 32px; gap: 12px; }
   .attendance-event-head > :nth-child(5), .attendance-event > .attendance-event-cell:nth-child(5) { display: none; }
+  .attendance-status-stack > small, .attendance-event-cell small { overflow-wrap: anywhere; }
+}
+@media (max-width: 1199px) {
   .attendance-primary-filters { grid-template-columns: minmax(0, 1fr) minmax(0, .6fr) auto; }
   .attendance-range { grid-column: 1 / -1; grid-row: 2; }
   .release-review-layout.has-detail, .release-history-layout.has-detail { grid-template-columns: 320px minmax(0, 1fr); }

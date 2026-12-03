@@ -17,6 +17,7 @@ import {
 } from '../App'
 import { Icon } from '../Icon'
 import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
+import { useThrottledRunner } from '../lib/throttle'
 import type {
   AttendanceReleaseCandidate,
   AttendanceReleaseCandidates,
@@ -600,6 +601,8 @@ const controlCopy: Record<ControlAction, string> = {
   retry: 'Retry safe work',
 }
 
+export const RELEASE_HISTORY_REFRESH_MS = 3000
+
 export function AttendanceReleaseHistory({
   devices,
   revision,
@@ -624,8 +627,16 @@ export function AttendanceReleaseHistory({
   const [controlReason, setControlReason] = useState('')
   const [controlPassword, setControlPassword] = useState('')
   const deepLinkOpened = useRef(false)
+  const jobsRequest = useRef<AbortController | null>(null)
+  const jobsRequestId = useRef(0)
 
+  // Only the newest request may change the list: a slow answer for an older
+  // filter is cancelled and ignored.
   const loadJobs = useCallback(async () => {
+    jobsRequest.current?.abort()
+    const controller = new AbortController()
+    jobsRequest.current = controller
+    const requestId = ++jobsRequestId.current
     setLoading(true)
     setError('')
     try {
@@ -636,15 +647,21 @@ export function AttendanceReleaseHistory({
           q: query.trim() || undefined,
           limit: 100,
         })}`,
+        { signal: controller.signal },
       )
+      if (requestId !== jobsRequestId.current) return
       setList(result)
       setJobs(result.rows)
     } catch (reasonValue) {
+      if (requestId !== jobsRequestId.current || (reasonValue instanceof DOMException && reasonValue.name === 'AbortError')) return
       setError(reasonValue instanceof Error ? reasonValue.message : 'Release history could not be loaded.')
     } finally {
-      setLoading(false)
+      if (requestId === jobsRequestId.current) setLoading(false)
     }
   }, [deviceId, query, status])
+  // Punch batches arrive in bursts during a release: reload at most every 3 s,
+  // never two at once, and always once more after the last batch.
+  const jobsRefresh = useThrottledRunner(loadJobs, RELEASE_HISTORY_REFRESH_MS)
 
   const openJob = useCallback(async (jobId: string) => {
     setLoading(true)
@@ -661,7 +678,19 @@ export function AttendanceReleaseHistory({
   useEffect(() => {
     const timer = window.setTimeout(() => void loadJobs(), 250)
     return () => window.clearTimeout(timer)
-  }, [loadJobs, revision])
+  }, [loadJobs])
+
+  const historyRevision = useRef(revision)
+  useEffect(() => {
+    if (historyRevision.current === revision) return
+    historyRevision.current = revision
+    jobsRefresh.schedule()
+  }, [jobsRefresh, revision])
+
+  useEffect(() => () => {
+    jobsRequestId.current += 1
+    jobsRequest.current?.abort()
+  }, [])
 
   useEffect(() => {
     if (!initialJobId || deepLinkOpened.current) return
