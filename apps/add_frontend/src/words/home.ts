@@ -105,6 +105,7 @@ export const HOME_WORDS = {
   },
   divisionSplit: (life: number, health: number) => `Life ${n(life)} · Health ${n(health)}`,
   settingUp: (count: number) => `+ ${n(count)} setting up`,
+  backups: (count: number) => `+ ${n(count)} ${count === 1 ? 'backup' : 'backups'}`,
   withNote: (count: number) => `${n(count)} with a note`,
   publicOnline: (online: number, total: number) => `${n(online)} of ${n(total)} online on the public status page`,
   panelWorking: (working: number, total: number) => `${n(working)} of ${n(total)} working`,

@@ -255,8 +255,9 @@ def test_removal_cancels_everything_running_for_the_board(db):
         command_id=str(uuid4()), connector_id=old.id, command_type="ESP_REBOOT",
         payload_encrypted="", expected_state_encrypted="", desired_state_encrypted="",
         idempotency_key="cmd-1", status="QUEUED", actor="tester")
+    # A lease that never reached the board; granted leases are kept (test_device_removal_final).
     lease = TemporaryAdminLease(lease_id=str(uuid4()), zkt_device_id=zkt.id, device_user_id=1,
-                                state="ACTIVE", expires_at=utc_now() + timedelta(minutes=5))
+                                state="REQUESTED")
     job = ReconciliationJob(connector_id=old.id, zkt_device_id=zkt.id, actor="tester", reason="r",
                             idempotency_key="rec-1", request_digest="0" * 64, status="QUEUED")
     deletion = UserDeletionJob(connector_id=old.id, zkt_device_id=zkt.id, actor="tester", reason="r",

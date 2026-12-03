@@ -51,14 +51,21 @@ serials), `NAME_MISMATCH` (linked, but the backup's name has no DUP suffix),
   board claiming the serial still is, and is quarantined as before.
 - It **sends attendance**. When its own user list lacks someone, ADD reads the
   main device's list of the same terminal, so the punch is not held as unknown.
+  Only users the main's list can fully resolve (a CNIC, no identity conflict)
+  are borrowed; such a punch records `raw_event.identity_roster_zkt_id` and the
+  main's snapshot id. A punch that would be held anyway stays on the backup's
+  own list, which is what the repair and release paths read.
 - It **never writes to the terminal** through ADD: certification
   `READ_ONLY`, `writes_disabled_reason = REDUNDANT_BACKUP`. User
   create/update/delete, temporary admin, `RESTART_ZKT` and `APPLY_CONFIG`
   with `ESP_AND_TERMINAL` answer **409 `BACKUP_READ_ONLY`** ("Use the main
   device"). `ESP_REBOOT`, `REFRESH_USERS`, `PIN_TERMINAL_SERIAL` and
-  `APPLY_CONFIG` `ESP_ONLY` are allowed. The worker never sends a queued
-  terminal write to a board that has since become a backup (it ends as
-  `EXPIRED` / `BACKUP_READ_ONLY`).
+  `APPLY_CONFIG` `ESP_ONLY` are allowed. Neither send path (the worker's
+  dispatch loop, and the WebSocket flush on connect and after every heartbeat)
+  sends a terminal write to a board that has since become a backup, or any
+  command to a removed board (`redundancy.dispatch_refusal`). Unsent ones end
+  as `EXPIRED` / `BACKUP_READ_ONLY` (or `NOT_IN_SERVICE`) as soon as the board
+  becomes a backup, or at the next worker tick. A cancel is always sent.
 - A terminal **COMM key** change (`ESP_AND_TERMINAL`) is refused on any board
   of a group (**409 `GROUPED_TERMINAL_KEY`**): changing the key through one
   board would lock the other out. ESP-only key changes are allowed.
@@ -69,7 +76,8 @@ serials), `NAME_MISMATCH` (linked, but the backup's name has no DUP suffix),
   terminal restarts twice in each slot.
 
 Any command to a board that is not in service (removed or inactive) answers
-**409 `NOT_IN_SERVICE`**.
+**409 `NOT_IN_SERVICE`**. A removed board whose socket is still open keeps its
+punches, but ADD queues no automatic user refresh for it.
 
 ## Oracle receipts
 
@@ -86,6 +94,11 @@ group still raises the HIGH mismatch alert.
   offline; the backup is reading the terminal." while a backup is online, and
   at HIGH ("ESP heartbeat is stale.") otherwise. The maintenance sweep moves an
   open alert between the two as backups come and go.
+- When a silent board changes role (PROMOTE, UNLINK, or a group handed over
+  because a board left), its open alert is swapped for the right code at once
+  (the old row is resolved with `resolution.reason = ROLE_CHANGED`): an offline
+  backup promoted to main raises `ESP_OFFLINE`, a demoted main drops to
+  `BACKUP_OFFLINE`.
 - `GET /api/v1/overview` (`fleet_counts`) counts in-service boards only and
   leaves backups out of `total`, `online` and `offline`. New keys:
   `backups_total`, `backups_online`, `sites_on_backup` (main devices offline
@@ -105,15 +118,20 @@ password (one click, like the spare toggle):
 - `LINK` makes this board a backup of the given main device. Refusals (409,
   `{"detail": {"code", "message"}}`): `SELF_LINK`, `BACKUP_CHAIN` (the main is
   itself a backup), `NOT_IN_SERVICE`, `IS_SPARE`, `FAMILY_MISMATCH`,
-  `UNLINK_FIRST` (this board is the main device of other backups);
-  `PRIMARY_NOT_FOUND` (404, or 422 when missing).
+  `UNLINK_FIRST` (this board is the main device of other backups),
+  `WRITE_IN_PROGRESS` (a terminal write already sent to this board has not
+  finished); `PRIMARY_NOT_FOUND` (404, or 422 when missing). Unsent terminal
+  writes of the new backup end as `EXPIRED` / `BACKUP_READ_ONLY`.
 - `UNLINK` takes the board out of its group. Unlinking a main device hands the
   group to its oldest backup.
 - `PROMOTE` makes this backup the main device; the old main and any other
   backups become its backups. Refused while the group has an active temporary
   admin (`ADMIN_LEASE_ACTIVE`), a user deletion job (`USER_DELETION_RUNNING`) or
-  a recover-attendance job (`RECONCILIATION_RUNNING`); `NOT_A_BACKUP` for a
-  board that is not a linked backup.
+  a recover-attendance job (`RECONCILIATION_RUNNING`), or while a terminal write
+  already sent to any member has not finished (`WRITE_IN_PROGRESS`), so the
+  terminal never has two writers; `NOT_A_BACKUP` for a board that is not a
+  linked backup. The demoted main's unsent terminal writes end as
+  `EXPIRED` / `BACKUP_READ_ONLY`.
 
 Repeating an action that already holds changes nothing (200, no new audit
 row). Audit actions `DEVICE_REDUNDANCY_LINKED`, `DEVICE_REDUNDANCY_UNLINKED`,

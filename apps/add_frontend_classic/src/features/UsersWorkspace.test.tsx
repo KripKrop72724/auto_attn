@@ -844,6 +844,22 @@ describe('Users workspace regressions', () => {
     expect(onSelectDevice).toHaveBeenCalledWith('connector-main')
   })
 
+  it('explains a former backup that is still read-only without calling it a backup (contract-4)', async () => {
+    const former = {
+      ...device,
+      redundancy: { role: 'STANDALONE', primary_connector_id: null, primary_display_name: null, backup_connector_ids: [], group_state: 'OK', dup_name: false },
+      zkt: { ...device.zkt, certification_state: 'READ_ONLY', writes_disabled_reason: 'REDUNDANT_BACKUP' },
+    } as Device
+    vi.stubGlobal('fetch', workspaceFetch({ selectedDevice: former }))
+    render(<UsersHarness selectedDevice={former} />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    expect(screen.queryByRole('note', { name: 'Backup ESP' })).toBeNull()
+    expect((screen.getByRole('button', { name: 'Add user' }) as HTMLButtonElement).disabled).toBe(true)
+    const text = 'This device was a backup and is still read-only. User changes come back after its next status report.'
+    expect(screen.getAllByText(text).length).toBeGreaterThan(0)
+    expect(screen.queryByText(/not certified or its complete snapshot is pending/)).toBeNull()
+  })
+
   it('names the main device from primary_display_name and drops the name when unknown', async () => {
     const named = { ...device, redundancy: { role: 'BACKUP', primary_connector_id: 'connector-gone', primary_display_name: 'Quetta · Main' } } as Device
     vi.stubGlobal('fetch', workspaceFetch({ selectedDevice: named }))

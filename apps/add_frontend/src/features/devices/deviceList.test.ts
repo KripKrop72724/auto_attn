@@ -85,8 +85,23 @@ describe('device rows for Home and Devices', () => {
   })
 
   it('counts Home tiles from the same rows, spares apart', () => {
-    expect(fleetCounts(views)).toMatchObject({ total: 6, working: 4, attention: 1, offline: 1, spares: 1 })
+    expect(fleetCounts(views)).toMatchObject({ total: 6, working: 4, attention: 1, offline: 1, spares: 1, backups: 0 })
     expect(notWorking(views).map((view) => view.id)).toEqual(['multan-2', 'bld9-3'])
+  })
+
+  it('counts a linked -DUP backup apart: an offline backup is not an outage (contract-5)', () => {
+    const pair = deviceViews([
+      row('main', 'ZONE-PESHAWAR-06', { redundancy: { role: 'PRIMARY', backup_connector_ids: ['dup'] } }),
+      row('dup', 'ZONE-PESHAWAR-06-DUP', { state: 'OFFLINE', connected: false, redundancy: { role: 'BACKUP', primary_connector_id: 'main' }, public_status: { status: 'offline', since: '2026-11-20T06:00:00Z', reason_code: 'no_internet' } } as Partial<Device>),
+    ])
+    expect(fleetCounts(pair)).toMatchObject({ total: 1, working: 1, offline: 0, attention: 0, backups: 1 })
+    expect(notWorking(pair)).toEqual([])
+    // A standalone or main device that is offline still counts.
+    const standalone = deviceViews([
+      row('solo', 'ZONE-QUETTA-01', { state: 'OFFLINE', connected: false, redundancy: { role: 'STANDALONE' }, public_status: { status: 'offline', since: '2026-11-20T06:00:00Z', reason_code: 'no_internet' } } as Partial<Device>),
+    ])
+    expect(fleetCounts(standalone)).toMatchObject({ total: 1, offline: 1, backups: 0 })
+    expect(notWorking(standalone).map((view) => view.id)).toEqual(['solo'])
   })
 
   it('D-1: counts Offline only once /status does (inside its wait it needs attention)', () => {

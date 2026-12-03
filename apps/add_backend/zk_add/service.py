@@ -4622,6 +4622,11 @@ def ingest_attendance(
     zkt = connector.zkt_device
     if zkt is None:
         raise EvidenceRejected("ZKT_DEVICE_UNASSIGNED", "Connector has no assigned ZKT device.")
+    from zk_add.redundancy import lock_group_ingest
+
+    # A main device and its backup send the same punch at once: take turns, so
+    # the second board settles it as DUPLICATE instead of failing the batch.
+    lock_group_ingest(session, connector)
     accepted: list[str] = []
     duplicates: list[str] = []
     event_uids = [incoming.event_uid for incoming in events]
@@ -4657,6 +4662,9 @@ def ingest_attendance(
     # A -DUP backup reads the same terminal as its main device. When its own
     # roster has not caught up with a user yet, the main device's roster of
     # that terminal is the same people, so its punch is not held as unknown.
+    # Only users the main's roster can fully resolve (a CNIC and no identity
+    # conflict) are borrowed: a punch that would be held anyway stays anchored
+    # to this board's own roster, which is what every repair path reads.
     from zk_add.redundancy import partner_ids, roster_partner_zkt
 
     roster_zkt_by_user: dict[str, ZKTDevice] = {}
@@ -4668,6 +4676,9 @@ def ingest_attendance(
                 DeviceUser.zkt_device_id == partner_zkt.id,
                 DeviceUser.user_id.in_(missing_user_ids),
                 DeviceUser.lifecycle_state == "ACTIVE",
+                DeviceUser.cnic_lookup_hash.is_not(None),
+                DeviceUser.cnic_encrypted.is_not(None),
+                DeviceUser.identity_conflict_code.is_(None),
             )
         ).all():
             users_by_id[row.user_id] = row
@@ -4694,6 +4705,17 @@ def ingest_attendance(
             )
         ).all()
     }
+    # Receipts from a removed or unlinked board on the same terminal are
+    # sibling duplicates too (queries only when such a receipt exists).
+    foreign_receipt_owners = {
+        row.connector_id for row in receipts_by_uid.values()
+        if row.connector_id != connector.id and row.connector_id not in receipt_partners
+    }
+    if foreign_receipt_owners:
+        from zk_add.redundancy import former_terminal_siblings
+
+        receipt_partners = receipt_partners | former_terminal_siblings(
+            session, connector, foreign_receipt_owners)
 
     identity_resolution_cache: dict[str, IdentityConflictResolution | None] = {}
     pending_rows: list[
@@ -4895,15 +4917,29 @@ def ingest_attendance(
                 **raw_event,
                 "terminal_provenance": "VERIFIED_CONNECTOR_BINDING",
             }
+        # A backup punch resolved from its main device's roster records that
+        # roster (terminal row and snapshot) as its provenance. If it still
+        # ends up held, it keeps no pointer into the main's roster, so a later
+        # repair re-anchors it on this board's own roster like any held punch.
+        row_user = user
+        row_snapshot_id = roster_zkt.identity_snapshot_id if snapshot_verified else None
+        if user is not None and roster_zkt is not zkt:
+            if usable_user_identity and cnic and not provenance_blocked:
+                raw_event = {**raw_event, "identity_roster_zkt_id": roster_zkt.id}
+            else:
+                row_user = None
+                row_snapshot_id = None
         row = AttendanceEvent(
             event_uid=incoming.event_uid,
             connector_id=connector.id,
             zkt_device_id=zkt.id,
-            device_user_id=user.id if user else (tombstone.device_user_id if tombstone else None),
+            device_user_id=(
+                row_user.id if row_user else (tombstone.device_user_id if tombstone else None)
+            ),
             identity_resolution_id=(
                 identity_resolution.id if identity_resolution is not None else None
             ),
-            identity_snapshot_id=zkt.identity_snapshot_id if snapshot_verified else None,
+            identity_snapshot_id=row_snapshot_id,
             identity_terminal_fingerprint=(
                 (
                     incoming.terminal_identity_fingerprint
@@ -5047,7 +5083,12 @@ def ingest_attendance(
             DeviceCommand.command_type.in_(MUTATING_COMMANDS),
             DeviceCommand.status.in_(ACTIVE_COMMAND_STATES),
         ).limit(1))
-        if recent_refresh is None and active_write is None:
+        # A board removed or switched off while its socket is still open keeps
+        # its punches, but gets no new commands (create_command would refuse
+        # NOT_IN_SERVICE and fail the whole batch).
+        from zk_add.redundancy import in_service
+
+        if recent_refresh is None and active_write is None and in_service(connector):
             create_command(
                 session, connector=connector, command_type="REFRESH_USERS",
                 payload={}, expected_state={}, desired_state={},
@@ -5076,8 +5117,9 @@ def record_oracle_receipts(
     sibling's receipt already names, the receipt moves to the owner and applies.
     Sibling duplicates are not counted in the returned tuple.
     """
-    from zk_add.redundancy import partner_ids
+    from zk_add.redundancy import former_terminal_siblings, lock_group_ingest, partner_ids
 
+    lock_group_ingest(session, connector)
     observed_at = ensure_utc(batch.oracle_observed_at)
     now = utc_now()
     applied = 0
@@ -5119,6 +5161,16 @@ def record_oracle_receipts(
     )
 
     partners = partner_ids(session, connector)
+    # A removed or unlinked board that read the same terminal (for example the
+    # main device whose backup took over) owns punches this board saw too.
+    foreign_owners = {
+        row.connector_id
+        for rows in (receipts_by_uid.values(), events_by_uid.values())
+        for row in rows
+        if row.connector_id != connector.id and row.connector_id not in partners
+    }
+    if foreign_owners:
+        partners = partners | former_terminal_siblings(session, connector, foreign_owners)
     for event_uid in batch.event_uids:
         receipt = receipts_by_uid.get(event_uid)
         event = events_by_uid.get(event_uid)

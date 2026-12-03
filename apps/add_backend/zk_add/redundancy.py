@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from zk_add.models import Connector, ZKTDevice
@@ -22,6 +22,12 @@ ROLE_STANDALONE = "STANDALONE"
 ROLE_PRIMARY = "PRIMARY"
 ROLE_BACKUP = "BACKUP"
 ROLES = (ROLE_STANDALONE, ROLE_PRIMARY, ROLE_BACKUP)
+# redundancy_linked_by of a backup that became the only main device because its
+# main device was removed (redundancy_linked_at stays None). Unlike an operator
+# unlink, the name rule may link it again to a replacement main device.
+HANDOVER_ACTOR = "system:handover"
+# pg_advisory_xact_lock namespace for "one ingest at a time per linked group".
+_GROUP_INGEST_LOCK_NAMESPACE = 0x0ADDDE0
 
 # "<base>-DUP", "<base>_dup", "<base> DUP", "<base>-DUP2" (case-insensitive).
 _DUP_SUFFIX = re.compile(r"^(?P<base>.*?\S)[ _-]+DUP(?P<number>\d{0,2})$", re.IGNORECASE)
@@ -163,8 +169,14 @@ def detach_member(session: Session, connector: Connector, *, actor: str) -> Conn
             promoted = backups[0]
             promoted.redundancy_role = ROLE_PRIMARY if len(backups) > 1 else ROLE_STANDALONE
             promoted.primary_connector_id = None
-            promoted.redundancy_linked_by = actor
-            promoted.redundancy_linked_at = now
+            if len(backups) > 1:
+                promoted.redundancy_linked_by = actor
+                promoted.redundancy_linked_at = now
+            else:
+                # Not an operator unlink: the name rule may link it to a
+                # replacement main device (the actor is in the removal audit).
+                promoted.redundancy_linked_by = HANDOVER_ACTOR
+                promoted.redundancy_linked_at = None
             for other in backups[1:]:
                 other.primary_connector_id = promoted.id
                 other.redundancy_linked_by = actor
@@ -306,6 +318,29 @@ def is_grouped(connector: Connector) -> bool:
     return connector.redundancy_role in (ROLE_PRIMARY, ROLE_BACKUP)
 
 
+def handed_over(connector: Connector) -> bool:
+    """A former backup now serving alone as the main device after its main device was removed."""
+    return (connector.redundancy_role == ROLE_STANDALONE and connector.redundancy_linked_at is None
+            and connector.redundancy_linked_by == HANDOVER_ACTOR)
+
+
+def lock_group_ingest(session: Session, connector: Connector) -> None:
+    """Make the boards of one linked group ingest one at a time (PostgreSQL only).
+
+    A main device and its backup report the same punch (same event_uid) within
+    milliseconds. Without a shared lock both see no row and the second insert
+    fails on the unique index, rejecting its whole batch. Held until commit, so
+    the second board sees the first board's rows and settles them as
+    duplicates. Standalone boards take no lock and run no query.
+    """
+    if not is_grouped(connector):
+        return
+    if session.get_bind().dialect.name != "postgresql":
+        return
+    session.execute(text("SELECT pg_advisory_xact_lock(:ns, :gid)"),
+                    {"ns": _GROUP_INGEST_LOCK_NAMESPACE, "gid": group_root_id(connector)})
+
+
 def command_refusal(connector: Connector, command_type: str,
                     payload: dict | None = None) -> RedundancyRefused | None:
     """Why ADD must not send this command to this board, or None.
@@ -364,7 +399,8 @@ def primary_candidates(session: Session, connector: Connector) -> list[Connector
         ).order_by(Connector.id.asc())
     ).all()
     family = connector.firmware_family or "zkt"
-    return [row for row in rows if (row.firmware_family or "zkt") == family]
+    return [row for row in rows
+            if (row.firmware_family or "zkt") == family and pair_supported(connector, row)]
 
 
 def _serials(*connectors: Connector) -> list[str]:
@@ -422,15 +458,25 @@ def link_by_name(session: Session, connector: Connector, *, actor: str = NAME_RU
     if (respect_operator_unlink and connector.redundancy_role == ROLE_STANDALONE
             and connector.redundancy_linked_at is not None):
         return None
+    if connector.redundancy_role == ROLE_STANDALONE and not pair_supported(connector, connector):
+        return None  # Hikvision / 2.7 custody: never a backup, it stays a separate device
     candidates = primary_candidates(session, connector)
+    if handed_over(connector) and len(candidates) != 1:
+        return None  # serving alone as the main device: never demoted to a waiting backup
     if len(candidates) != 1:
         connector.redundancy_role = ROLE_BACKUP
         session.flush()
+        expire_refused_commands(session, connector)
         return STATE_AMBIGUOUS_PRIMARY if candidates else STATE_NO_PRIMARY
     primary = candidates[0]
+    if len(_serials(connector, primary)) > 1:
+        # Both boards already report a terminal and they differ, so they do not
+        # read the same terminal: never auto-link them (LINK refuses SERIAL_DIFFERS).
+        return None
     before = role_snapshot(connector, primary)
     _link(connector, primary, actor=actor)
     session.flush()
+    expire_refused_commands(session, connector)
     from zk_add.audit import append_audit
 
     append_audit(
@@ -474,13 +520,38 @@ def partner_ids(session: Session, connector: Connector) -> set[int]:
     }
 
 
+def former_terminal_siblings(session: Session, connector: Connector, owner_ids: set[int]) -> set[int]:
+    """Owners (of punches or Oracle receipts) that once shared this board's terminal.
+
+    A removed board, or one an operator unlinked, may own punches this board
+    also read from the same terminal. Its receipt or event is a sibling
+    duplicate, not a foreign one. Queries only when there are owners to check.
+    """
+    zkt = connector.zkt_device
+    serials = {value for value in ((zkt.serial, zkt.confirmed_serial) if zkt else ()) if value}
+    owner_ids = {owner_id for owner_id in owner_ids if owner_id is not None and owner_id != connector.id}
+    if not serials or not owner_ids:
+        return set()
+    rows = session.execute(
+        select(Connector, ZKTDevice)
+        .join(ZKTDevice, ZKTDevice.connector_id == Connector.id)
+        .where(Connector.id.in_(owner_ids),
+               or_(ZKTDevice.serial.in_(serials), ZKTDevice.confirmed_serial.in_(serials)))
+    ).all()
+    return {
+        owner.id for owner, _zkt in rows
+        if pair_supported(connector, owner) and (not in_service(owner) or not same_group(connector, owner))
+    }
+
+
 def group_state(session: Session, connector: Connector) -> str:
     """OK, NO_PRIMARY, AMBIGUOUS_PRIMARY, SERIAL_DIFFERS, NAME_MISMATCH or UNSUPPORTED_FAMILY."""
     named = dup_base(connector) is not None
     role = connector.redundancy_role
     unlinked_dup = role == ROLE_BACKUP and not connector.primary_connector_id
     if role == ROLE_STANDALONE:
-        if not named or connector.redundancy_linked_at is not None:
+        if (not named or connector.redundancy_linked_at is not None or handed_over(connector)
+                or not pair_supported(connector, connector)):
             return STATE_OK
         unlinked_dup = True  # named as a backup, not linked yet
     if unlinked_dup:
@@ -513,7 +584,8 @@ def redundancy_summary(connector: Connector) -> dict:
         "group_state": STATE_OK,
         "dup_name": named,
     }
-    if summary["role"] == ROLE_STANDALONE and (not named or connector.redundancy_linked_at is not None):
+    if summary["role"] == ROLE_STANDALONE and (
+            not named or connector.redundancy_linked_at is not None or handed_over(connector)):
         return summary
     session = object_session(connector)
     if session is None:
@@ -575,6 +647,16 @@ def link_members(session: Session, backup: Connector, primary: Connector, *, act
     if (backup.firmware_family or "zkt") != (primary.firmware_family or "zkt"):
         raise RedundancyRefused(
             "FAMILY_MISMATCH", "Both devices must read the same kind of machine (ZKTeco or Hikvision)")
+    if not pair_supported(backup, primary):
+        raise RedundancyRefused(
+            "UNSUPPORTED_PAIR",
+            "Backups work only for ZKT boards without ADD custody (2.6.x / legacy capture). "
+            "Remove the old board instead")
+    if len(_serials(backup, primary)) > 1:
+        raise RedundancyRefused(
+            "SERIAL_DIFFERS",
+            "These devices read different terminals. A backup must be wired to the same terminal "
+            "as its main device")
     if backup.redundancy_role == ROLE_PRIMARY and group_backups(session, backup):
         raise RedundancyRefused(
             "UNLINK_FIRST", "This device is the main device for other backups. Unlink them first")
@@ -612,7 +694,7 @@ def promote_member(session: Session, connector: Connector, *, actor: str) -> lis
         raise not_in_service()
     old_primary = session.get(Connector, connector.primary_connector_id)
     members = group_members(session, connector)
-    busy = _group_busy(session, members)
+    busy = _group_busy(session, members) or writes_in_flight(session, members)
     if busy is not None:
         raise busy
     now = utc_now()
@@ -654,6 +736,9 @@ def apply_redundancy_action(session: Session, connector: Connector, *, action: s
                                     status_code=404 if primary_connector_id else 422)
         if connector.redundancy_role == ROLE_BACKUP and connector.primary_connector_id == primary.id:
             return False, [connector, primary]
+        busy = writes_in_flight(session, [connector])
+        if busy is not None:
+            raise busy
         before = role_snapshot(connector, primary)
         members = link_members(session, connector, primary, actor=actor)
         audit_action = "DEVICE_REDUNDANCY_LINKED"
@@ -679,12 +764,21 @@ def apply_redundancy_action(session: Session, connector: Connector, *, action: s
         before=before,
         after={**role_snapshot(*members), "idempotency_key": idempotency_key},
     )
+    for member in members:
+        if member.redundancy_role == ROLE_BACKUP:
+            expire_refused_commands(session, member)
     for serial in _serials(*members):
         reevaluate_serial(session, serial)
     for member in members:
         zkt = member.zkt_device
         if zkt is not None and zkt.online and in_service(member):
             auto_certify_zkt(session, member, zkt)
+    session.flush()
+    # A silent board that changed role gets the right offline alert now
+    # (an offline backup promoted to main pages HIGH if nothing covers it).
+    from zk_add.worker import refresh_main_offline_severity
+
+    refresh_main_offline_severity(session)
     session.flush()
     return True, members
 
@@ -733,3 +827,88 @@ def roster_partner_zkt(session: Session, connector: Connector) -> ZKTDevice | No
     if mine is None or theirs is None or not mine.serial or mine.serial != theirs.serial:
         return None
     return theirs
+
+
+# ---------------------------------------------------------------------------
+# One writer per terminal at send time, not only at creation time.
+# ---------------------------------------------------------------------------
+UNSENT_COMMAND_STATES = ("QUEUED", "WAITING_FOR_DEVICE", "WAITING_FOR_ZKT")
+_SENT_COMMAND_STATES = ("RETRYING", "DISPATCHED", "ACKNOWLEDGED", "RUNNING", "CANCEL_REQUESTED")
+
+
+def _command_payload(command) -> dict | None:
+    if command.command_type != "APPLY_CONFIG":
+        return None
+    from zk_add.crypto import decrypt_json
+
+    return decrypt_json(command.payload_encrypted)
+
+
+def dispatch_refusal(connector: Connector, command) -> RedundancyRefused | None:
+    """Why ADD must not (re)send this stored command to this board now, or None.
+
+    Every send path uses it (the worker's dispatch loop and the WebSocket
+    flush after connect and after each heartbeat), so a terminal write queued
+    before the board became a backup, or before it was removed, is never sent.
+    A cancel is always allowed: it only stops work and never writes.
+    """
+    if command.status == "CANCEL_REQUESTED":
+        return None
+    return command_refusal(connector, command.command_type, _command_payload(command))
+
+
+def _is_terminal_write(command) -> bool:
+    if command.command_type in BACKUP_BLOCKED_COMMANDS:
+        return True
+    return (_command_payload(command) or {}).get("mode") == TERMINAL_KEY_MODE
+
+
+def writes_in_flight(session: Session, members: list[Connector]) -> RedundancyRefused | None:
+    """Refuse a role change while a board is already writing the terminal.
+
+    A sent user change, admin grant, machine restart or machine-key change
+    cannot be recalled. Changing which board is the writer under it would
+    let the new main start a second write on the same terminal.
+    """
+    from zk_add.models import DeviceCommand
+
+    ids = [member.id for member in members]
+    if not ids:
+        return None
+    rows = session.scalars(select(DeviceCommand).where(
+        DeviceCommand.connector_id.in_(ids),
+        DeviceCommand.status.in_(_SENT_COMMAND_STATES),
+        DeviceCommand.command_type.in_(BACKUP_BLOCKED_COMMANDS | {"APPLY_CONFIG"}),
+    )).all()
+    if any(_is_terminal_write(row) for row in rows):
+        return RedundancyRefused(
+            "WRITE_IN_PROGRESS",
+            "A change is being written to this machine right now. Wait for it to finish, "
+            "then try again")
+    return None
+
+
+def expire_refused_commands(session: Session, connector: Connector) -> list[str]:
+    """End this board's unsent commands it may no longer receive. Returns their command ids.
+
+    Run right after a board becomes a backup, so the operator sees the
+    queued write end now (code BACKUP_READ_ONLY) instead of on the next
+    worker tick; the send paths skip them in the meantime either way.
+    """
+    from zk_add.models import DeviceCommand
+    from zk_add.time_utils import utc_now
+    from zk_add.worker import _end_command
+
+    ended: list[str] = []
+    now = utc_now()
+    for command in session.scalars(select(DeviceCommand).where(
+            DeviceCommand.connector_id == connector.id,
+            DeviceCommand.status.in_(UNSENT_COMMAND_STATES),
+    ).order_by(DeviceCommand.created_at.asc())).all():
+        refusal = dispatch_refusal(connector, command)
+        if refusal is None:
+            continue
+        _end_command(session, command, connector, now=now, code=refusal.code,
+                     message=refusal.message)
+        ended.append(command.command_id)
+    return ended

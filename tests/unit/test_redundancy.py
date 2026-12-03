@@ -13,7 +13,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from test_add_backend import SERIAL, db as db, event, make_writable, snapshot_user  # noqa: F401
+from test_add_backend import CNIC, SERIAL, db as db, event, make_writable, snapshot_user  # noqa: F401
 from test_device_health import admin_client
 from zk_add import worker
 from zk_add.comm_keys import create_comm_key_change
@@ -111,7 +111,7 @@ def test_name_rule_ignores_case_and_separators_and_links_dup2(db):
 
 def test_name_rule_never_changes_an_existing_link_or_an_operator_unlink(db):
     main = board(db, 1, MAIN)
-    other = board(db, 3, "LF-ZONE-QUETTA-01", serial="OTHER")
+    other = board(db, 3, "LF-ZONE-QUETTA-01")  # same terminal (LINK refuses SERIAL_DIFFERS)
     backup = board(db, 2, f"{MAIN}-DUP")
     client, headers = admin_client(db)
     response = client.post(f"/api/v1/devices/{backup.connector_id}/redundancy", headers=headers, json={
@@ -164,10 +164,14 @@ def test_hikvision_and_custody_pairs_stay_quarantined(db, variant):
     main = board(db, 1, MAIN, family=family)
     backup = board(db, 2, f"{MAIN}-DUP", family=family)
     if variant == "custody":
-        main.zkt_custody_enabled = True
-    assert backup.primary_connector_id == main.id
+        main.zkt_custody_enabled = True  # after the link: an existing link is never changed
+        assert backup.primary_connector_id == main.id
+        assert group_state(db, backup) == "UNSUPPORTED_FAMILY"
+    else:
+        # The name rule never makes an unsupported board a backup: it stays a separate device.
+        assert (backup.redundancy_role, backup.primary_connector_id) == ("STANDALONE", None)
+        assert group_state(db, backup) == "OK"
     assert [row.id for row in serial_conflicts(db, main.zkt_device)] == [backup.zkt_device.id]
-    assert group_state(db, backup) == "UNSUPPORTED_FAMILY"
     main.zkt_device.online = True
     auto_certify_zkt(db, main, main.zkt_device)
     assert backup.lifecycle_state == "QUARANTINED_DUPLICATE_SERIAL"
@@ -306,6 +310,35 @@ def test_backup_falls_back_to_the_main_roster_for_identity(db):
     row = db.scalar(select(AttendanceEvent).where(AttendanceEvent.event_uid == "5" * 64))
     assert row.connector_id == backup.id
     assert row.ords_status == "PENDING" and row.cnic_last4
+    # Provenance names the roster that resolved it: the main's terminal row and snapshot.
+    assert row.raw_event["identity_roster_zkt_id"] == main.zkt_device.id
+    assert row.identity_snapshot_id == main.zkt_device.identity_snapshot_id
+
+
+def test_backup_does_not_borrow_a_main_roster_user_it_could_not_resolve(db):
+    """A main-roster user with no CNIC would be held anyway: the held punch stays on the backup's roster."""
+    main, backup = linked_pair(db)
+    snapshot_user(db, main, name="Ayesha")
+    ingest_attendance(db, connector=backup, events=[event(event_uid="4" * 64)])
+    row = db.scalar(select(AttendanceEvent).where(AttendanceEvent.event_uid == "4" * 64))
+    assert row.connector_id == backup.id and row.ords_status == "BLOCKED_IDENTITY"
+    assert row.device_user_id is None and row.identity_snapshot_id in (None, backup.zkt_device.identity_snapshot_id)
+    assert "identity_roster_zkt_id" not in (row.raw_event or {})
+
+
+def test_removed_board_still_connected_keeps_its_punches_without_a_refresh_command(db):
+    """The auto identity refresh is skipped for a removed board instead of failing the batch."""
+    main = board(db, 1, MAIN)
+    make_writable(main)
+    snapshot_user(db, main, uid="7", user_id="03199", name=f"JawadHus-{CNIC}")
+    main.zkt_device.confirmed_serial = main.zkt_device.serial
+    main.active, main.removed_at = False, utc_now()
+    db.commit()
+    accepted, _duplicates = ingest_attendance(
+        db, connector=main, events=[event(event_uid="3" * 64, user_id="03199", uid=None)])
+    assert accepted == ["3" * 64]
+    assert db.scalar(select(DeviceCommand).where(DeviceCommand.connector_id == main.id,
+                                                 DeviceCommand.command_type == "REFRESH_USERS")) is None
 
 
 def test_unlinked_board_does_not_borrow_another_roster(db):
@@ -371,6 +404,26 @@ def test_offline_alert_severities_follow_the_backup(db, sweep):
     db.commit()
     worker.refresh_main_offline_severity(db)
     assert offline_alerts(db, main) == {("ESP_OFFLINE", "HIGH", "ESP heartbeat is stale.")}
+
+
+def test_offline_alerts_follow_a_role_swap_while_both_boards_are_silent(db, sweep):
+    main, backup = linked_pair(db)
+    silent(db, main, backup)
+    sweep(30)
+    assert {code for code, *_ in offline_alerts(db, main)} == {"ESP_OFFLINE"}
+    assert {code for code, *_ in offline_alerts(db, backup)} == {"BACKUP_OFFLINE"}
+    client, headers = admin_client(db)
+    response = post(client, headers, backup, action="PROMOTE", idempotency_key="promote-silent-1")
+    assert response.status_code == 200, response.text
+    db.expire_all()
+    # The silent new main pages HIGH (nothing covers the site); the old main is now a backup.
+    assert offline_alerts(db, backup) == {("ESP_OFFLINE", "HIGH", "ESP heartbeat is stale.")}
+    assert offline_alerts(db, main) == {(
+        "BACKUP_OFFLINE", "WARNING",
+        "Backup ESP heartbeat is stale; the main device still reads the terminal.")}
+    replaced = db.scalar(select(DeviceAlert).where(DeviceAlert.connector_id == backup.id,
+                                                   DeviceAlert.code == "BACKUP_OFFLINE"))
+    assert replaced.state == "RESOLVED"
 
 
 def test_standalone_offline_alert_is_unchanged(db, sweep):
@@ -535,6 +588,67 @@ def test_standalone_payload_never_queries(db):
     assert statements == []
 
 
+def flushed_commands(db, monkeypatch, connector):
+    """What the WebSocket flush (on connect and after each heartbeat) would send this board."""
+    from zk_add import web
+
+    @contextmanager
+    def scope():
+        yield db
+        db.commit()
+
+    monkeypatch.setattr(web, "session_scope", scope)
+    return [payload.get("command_type") for payload in web.pending_command_payloads(connector.connector_id)]
+
+
+def test_websocket_flush_never_sends_terminal_writes_to_a_backup(db, monkeypatch):
+    main = board(db, 1, MAIN)
+    other = board(db, 2, "LF-ZONE-SWAT-01-SPAREBOARD", serial="OTHER")
+    make_writable(other)
+    db.commit()
+    restart = command(db, other, "RESTART_ZKT", key="flush-restart-1")
+    command(db, other, "REFRESH_USERS", key="flush-refresh-1")
+    db.commit()
+    assert sorted(flushed_commands(db, monkeypatch, other)) == ["REFRESH_USERS", "RESTART_ZKT"]
+    # Became a backup without going through LINK's clean-up: the send gate alone holds.
+    other.redundancy_role, other.primary_connector_id = "BACKUP", main.id
+    db.commit()
+    assert flushed_commands(db, monkeypatch, other) == ["REFRESH_USERS"]
+    # Through LINK the queued write also ends now, with the reason.
+    other.redundancy_role, other.primary_connector_id = "STANDALONE", None
+    db.commit()
+    client, headers = admin_client(db)
+    response = post(client, headers, other, action="LINK", primary_connector_id=main.connector_id,
+                    idempotency_key="flush-link-1")
+    assert response.status_code == 200, response.text
+    db.expire_all()
+    assert (restart.status, restart.error_code) == ("EXPIRED", "BACKUP_READ_ONLY")
+    assert flushed_commands(db, monkeypatch, other) == ["REFRESH_USERS"]
+    # A removed board gets nothing at all.
+    other.active, other.removed_at = False, utc_now()
+    db.commit()
+    assert flushed_commands(db, monkeypatch, other) == []
+
+
+@pytest.mark.parametrize("action", ["LINK", "PROMOTE"])
+def test_role_change_waits_for_a_terminal_write_already_sent(db, action):
+    main, backup = linked_pair(db)
+    if action == "LINK":
+        writer = board(db, 3, "LF-ZONE-SWAT-01-SPAREBOARD", serial="OTHER")
+        make_writable(writer)
+        target, body = writer, {"primary_connector_id": main.connector_id}
+    else:
+        writer, target, body = main, backup, {}
+    db.commit()
+    sent = command(db, writer, "RESTART_ZKT", key=f"in-flight-{action}")
+    sent.status = "DISPATCHED"
+    db.commit()
+    client, headers = admin_client(db)
+    response = post(client, headers, target, action=action, idempotency_key=f"busy-{action}-1", **body)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "WRITE_IN_PROGRESS"
+
+
 def test_removed_board_is_dropped_from_its_command_queue(db, monkeypatch):
     """A queued command for a board removed from ADD ends as NOT_IN_SERVICE at the next tick."""
     main = board(db, 1, MAIN)
@@ -542,7 +656,7 @@ def test_removed_board_is_dropped_from_its_command_queue(db, monkeypatch):
     main.active, main.removed_at = False, utc_now()
     db.commit()
     for row in db.scalars(select(DeviceCommand).where(DeviceCommand.id == queued.id)):
-        refusal = worker.command_refusal(main, row.command_type, {})
+        refusal = worker.dispatch_refusal(main, row)
         worker._end_command(db, row, main, now=utc_now(), code=refusal.code, message=refusal.message)
     assert (queued.status, queued.error_code) == ("EXPIRED", "NOT_IN_SERVICE")
 

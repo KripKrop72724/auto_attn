@@ -101,7 +101,7 @@ export function HomeView() {
         label={HOME_WORDS.tiles.devices}
         value={loaded ? counts.total : null}
         loading={!loaded}
-        subtitle={loaded ? <>{split('total')}{counts.setup > 0 && <>{split('total') ? ' · ' : ''}{HOME_WORDS.settingUp(counts.setup)}</>}</> : undefined}
+        subtitle={loaded ? [split('total'), counts.setup > 0 && HOME_WORDS.settingUp(counts.setup), counts.backups > 0 && HOME_WORDS.backups(counts.backups)].filter(Boolean).join(' · ') || undefined : undefined}
         href={devicesHref()}
         onClick={link(devicesHref())}
       />
