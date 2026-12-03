@@ -45,24 +45,39 @@ function workspaceFetch({
   nextCursor = null as number | null,
   failIdentity = false,
   pageRows = [] as DeviceUser[],
+  detailDevice = undefined as Device | undefined,
+  historical = undefined as unknown,
+  cnicMatches = [{ connector_id: 'connector-one', user_id: '1007' }],
+  validation = undefined as DeviceUser[] | undefined,
 } = {}) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input)
     if (path.includes('/users/refresh') && init?.method === 'POST') return response(command)
-    if (path.endsWith('/api/v1/devices/connector-one')) return response(selectedDevice)
+    if (path.endsWith('/api/v2/people/search') && init?.method === 'POST') return response({ rows: cnicMatches, limit: 20 })
+    if (path.includes('/users/validate-selection') && init?.method === 'POST') {
+      const keys: string[] = JSON.parse(String(init.body)).user_keys
+      const known = validation || rows
+      return response({ rows: known.filter((row) => keys.includes(row.user_key)), missing_user_keys: keys.filter((key) => !known.some((row) => row.user_key === key)) })
+    }
+    if (path.includes('/api/v2/commands/')) return response({ ...command, status: 'RUNNING' })
+    if (path.endsWith('/api/v1/devices/connector-one')) return response(detailDevice || selectedDevice)
     if (path.includes('/identity-conflicts')) {
       if (failIdentity) return response({ detail: 'Identity evidence is temporarily unavailable.' }, 503)
       return response({ unresolved_groups: 0, resolved_groups: 0, raw_duplicate_groups: 0, groups: [] })
     }
+    if (path.includes('/historical-identities') && historical) return response(historical)
     if (path.includes('/historical-identities')) return response({
       totals: { unresolved_events: 0, blocked_identity: 0, quarantined_identity_reuse: 0, attributed_to_deleted_users: 0, unassigned_events: 0, actionable_event_groups: 0, candidate_users: 0 },
       rows: [], unassigned_groups: [],
     })
     if (path.includes('/user-deletion-jobs/latest')) return response({ job: null })
     if (path.includes('/api/v2/devices/connector-one/users')) {
-      const isPage = new URL(path, 'https://add.test').searchParams.has('cursor')
+      const params = new URL(path, 'https://add.test').searchParams
+      const isPage = params.has('cursor')
+      const q = params.get('q')
+      const visible = q && /^\d+$/.test(q) ? rows.filter((row) => row.user_id.includes(q)) : rows
       return response({
-        rows: isPage ? pageRows : rows,
+        rows: isPage ? pageRows : visible,
         next_cursor: isPage ? null : nextCursor,
         device: selectedDevice,
         identity_integrity: {
@@ -76,9 +91,9 @@ function workspaceFetch({
   })
 }
 
-function UsersHarness({ selectedDevice = device, rows = [user()], revision = 0 }: { selectedDevice?: Device; rows?: DeviceUser[]; revision?: number }) {
+function UsersHarness({ selectedDevice = device, revision = 0, devices, onSelectDevice = () => {} }: { selectedDevice?: Device; rows?: DeviceUser[]; revision?: number; devices?: Device[]; onSelectDevice?: (id: string) => void }) {
   const toast = useToast()
-  return <><UsersView devices={[selectedDevice]} selectedDeviceId={selectedDevice.connector_id} onSelectDevice={() => {}} revision={revision} toast={toast} refreshFleet={async () => {}} />{toast.toast && <div role={toast.toast.kind === 'error' ? 'alert' : 'status'}>{toast.toast.text}</div>}</>
+  return <><UsersView devices={devices || [selectedDevice]} selectedDeviceId={selectedDevice.connector_id} onSelectDevice={onSelectDevice} revision={revision} toast={toast} refreshFleet={async () => {}} />{toast.toast && <div role={toast.toast.kind === 'error' ? 'alert' : 'status'}>{toast.toast.text}</div>}</>
 }
 
 describe('Selected-terminal users workspace', () => {
@@ -279,7 +294,10 @@ describe('Selected-terminal users workspace', () => {
     fireEvent.change(screen.getByLabelText(/Search user name, user ID, or UID/i), { target: { value: 'Ayesha' } })
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => new URL(String(input), 'https://add.test').searchParams.get('q') === 'Ayesha')).toBe(true))
     fireEvent.change(screen.getByLabelText(/Exact CNIC search/i), { target: { value: '3520212345671' } })
-    await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => new URL(String(input), 'https://add.test').searchParams.get('cnic') === '3520212345671')).toBe(true))
+    // The CNIC travels only in a POST body, never in a URL (access logs).
+    await waitFor(() => expect(fetchMock.mock.calls.some(([input, init]) => String(input).endsWith('/api/v2/people/search') && JSON.parse(String(init?.body)).q === '3520212345671')).toBe(true))
+    await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => new URL(String(input), 'https://add.test').searchParams.get('q') === '1007')).toBe(true))
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes('3520212345671'))).toBe(false)
     expect(screen.getByLabelText('Active user filters').textContent).toMatch(/Search: Ayesha/i)
     expect(screen.getByLabelText('Active user filters').textContent).toMatch(/Exact CNIC: 3520212345671/i)
     fireEvent.click(within(screen.getByLabelText('Active user filters')).getByRole('button', { name: 'Clear all' }))
@@ -605,6 +623,171 @@ describe('Selected-terminal users workspace', () => {
     expect((screen.getByRole('button', { name: 'Confirm operation' }) as HTMLButtonElement).disabled).toBe(true)
     fireEvent.change(screen.getByLabelText(/Full canonical name/i), { target: { value: 'Fast Result Updated' } })
     expect((screen.getByRole('button', { name: 'Confirm operation' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+})
+
+describe('Users workspace regressions', () => {
+  afterEach(() => {
+    cleanup()
+    vi.unstubAllGlobals()
+    window.history.replaceState(null, '', '/')
+  })
+
+  const usersUrls = (fetchMock: ReturnType<typeof workspaceFetch>) => fetchMock.mock.calls
+    .map(([input]) => new URL(String(input), 'https://add.test'))
+    .filter((url) => url.pathname === '/api/v2/devices/connector-one/users')
+
+  it('keeps loaded pages when a live update arrives (users-1)', async () => {
+    const older = user({ id: 2, user_key: 'user-two', uid: '8', user_id: '1008', display_name: 'Bilal Ahmed' })
+    const fetchMock = workspaceFetch({ nextCursor: 10, pageRows: [older] })
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<UsersHarness revision={0} />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.click(screen.getByRole('button', { name: /Load more terminal users/i }))
+    expect(await screen.findByRole('article', { name: /Bilal Ahmed/i })).toBeTruthy()
+    const before = usersUrls(fetchMock).length
+
+    view.rerender(<UsersHarness revision={1} />)
+    // The refresh re-reads every loaded page (first page, then the cursor).
+    await waitFor(() => expect(usersUrls(fetchMock).length).toBeGreaterThanOrEqual(before + 2))
+    await waitFor(() => expect(screen.getByText(/2 loaded · changes apply/)).toBeTruthy())
+    expect(screen.getByRole('article', { name: /Bilal Ahmed/i })).toBeTruthy()
+    expect(screen.getByRole('article', { name: /Ayesha Khan/i })).toBeTruthy()
+  })
+
+  it('keeps the running command and its card when the slim directory answer lands last (users-2)', async () => {
+    const running = { ...command, status: 'RUNNING' }
+    const fetchMock = workspaceFetch({ detailDevice: { ...device, active_command: running } })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<UsersHarness />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    await waitFor(() => expect(document.querySelector('.command-progress')).toBeTruthy())
+    // The directory answer (no active_command) has merged by now.
+    await waitFor(() => expect(usersUrls(fetchMock).length).toBeGreaterThan(0))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)) })
+    expect(document.querySelector('.command-progress')).toBeTruthy()
+    expect((screen.getByRole('button', { name: /Sync from terminal/i }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('opens backlog enrichment for a user outside the loaded page (users-3)', async () => {
+    const far = user({ id: 900, user_key: 'user-far', uid: '900', user_id: '9000', display_name: 'Far Away', cnic_available: false, cnic_masked: null, identity_complete: false })
+    const historical = {
+      device_serial: 'ADZV211860253', snapshot_revision: 1,
+      totals: { unresolved_events: 4, blocked_identity: 4, quarantined_identity_reuse: 0, attributed_to_deleted_users: 0, unassigned_events: 0, candidate_users: 1 },
+      rows: [{
+        source_user_key: 'user-far', active_user_key: 'user-far', uid: '900', user_id: '9000', display_name: 'Far Away',
+        row_version: 3, observed_at: null, deleted_at: null, cnic_available: false, identity_conflict_code: null,
+        event_count: 4, blocked_count: 4, quarantined_count: 0, first_event_at: null, last_event_at: null,
+        resolution_path: 'ACTIVE_USER_ENRICHMENT', operator_actionable: true,
+      }],
+      unassigned_groups: [],
+    }
+    const fetchMock = workspaceFetch({ historical, validation: [far] })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<UsersHarness />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.click(screen.getByRole('tab', { name: /Historical backlog/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /Enrich current user/i }))
+    expect(await screen.findByRole('heading', { name: 'Edit device user' })).toBeTruthy()
+    expect((screen.getByLabelText('Full canonical name') as HTMLInputElement).value).toBe('Far Away')
+    expect(fetchMock.mock.calls.some(([input, init]) => String(input).includes('/users/validate-selection') && JSON.parse(String(init?.body)).user_keys[0] === 'user-far')).toBe(true)
+  })
+
+  it('says plainly when the backlog user is no longer on the terminal (users-3)', async () => {
+    const historical = {
+      device_serial: null, snapshot_revision: 1,
+      totals: { unresolved_events: 1, blocked_identity: 1, quarantined_identity_reuse: 0, attributed_to_deleted_users: 0, unassigned_events: 0, candidate_users: 1 },
+      rows: [{
+        source_user_key: 'gone', active_user_key: 'gone', uid: '5', user_id: '5005', display_name: 'Gone User',
+        row_version: 1, observed_at: null, deleted_at: null, cnic_available: false, identity_conflict_code: null,
+        event_count: 1, blocked_count: 1, quarantined_count: 0, first_event_at: null, last_event_at: null,
+        resolution_path: 'ACTIVE_USER_ENRICHMENT', operator_actionable: true,
+      }],
+    }
+    vi.stubGlobal('fetch', workspaceFetch({ historical, validation: [] }))
+    render(<UsersHarness />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.click(screen.getByRole('tab', { name: /Historical backlog/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /Enrich current user/i }))
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Gone User \(user 5005\) is no longer on this terminal/)
+    expect(screen.queryByText(/Refresh and retry/)).toBeNull()
+  })
+
+  it('caps bulk selection at 500 users and explains the limit (users-5)', async () => {
+    const many = Array.from({ length: 501 }, (_, index) => user({ id: index + 1, user_key: `user-${index}`, uid: String(index + 1), user_id: String(5000 + index), display_name: `Person ${index}` }))
+    const fetchMock = workspaceFetch({ rows: many })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<UsersHarness />)
+    await waitFor(() => expect(screen.getByText(/501 loaded · changes apply/)).toBeTruthy())
+    fireEvent.click(screen.getByLabelText('Select eligible users in this view'))
+    expect(screen.getByText(/500 selected of 501 eligible/)).toBeTruthy()
+    expect(screen.getAllByText(/up to 500 per deletion job/).length).toBeGreaterThan(0)
+    expect((await screen.findByRole('alert')).textContent).toMatch(/1 more user was not selected\. One deletion job can remove at most 500 users/)
+    fireEvent.click(screen.getByRole('button', { name: /Delete selected/i }))
+    await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/users/validate-selection'))).toBe(true))
+    const body = JSON.parse(String((fetchMock.mock.calls.find(([input]) => String(input).includes('/users/validate-selection')) as unknown as [string, RequestInit])[1].body))
+    expect(body.user_keys).toHaveLength(500)
+  })
+
+  it('turns a 422 from selection validation into plain words (users-5)', async () => {
+    const base = workspaceFetch()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('/users/validate-selection')
+      ? response({ detail: [{ loc: ['body', 'user_keys'], msg: 'List should have at most 500 items after validation, not 600' }] }, 422)
+      : base(input, init)))
+    render(<UsersHarness />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.click(screen.getByLabelText(/Select Ayesha Khan for bulk deletion/i))
+    fireEvent.click(screen.getByRole('button', { name: /Delete selected/i }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toMatch(/Select at most 500 users and try again\. Nothing was deleted\./)
+    expect(alert.textContent).not.toMatch(/List should have/)
+  })
+
+  it('does not open the edit form from an Attendance link when the user cannot be edited (users-8)', async () => {
+    const busy = user({ user_id: '1010', user_key: 'user-ten', cnic_available: false, cnic_masked: null, current_command_state: 'RUNNING' })
+    vi.stubGlobal('fetch', workspaceFetch({ rows: [busy] }))
+    window.history.replaceState(null, '', '/users/connector-one?user_id=1010')
+    render(<UsersHarness />)
+    expect((await screen.findByRole('alert')).textContent).toMatch(/cannot be added right now\. Another change \(running\) is still running/i)
+    expect(screen.queryByRole('heading', { name: 'Edit device user' })).toBeNull()
+  })
+
+  it('explains an Attendance link for a user who is not on the terminal (users-8)', async () => {
+    vi.stubGlobal('fetch', workspaceFetch({ rows: [user()] }))
+    window.history.replaceState(null, '', '/users/connector-one?user_id=4242')
+    render(<UsersHarness />)
+    expect((await screen.findByRole('alert')).textContent).toMatch(/User 4242 is not on SLICTOWER · 3rd Floor/)
+    expect(screen.queryByRole('heading', { name: 'Edit device user' })).toBeNull()
+  })
+
+  it('marks a backup ESP read-only and offers its main device', async () => {
+    const main: Device = { ...device, connector_id: 'connector-main', hardware_id: 'hw-main', display_name: 'SLICTOWER · Main' }
+    const backup = { ...device, redundancy: { role: 'BACKUP', primary: { connector_id: 'connector-main', name: 'SLICTOWER · Main' } } } as Device
+    const onSelectDevice = vi.fn()
+    vi.stubGlobal('fetch', workspaceFetch({ selectedDevice: backup }))
+    render(<UsersHarness selectedDevice={backup} devices={[backup, main]} onSelectDevice={onSelectDevice} />)
+    const note = await screen.findByRole('note', { name: 'Backup ESP' })
+    expect(note.textContent).toContain('This is a backup ESP. Manage users on its main device SLICTOWER · Main.')
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    expect((screen.getByRole('button', { name: 'Add user' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: /Edit Ayesha/i }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByLabelText(/Select Ayesha Khan for bulk deletion/i) as HTMLInputElement).disabled).toBe(true)
+    fireEvent.click(within(note).getByRole('button', { name: /Open main device/i }))
+    expect(onSelectDevice).toHaveBeenCalledWith('connector-main')
+  })
+
+  it('rebuilds the terminal-name preview from the new name and shift choice (users-6)', () => {
+    function DialogHarness() {
+      const toast = useToast()
+      return <UserOperationDialog state={{ mode: 'edit', user: user({ display_name: 'ALI KHAN', cnic_masked: '*****-****567-1', machine_name_preview: 'ALI KHAN-*****-****567-1' }) }} device={device} onClose={() => {}} onCommand={() => {}} toast={toast} />
+    }
+    render(<DialogHarness />)
+    fireEvent.change(screen.getByLabelText('Full canonical name'), { target: { value: 'MUHAMMAD ALI KHAN NIAZI' } })
+    fireEvent.click(screen.getByLabelText(/Shift worker/))
+    // 24 bytes: 8 for the name, "-S-" and a 13-character masked CNIC.
+    expect(screen.getByText('MUHAMMAD-S-*********5671')).toBeTruthy()
+    expect(screen.getByText(/24 \/ 24 UTF-8 bytes · stored CNIC kept \(shown masked\) · the name is shortened/)).toBeTruthy()
+    expect(screen.queryByText('ALI KHAN-*****-****567-1')).toBeNull()
   })
 })
 
