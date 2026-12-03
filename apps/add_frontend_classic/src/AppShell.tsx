@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'rea
 import { Icon } from './Icon'
 import type { DashboardRoute } from './types'
 import type { RealtimeState } from './realtime'
-import { LOGO_SRC, withBase } from './classic'
+import { LOGO_SRC, NEW_SCREENS_PATH, withBase } from './classic'
 
 const navigation = [
   { id: 'fleet', label: 'Fleet', icon: 'grid', description: 'Live device health across the national fleet' },
@@ -130,7 +130,7 @@ export function AppShell({
             </button>
           ))}
         </nav>
-        <div className="sidebar-footer"><strong>Pakistan Standard Time</strong><span>All times are shown in PKT</span></div>
+        <div className="sidebar-footer"><strong>Pakistan Standard Time</strong><span>All times are shown in PKT</span><a className="new-screens-link" href={NEW_SCREENS_PATH}>Try the new screens (preview)</a></div>
         <button ref={moreTriggerRef} className={`mobile-more-trigger ${moreOpen || secondaryActive ? 'active' : ''}`} onClick={() => setMoreOpen(true)} aria-haspopup="dialog" aria-expanded={moreOpen}><Icon name="menu" /><span>More</span></button>
       </aside>
       <section ref={workspaceRef} className="app-workspace">
@@ -154,6 +154,7 @@ export function AppShell({
         <section ref={moreSheetRef} className="mobile-more-sheet" role="dialog" aria-modal="true" aria-labelledby="mobile-more-title">
           <header><h2 id="mobile-more-title">More operations</h2><button className="icon-button" aria-label="Close more navigation" onClick={() => setMoreOpen(false)}><Icon name="x" /></button></header>
           {navigation.filter((item) => !mobilePrimary.has(item.id)).map((item) => <button key={item.id} className={route === item.id ? 'active' : ''} aria-current={route === item.id ? 'page' : undefined} onClick={() => { onNavigate(item.id); setMoreOpen(false) }}><Icon name={item.icon} /><span><strong>{item.label}</strong><small>{item.description}</small></span><Icon name="chevron" /></button>)}
+          <a className="new-screens-link" href={NEW_SCREENS_PATH}>Try the new screens (preview)</a>
         </section>
       </div>}
     </div>

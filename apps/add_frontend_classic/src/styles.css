@@ -421,6 +421,9 @@ details > summary { cursor: pointer; }
 .nav-count { min-width: 20px; height: 20px; display: inline-grid; place-items: center; margin-left: auto; padding: 0 6px; border-radius: var(--radius-full); color: #fff; background: var(--critical); font-size: 11px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
 .sidebar-footer { display: grid; gap: 2px; margin: 12px; padding: 12px 10px 0; border-top: 1px solid var(--border); color: var(--text-tertiary); font-size: 12px; }
 .sidebar-footer strong { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.sidebar-footer .new-screens-link { margin-top: 8px; }
+.new-screens-link { color: var(--accent); font-size: 12px; font-weight: 600; }
+.mobile-more-sheet .new-screens-link { min-height: 48px; display: flex; align-items: center; padding: 0 4px; border-top: 1px solid var(--border); font-size: 14px; }
 .mobile-more-trigger { display: none; }
 
 .app-workspace {
