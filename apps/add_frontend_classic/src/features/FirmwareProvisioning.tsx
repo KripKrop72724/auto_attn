@@ -313,6 +313,12 @@ export default function FirmwareProvisioning({
   const [typedMac, setTypedMac] = useState('')
   const [labelAcknowledged, setLabelAcknowledged] = useState(false)
   const [firmwareFamily, setFirmwareFamily] = useState<'zkt' | 'hikvision'>('zkt')
+  // The bundle and can_start depend on the terminal vendor. This records which
+  // vendor the capabilities on screen belong to, so a vendor change shows
+  // "Checking bundle…" until that vendor's answer arrives.
+  const [capabilitiesFamily, setCapabilitiesFamily] = useState<'zkt' | 'hikvision' | null>(null)
+  const familyRef = useRef(firmwareFamily)
+  familyRef.current = firmwareFamily
   const [hikvision, setHikvision] = useState(initialHikvision)
   const family = current?.bundle?.firmware_family ?? firmwareFamily
   const [showWifi, setShowWifi] = useState(false)
@@ -353,7 +359,11 @@ export default function FirmwareProvisioning({
         .parse(rawCompanions).rows
       const sessionResponse = sessionListSchema.parse(rawSessions)
       const nextSessions = sessionResponse.rows
-      setCapabilities(nextCapabilities)
+      // A vendor change while this was loading has its own request.
+      if (familyRef.current === firmwareFamily) {
+        setCapabilities(nextCapabilities)
+        setCapabilitiesFamily(firmwareFamily)
+      }
       setLiveRefreshFailed(false)
       setCompanions(nextCompanions)
       setSessions(nextSessions)
@@ -427,6 +437,27 @@ export default function FirmwareProvisioning({
   useEffect(() => {
     void load()
   }, [revision]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Choosing another terminal vendor re-reads that vendor's capabilities.
+  const loadedFamily = useRef(firmwareFamily)
+  useEffect(() => {
+    if (loadedFamily.current === firmwareFamily) return
+    loadedFamily.current = firmwareFamily
+    let cancelled = false
+    setCapabilitiesFamily(null)
+    api<unknown>(`/api/v1/provisioning/capabilities?firmware_family=${firmwareFamily}`)
+      .then((raw) => {
+        if (cancelled) return
+        setCapabilities(capabilitiesSchema.parse(raw))
+        setCapabilitiesFamily(firmwareFamily)
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return
+        setCapabilitiesFamily(firmwareFamily)
+        toast.error(error instanceof Error ? error.message : 'The bundle for this terminal vendor could not be checked.')
+      })
+    return () => { cancelled = true }
+  }, [firmwareFamily]) // eslint-disable-line react-hooks/exhaustive-deps
+  const checkingBundle = capabilities !== null && capabilitiesFamily !== firmwareFamily
   useEffect(() => {
     if (!current || terminalStates.has(current.state)) return
     // SSE drives normal updates. This narrow fallback polls only live companion
@@ -899,9 +930,11 @@ export default function FirmwareProvisioning({
           <span>
             <strong>Approved factory bundle</strong>
             <small>
-              {capabilities?.latest_bundle
-                ? `Zone Lite ${capabilities.latest_bundle.version} · signed manifest`
-                : 'No available signed bundle'}
+              {checkingBundle
+                ? 'Checking bundle…'
+                : capabilities?.latest_bundle
+                  ? `Zone Lite ${capabilities.latest_bundle.version} (${firmwareFamily === 'hikvision' ? 'Hikvision' : 'ZKT'}) · signed manifest`
+                  : 'No available signed bundle'}
             </small>
           </span>
           <StatusBadge
@@ -1232,7 +1265,7 @@ export default function FirmwareProvisioning({
                 </ul>
                 <button
                   className="button primary large"
-                  disabled={!online || !capabilities.can_start || busy}
+                  disabled={!online || !capabilities.can_start || busy || checkingBundle}
                   onClick={() => void start()}
                 >
                   <Icon name="power" />{' '}

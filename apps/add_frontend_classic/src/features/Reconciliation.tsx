@@ -9,6 +9,8 @@ import {
 } from 'react'
 import './Reconciliation.css'
 import { api, queryString } from '../api'
+import { liveDevices } from '../lib/opsFleet'
+import { mergeWindow, windowLimit } from '../lib/pagedWindow'
 import {
   Dialog,
   Metric,
@@ -158,6 +160,9 @@ const REVISION_REFRESH_MS = 5000
 const RECOVERY_COUNT_REFRESH_MS = 60_000
 const JOB_PAGE = 40
 const BULK_REQUEST_LIMIT = 100
+// Source exceptions per page, and the server's cap on one request.
+const EXCEPTION_PAGE = 50
+const EXCEPTION_LIMIT_CAP = 500
 
 // A refresh re-reads the loaded window, newest first by job id. Rows older than
 // the refreshed window stay as loaded, so "Load older" rows never vanish and
@@ -1546,6 +1551,11 @@ export function ReconciliationView({
   })
   const jobAbortRef = useRef<AbortController | null>(null)
   const exceptionAbortRef = useRef<AbortController | null>(null)
+  const exceptionWindowRef = useRef({
+    rows: [] as SourceException[],
+    cursor: null as number | null,
+  })
+  exceptionWindowRef.current = { rows: exceptionRows, cursor: exceptionCursor }
   const preflightAbortRef = useRef<AbortController | null>(null)
   const rowsRef = useRef<ReconciliationJob[]>([])
   const jobCursorRef = useRef<number | null>(null)
@@ -1554,6 +1564,12 @@ export function ReconciliationView({
     jobCursorRef.current = jobCursor
   }, [rows, jobCursor])
   const refreshRevision = useThrottledValue(revision, REVISION_REFRESH_MS)
+  // Bulk 'Select all' and the terminal picker offer the live fleet only: spare
+  // and removed boards are not reconciled. A terminal already chosen (for
+  // example from a deep link) stays in the picker. Lookups and history filters
+  // keep the full list.
+  const bulkDevices = useMemo(() => liveDevices(devices), [devices])
+  const pickerFleet = useMemo(() => liveDevices(devices, selectedId), [devices, selectedId])
   const selected =
     devices.find((device) => device.connector_id === selectedId) || null
   const zones = useMemo(
@@ -1713,33 +1729,50 @@ export function ReconciliationView({
       cursor,
       append = false,
       quiet = false,
-    }: { cursor?: number; append?: boolean; quiet?: boolean } = {}) => {
+      refresh = false,
+    }: { cursor?: number; append?: boolean; quiet?: boolean; refresh?: boolean } = {}) => {
       if (append) setExceptionLoadingMore(true)
       else if (!quiet) setExceptionLoading(true)
       setExceptionError('')
       exceptionAbortRef.current?.abort()
       const controller = new AbortController()
       exceptionAbortRef.current = controller
+      // A refresh re-reads the loaded window in place, so rows added with
+      // "Load older exceptions" stay.
+      const loaded = exceptionWindowRef.current
+      const limit = refresh
+        ? windowLimit(loaded.rows.length, EXCEPTION_PAGE, EXCEPTION_LIMIT_CAP)
+        : EXCEPTION_PAGE
       try {
         const response = await api<SourceExceptionList>(
-          `/api/v1/source-exceptions${queryString({ ...exceptionFilters, error_code: exceptionFilters.error_code || undefined, ordinal: exceptionFilters.ordinal || undefined, cursor, limit: 50 })}`,
+          `/api/v1/source-exceptions${queryString({ ...exceptionFilters, error_code: exceptionFilters.error_code || undefined, ordinal: exceptionFilters.ordinal || undefined, cursor, limit })}`,
           { signal: controller.signal },
         )
-        setExceptionRows((current) =>
-          append
-            ? [
-                ...new Map(
-                  [...current, ...response.rows].map((row) => [row.id, row]),
-                ).values(),
-              ]
-            : response.rows,
-        )
+        let nextCursor = response.next_cursor
+        if (append) {
+          setExceptionRows((current) => [
+            ...new Map(
+              [...current, ...response.rows].map((row) => [row.id, row]),
+            ).values(),
+          ])
+        } else if (refresh) {
+          const merged = mergeWindow(
+            loaded.rows,
+            response.rows,
+            response.next_cursor != null,
+            (row) => row.id,
+          )
+          if (merged.keptTail) nextCursor = loaded.cursor
+          setExceptionRows(merged.rows)
+        } else {
+          setExceptionRows(response.rows)
+        }
         setExceptionTotals(response.totals)
         setExceptionScope(response.scope || null)
         setExceptionFilteredTotal(
           response.filtered_total ?? response.rows.length,
         )
-        setExceptionCursor(response.next_cursor)
+        setExceptionCursor(nextCursor)
       } catch (reason) {
         if (!(reason instanceof DOMException && reason.name === 'AbortError'))
           setExceptionError(
@@ -1768,7 +1801,8 @@ export function ReconciliationView({
     if (listRevisionRef.current === refreshRevision) return
     listRevisionRef.current = refreshRevision
     if (section === 'jobs') void loadJobs({ quiet: true, refresh: true })
-    else if (section === 'exceptions') void loadExceptions({ quiet: true })
+    else if (section === 'exceptions')
+      void loadExceptions({ quiet: true, refresh: true })
   }, [refreshRevision]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     void loadExceptions()
@@ -2085,7 +2119,7 @@ export function ReconciliationView({
                 void (section === 'jobs'
                   ? refreshJobsAndReadiness()
                   : section === 'exceptions'
-                    ? loadExceptions({ quiet: true })
+                    ? loadExceptions({ quiet: true, refresh: true })
                     : setRecoveryRefresh((current) => current + 1))
               }
             >
@@ -2119,7 +2153,9 @@ export function ReconciliationView({
       <WorkspaceTabs
         section={section}
         activeJobs={activeJobCount}
-        sourceExceptions={exceptionTotals.all}
+        // Only exceptions still waiting for review; reviewed ones stay listed
+        // but no longer count as work to do.
+        sourceExceptions={exceptionTotals.open}
         recoveryCount={recoveryCount}
         onChange={setWorkspaceSection}
       />
@@ -2179,7 +2215,7 @@ export function ReconciliationView({
           </section>
           {bulkOpen && (
             <BulkReconcilePanel
-              devices={devices}
+              devices={bulkDevices}
               busy={busyKey === 'bulk'}
               result={bulkResult}
               onStart={(ids) => void startBulk(ids)}
@@ -2190,7 +2226,7 @@ export function ReconciliationView({
             />
           )}
           <TerminalPicker
-            devices={devices}
+            devices={pickerFleet}
             selectedId={selectedId}
             open={pickerOpen}
             onOpenChange={setPickerOpen}
@@ -3332,7 +3368,7 @@ export function ReconciliationView({
           onClose={() => setExceptionDrawer(null)}
           onChanged={async () => {
             await Promise.all([
-              loadExceptions({ quiet: true }),
+              loadExceptions({ quiet: true, refresh: true }),
               loadJobs({ quiet: true }),
             ])
           }}

@@ -954,6 +954,71 @@ describe('One-click reconcile', () => {
   })
 })
 
+describe('Live fleet and source exception lists', () => {
+  beforeEach(() => window.history.replaceState(null, '', '/reconciliation'))
+  afterEach(() => { cleanup(); vi.unstubAllGlobals() })
+
+  const spare: Device = { ...device, connector_id: 'spare-connector', display_name: 'ZONE-MULTAN-SPARE', is_spare: true }
+  const removed = { ...device, connector_id: 'removed-connector', display_name: 'ZONE-MULTAN-OLD', removed_at: '2026-11-27T10:00:00Z' } as Device
+
+  it('leaves spare and removed devices out of bulk select-all and the terminal picker', async () => {
+    vi.stubGlobal('fetch', reconciliationFetch())
+    render(<Harness devices={[device, spare, removed]} />)
+    fireEvent.click(screen.getByRole('button', { name: /Bulk reconcile/ }))
+    const panel = screen.getByRole('region', { name: 'Reconcile several terminals' })
+    expect(within(panel).getByLabelText(/Select all \(1\)/)).toBeTruthy()
+    expect(within(panel).queryByText('ZONE-MULTAN-SPARE')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Select terminal' }))
+    const options = within(screen.getByRole('listbox')).getAllByRole('option')
+    expect(options).toHaveLength(1)
+    expect(options[0].textContent).toContain(device.display_name)
+  })
+
+  it('counts only unreviewed source exceptions in the tab badge', async () => {
+    const fallback = reconciliationFetch()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://add.test')
+      if (url.pathname === '/api/v1/source-exceptions') {
+        return json({ totals: { all: 1234, open: 7, reviewed: 1227, invalid_time: 0, malformed: 0, affected_terminals: 3 },
+          rows: [sourceException], next_cursor: null, filtered_total: 1234 })
+      }
+      if (url.pathname === '/api/v2/attendance-recovery/summary')
+        return json({ delivery: { safe_retryable: 0, identity_held: 0, permanent_review: 0 } })
+      return fallback(input, init)
+    }))
+    render(<Harness />)
+    const tab = screen.getByRole('tab', { name: /Source exceptions/ })
+    await waitFor(() => expect(tab.textContent).toBe('Source exceptions7'))
+  })
+
+  it('keeps older source exceptions loaded through a live refresh', async () => {
+    window.history.replaceState(null, '', '/reconciliation?tab=source-exceptions')
+    const fallback = reconciliationFetch()
+    const listCalls: URLSearchParams[] = []
+    const rows = (start: number, end: number) => Array.from({ length: end - start }, (_, index) => ({ ...sourceException, id: 5000 - start - index }))
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://add.test')
+      if (url.pathname === '/api/v1/source-exceptions') {
+        listCalls.push(url.searchParams)
+        const start = Number(url.searchParams.get('cursor') || 0)
+        const end = Math.min(120, start + Number(url.searchParams.get('limit')))
+        return json({ totals: { all: 120, open: 120, reviewed: 0, invalid_time: 120, malformed: 0, affected_terminals: 1 },
+          rows: rows(start, end), next_cursor: end < 120 ? end : null, filtered_total: 120 })
+      }
+      if (url.pathname === '/api/v2/attendance-recovery/summary')
+        return json({ delivery: { safe_retryable: 0, identity_held: 0, permanent_review: 0 } })
+      return fallback(input, init)
+    }))
+    const view = render(<Harness revision={0} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Load older exceptions' }))
+    expect(await screen.findByText(/^100 of 120 matching/)).toBeTruthy()
+    view.rerender(<Harness revision={1} />)
+    await waitFor(() => expect(listCalls.at(-1)?.get('limit')).toBe('100'), { timeout: 10_000 })
+    expect(listCalls.at(-1)?.get('cursor')).toBeNull()
+    expect(await screen.findByText(/^100 of 120 matching/)).toBeTruthy()
+  }, 20_000)
+})
+
 describe('Recovery tab count', () => {
   beforeEach(() => window.history.replaceState(null, '', '/reconciliation'))
   afterEach(() => { cleanup(); vi.unstubAllGlobals() })
