@@ -268,6 +268,7 @@ export const STATE_WORDS: Record<Domain, Record<string, StateWord>> = {
     OVERDUE: w('Not removed yet', 'problem', "Temporary admin access should have ended but couldn't be removed yet."),
     EXPIRED: w('Ended', 'neutral', 'Temporary admin access has ended.'),
     FAILED: w('Not done', 'problem', "Temporary admin access couldn't be given."),
+    CANCELLED: w('Cancelled', 'neutral', 'The request was cancelled before access was given, because the device was removed from the dashboard.'),
   },
   // E4. Machine password (COMM Key)
   commKey: {

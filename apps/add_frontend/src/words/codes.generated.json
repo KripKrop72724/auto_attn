@@ -338,6 +338,7 @@
       "description": "Temporary admin access state",
       "backend": [
         "ACTIVE",
+        "CANCELLED",
         "FAILED",
         "GRANTING",
         "OVERDUE",

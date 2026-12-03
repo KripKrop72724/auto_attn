@@ -548,6 +548,7 @@ export const ADMIN_ACCESS = {
     FAILED: "Couldn't turn on temporary admin access.",
     REVOKED: 'Access ended',
     EXPIRED: 'Access ended',
+    CANCELLED: 'Cancelled before it started',
   } as Record<string, string>,
   endNow: 'End now',
   endTitle: 'End temporary admin access now?',
