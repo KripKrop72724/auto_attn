@@ -259,6 +259,7 @@ from zk_add.reconciliation import (
     clear_reconciliation_history,
     control_reconciliation_job,
     create_bulk_reconciliation_jobs,
+    ReconciliationBlocked,
     create_reconciliation_job,
     preflight_reconciliation,
     reconciliation_manifest_authority,
@@ -2122,6 +2123,10 @@ async def start_full_history_reconciliation(
             idempotency_key=body.idempotency_key,
             scope=body.scope,
         )
+    except ReconciliationBlocked as exc:
+        # A backup or removed board: the code tells the UI to send the
+        # operator to the main device.
+        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.commit()
@@ -4446,19 +4451,40 @@ def attendance(
 
 
 def _place_connector_ids(db: Session, device_ids) -> list[int]:
-    """Connector pks for chosen devices, each main device with its linked backups.
+    """Connector pks for chosen devices, each main device with every board of its terminal.
 
     A backup reads its main device's terminal and keeps the punches it
     delivered first, so filtering by the main device alone would hide part of
-    the place's attendance. Choosing a backup itself still shows only its own.
+    the place's attendance. Linked backups are added, and so are boards that
+    are no longer in service but read the same terminal (a removed or unlinked
+    backup, a replaced board): their punches stay visible after they leave.
+    An in-service board that claims the terminal without being linked is not
+    added (that is a duplicate-serial conflict, not this place). Choosing a
+    backup itself still shows only its own punches.
     """
-    from zk_add.redundancy import group_backups
+    from zk_add.redundancy import ROLE_BACKUP, group_backups, in_service
 
     ids: list[int] = []
     for value in device_ids:
         connector = connector_or_404(db, value)
         ids.append(connector.id)
+        if connector.redundancy_role == ROLE_BACKUP:
+            continue
         ids.extend(backup.id for backup in group_backups(db, connector))
+        zkt = connector.zkt_device
+        serials = {serial for serial in ((zkt.serial, zkt.confirmed_serial) if zkt else ()) if serial}
+        if not serials:
+            continue
+        past = db.scalars(
+            select(Connector)
+            .join(ZKTDevice, ZKTDevice.connector_id == Connector.id)
+            .where(
+                Connector.id != connector.id,
+                or_(ZKTDevice.serial.in_(serials), ZKTDevice.confirmed_serial.in_(serials)),
+            )
+            .order_by(Connector.id)
+        ).all()
+        ids.extend(other.id for other in past if not in_service(other))
     return list(dict.fromkeys(ids))
 
 

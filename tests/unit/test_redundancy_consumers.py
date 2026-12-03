@@ -168,12 +168,14 @@ def test_failover_to_the_backup_keeps_the_place_online_since(db):
     assert (after["status"], after["since"]) == (ONLINE, first["since"])
 
 
-def test_a_backup_without_a_main_device_stands_in_for_the_place(db):
-    _device(db, "LF-ZONE-SWAT-01-DUP", 2)
+def test_a_dup_board_without_a_main_device_stands_in_for_the_place(db):
+    lone = _device(db, "LF-ZONE-SWAT-01-DUP", 2)
     row = StatusTracker(STARTED).refresh_in(db, utc_now())["devices"][0]
     assert (row["code"], row["name"], row["location"], row["status"]) == (
         "LF-ZONE-SWAT-01", "Swat", "Swat", ONLINE)
-    assert row["backup"]["status"] == ONLINE
+    # It is the place's only board, so it is not shown as a backup of nothing.
+    assert "backup" not in row
+    assert device_names.naming_for(lone)["friendly_name"] == "Swat"
 
 
 def test_an_unlinked_dup_board_folds_into_its_main_device_by_name(db):
@@ -203,14 +205,25 @@ def test_removed_board_leaves_status_and_its_stored_row_is_dropped(db):
     assert public_status.status_for(gone) is None
 
 
-def test_forget_connector_drops_the_row_and_memory(db):
+def test_forget_connector_clears_memory_and_the_next_refresh_drops_the_row(db, monkeypatch):
     device = _device(db, "ZONE-LAHORE-01", 1)
-    StatusTracker(STARTED).refresh_in(db, utc_now())
+    tracker = StatusTracker(STARTED)
+    monkeypatch.setattr(public_status, "tracker", tracker)
+    tracker.refresh_in(db, utc_now())
     db.commit()
+    tracker._reason[device.id] = "no_internet"
+
+    _remove(db, device)
     public_status.forget_connector(db, device.id)
     db.commit()
-    assert db.get(PublicDeviceStatus, device.id) is None
+    # Memory only: a refresh running at the same moment can still update the row.
     assert public_status._latest.get(device.id) is None
+    assert device.id not in tracker._reason
+    assert db.get(PublicDeviceStatus, device.id) is not None
+
+    assert tracker.refresh_in(db, utc_now())["devices"] == []
+    db.commit()
+    assert db.get(PublicDeviceStatus, device.id) is None
 
 
 # --- Names -------------------------------------------------------------------
@@ -245,6 +258,26 @@ def test_role_wins_over_the_dup_name():
     assert device_names.numbered_places(["ZONE-SWAT-01", "ZONE-SWAT-01-DUP"]) == {("health", "Swat"): 1}
 
 
+def test_the_board_left_when_its_main_device_is_removed_is_the_main_device(db):
+    main = _device(db, "LF-ZONE-SWAT-01", 1)
+    backup = _device(db, "LF-ZONE-SWAT-01-DUP", 2)
+    other = _device(db, "LF-ZONE-SWAT-02", 3)
+    _link(db, main, backup)
+    device_names.remember_fleet([main, backup, other])
+    assert device_names.naming_for(backup)["friendly_name"] == "Swat · Device 1 · Backup"
+
+    # Removal hands the place over: the single backup becomes STANDALONE.
+    _remove(db, main)
+    backup.redundancy_role, backup.primary_connector_id = "STANDALONE", None
+    db.commit()
+    device_names.remember_fleet([main, backup, other])
+
+    assert device_names.backup_number(backup) is None
+    assert device_names.naming_for(backup)["friendly_name"] == "Swat · Device 1"
+    assert device_names.naming_for(other)["friendly_name"] == "Swat · Device 2"
+    assert not people_read._is_backup(backup)
+
+
 # --- People ------------------------------------------------------------------
 
 def _people(db, connector, users):
@@ -266,6 +299,26 @@ def test_people_search_shows_the_main_device_copy_and_ranks_backup_people_last(d
     assert [(row["connector_id"], row["user_id"]) for row in rows] == [
         (main.connector_id, "1001"), (backup.connector_id, "1002")]
     assert rows[1]["friendly_name"].endswith("· Backup")
+
+
+def test_people_summary_marks_a_backup_row_with_its_main_device(db):
+    main = _device(db, "ZONE-MULTAN-01", 1)
+    backup = _device(db, "ZONE-MULTAN-01-DUP", 2)
+    other = _device(db, "ZONE-QUETTA-01", 3)
+    _link(db, main, backup)
+    for connector in (main, backup):
+        _people(db, connector, [UserSnapshotRow(uid="1", user_id="1001", name="Zara Khan")])
+
+    rows = {row["connector_id"]: row
+            for row in people_read.people_summary(db, web.device_user_identity_integrity)["rows"]}
+
+    assert (rows[main.connector_id]["redundancy_role"], rows[main.connector_id]["primary_connector_id"]) == (
+        ROLE_PRIMARY, None)
+    assert (rows[backup.connector_id]["redundancy_role"],
+            rows[backup.connector_id]["primary_connector_id"]) == (ROLE_BACKUP, main.connector_id)
+    assert rows[other.connector_id]["redundancy_role"] == "STANDALONE"
+    # The UI drops backup rows: the place's people are counted once.
+    assert sum(row["people"] for row in rows.values() if row["primary_connector_id"] is None) == 1
 
 
 def test_people_skip_removed_boards(db):
@@ -303,7 +356,9 @@ def test_reconciliation_and_repair_are_refused_on_a_backup(db, monkeypatch):
     response = client.post(f"/api/v1/devices/{backup.connector_id}/reconciliations/full-history",
                            json={"idempotency_key": "backup-recon-http"}, headers=headers)
     assert response.status_code == 409
-    assert "Run this on the main device" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert detail["code"] == BACKUP_READ_ONLY
+    assert "Run this on the main device" in detail["message"]
 
 
 def _engine_params():
@@ -420,7 +475,7 @@ def test_a_punch_owned_by_the_backup_counts_as_already_present(session):
 
 # --- "All devices" scopes ----------------------------------------------------
 
-def test_all_device_checks_skip_removed_boards_and_keep_backup_punches(session, monkeypatch):
+def test_all_device_checks_skip_removed_boards_and_read_each_terminal_once(session, monkeypatch):
     monkeypatch.setattr(settings, "attendance_safe_repair_preview_enabled", True)
     monkeypatch.setattr(settings, "attendance_force_release_preview_enabled", True)
     main = board(session, 1, "ZONE-SWAT-01")
@@ -438,9 +493,16 @@ def test_all_device_checks_skip_removed_boards_and_keep_backup_punches(session, 
     force_ids = set(session.scalars(select(AttendanceForceReleaseTask.connector_id).where(
         AttendanceForceReleaseTask.job_id == job.id)))
 
-    # Each punch belongs to the one board that delivered it first, so the
-    # backup's own punches are covered only through the backup.
-    assert safe_ids == force_ids == {main.id, backup.id}
+    # Safe repair reads saved punches only: the backup's own punches (it
+    # delivered them first) are checked through the backup.
+    assert safe_ids == {main.id, backup.id}
+    # Force release re-reads the terminal's users: the main device only.
+    assert force_ids == {main.id}
+    # A backup chosen on its own can still be checked.
+    job = force.create_check(session, actor="operator", request=ForceCheckRequest(
+        scope="SELECTED", connector_ids=[backup.connector_id], idempotency_key="backup-force"))
+    assert set(session.scalars(select(AttendanceForceReleaseTask.connector_id).where(
+        AttendanceForceReleaseTask.job_id == job.id))) == {backup.id}
 
 
 def test_force_release_binding_keeps_a_removed_board_history():
@@ -478,6 +540,19 @@ def test_filtering_by_the_main_device_includes_its_backup_punches(db):
     response = client.get("/api/v1/attendance/summary",
                           params={"from_time": since, "device_id": main.connector_id})
     assert response.status_code == 200, response.text
+
+    # The backup is removed (and unlinked): its punches stay with the place.
+    stranger = _device(db, "ZONE-OTHER-01", 3, serial=SERIAL)  # in service, not linked
+    db.add(AttendanceEvent(
+        event_uid=secrets.token_hex(32), connector_id=stranger.id, zkt_device_id=stranger.zkt_device.id,
+        device_serial=SERIAL, user_id="1003", device_event_time=utc_now(), captured_at=utc_now(),
+        source="LIVE", punch="0"))
+    for connector in (main, backup, stranger):
+        connector.zkt_device.serial = connector.zkt_device.confirmed_serial = SERIAL
+    backup.redundancy_role, backup.primary_connector_id = "STANDALONE", None
+    main.redundancy_role = "STANDALONE"
+    _remove(db, backup)
+    assert users(main) == ["1001", "1002"]
 
 
 # --- Firmware queue and HIL ----------------------------------------------------

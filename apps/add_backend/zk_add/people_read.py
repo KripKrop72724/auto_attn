@@ -119,6 +119,10 @@ def people_summary(db: Session, integrity_for) -> dict:
     ``integrity_for(db, zkt)`` is web.device_user_identity_integrity, so the
     numbers equal what each device's People list shows. Boards removed from
     ADD are left out: their terminal is gone or read by the replacement.
+    A linked backup reads its main device's terminal, so its counts repeat
+    the main device's: each row says ``redundancy_role`` and, for a backup,
+    ``primary_connector_id`` so the picker can nest or hide it instead of
+    counting one place's people twice.
     """
     connectors = db.scalars(
         select(Connector).where(Connector.active.is_(True), Connector.removed_at.is_(None))
@@ -143,6 +147,7 @@ def people_summary(db: Session, integrity_for) -> dict:
             DeviceUser.privilege == ADMIN_PRIVILEGE,
         ).group_by(DeviceUser.zkt_device_id)
     ).all())
+    public_ids = {connector.id: connector.connector_id for connector in connectors}
     rows = []
     for zkt_id, connector in zkts.items():
         zkt = connector.zkt_device
@@ -151,6 +156,11 @@ def people_summary(db: Session, integrity_for) -> dict:
         holder = holders.get(lease.device_user_id) if lease is not None else None
         rows.append({
             "connector_id": connector.connector_id,
+            "redundancy_role": connector.redundancy_role,
+            "primary_connector_id": (
+                public_ids.get(connector.primary_connector_id)
+                if connector.redundancy_role == ROLE_BACKUP else None
+            ),
             "people": integrity["total_users"],
             "with_cnic": integrity["with_cnic"],
             "needs_fixing": integrity["missing_cnic"] + integrity["unresolved_duplicate_users"],

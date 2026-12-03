@@ -51,6 +51,7 @@ from zk_add.models import (
     TerminalRecordManifest,
 )
 from zk_add.ords_states import ORDS_ACKNOWLEDGED_STATUSES
+from zk_add.redundancy import ROLE_BACKUP
 from zk_add.service import attendance_device_time_is_plausible, create_command, oracle_payload
 from zk_add.settings import settings
 from zk_add.time_utils import ensure_utc, utc_now
@@ -186,11 +187,14 @@ def create_check(session, *, actor, request):
         return old
     query = select(Connector).order_by(Connector.id)
     if request.scope == "ALL_PAKISTAN":
-        # Every in-service device, backups included: each punch belongs to the
-        # one board that delivered it first, so a backup's held punches can
-        # be released only through the backup.
+        # Every in-service main device. A -DUP backup is left out: a check
+        # asks the device to re-read its terminal's users (REFRESH_USERS), and
+        # the main device already reads that terminal, so the terminal keeps
+        # one reader. A punch a backup delivered first can still be checked by
+        # choosing that backup on its own (SELECTED).
         query = query.where(Connector.active.is_(True), Connector.is_spare.is_(False),
-                            Connector.removed_at.is_(None))
+                            Connector.removed_at.is_(None),
+                            Connector.redundancy_role != ROLE_BACKUP)
     else:
         query = query.where(Connector.connector_id.in_(scope["connector_ids"]))
     connectors = session.scalars(query).all()

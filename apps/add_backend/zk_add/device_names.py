@@ -93,29 +93,51 @@ def device_code(connector) -> str:
     return connector.display_name or connector.zone_id or ""
 
 
-def backup_number(connector) -> int | None:
+_NAME_FIELDS = ("display_name", "zone_name", "zone_id")
+
+
+def _names(connector) -> set[str]:
+    return {str(value).strip().upper() for field in _NAME_FIELDS
+            if (value := getattr(connector, field, None)) and str(value).strip()}
+
+
+def backup_number(connector, mains: frozenset[str] | None = None) -> int | None:
     """1, 2, ... when the connector is a backup ESP; None for a main or standalone device.
 
     The stored role wins over the name: a linked BACKUP is a backup whatever it
     is called, and a board promoted to PRIMARY is the main device even while
-    it still carries its "-DUP" name. An unlinked board named "-DUP" is still
-    a backup for naming, so it never takes its main device's number.
+    it still carries its "-DUP" name. An unlinked board named "-DUP" is a
+    backup only while a listed main device carries its base name (``mains``,
+    by default the remembered fleet's main-device names): when its main device
+    is removed, the surviving board is the place's only device, so it is
+    named, numbered and ranked as the main device. Before any fleet is
+    remembered the name decides, so it never takes its main device's number.
     """
     role = getattr(connector, "redundancy_role", None)
     if role == ROLE_PRIMARY:
         return None
-    for value in (getattr(connector, "display_name", None), getattr(connector, "zone_name", None),
-                  getattr(connector, "zone_id", None)):
-        parsed = parse_dup(value)
-        if parsed is not None:
-            return parsed[1]
-    return 1 if role == ROLE_BACKUP else None
+    parsed = [dup for field in _NAME_FIELDS
+              if (dup := parse_dup(getattr(connector, field, None))) is not None]
+    if role == ROLE_BACKUP:
+        return parsed[0][1] if parsed else 1
+    if not parsed:
+        return None
+    if mains is None:
+        fleet = _fleet
+        mains = fleet[2] if fleet is not None else None
+    if mains is not None and not any(base.strip().upper() in mains for base, _number in parsed):
+        return None
+    return parsed[0][1]
 
 
 def connector_name(connector) -> DeviceName:
     """The device's name with its backup number taken from backup_number()."""
+    return _connector_name(connector, None)
+
+
+def _connector_name(connector, mains: frozenset[str] | None) -> DeviceName:
     name = device_name(device_code(connector))
-    number = backup_number(connector)
+    number = backup_number(connector, mains)
     return name if name.backup == number else replace(name, backup=number)
 
 
@@ -170,8 +192,9 @@ def city(name: DeviceName) -> str:
 
 
 # The listed fleet (active, non-spare connectors, the /status set), kept in
-# memory: (numbered places, connector primary keys). None until first seen.
-_fleet: tuple[dict[tuple[str, str], int], frozenset[int]] | None = None
+# memory: (numbered places, listed connector primary keys, names of listed
+# main devices). None until first seen.
+_fleet: tuple[dict[tuple[str, str], int], frozenset[int], frozenset[str]] | None = None
 _fleet_lock = threading.Lock()
 
 
@@ -182,10 +205,19 @@ def remember_fleet(connectors: Iterable) -> None:
     so a caller can pass every row it has.
     """
     global _fleet
-    listed = [row for row in connectors
-              if row.active and not row.is_spare and getattr(row, "removed_at", None) is None
-              and backup_number(row) is None]
-    value = (numbered_places(connector_name(row) for row in listed), frozenset(row.id for row in listed))
+    candidates = [row for row in connectors
+                  if row.active and not row.is_spare and getattr(row, "removed_at", None) is None]
+    # Main devices by role or by a name without DUP; their names decide
+    # whether an unlinked "-DUP" board is still a backup (see backup_number).
+    mains = frozenset().union(*(
+        _names(row) for row in candidates
+        if getattr(row, "redundancy_role", None) == ROLE_PRIMARY
+        or (getattr(row, "redundancy_role", None) != ROLE_BACKUP
+            and not any(parse_dup(getattr(row, field, None)) for field in _NAME_FIELDS))
+    ))
+    listed = [row for row in candidates if backup_number(row, mains) is None]
+    numbered = numbered_places(_connector_name(row, mains) for row in listed)
+    value = (numbered, frozenset(row.id for row in listed), mains)
     with _fleet_lock:
         _fleet = value
 
@@ -205,7 +237,7 @@ def naming_for(connector) -> dict:
     if fleet is None:
         numbered, listed = None, True
     else:
-        numbered, members = fleet
+        numbered, members, _mains = fleet
         listed = connector.id in members
     return {
         "division": name.zone,

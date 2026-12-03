@@ -222,7 +222,8 @@ class StatusTracker:
         current = {connector.id for connector in connectors}
         for tracked in (self._pending, self._online_seen, self._reason):
             for connector_id in set(tracked) - current:
-                del tracked[connector_id]
+                # pop: forget_connector may have dropped it in the meantime.
+                tracked.pop(connector_id, None)
         _drop_removed_rows(session, set(stored) - current)
         remember_statuses(rows)
         return build_snapshot(rows, now, memo=self._sites)
@@ -480,14 +481,21 @@ hub = StatusHub()
 
 
 def forget_connector(session: Session, connector_id: int) -> None:
-    """Forget a board removed from ADD: its stored row and this process's memory of it.
+    """Forget a board removed from ADD in this process's memory, so it leaves /status at once.
 
-    Called by "Remove from ADD" in the removal transaction. It takes no lock:
-    the tracker may be refreshing at that moment, and its next refresh drops
-    the board anyway because the board is no longer listed. Removal publishes
-    a fresh snapshot after commit.
+    Called by "Remove from ADD" inside the removal transaction. It changes
+    memory only, on purpose:
+    - it takes no tracker lock: a refresh holds that lock while it waits on
+      database rows the removal transaction may hold, so locking here could
+      deadlock the two;
+    - it does not delete the stored status row: a refresh running at that
+      moment may already have loaded the row and would fail to update a row
+      deleted under it. The next refresh deletes it (_drop_removed_rows),
+      because a removed board is no longer listed.
+    ``session`` is accepted so callers pass the removal transaction, and so a
+    later version can do database work without changing the call.
     """
-    session.execute(delete(PublicDeviceStatus).where(PublicDeviceStatus.connector_id == connector_id))
+    del session  # memory only, see above
     for tracked in (tracker._pending, tracker._online_seen, tracker._reason):
         tracked.pop(connector_id, None)
     _latest.pop(connector_id, None)

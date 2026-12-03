@@ -260,6 +260,19 @@ BACKUP_READ_ONLY_MESSAGE = (
 )
 
 
+class ReconciliationBlocked(ValueError):
+    """A start refused by a hard blocker that has a stable code the caller can show.
+
+    It is still a ValueError with the plain message as its text, so every
+    existing caller (bulk start, repair) keeps working unchanged; the single
+    start route also returns the code (for example BACKUP_READ_ONLY).
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 def redundancy_blockers(connector: Connector) -> list[dict[str, str]]:
     """Hard blockers for terminal reads and repairs started on a removed board or a backup.
 
@@ -508,7 +521,10 @@ def create_reconciliation_job(
         return existing
     preflight = preflight_reconciliation(session, connector, scope=scope)
     if preflight["hard_blockers"]:
-        raise ValueError(preflight["hard_blockers"][0]["message"])
+        blocker = preflight["hard_blockers"][0]
+        if blocker["code"] in {BACKUP_READ_ONLY, "CONNECTOR_REMOVED"}:
+            raise ReconciliationBlocked(blocker["code"], blocker["message"])
+        raise ValueError(blocker["message"])
     active = session.scalar(
         select(ReconciliationJob).where(
             ReconciliationJob.connector_id == connector.id,
