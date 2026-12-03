@@ -12,6 +12,8 @@ from sqlalchemy import MetaData, create_engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from test_add_backend import SERIAL, _make_recovery_event, connector_fixture, db as db  # noqa: F401
+from test_attendance_force_release import store as store  # noqa: F401
+from test_attendance_repair import repair_store as repair_store  # noqa: F401
 from test_device_health import admin_client, heartbeat, open_alert
 from zk_add import device_removal
 from zk_add import web as add_web
@@ -282,7 +284,8 @@ def test_removal_cancels_everything_running_for_the_board(db):
     preview = client.get(f"/api/v1/devices/{old.connector_id}/removal-preview").json()
     assert preview["will_cancel"] == {"commands": 1, "reconciliations": 1, "user_deletions": 1,
                                       "comm_key_operations": 0, "admin_leases": 1,
-                                      "firmware_updates": 2, "repairs": 0}
+                                      "firmware_updates": 2, "repairs": 0,
+                                      "force_release_checks": 0}
     response = client.post(f"/api/v1/devices/{old.connector_id}/remove", json=remove_body(old),
                            headers=headers)
     assert response.status_code == 200, response.text
@@ -380,6 +383,139 @@ def test_open_alert_of_a_removed_board_never_shows_in_the_queue(db):
     client, _headers = admin_client(db)
     body = client.get("/api/v1/alerts").json()
     assert body["rows"] == [] and body["totals"]["open"] == 0
+
+
+# ------------------------------------------------------- approved punches still go
+
+
+def _remove_in(sessions, connector_id: str, key: str = "remove-approved-01") -> None:
+    with sessions() as session:
+        connector = session.scalar(select(Connector).where(Connector.connector_id == connector_id))
+        device_removal.remove(session, connector, typed_confirmation=connector.display_name,
+                              reason=REASON, actor="tester", idempotency_key=key)
+        session.commit()
+        assert connector.hardware_id.startswith("removed:")
+
+
+def test_direct_ords_approved_punch_of_a_removed_board_is_still_sent(store):
+    from test_attendance_direct_ords import request as direct_request, source_ready
+    from zk_add import attendance_direct_ords as direct
+    from zk_add import attendance_force_delivery as delivery
+    from zk_add import worker
+    from zk_add.models import AttendanceEvent
+
+    sessions, connector_id, _uid = store
+    event_id = source_ready(sessions)
+    with sessions() as session:
+        direct.create(session, actor="operator", request=direct_request(event_id))
+        session.commit()
+    with sessions() as session:
+        direct.advance_once(session)
+        session.commit()
+        assert session.get(AttendanceEvent, event_id).ords_status == "PENDING"
+    _remove_in(sessions, connector_id)
+
+    _normal, forced = delivery.split_claims(worker.claim_ords_batch(1))
+    assert len(forced) == 1
+    with sessions() as session:
+        outbox = session.scalar(select(OrdsOutbox).where(OrdsOutbox.attendance_event_id == event_id))
+        assert outbox.status == "IN_FLIGHT"
+        assert session.get(AttendanceEvent, event_id).ords_status != "BLOCKED_IDENTITY"
+
+
+def test_force_released_punch_of_a_removed_board_is_still_sent(store):
+    from test_attendance_force_release import approve, checked, tick
+    from zk_add import attendance_force_delivery as delivery
+    from zk_add.models import AttendanceEvent
+    from zk_add.worker import claim_ords_batch
+
+    sessions, connector_id, _uid = store
+    approve(store, checked(store))
+    tick(sessions)  # the approved punch gets its decision and outbox row
+    with sessions() as session:
+        assert session.scalar(select(OrdsOutbox)).status == "PENDING"
+    _remove_in(sessions, connector_id)
+
+    claims = claim_ords_batch(1)
+    _ordinary, forced = delivery.split_claims(claims)
+    assert len(forced) == 1
+    with sessions() as session:
+        assert session.scalar(select(OrdsOutbox)).status == "IN_FLIGHT"
+        assert session.scalar(select(AttendanceEvent)).ords_status != "BLOCKED_IDENTITY"
+
+
+def test_removal_stops_an_unapproved_force_release_check(store):
+    from test_attendance_force_release import checked
+    from zk_add.models import AttendanceForceReleaseTask, AttendanceRecoveryItem
+
+    sessions, connector_id, _uid = store
+    checked(store)
+    with sessions() as session:
+        connector = session.scalar(select(Connector).where(Connector.connector_id == connector_id))
+        preview = device_removal.preview(session, connector)
+        assert preview["will_cancel"]["force_release_checks"] == 1
+        assert "force release check" in next(
+            row["message"] for row in preview["warnings"] if row["code"] == "WORK_CANCELLED")
+    _remove_in(sessions, connector_id, key="remove-check-0001")
+    with sessions() as session:
+        item = session.scalar(select(AttendanceRecoveryItem))
+        assert (item.status, item.error_code) == ("STOPPED", "STOPPED")
+        for task in session.scalars(select(AttendanceForceReleaseTask)):
+            assert task.status in {"DONE", "UNAVAILABLE"}
+
+
+def test_a_repeat_that_waited_on_the_lock_answers_the_original_result(db):
+    old, _token = board(db, OLD_MAC)
+    first = device_removal.remove(db, old, typed_confirmation=old.display_name, reason=REASON,
+                                  actor="tester", idempotency_key="twin-key-0001")
+    db.commit()
+    # The twin passed the early replay check before the first committed, then
+    # got the lock: it must answer the first result, not ALREADY_REMOVED.
+    twin = device_removal._remove_locked(db, old, reason=REASON, actor="tester",
+                                         idempotency_key="twin-key-0001", ip_address=None)
+    assert twin == {**first, "replayed": True}
+    restored = device_removal.restore(db, old, reason=None, actor="tester",
+                                      idempotency_key="twin-key-0002")
+    db.commit()
+    twin = device_removal._restore_locked(db, old, reason=None, actor="tester",
+                                          idempotency_key="twin-key-0002", ip_address=None)
+    assert twin == {**restored, "replayed": True}
+
+
+def test_the_lock_covers_every_other_claimant_of_the_serial(db):
+    old, new, _token = swat_swap(db)
+    other, _ = board(db, "e0:72:a1:00:00:99", serial="OTHER-SERIAL", device_id="3")
+    locked = {row.id for row in device_removal._lock_group(db, old)}
+    assert locked == {old.id, new.id}
+    assert other.id not in locked
+
+
+@pytest.mark.parametrize("sqlstate", ["55P03", "57014", "40P01"])
+def test_any_lock_wait_during_removal_answers_device_busy(db, sqlstate):
+    from sqlalchemy.exc import OperationalError
+
+    class Orig(Exception):
+        pass
+
+    orig = Orig("lock")
+    orig.sqlstate = sqlstate
+    with pytest.raises(device_removal.RemovalError) as busy:
+        with device_removal._busy_guard(db):
+            raise OperationalError("UPDATE add_connectors", {}, orig)
+    assert (busy.value.status_code, busy.value.code) == (409, "DEVICE_BUSY")
+
+
+def test_fleet_counts_leave_removed_boards_out(db):
+    from zk_add.service import fleet_counts
+
+    old, _new, _token = swat_swap(db)
+    before = fleet_counts(db)
+    device_removal.remove(db, old, typed_confirmation=old.display_name, reason=REASON,
+                          actor="tester", idempotency_key="fleet-key-0001")
+    db.commit()
+    after = fleet_counts(db)
+    assert after["total"] == before["total"] - 1
+    assert "removed" not in after
 
 
 # ------------------------------------------------------------------ PostgreSQL

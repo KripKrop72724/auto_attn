@@ -4417,6 +4417,8 @@ def restore_resolved_alias_direct_approvals(
             Job.status.in_(("RUNNING", "WAITING_ORACLE", "COMPLETED_WITH_REVIEW")),
         ).order_by(AttendanceEvent.id).limit(100).with_for_update(skip_locked=True)
     ).all()
+    from zk_add.redundancy import provenance_hardware_id
+
     restored = 0
     for row, outbox, decision, item, job in rows:
         connector = session.get(Connector, row.connector_id)
@@ -4427,7 +4429,7 @@ def restore_resolved_alias_direct_approvals(
             or decision.proof.get("immutable_facts") != _immutable_facts(row)
             or "terminal" not in decision.proof
             or decision.proof["terminal"] != row.device_serial
-            or decision.proof.get("hardware_id") != connector.hardware_id
+            or decision.proof.get("hardware_id") != provenance_hardware_id(connector)
             # A punch-time approval is restored too: approved_payload re-checks
             # its retained record, new evidence and another holder of its CNIC.
             or decision.proof.get("cnic_source") not in {"SYNCED_USER", "SAVED_PUNCH", direct.PUNCH_TIME_SOURCE}
@@ -6849,20 +6851,23 @@ def fleet_counts(session: Session) -> dict:
     )
     rows = session.execute(
         select(Connector.lifecycle_state, func.count(Connector.id))
-        .where(Connector.is_spare.is_(False))
+        # A board removed from ADD is history, not part of the fleet.
+        .where(Connector.is_spare.is_(False), Connector.removed_at.is_(None))
         .group_by(Connector.lifecycle_state)
     ).all()
     counts = {state.lower(): count for state, count in rows}
     counts["total"] = sum(counts.values())
     counts["terminal_attention"] = terminal_attention
     counts["spares"] = (
-        session.scalar(select(func.count(Connector.id)).where(Connector.is_spare.is_(True))) or 0
+        session.scalar(select(func.count(Connector.id)).where(
+            Connector.is_spare.is_(True), Connector.removed_at.is_(None))) or 0
     )
     counts["open_alerts"] = (
         session.scalar(
             select(func.count(DeviceAlert.id))
             .join(Connector, Connector.id == DeviceAlert.connector_id)
-            .where(DeviceAlert.state == "OPEN", Connector.is_spare.is_(False))
+            .where(DeviceAlert.state == "OPEN", Connector.is_spare.is_(False),
+                   Connector.removed_at.is_(None))
         )
         or 0
     )
@@ -6874,6 +6879,7 @@ def fleet_counts(session: Session) -> dict:
                 DeviceAlert.state == "OPEN",
                 DeviceAlert.acknowledged_at.is_(None),
                 Connector.is_spare.is_(False),
+                Connector.removed_at.is_(None),
             )
         )
         or 0

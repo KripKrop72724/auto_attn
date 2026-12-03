@@ -29,6 +29,7 @@ import asyncio
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from pydantic import BaseModel, Field
@@ -211,6 +212,51 @@ def _repairs(session: Session, connector: Connector) -> list[AttendanceRepairJob
     ).order_by(AttendanceRepairJob.id)))
 
 
+def _force_release_work(session: Session, connector: Connector) -> tuple[list, list, set[int]]:
+    """Force-release work for this board in unfinished checks: (tasks, READY punches, job ids).
+
+    A force release needs a fresh terminal sync from the live board, so it
+    cannot finish once the board is removed. Its unreleased punches would also
+    make approving the rest of a checked job fail (the board is inactive), so
+    removal stops both. Punches already approved keep their decision and are
+    still sent.
+    """
+    from zk_add.attendance_force_release import ACTION as FORCE_ACTION
+    from zk_add.attendance_force_release import TERMINAL as FORCE_TERMINAL
+    from zk_add.models import (
+        AttendanceForceReleaseTask,
+        AttendanceRecoveryItem,
+        AttendanceRecoveryJob,
+    )
+
+    open_jobs = select(AttendanceRecoveryJob.id).where(
+        AttendanceRecoveryJob.action == FORCE_ACTION,
+        AttendanceRecoveryJob.status.not_in(tuple(FORCE_TERMINAL)))
+    tasks = list(session.scalars(select(AttendanceForceReleaseTask).where(
+        AttendanceForceReleaseTask.connector_id == connector.id,
+        AttendanceForceReleaseTask.status.not_in(("DONE", "UNAVAILABLE")),
+        AttendanceForceReleaseTask.job_id.in_(open_jobs),
+    ).order_by(AttendanceForceReleaseTask.id)))
+    items = list(session.scalars(select(AttendanceRecoveryItem).where(
+        AttendanceRecoveryItem.connector_id == connector.id,
+        AttendanceRecoveryItem.status == "READY",
+        AttendanceRecoveryItem.job_id.in_(open_jobs),
+    ).order_by(AttendanceRecoveryItem.id)))
+    return tasks, items, {row.job_id for row in tasks} | {row.job_id for row in items}
+
+
+def _safe_repair_checks(session: Session, connector: Connector) -> int:
+    """Safe-repair checks for this board: they work from saved data and keep running."""
+    from zk_add.attendance_safe_repair import ACTIVE as SAFE_ACTIVE
+    from zk_add.models import AttendanceRecoveryJob, AttendanceSafeRepairTask
+
+    return int(session.scalar(
+        select(func.count(func.distinct(AttendanceSafeRepairTask.job_id)))
+        .join(AttendanceRecoveryJob, AttendanceRecoveryJob.id == AttendanceSafeRepairTask.job_id)
+        .where(AttendanceSafeRepairTask.connector_id == connector.id,
+               AttendanceRecoveryJob.status.in_(("CHECKING", *SAFE_ACTIVE)))) or 0)
+
+
 def _count_events(session: Session, connector: Connector, statuses) -> int:
     return int(session.scalar(select(func.count(AttendanceEvent.id)).where(
         AttendanceEvent.connector_id == connector.id,
@@ -279,6 +325,7 @@ def _work_counts(session: Session, connector: Connector) -> dict[str, int]:
         "admin_leases": len(_admin_leases(session, connector)),
         "firmware_updates": len(_firmware_deployments(session, connector)),
         "repairs": len(_repairs(session, connector)),
+        "force_release_checks": len(_force_release_work(session, connector)[2]),
     }
 
 
@@ -290,6 +337,7 @@ _WORK_WORDS = {
     "admin_leases": "temporary administrator access",
     "firmware_updates": "firmware update",
     "repairs": "attendance repair",
+    "force_release_checks": "force release check",
 }
 
 
@@ -318,6 +366,7 @@ def preview(session: Session, connector: Connector, *, now: datetime | None = No
     will_cancel = _work_counts(session, connector)
     undelivered = _count_events(session, connector, ORDS_RECONCILIATION_PENDING_STATUSES)
     held = _count_events(session, connector, ORDS_IDENTITY_HELD_STATUSES)
+    safe_repairs = _safe_repair_checks(session, connector)
     open_alerts = int(session.scalar(select(func.count(DeviceAlert.id)).where(
         DeviceAlert.connector_id == connector.id, DeviceAlert.state.in_(ACTIVE_ALERT_STATES))) or 0)
     claimants = _serial_claimants(session, connector)
@@ -339,6 +388,11 @@ def preview(session: Session, connector: Connector, *, now: datetime | None = No
             f"{held} punch{'es' if held != 1 else ''} from this board "
             f"{'are' if held != 1 else 'is'} held for an identity check. "
             "They stay held; release them from Attendance as usual.")})
+    if safe_repairs and connector.removed_at is None:
+        warnings.append({"code": "SAFE_REPAIR_CONTINUES", "message": (
+            f"{_plural(safe_repairs, 'safe repair check')} for this board "
+            f"{'keep' if safe_repairs != 1 else 'keeps'} running from saved data; "
+            "approved punches are still sent.")})
     stopping = [_plural(count, _WORK_WORDS[key]) for key, count in will_cancel.items() if count]
     if stopping and connector.removed_at is None:
         warnings.append({"code": "WORK_CANCELLED", "message": (
@@ -379,6 +433,7 @@ def preview(session: Session, connector: Connector, *, now: datetime | None = No
         "will_cancel": will_cancel,
         "undelivered_punches": undelivered,
         "identity_held_punches": held,
+        "safe_repair_checks_continuing": safe_repairs,
         "open_alerts": open_alerts,
         "serial_also_claimed_by": claimants,
         "redundancy": group,
@@ -404,28 +459,56 @@ def _replay(session: Session, action: str, connector: Connector, idempotency_key
     return {**result, "replayed": True} if isinstance(result, dict) else None
 
 
-def _lock_group(session: Session, connector: Connector) -> list[Connector]:
-    """Lock the connector and its redundancy group in id order (409 DEVICE_BUSY on timeout)."""
+_BUSY_MESSAGE = (
+    "ADD is busy with this device right now (it is sending data or another change is "
+    "running). Try again in a few seconds."
+)
+
+
+@contextmanager
+def _busy_guard(session: Session):
+    """Answer 409 DEVICE_BUSY when any statement of a removal waits too long for a lock.
+
+    Not only the first SELECT ... FOR NO KEY UPDATE: renaming hardware_id (a
+    unique column) upgrades the row lock at its UPDATE and can wait on the
+    KEY SHARE locks of a concurrent insert, and a heartbeat of the other
+    serial claimant can deadlock with us. All are retryable, never a 500.
+    """
     from zk_add.db import database_busy
 
-    root = redundancy.group_root_id(connector)
-    ids = {connector.id, root}
     try:
-        members = set(session.scalars(select(Connector.id).where(or_(
-            Connector.id.in_(ids), Connector.primary_connector_id.in_(ids)))))
-        return list(session.scalars(
-            select(Connector).where(Connector.id.in_(sorted(members | ids)))
-            # FOR NO KEY UPDATE, like every connector lock (child-table inserts
-            # take KEY SHARE). Renaming hardware_id upgrades it at the UPDATE.
-            .order_by(Connector.id).with_for_update(key_share=True)
-            .execution_options(populate_existing=True)))
+        yield
     except OperationalError as exc:
-        if not database_busy(exc):
+        code = getattr(getattr(exc, "orig", None), "sqlstate", None) or getattr(
+            getattr(exc, "orig", None), "pgcode", None)
+        if not (database_busy(exc) or code == "40P01"):
             raise
         session.rollback()
-        raise RemovalError(409, "DEVICE_BUSY", (
-            "ADD is busy with this device right now (it is sending data or another change is "
-            "running). Try again in a few seconds.")) from exc
+        raise RemovalError(409, "DEVICE_BUSY", _BUSY_MESSAGE) from exc
+
+
+def _lock_group(session: Session, connector: Connector) -> list[Connector]:
+    """Lock the board, its redundancy group and every other claimant of its serial, in id order.
+
+    The other claimants are locked too so a concurrent heartbeat of the
+    replacement board (whose duplicate-serial check writes both rows) runs
+    either wholly before the removal or after it commits; otherwise it could
+    re-quarantine the removed board and raise an alert nothing resolves.
+    """
+    root = redundancy.group_root_id(connector)
+    ids = {connector.id, root}
+    members = set(session.scalars(select(Connector.id).where(or_(
+        Connector.id.in_(ids), Connector.primary_connector_id.in_(ids)))))
+    zkt = connector.zkt_device
+    if zkt is not None and zkt.serial:
+        members |= set(session.scalars(select(ZKTDevice.connector_id).where(
+            ZKTDevice.serial == zkt.serial, ZKTDevice.connector_id.is_not(None))))
+    return list(session.scalars(
+        select(Connector).where(Connector.id.in_(sorted(members | ids)))
+        # FOR NO KEY UPDATE, like every connector lock (child-table inserts
+        # take KEY SHARE). Renaming hardware_id upgrades it at the UPDATE.
+        .order_by(Connector.id).with_for_update(key_share=True)
+        .execution_options(populate_existing=True)))
 
 
 def _snapshot(connector: Connector) -> dict:
@@ -539,6 +622,18 @@ def _cancel_work(session: Session, connector: Connector, *, now: datetime, actor
         grant.expires_at = now
     session.flush()
 
+    from zk_add.attendance_force_release import explain as force_explain
+
+    tasks, items, force_jobs = _force_release_work(session, connector)
+    for task in tasks:
+        task.status, task.error_code, task.updated_at = "UNAVAILABLE", REMOVED_CODE, now
+    for item in items:
+        # The job's own STOP transition for a punch that was never released.
+        item.status, item.error_code = "STOPPED", "STOPPED"
+        item.result = {**(item.result or {}), "reason": force_explain("STOPPED")}
+        item.updated_at = now
+    counts["force_release_checks"] = len(force_jobs)
+
     for job in _repairs(session, connector):
         try:
             control_repair_job(session, job=job, action="cancel", actor=actor, reason=reason,
@@ -572,7 +667,20 @@ def remove(session: Session, connector: Connector, *, typed_confirmation: str | 
         raise RemovalError(422, "REASON_REQUIRED", (
             f"Say why you are removing this device (at least {REASON_MIN_LENGTH} characters)."))
 
+    with _busy_guard(session):
+        return _remove_locked(session, connector, reason=reason, actor=actor,
+                              idempotency_key=idempotency_key, ip_address=ip_address)
+
+
+def _remove_locked(session: Session, connector: Connector, *, reason: str, actor: str,
+                   idempotency_key: str, ip_address: str | None) -> dict:
+    """The removal once its inputs are valid. Every statement runs under _busy_guard."""
     _lock_group(session, connector)
+    # A double-click or client retry can wait on our lock behind its twin:
+    # once the twin committed, answer its result rather than ALREADY_REMOVED.
+    replay = _replay(session, REMOVE_ACTION, connector, idempotency_key)
+    if replay is not None:
+        return replay
     if connector.removed_at is not None:
         raise RemovalError(409, "ALREADY_REMOVED", "This device has already been removed from ADD.")
     now = utc_now()
@@ -666,14 +774,25 @@ def restore(session: Session, connector: Connector, *, reason: str | None, actor
     unlinked board is quarantined again by the normal rule: that is the honest
     state, and the preview warns about it.
     """
-    from zk_add.service import auto_certify_zkt
-
     replay = _replay(session, RESTORE_ACTION, connector, idempotency_key)
     if replay is not None:
         return replay
     if connector.removed_at is None:
         raise RemovalError(409, "NOT_REMOVED", "This device is not removed from ADD.")
+    with _busy_guard(session):
+        return _restore_locked(session, connector, reason=reason, actor=actor,
+                               idempotency_key=idempotency_key, ip_address=ip_address)
+
+
+def _restore_locked(session: Session, connector: Connector, *, reason: str | None, actor: str,
+                    idempotency_key: str, ip_address: str | None) -> dict:
+    """The restore itself. Every statement runs under _busy_guard."""
+    from zk_add.service import auto_certify_zkt
+
     _lock_group(session, connector)
+    replay = _replay(session, RESTORE_ACTION, connector, idempotency_key)
+    if replay is not None:
+        return replay
     if connector.removed_at is None:
         raise RemovalError(409, "NOT_REMOVED", "This device is not removed from ADD.")
     original = connector.original_hardware_id

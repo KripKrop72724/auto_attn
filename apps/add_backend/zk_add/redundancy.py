@@ -213,3 +213,17 @@ def reevaluate_serial(session: Session, serial: str | None) -> list[int]:
         if was_quarantined:
             cleared.append(connector.id)
     return cleared
+
+
+def provenance_hardware_id(connector: Connector) -> str:
+    """The board's real MAC for punch provenance, even after it was removed from ADD.
+
+    Removal renames hardware_id to "removed:<id>:<mac>" so the MAC can onboard
+    again, but approvals, force releases and repair checks prove a punch's
+    source with the board's MAC. Comparing against the renamed value would
+    block every approved punch the removed board still has to deliver, so
+    those checks read the original MAC while the board is removed.
+    """
+    if connector.removed_at is not None and connector.original_hardware_id:
+        return connector.original_hardware_id
+    return connector.hardware_id

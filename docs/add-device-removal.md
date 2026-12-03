@@ -10,8 +10,11 @@ Code: `apps/add_backend/zk_add/device_removal.py`; routes at the end of
 
 ## What removal does
 
-In one transaction, with the connector and its -DUP group rows locked in id
-order (a lock timeout answers 409 `DEVICE_BUSY`):
+In one transaction, with the connector, its -DUP group rows and every other
+connector that claims the same terminal serial locked in id order (so the
+replacement board's heartbeat cannot re-quarantine the removed board mid-way).
+A lock wait or deadlock in any statement, including the `hardware_id` rename,
+answers 409 `DEVICE_BUSY`, never a 500:
 
 1. Stops everything still running for the board, with code `CONNECTOR_REMOVED`:
    active commands are expired through the worker's expiry projection (user,
@@ -20,7 +23,12 @@ order (a lock timeout answers 409 `DEVICE_BUSY`):
    `CANCELLED` (no revoke can reach the board), open reconciliations and
    attendance repairs are cancelled through their own control paths, and
    firmware deployments are cancelled (`PENDING`..`VERIFYING`) or failed
-   (later states) and their download grants expire. Nothing blocks a removal
+   (later states) and their download grants expire. Force-release checks
+   still working on the board (they need a fresh sync from the live board)
+   have their task marked `UNAVAILABLE`/`CONNECTOR_REMOVED` and its unreleased
+   `READY` punches `STOPPED`, so the rest of a check can still be approved.
+   Safe-repair checks run from saved data and keep running (the preview says
+   so). Nothing blocks a removal
    (owner decision); the preview lists what will stop.
 2. Revokes every active credential with `revoked_at` equal to `removed_at`.
 3. Sets `active=false`, `connected=false`, `lifecycle_state=REMOVED`,
@@ -29,7 +37,11 @@ order (a lock timeout answers 409 `DEVICE_BUSY`):
 4. Keeps the terminal row's `serial`, `expected_serial` and `confirmed_serial`.
    Oracle delivery needs `confirmed_serial == serial` on the owning terminal,
    so the board's undelivered punches are still sent. Serial checks ignore
-   removed boards instead (`redundancy.serial_conflicts`).
+   removed boards instead (`redundancy.serial_conflicts`). Approvals, force
+   releases and repair checks prove a punch's source with the board's MAC; they
+   read it through `redundancy.provenance_hardware_id`, which returns
+   `original_hardware_id` while the board is removed, so a punch approved
+   before (or after) removal is still sent instead of `BLOCKED_IDENTITY`.
 5. Resolves every OPEN or ACKNOWLEDGED alert with resolution kind
    `DEVICE_REMOVED`, and deletes its `add_public_device_status` row.
 6. Hands a -DUP group over (`redundancy.detach_member`): a removed main device's
@@ -94,7 +106,11 @@ Errors are `{"detail": {"code", "message"}}`: 409 `CONFIRMATION_MISMATCH`
 (typed name differs from `display_name`, trimmed, any case), 422
 `REASON_REQUIRED` (under 5 characters), 409 `ALREADY_REMOVED`, 409
 `DEVICE_BUSY`, 409 `NOT_REMOVED`, 409 `MAC_REUSED`. A repeat with the same
-`idempotency_key` answers 200 with the original result and `replayed: true`.
+`idempotency_key` answers 200 with the original result and `replayed: true`,
+also when the repeat waited on the row lock behind its twin.
+
+The management overview (`fleet_counts`) leaves removed boards out of every
+count.
 
 Removal fields (detail, `include_removed` rows, removed list, results):
 `removed`, `removed_at`, `removed_by`, `removed_reason`, `original_hardware_id`.
@@ -102,13 +118,14 @@ Removal fields (detail, `include_removed` rows, removed list, results):
 Preview: `connector_id`, `display_name`, `friendly_name`, `confirmation_phrase`
 (the display name to type), `connected`, `last_seen_at`, `seen_recently`
 (last 10 minutes), `terminal_serial`, `will_cancel{commands, reconciliations,
-user_deletions, comm_key_operations, admin_leases, firmware_updates, repairs}`,
-`undelivered_punches` (still sent), `identity_held_punches`, `open_alerts`,
+user_deletions, comm_key_operations, admin_leases, firmware_updates, repairs,
+force_release_checks}`, `undelivered_punches` (still sent),
+`identity_held_punches`, `safe_repair_checks_continuing`, `open_alerts`,
 `serial_also_claimed_by[{connector_id, display_name, friendly_name,
 linked_partner, quarantined, quarantine_lifted_by_removal}]`,
 `redundancy{role, primary, backups[], promote_on_remove}`,
 `warnings[{code, message}]` (`SEEN_RECENTLY`, `UNDELIVERED_PUNCHES`,
-`IDENTITY_HELD_PUNCHES`, `WORK_CANCELLED`, `QUARANTINE_LIFTED`,
+`IDENTITY_HELD_PUNCHES`, `SAFE_REPAIR_CONTINUES`, `WORK_CANCELLED`, `QUARANTINE_LIFTED`,
 `BACKUP_PROMOTED`, and for a removed board `RESTORE_QUARANTINES`, `MAC_REUSED`),
 `restorable`, and the removal fields.
 
