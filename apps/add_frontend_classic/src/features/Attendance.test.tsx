@@ -8,7 +8,7 @@ import type {
   AttendanceRepairJob,
   Device,
 } from '../types'
-import { AttendanceView, attendanceTimeBounds, capNewest } from './Attendance'
+import { AttendanceView, attendanceTimeBounds, capNewest, LIVE_REFRESH_MS } from './Attendance'
 import { queryClient } from '../data'
 import { autoReleaseQueryKey } from './unknownAutoRelease'
 import { directSendDecisions } from './DirectOrdsSend'
@@ -1184,12 +1184,19 @@ describe('Live attendance feed under realtime load', () => {
     queryClient.clear()
   })
 
-  it('finishes a device filter load when a live event arrives mid-load and never mixes in the old rows', async () => {
+  it('finishes a device filter load when a live event arrives mid-load, never mixes in the old rows, then reads once more', async () => {
     let releaseDevice: ((value: Response) => void) | null = null
+    const latePunch = event({ id: 6, event_uid: 'zone-6', display_name: 'Late Zone Person', user_id: '2002', uid: '22' })
+    let filtered = 0
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       if (!isFeed(input)) return other()
       const url = new URL(String(input), 'https://add.test')
-      if (url.searchParams.get('device_id')) return new Promise<Response>((resolve) => { releaseDevice = resolve })
+      if (url.searchParams.get('device_id')) {
+        filtered += 1
+        if (filtered === 1) return new Promise<Response>((resolve) => { releaseDevice = resolve })
+        // The punch saved after the server read the first page.
+        return Promise.resolve(response({ rows: [latePunch, zonePunch], next_cursor: null }))
+      }
       return Promise.resolve(response({ rows: [event()], next_cursor: null }))
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -1202,11 +1209,18 @@ describe('Live attendance feed under realtime load', () => {
     view.rerender(<AttendanceView {...attendanceProps} revision={1} />)
     view.rerender(<AttendanceView {...attendanceProps} revision={2} />)
     await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 50)) })
-    // The filter load already reads the newest punches; no refresh cancels it.
+    // No refresh cancels the filter load while it is in flight.
     expect(feedUrls(fetchMock)).toHaveLength(before)
 
     await act(async () => { releaseDevice!(response({ rows: [zonePunch], next_cursor: null })) })
-    expect(await screen.findByRole('article', { name: /Zone Person/i })).toBeTruthy()
+    expect(await screen.findByRole('article', { name: /^Zone Person/i })).toBeTruthy()
+    expect(screen.queryByRole('article', { name: /Ayesha Khan/i })).toBeNull()
+    // The skipped live events are not lost: exactly one follow-up read of the filtered list.
+    // It still respects the throttle window, so it can take up to one window.
+    expect(await screen.findByRole('article', { name: /Late Zone Person/i }, { timeout: LIVE_REFRESH_MS + 2000 })).toBeTruthy()
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 50)) })
+    expect(feedUrls(fetchMock)).toHaveLength(before + 1)
+    expect(feedUrls(fetchMock).at(-1)?.searchParams.get('device_id')).toBe(device.connector_id)
     expect(screen.queryByRole('article', { name: /Ayesha Khan/i })).toBeNull()
     expect(list().getAttribute('aria-busy')).toBe('false')
     expect(screen.queryByRole('status', { name: 'Loading live attendance' })).toBeNull()
@@ -1337,6 +1351,39 @@ describe('Live attendance feed under realtime load', () => {
     expect(await screen.findByRole('article', { name: /Burst Forty/i })).toBeTruthy()
     expect(screen.queryByRole('article', { name: /Ayesha Khan/i })).toBeNull()
     expect(screen.getByRole('button', { name: /Load older events/i })).toBeTruthy()
+  })
+
+  it('drops a Load older answer when Show newest replaced the list while it was loading', async () => {
+    const page = (from: number, count: number) => Array.from({ length: count }, (_, index) => event({
+      id: from - index, event_uid: `row-${from - index}`, display_name: `Person ${from - index}`, user_id: String(from - index),
+    }))
+    let releaseOlder: ((value: Response) => void) | null = null
+    let newest = 0
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (!isFeed(input)) return other()
+      const url = new URL(String(input), 'https://add.test')
+      if (url.searchParams.get('cursor') === '500') return new Promise<Response>((resolve) => { releaseOlder = resolve })
+      newest += 1
+      return Promise.resolve(response(newest === 1
+        ? { rows: page(600, 2), next_cursor: 500 }
+        : { rows: page(1000, 2), next_cursor: 975 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<AttendanceView {...attendanceProps} />)
+    await screen.findByRole('article', { name: /Person 600/i })
+    fireEvent.click(screen.getByRole('button', { name: /Load older events/i }))
+    await waitFor(() => expect(releaseOlder).not.toBeNull())
+
+    act(() => IntersectionObserverStub.instance?.emit(false))
+    view.rerender(<AttendanceView {...attendanceProps} revision={1} />)
+    fireEvent.click(await screen.findByRole('button', { name: /More than 2 new events · Show newest/i }))
+    expect(await screen.findByRole('article', { name: /Person 1000/i })).toBeTruthy()
+
+    await act(async () => { releaseOlder!(response({ rows: page(499, 2), next_cursor: 474 })) })
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 20)) })
+    expect(screen.queryByRole('article', { name: /Person 499/i })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /Load older events/i }))
+    await waitFor(() => expect(feedUrls(fetchMock).at(-1)?.searchParams.get('cursor')).toBe('975'))
   })
 
   it('keeps a multi-selection when one row is sent on its own, and clears it when the filter changes', async () => {

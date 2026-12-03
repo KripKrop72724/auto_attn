@@ -226,6 +226,8 @@ function AllAttendanceEvents({
   const firstPageRequest = useRef<AbortController | null>(null)
   const refreshRequest = useRef<AbortController | null>(null)
   const pageRequest = useRef<AbortController | null>(null)
+  // A live event that arrived while a first page was loading: read once more after it lands.
+  const refreshAfterFirstPage = useRef(false)
   const lastSummaryAt = useRef(0)
   const revealNext = useRef(false)
   const summaryNext = useRef(false)
@@ -239,7 +241,18 @@ function AllAttendanceEvents({
     pendingRef.current = next; setPendingRows(next)
     pendingCursorRef.current = cursor; setPendingCursor(cursor)
   }
-  const commitNextCursor = (next: number | null) => { nextCursorRef.current = next; setNextCursor(next) }
+  // A Load older read belongs to the cursor it started from: when the list moves
+  // to another cursor, that read is dropped so it cannot open a silent gap.
+  const cancelOlder = () => {
+    pageRequest.current?.abort()
+    pageRequest.current = null
+    setLoadingMore(false)
+  }
+  const commitNextCursor = (next: number | null) => {
+    if (next !== nextCursorRef.current) cancelOlder()
+    nextCursorRef.current = next
+    setNextCursor(next)
+  }
 
   const validationError = useMemo(() => {
     if (filters.cnic && !/^\d{13}$/.test(filters.cnic)) return 'Enter an exact 13-digit CNIC before querying.'
@@ -287,6 +300,7 @@ function AllAttendanceEvents({
     refreshRequest.current?.abort()
     pageRequest.current?.abort()
     firstPageLoading.current = true
+    refreshAfterFirstPage.current = false
     setLoading(true)
     setLoadingMore(false)
     return generation.current
@@ -316,6 +330,12 @@ function AllAttendanceEvents({
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
       setLastUpdatedAt(new Date())
       setAnnouncement(`${response.rows.length} attendance events loaded.`)
+      if (refreshAfterFirstPage.current) {
+        // A punch can be saved after the server read this page: read the newest page once more.
+        refreshAfterFirstPage.current = false
+        firstPageLoading.current = false
+        refreshRunner.schedule()
+      }
     } catch (reason) {
       if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
       setError(reason instanceof Error ? reason.message : 'Attendance could not be loaded.')
@@ -335,8 +355,16 @@ function AllAttendanceEvents({
     const wantSummary = summaryNext.current
     revealNext.current = false
     summaryNext.current = false
-    // Paused: only an explicit refresh reads. A first page in flight already brings the newest punches.
-    if ((!liveRef.current && !reveal) || firstPageLoading.current || validationRef.current) return
+    // Paused: only an explicit refresh reads. A first page in flight is not
+    // cancelled; the refresh waits and runs once that page has landed.
+    if (!liveRef.current && !reveal) return
+    if (firstPageLoading.current) {
+      refreshAfterFirstPage.current = true
+      if (reveal) revealNext.current = true
+      if (wantSummary) summaryNext.current = true
+      return
+    }
+    if (validationRef.current) return
     if (range === 'today' && pktDay(new Date()) !== today) {
       // The Pakistan day changed: "Today" is now a new day and a new query.
       setToday(pktDay(new Date()))
@@ -431,7 +459,9 @@ function AllAttendanceEvents({
     setError('')
     try {
       const response = await api<AttendanceResponse>(requestPath(cursor), { signal: controller.signal })
-      if (owner !== generation.current || pageRequest.current !== controller) return
+      if (owner !== generation.current || pageRequest.current !== controller || nextCursorRef.current !== cursor) return
+      pageRequest.current = null
+      setLoadingMore(false)
       commitRows(mergeByEventUid(rowsRef.current, response.rows))
       commitNextCursor(response.next_cursor ?? null)
       if (response.status_options) setStatusOptions(response.status_options)
