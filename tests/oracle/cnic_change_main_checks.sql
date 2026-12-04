@@ -171,6 +171,12 @@ declare
         return ltrim(l_text);
     end states;
 
+    function result_count return number is
+        l_results json_array_t := g_json.get_array('results');
+    begin
+        return l_results.get_size;
+    end result_count;
+
     procedure remember_rows is
     begin
         l_raw := table_digest('HR_RAW_ATTN_CAPTURE_EVENTS');
@@ -260,7 +266,7 @@ begin
         if i = 100 then
             -- 100 punches is allowed; none of these exists.
             http('changes', change_request(l_many));
-            require(g_status = '200' and g_json.get_array('results').get_size = 100
+            require(g_status = '200' and result_count = 100
                     and regexp_count(g_text, 'NOT_IN_ORACLE') = 100
                     and g_json.get_number('old_employee_days') = 0,
                     '100 unknown punches: ' || substr(g_text, 1, 300));

@@ -293,6 +293,7 @@ end slic_zkt_cnic_change_api;~';
     type t_dates is table of date;
     l_request json_object_t;
     l_array json_array_t;
+    l_element json_element_t;
     l_object json_object_t;
     l_results json_array_t := json_array_t();
     l_response json_object_t := json_object_t();
@@ -512,10 +513,11 @@ end slic_zkt_cnic_change_api;~';
         fail(400, 'BATCH_LIMIT');
       end if;
       for i in 0 .. l_array.get_size - 1 loop
-        if not l_array.get(i).is_object then
+        l_element := l_array.get(i);
+        if l_element is null or not l_element.is_object then
           fail(400, 'INVALID_ITEM');
         end if;
-        l_object := treat(l_array.get(i) as json_object_t);
+        l_object := treat(l_element as json_object_t);
         l_uid := str(l_object, 'event_uid');
         l_item.old_text := null;
         l_item.old_cnic := cnic_number(str(l_object, 'old_cnic'));
