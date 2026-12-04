@@ -5,6 +5,7 @@ manual-approval triggers on the punch and outbox tables) exist only in
 PostgreSQL. These tests install the same guard functions production runs.
 """
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 import os
@@ -16,7 +17,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from cryptography.fernet import Fernet
 import pytest
-from sqlalchemy import MetaData, create_engine, func, insert, select, text
+from sqlalchemy import MetaData, create_engine, event as sa_event, func, insert, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -137,6 +138,31 @@ def pg(monkeypatch):
         with admin.begin() as connection:
             connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+@contextmanager
+def lock_waits_given_up(sessions):
+    """The statements inside that waited for a lock and gave up, as a list.
+
+    The tests below hold their lock until the step under test is over, so a
+    statement that waits for it can only end in PostgreSQL's lock timeout
+    (55P03). Counting those says "it did not wait" or "it waited once" by
+    what happened, not by a stopwatch that a busy machine stretches.
+    """
+    engine = sessions.kw["bind"]
+    given_up: list[str] = []
+
+    def note(context) -> None:
+        original = context.original_exception
+        code = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+        if code == "55P03":
+            given_up.append(str(context.statement))
+
+    sa_event.listen(engine, "handle_error", note)
+    try:
+        yield given_up
+    finally:
+        sa_event.remove(engine, "handle_error", note)
 
 
 def test_only_one_unfinished_change_per_terminal_user(pg):
@@ -262,9 +288,9 @@ def test_an_outbox_row_the_delivery_worker_holds_is_skipped_not_waited_for(pg):
         # The delivery worker has claimed the queued punch's outbox row.
         delivery.scalar(select(OrdsOutbox).where(
             OrdsOutbox.attendance_event_id == queued.id).with_for_update())
-        started = time.monotonic()
-        first = step(oracle)
-        assert time.monotonic() - started < 4  # SKIP LOCKED: no waiting for the lock.
+        with lock_waits_given_up(pg) as waits:
+            first = step(oracle)
+        assert waits == []  # SKIP LOCKED: no waiting for the lock.
         delivery.rollback()
     assert first.worked
     # Only the queued punch was asked about; neither was rewritten.
@@ -299,9 +325,9 @@ def test_a_job_another_worker_holds_is_skipped(pg):
         _connector, _user, job, events = start(db, punches=2, in_oracle=oracle)
     with pg() as other:
         other.scalar(select(Job).where(Job.id == job.id).with_for_update())
-        started = time.monotonic()
-        skipped = step(oracle)
-        assert time.monotonic() - started < 4
+        with lock_waits_given_up(pg) as waits:
+            skipped = step(oracle)
+        assert waits == []  # The job row was skipped, not waited for.
         other.rollback()
     assert not skipped.worked and not oracle.calls("changes")
     with pg() as db:
@@ -319,10 +345,10 @@ def test_a_punch_row_another_transaction_holds_is_never_waited_for(pg):
         # The ingest or delivery worker is working on one of the punches.
         other.scalar(select(AttendanceEvent).where(
             AttendanceEvent.id == events[0].id).with_for_update())
-        started = time.monotonic()
-        step(oracle)
+        with lock_waits_given_up(pg) as waits:
+            step(oracle)
         # No waiting, so this worker can never be in a deadlock with that one.
-        assert time.monotonic() - started < 4
+        assert waits == []
         other.rollback()
     waiting = assert_counters(pg, job)
     # Oracle moved both; the free punch is saved, the busy one is left pending.
@@ -439,10 +465,10 @@ def test_a_busy_audit_chain_while_recording_leaves_the_update_around_it_whole(pg
             db.execute(text("SET LOCAL lock_timeout = '400ms'"))
             user = db.get(DeviceUser, user_pk)
             user.display_name = name  # The update the recording is part of.
-            started = time.monotonic()
-            assert record(db, user, A, source="TERMINAL", decision="PENDING") is None
+            with lock_waits_given_up(pg) as given_up:
+                assert record(db, user, A, source="TERMINAL", decision="PENDING") is None
             # It waited for the audit chain once, not a second time for a failure row.
-            assert time.monotonic() - started < 0.4 * (waits + 1)
+            assert len(given_up) == waits
             # The transaction around it is not broken: it reads, writes and commits.
             assert db.scalar(text("SELECT 1")) == 1
             db.commit()
@@ -670,9 +696,10 @@ def test_a_change_whose_row_is_held_answers_busy_and_works_afterwards(pg_api):
     api.db.commit()
     with api.sessions() as holder:
         holder.execute(select(Job).where(Job.id == job.id).with_for_update())
-        started = time.monotonic()
-        refused(act(api, job, "decision", action="KEEP"), 409, "CNIC_CHANGE_BUSY")
-        assert time.monotonic() - started < 4
+        # The request gives up on the held row (after the 400 ms of pg_api) and says so.
+        with lock_waits_given_up(api.sessions) as given_up:
+            refused(act(api, job, "decision", action="KEEP"), 409, "CNIC_CHANGE_BUSY")
+        assert len(given_up) == 1
         holder.rollback()
     assert saved(api, job).status == "AWAITING_DECISION" and not api.published
     with api.sessions() as db:
@@ -793,14 +820,18 @@ def test_a_user_list_with_several_changes_waits_for_a_busy_audit_chain_only_once
         db.execute(text("SET LOCAL lock_timeout = '500ms'"))
         connector = db.get(type(connector), connector_pk)
         started = time.monotonic()
-        snapshot(db, connector, [
-            person(new[user_id], uid=uid, user_id=user_id) for uid, user_id, _cnic in people])
+        with lock_waits_given_up(pg) as given_up:
+            snapshot(db, connector, [
+                person(new[user_id], uid=uid, user_id=user_id) for uid, user_id, _cnic in people])
         waited = time.monotonic() - started
         assert db.scalar(text("SELECT 1")) == 1  # The list's transaction is whole.
         db.commit()
         holder.rollback()
-    # One wait for the lock (0.5 s), not one for each of the three changes (1.5 s).
-    assert 0.45 <= waited < 1.3
+    # The busy lock was tried once in this transaction, by the first change,
+    # not once for each of the three. (No upper limit on the time: a busy
+    # machine stretches it. The wait itself cannot be shorter than the 0.5 s.)
+    assert len(given_up) == 1 and "add_audit_chain_head" in given_up[0]
+    assert waited >= 0.45
     with pg() as db:
         for user_id, cnic in new.items():
             assert user_of(db, connector, user_id).cnic_lookup_hash == cnic_lookup(cnic)
