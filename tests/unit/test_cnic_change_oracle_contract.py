@@ -247,8 +247,8 @@ def test_hr_tables_are_only_read() -> None:
     flat = " ".join(code.split())
     assert flat.count("pr_sync") == 2
     assert "from user_scheduler_jobs where job_name = 'pr_sync_attn_from_raw_job'" in flat
-    assert ("from user_scheduler_running_jobs where job_name = 'pr_sync_attn_from_raw_job'"
-            in flat)
+    assert ("from user_scheduler_running_jobs where job_name in ('pr_sync_attn_from_raw_job',"
+            " 'hr_attendance_daily_job')") in flat
 
 
 def test_rest_routes_live_in_a_module_of_their_own() -> None:
