@@ -9,9 +9,11 @@ import {
   type CnicChangeFocus,
 } from './CnicChange'
 import { normalizeCnicChangeJob } from '../lib/cnicChangeApi'
+import { shownStatus, statusLine } from './cnicChangeText'
 import { UsersView } from './UsersWorkspace'
 
 const ORACLE_NOT_READY = 'Oracle is not ready to correct past attendance yet. CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready.'
+const PAST_ATTENDANCE_OFF = 'Correcting past attendance is switched off on this dashboard. CNIC changes are still saved, but past attendance stays as it is until this is switched on again.'
 
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { 'Content-Type': 'application/json' },
@@ -115,6 +117,11 @@ function stubApi(initial: Partial<ApiState> = {}, extra?: (path: string, init?: 
 const listCalls = (fetchMock: ReturnType<typeof stubApi>['fetchMock'], which: string) => fetchMock.mock.calls
   .map(([input]) => new URL(String(input), 'https://add.test'))
   .filter((url) => url.pathname === '/api/v2/cnic-changes' && url.searchParams.get('state') === which)
+/** The section's own reads of a list: without the short look at the newest changes that the cards take. */
+const sectionCalls = (fetchMock: ReturnType<typeof stubApi>['fetchMock'], which: string) =>
+  listCalls(fetchMock, which).filter((url) => url.searchParams.get('limit') !== '5')
+const summaryCalls = (fetchMock: ReturnType<typeof stubApi>['fetchMock']) =>
+  fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/v2/cnic-changes/summary'))
 const posts = (fetchMock: ReturnType<typeof stubApi>['fetchMock'], suffix: string) => fetchMock.mock.calls
   .filter(([input, init]) => String(input).endsWith(suffix) && init?.method === 'POST')
   .map(([input, init]) => ({ path: String(input), body: JSON.parse(String(init?.body)) }))
@@ -476,7 +483,7 @@ describe('CNIC changes section', () => {
     expect(rows.map((row) => within(row).getByRole('button', { expanded: false }).textContent)).toEqual([
       expect.stringContaining('Sana Gul'), expect.stringContaining('Hamid Khan'), expect.stringContaining('Bilal Ahmed'),
     ])
-    const all = listCalls(fetchMock, 'all')[0]
+    const all = sectionCalls(fetchMock, 'all')[0]
     expect(all.searchParams.get('connector_id')).toBe('connector-one')
     expect(all.searchParams.get('limit')).toBe('20')
 
@@ -599,7 +606,7 @@ describe('CNIC changes section', () => {
     expect(within(detail).getByText('210 corrected, 2 need a look.')).toBeTruthy()
     // The same words for HR's follow-up as in the edit form.
     expect(within(detail).getByText('The old CNIC belongs to another employee in HR. 3 of their days used these punches. Ask HR to correct those days (HR calls this a punch resync).')).toBeTruthy()
-    const table = await within(detail).findByRole('table', { name: /Punches that need a look/ })
+    const table = await within(detail).findByRole('table', { name: 'Punches that need a look.' })
     const cells = within(table).getAllByRole('row').slice(1).map((row) => within(row).getAllByRole('cell').map((cell) => cell.textContent))
     // Written like the Attendance page and the directory (dateTime in App.tsx), seconds included.
     expect(cells).toEqual([
@@ -1500,11 +1507,11 @@ describe('CNIC changes section: staying true to the dashboard', () => {
     expect(await screen.findByRole('button', { name: /Sana Gul/, expanded: false })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Needs a decision' }).getAttribute('aria-pressed')).toBe('true')
     expect(screen.queryByRole('button', { name: /Hamid Khan/ })).toBeNull()
-    expect(listCalls(fetchMock, 'all')).toHaveLength(0)
+    expect(sectionCalls(fetchMock, 'all')).toHaveLength(0)
     // While the section is open, another card can ask for another list.
     view.rerender(<SectionHarness focus={{ filter: 'active', token: 2 }} />)
     expect(await screen.findByRole('button', { name: /Hamid Khan/, expanded: false })).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'In progress' }).getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Not finished' }).getAttribute('aria-pressed')).toBe('true')
   })
 
   it('drops a late "Load older changes" answer that belongs to another filter', async () => {
@@ -1650,5 +1657,273 @@ describe('CNIC change cards: a kept idempotency key', () => {
     const pauses = posts(fetchMock, '/api/v2/cnic-changes/job-one/pause')
     expect(pauses).toHaveLength(2)
     expect(pauses[1].body.idempotency_key).not.toBe(pauses[0].body.idempotency_key)
+  })
+})
+
+describe('CNIC changes: agreeing with what the dashboard sends', () => {
+  const settled = { decide: false, pause: false, resume: false, retry: false }
+  const NOW = '2026-12-04T06:00:00Z'
+  /** A moment this many milliseconds before the (fake) present. */
+  const ago = (ms: number) => new Date(Date.parse(NOW) - ms).toISOString()
+  const quick = (overrides: Record<string, unknown> = {}) => finishedJob({
+    job_id: 'job-quick', created_at: ago(9_000), started_at: ago(8_000), finished_at: ago(6_000), updated_at: ago(6_000),
+    detail_text: '12 punches corrected in Oracle.',
+    counts: { total: 12, updated: 12, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 }, ...overrides,
+  })
+  /** The summary as zk_add/cnic_change_api.py answers it. */
+  const dashboardSummary = (enabled: boolean, ready: boolean | null, code: string | null = null, text: string | null = null) => ({
+    enabled, oracle: { ready, checked_at: ready === null ? null : NOW, code, text },
+    awaiting_decision: 0, active: 1, attention: 0, counts: { active: 1, awaiting: 0, attention: 0, total: 1 },
+  })
+
+  it('gives a change that finished between two reads its card: once, and it can be dismissed', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    const old = finishedJob({ job_id: 'job-old', finished_at: ago(3_600_000) })
+    const { state, fetchMock } = stubApi({ all: [old] })
+    const view = render(<CardsHarness />)
+    await settle()
+    // The newest few changes are read with every full read.
+    const recent = listCalls(fetchMock, 'all')
+    expect(recent).toHaveLength(1)
+    expect(recent[0].searchParams.get('limit')).toBe('5')
+    expect(recent[0].searchParams.get('connector_id')).toBe('connector-one')
+    // A change that finished an hour ago gets no card.
+    expect(screen.queryByRole('article')).toBeNull()
+
+    // An edit is confirmed by the machine and its 12 punches are corrected
+    // within seconds: the change was never seen unfinished.
+    state.all = [quick(), old]
+    view.rerender(<CardsHarness revision={1} />)
+    await settle(5_000)
+    const card = screen.getByRole('article', { name: 'Hamid Khan' })
+    expect(within(card).getByText('CNIC change finished')).toBeTruthy()
+    expect(within(card).getByText('All 12 punches now carry the new CNIC.')).toBeTruthy()
+    expect(screen.getAllByRole('article')).toHaveLength(1)
+
+    // Dismissed: the next reads do not bring it back, although it is still recent.
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss the finished change for Hamid Khan' }))
+    expect(screen.queryByRole('article')).toBeNull()
+    view.rerender(<CardsHarness revision={2} />)
+    await settle(5_000)
+    expect(listCalls(fetchMock, 'all')).toHaveLength(3)
+    expect(screen.queryByRole('article')).toBeNull()
+  })
+
+  it('shows that card after a reload too, and takes it away after a minute for good', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    const kept = quick({ status: 'KEPT', status_text: 'Past attendance left as it is', decision: 'KEEP', counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 } })
+    stubApi({ all: [kept] })
+    const view = render(<CardsHarness />)
+    await settle()
+    const card = screen.getByRole('article', { name: 'Hamid Khan' })
+    expect(within(card).getByText(/^Past attendance was left as it is\./)).toBeTruthy()
+    await settle(CNIC_CHANGE_FINISHED_VISIBLE_MS)
+    expect(screen.queryByRole('article')).toBeNull()
+    view.rerender(<CardsHarness revision={1} />)
+    await settle(5_000)
+    expect(screen.queryByRole('article')).toBeNull()
+  })
+
+  it('still gives that card when the clocks of the browser and the dashboard differ', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    // This browser's clock runs ten minutes ahead of the dashboard's.
+    const behind = (ms: number) => ago(600_000 + ms)
+    const old = finishedJob({ job_id: 'job-old', finished_at: behind(3_600_000) })
+    const done = quick({ created_at: behind(9_000), started_at: behind(8_000), finished_at: behind(6_000), updated_at: behind(6_000) })
+    const { state } = stubApi({ all: [old] })
+    const view = render(<CardsHarness />)
+    await settle()
+    expect(screen.queryByRole('article')).toBeNull()
+    // It was not there at the read a few seconds ago, so it is new, whatever its finish time says.
+    state.all = [done, old]
+    view.rerender(<CardsHarness revision={1} />)
+    await settle(5_000)
+    expect(within(screen.getByRole('article', { name: 'Hamid Khan' })).getByText('All 12 punches now carry the new CNIC.')).toBeTruthy()
+    // The older change was there before: it stays without a card.
+    expect(screen.getAllByRole('article')).toHaveLength(1)
+  })
+
+  it('shows the latest one when a change it was following and one it never saw finish together', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    const followed = finishedJob({ finished_at: ago(20_000) })
+    const { state } = stubApi({ active: [job()], details: { 'job-one': { job: followed, items: [] } } })
+    const view = render(<CardsHarness />)
+    await settle()
+    state.active = []
+    state.all = [quick({ user: { user_key: 'user-two', user_id: '2051', display_name: 'Sana Gul' } }), followed]
+    view.rerender(<CardsHarness revision={1} />)
+    await settle(5_000)
+    // One card, for the change that finished last.
+    expect(screen.getAllByRole('article')).toHaveLength(1)
+    expect(within(screen.getByRole('article', { name: 'Sana Gul' })).getByText('All 12 punches now carry the new CNIC.')).toBeTruthy()
+    // The next read does not swap it for the other one.
+    view.rerender(<CardsHarness revision={2} />)
+    await settle(5_000)
+    expect(screen.getAllByRole('article')).toHaveLength(1)
+    expect(screen.getByRole('article', { name: 'Sana Gul' })).toBeTruthy()
+  })
+
+  it('gives no such card to a change that is still listed as unfinished, or that was replaced', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    // The two lists are read at the same moment and may disagree for an instant.
+    stubApi({
+      active: [job()],
+      all: [
+        finishedJob({ finished_at: ago(2_000) }),
+        finishedJob({ job_id: 'job-replaced', status: 'SUPERSEDED', status_text: 'Replaced by a newer change', finished_at: ago(2_000) }),
+      ],
+    })
+    render(<CardsHarness />)
+    await settle()
+    const cards = screen.getAllByRole('article')
+    expect(cards).toHaveLength(1)
+    expect(within(cards[0]).queryByText('CNIC change finished')).toBeNull()
+    expect(within(cards[0]).getByText('Correcting past attendance')).toBeTruthy()
+  })
+
+  it('shows the cards without waiting for the answer about Oracle, which can take seconds', async () => {
+    useFakeClock()
+    let answer: (value: Response) => void = () => {}
+    const { fetchMock } = stubApi({ all: [job()], active: [job()] }, (path) => (
+      path.endsWith('/api/v2/cnic-changes/summary') ? new Promise<Response>((resolve) => { answer = resolve }) : undefined
+    ))
+    render(<SectionHarness withCards />)
+    await settle()
+    // Oracle hangs: the card is there all the same.
+    expect(screen.getByRole('article', { name: 'Hamid Khan' })).toBeTruthy()
+    expect(summaryCalls(fetchMock)).toHaveLength(1)
+    expect(screen.queryByText(ORACLE_NOT_READY)).toBeNull()
+    // More full reads do not pile up requests while the first is still out…
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await settle()
+    expect(listCalls(fetchMock, 'awaiting')).toHaveLength(3)
+    expect(summaryCalls(fetchMock)).toHaveLength(1)
+    // …and what was asked meanwhile is asked once when it has answered.
+    answer(response(dashboardSummary(true, true)))
+    await settle()
+    expect(summaryCalls(fetchMock)).toHaveLength(2)
+    expect(screen.queryByText(ORACLE_NOT_READY)).toBeNull()
+    // The newer answer is the one shown. No reason given: the fixed sentence.
+    answer(response(dashboardSummary(true, false)))
+    await settle()
+    expect(summaryCalls(fetchMock)).toHaveLength(2)
+    expect(screen.getAllByText(ORACLE_NOT_READY)).toHaveLength(1)
+  })
+
+  it('says why Oracle is not ready in the dashboard\'s own words, and "switched off" when that is why', async () => {
+    const { state } = stubApi({
+      all: [job()], active: [job()],
+      summary: dashboardSummary(true, false, 'ORDS_AUTHENTICATION_FAILED', "Oracle did not accept the dashboard's sign-in."),
+    })
+    render(<SectionHarness />)
+    const refused = "Oracle did not accept the dashboard's sign-in. CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready."
+    const banner = await screen.findByText(refused)
+    expect(banner.closest('[role="note"]')).toBeTruthy()
+    expect(screen.queryByText(ORACLE_NOT_READY)).toBeNull()
+
+    state.summary = dashboardSummary(false, false, 'CNIC_CHANGE_DISABLED', 'Correcting past attendance is switched off.')
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText(PAST_ATTENDANCE_OFF)).toBeTruthy()
+    expect(screen.queryByText(refused)).toBeNull()
+    // Nothing is corrected by itself while it is off, so that is not promised.
+    expect(document.querySelector('.cnic-change-oracle-note')?.textContent).not.toContain('by itself')
+
+    // Oracle was not asked yet (ready is null): no banner.
+    state.summary = dashboardSummary(true, null)
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(document.querySelector('.cnic-change-oracle-note')).toBeNull())
+  })
+
+  it('keeps badge, sign and colour in step with the status line while a queued or running change waits for Oracle', async () => {
+    // What the dashboard sends while Oracle is not ready: the status stays
+    // QUEUED or RUNNING, the status line says "Waiting for Oracle" and `waiting` is filled.
+    const shared = { code: 'ORACLE_SIDE_NOT_INSTALLED', text: 'The Oracle side of CNIC change is not installed yet.', since: '2026-12-04T05:01:00Z', next_try_at: null }
+    const running = job({ status: 'RUNNING', status_text: 'Waiting for Oracle', waiting: shared, can: { ...settled, pause: true, retry: true } })
+    const queued = job({
+      job_id: 'job-queued', status: 'QUEUED', status_text: 'Waiting for Oracle', detail_text: 'Past attendance will be corrected when Oracle is ready.',
+      user: { user_key: 'user-two', user_id: '2051', display_name: 'Sana Gul' }, started_at: null, progress_percent: 0,
+      counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 },
+      waiting: shared, can: { ...settled, pause: true, retry: true },
+    })
+    stubApi({ all: [running, queued], active: [running, queued] })
+    render(<SectionHarness withCards />)
+    await screen.findByRole('button', { name: /Sana Gul/, expanded: false })
+    const rows = [...document.querySelectorAll<HTMLElement>('.cnic-change-row')]
+    const badge = (row: HTMLElement) => {
+      const node = row.querySelector('.status-badge') as HTMLElement
+      return [node.textContent, node.querySelector('svg')?.getAttribute('data-icon'), node.className.includes('pattern-waiting')]
+    }
+    // Not "Correcting" or "Waiting to start" beside "Waiting for Oracle".
+    expect(rows.map(badge)).toEqual([['Waiting for Oracle', 'clock', true], ['Waiting for Oracle', 'clock', true]])
+    for (const name of ['Hamid Khan', 'Sana Gul']) {
+      const card = await screen.findByRole('article', { name })
+      expect(card.className).toContain('pattern-waiting')
+      expect(card.className).not.toContain('cnic-change-tone-active')
+      expect(card.querySelector('.command-symbol svg')?.getAttribute('data-icon')).toBe('clock')
+      expect(card.querySelector('.cnic-change-status strong')?.textContent).toBe('Waiting for Oracle')
+    }
+    fireEvent.click(within(rows[0]).getByRole('button', { expanded: false }))
+    expect(rows[0].querySelector('.cnic-change-row-progress')?.className).toContain('pattern-waiting')
+  })
+
+  it('works out the state a change is shown in from its status and whether it waits', () => {
+    const waiting = { code: 'ORDS_UNAVAILABLE', text: 'Oracle is not answering.', since: null, next_try_at: null }
+    expect(shownStatus({ status: 'RUNNING', waiting })).toBe('WAITING_ORACLE')
+    expect(shownStatus({ status: 'QUEUED', waiting })).toBe('WAITING_ORACLE')
+    expect(shownStatus({ status: 'RUNNING', waiting: null })).toBe('RUNNING')
+    expect(shownStatus({ status: 'WAITING_ORACLE', waiting })).toBe('WAITING_ORACLE')
+    // A change that is paused, waits for a decision or is finished keeps its own state.
+    expect(shownStatus({ status: 'PAUSED', waiting })).toBe('PAUSED')
+    expect(shownStatus({ status: 'AWAITING_DECISION', waiting })).toBe('AWAITING_DECISION')
+    expect(shownStatus({ status: 'COMPLETED', waiting })).toBe('COMPLETED')
+    // Without a status line from the dashboard, the headline uses the same state as the badge.
+    const bare = normalizeCnicChangeJob({ job_id: 'job-one', status: 'QUEUED', waiting })
+    expect(bare && statusLine(bare)).toBe('Waiting for Oracle')
+  })
+
+  it('calls the list of every unfinished change "Not finished", not "In progress"', async () => {
+    const paused = job({ job_id: 'job-paused', status: 'PAUSED', status_text: 'Paused', can: { ...settled, resume: true } })
+    const { state, fetchMock } = stubApi({ all: [awaitingJob(), paused], active: [awaitingJob(), paused], awaiting: [awaitingJob()] })
+    render(<SectionHarness />)
+    await screen.findAllByRole('listitem')
+    expect(screen.queryByRole('button', { name: 'In progress' })).toBeNull()
+    const before = sectionCalls(fetchMock, 'active').length
+    fireEvent.click(screen.getByRole('button', { name: 'Not finished' }))
+    await waitFor(() => expect(sectionCalls(fetchMock, 'active').length).toBe(before + 1))
+    // The dashboard's "active" list holds what waits for a decision and what is paused too.
+    const rows = await screen.findAllByRole('listitem')
+    expect(rows.map((row) => row.querySelector('.status-badge')?.textContent)).toEqual(['Needs your decision', 'Paused'])
+
+    state.active = []
+    state.awaiting = []
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText('Every change on this machine is finished.')).toBeTruthy()
+    expect(screen.queryByText('No change is being worked on right now.')).toBeNull()
+  })
+
+  it('does not say "nothing was changed" over punches that need a look: for some, Oracle was corrected', async () => {
+    const attention = finishedJob({
+      status: 'COMPLETED_WITH_ATTENTION', can: { ...settled, retry: true },
+      counts: { total: 212, updated: 211, already: 0, not_sent_yet: 0, attention: 1, remaining: 0 },
+    })
+    stubApi({
+      all: [attention], attention: [attention],
+      details: { 'job-one': { job: attention, next_cursor: null, items: [{
+        event_time: '2026-03-03T04:14:05Z', punch: '0', state: 'NEEDS_REVIEW', code: 'LOCAL_UPDATE_FAILED',
+        text: 'Oracle was corrected, but the dashboard could not save the new CNIC on this punch. Try again.',
+      }] } },
+    })
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Hamid Khan/, expanded: false }))
+    const table = await screen.findByRole('table', { name: 'Punches that need a look.' })
+    expect(within(table).getByText('Oracle was corrected, but the dashboard could not save the new CNIC on this punch. Try again.')).toBeTruthy()
+    expect(table.textContent).not.toContain('Nothing was changed')
   })
 })

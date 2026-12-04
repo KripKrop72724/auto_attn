@@ -178,16 +178,22 @@ function normalizeDetail(value: unknown): CnicChangeDetail | null {
 /** Mutations answer with the job, alone or wrapped as `{job}`. */
 const jobFromResponse = (value: unknown) => normalizeCnicChangeJob(record(value).job) || normalizeCnicChangeJob(value)
 
+/**
+ * Reads the summary: `{enabled, oracle: {ready, code, text}, counts}` is what
+ * the dashboard sends; the flat `oracle_ready` / `oracle_text` are read too.
+ */
 export function normalizeCnicChangeSummary(value: unknown): CnicChangeSummary {
   const body = record(value)
   const oracle = record(body.oracle)
   const counts = record(body.counts)
   return {
+    enabled: flag(body.enabled),
     oracle_ready: flag(firstDefined(body.oracle_ready, oracle.ready)),
+    oracle_code: textOrNull(firstDefined(body.oracle_code, oracle.code)),
     oracle_text: textOrNull(firstDefined(body.oracle_text, oracle.text)),
     counts: {
       active: count(firstDefined(counts.active, body.active)),
-      awaiting: count(firstDefined(counts.awaiting, body.awaiting)),
+      awaiting: count(firstDefined(counts.awaiting, body.awaiting, body.awaiting_decision)),
       attention: count(firstDefined(counts.attention, body.attention)),
     },
   }
@@ -220,8 +226,15 @@ export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
       .filter((item) => item.device_name),
     oracle_ready: flag(firstDefined(body.oracle_ready, oracle.ready)),
     same_cnic: flag(body.same_cnic),
+    active_job: normalizeCnicChangeJob(body.active_job),
   }
 }
+
+/** The answer for the CNIC that is already saved: nothing would change, so there is nothing to count. */
+const unchangedCnicPreview = (): CnicChangePreview => ({
+  total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: null, old_cnic_in_hr: null,
+  other_devices: [], oracle_ready: null, same_cnic: true, active_job: null,
+})
 
 export function normalizePastCnics(value: unknown): PastCnicList {
   const rows = listArray(value, ['items', 'rows', 'groups'])
@@ -243,11 +256,18 @@ export function normalizePastCnics(value: unknown): PastCnicList {
   }
 }
 
-/** What correcting past attendance would touch. The CNIC travels in the body, never in a URL. */
+/**
+ * What correcting past attendance would touch. The CNIC travels in the body,
+ * never in a URL. The dashboard refuses the CNIC the person already has (409
+ * CNIC_UNCHANGED); that is not a failure, it is the answer "the same CNIC".
+ */
 export const previewCnicChange = (connectorId: string, userKey: string, cnic: string, signal?: AbortSignal) =>
   api<unknown>(`${userPath(connectorId, userKey)}/cnic-change-preview`, {
     method: 'POST', body: JSON.stringify({ cnic }), signal,
-  }).then(normalizeCnicChangePreview)
+  }).then(normalizeCnicChangePreview, (error: unknown) => {
+    if (cnicChangeErrorCode(error) === 'CNIC_UNCHANGED') return unchangedCnicPreview()
+    throw error
+  })
 
 export const listCnicChanges = (
   { connectorId, state = 'all', limit, cursor: after, signal }: {
@@ -301,7 +321,29 @@ export const startManualCnicChange = (
   body: { group_token: string; from_date: string | null; idempotency_key: string },
 ) => post(`${userPath(connectorId, userKey)}/cnic-changes`, body)
 
-export const ORACLE_NOT_READY_TEXT = 'Oracle is not ready to correct past attendance yet. CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready.'
+const SAVED_UNTIL_ORACLE_IS_READY = 'CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready.'
+/** Said when Oracle is not ready and the dashboard gave no reason of its own. */
+export const ORACLE_NOT_READY_TEXT = `Oracle is not ready to correct past attendance yet. ${SAVED_UNTIL_ORACLE_IS_READY}`
+/** Said when correcting past attendance is switched off: nothing is corrected by itself then. */
+export const PAST_ATTENDANCE_OFF_TEXT = 'Correcting past attendance is switched off on this dashboard. CNIC changes are still saved, but past attendance stays as it is until this is switched on again.'
+
+/**
+ * Why past attendance is not being corrected right now, in one plain line, or
+ * '' when nothing holds it up. The dashboard's own reason is used when it sent
+ * one (the sign-in was refused, the Oracle side is not installed, ...).
+ * `previewNotReady`: the preview of the edit form said Oracle is not ready.
+ */
+export function oracleNotReadyWords(
+  summary: Pick<CnicChangeSummary, 'enabled' | 'oracle_ready' | 'oracle_code' | 'oracle_text'> | null,
+  previewNotReady = false,
+): string {
+  if (summary?.enabled === false || summary?.oracle_code === 'CNIC_CHANGE_DISABLED') return PAST_ATTENDANCE_OFF_TEXT
+  const notReady = summary?.oracle_ready === false
+  if (!notReady && !previewNotReady) return ''
+  const reason = notReady ? (summary?.oracle_text || '').trim() : ''
+  if (!reason) return ORACLE_NOT_READY_TEXT
+  return `${/[.!?]$/.test(reason) ? reason : `${reason}.`} ${SAVED_UNTIL_ORACLE_IS_READY}`
+}
 
 const LIST_OUT_OF_DATE = 'This list is out of date. Close it and open Past CNICs again.'
 const ORACLE_NOT_ANSWERING = 'Oracle is not answering right now. The dashboard keeps trying by itself.'
@@ -323,6 +365,10 @@ const refusals: Record<string, string> = {
   CNIC_CHANGE_USER_NOT_ACTIVE: 'This person is no longer on this machine. Refresh the list.',
   CNIC_CHANGE_NO_CNIC: 'This person has no CNIC saved yet, so there is no past attendance to correct.',
   CNIC_INVALID: 'A CNIC has exactly 13 digits.',
+  CNIC_UNCHANGED: 'This is the CNIC already saved for this person, so nothing changes.',
+  CNIC_CHANGE_NO_MACHINE: 'This device has no attendance machine yet, so it has no people to change.',
+  CNIC_CHANGE_USER_NOT_FOUND: 'This person was not found on this machine. Refresh the list.',
+  CNIC_CHANGE_BUSY: 'The dashboard is busy with this change right now. Try again in a few seconds.',
   CNIC_CHANGE_TOKEN_INVALID: LIST_OUT_OF_DATE,
   CNIC_CHANGE_TOKEN_EXPIRED: LIST_OUT_OF_DATE,
   CNIC_CHANGE_NOT_RECORDED: 'The dashboard could not start this change. Try again.',

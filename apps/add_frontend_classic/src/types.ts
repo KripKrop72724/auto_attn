@@ -2350,8 +2350,12 @@ export interface CnicChangeDetail {
 }
 
 export interface CnicChangeSummary {
-  /** null when the answer did not say. */
+  /** false when correcting past attendance is switched off on the dashboard; null when the answer did not say. */
+  enabled: boolean | null
+  /** null when the answer did not say, or Oracle was not asked yet. */
   oracle_ready: boolean | null
+  /** Why Oracle is not ready, as a code and in the dashboard's own plain words. */
+  oracle_code: string | null
   oracle_text: string | null
   counts: { active: number; awaiting: number; attention: number }
 }
@@ -2370,6 +2374,11 @@ export interface CnicChangePreview {
   oracle_ready: boolean | null
   /** True when the typed CNIC is the one already saved; null when the answer did not say. */
   same_cnic: boolean | null
+  /**
+   * This person's earlier change that is not finished yet, if there is one.
+   * A new change takes it over, together with the punches it has not moved.
+   */
+  active_job: CnicChangeJob | null
 }
 
 /** An older CNIC that is still on some of a user's punches. */

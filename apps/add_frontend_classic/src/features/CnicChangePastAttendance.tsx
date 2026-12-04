@@ -1,10 +1,10 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Icon } from '../Icon'
 import {
-  explainCnicChangeError, fetchCnicChangeSummary, ORACLE_NOT_READY_TEXT, previewCnicChange,
+  explainCnicChangeError, fetchCnicChangeSummary, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, previewCnicChange,
 } from '../lib/cnicChangeApi'
-import type { CnicChangePreview, PastAttendanceChoice } from '../types'
-import { formatCount, formatDay, punchCount } from './cnicChangeText'
+import type { CnicChangeJob, CnicChangePreview, CnicChangeSummary, PastAttendanceChoice } from '../types'
+import { cnicTail, formatCount, formatDay, punchCount, stillToCorrect } from './cnicChangeText'
 import './CnicChange.css'
 
 /** Typing pauses this long before the dashboard is asked about the new CNIC. */
@@ -24,11 +24,37 @@ type PreviewState =
   | { cnic: string; status: 'ready'; preview: CnicChangePreview }
   | { cnic: string; status: 'failed'; message: string }
 
-export function OracleNotReadyBanner() {
+/** Why past attendance is not being corrected right now: `text` is from `oracleNotReadyWords`. */
+export function OracleNotReadyBanner({ text = ORACLE_NOT_READY_TEXT }: { text?: string }) {
   return (
     <div className="message pattern-notice cnic-change-oracle-note" role="note">
       <Icon name="info" />
-      <span>{ORACLE_NOT_READY_TEXT}</span>
+      <span>{text}</span>
+    </div>
+  )
+}
+
+/** One masked CNIC: drawn with its stars, read out as its last digits. */
+function EarlierCnic({ value }: { value: string }) {
+  if (!cnicTail(value)) return <code>{value || 'not known'}</code>
+  return <><code aria-hidden="true">{value}</code><span className="sr-only">{`the CNIC ending ${cnicTail(value)}`}</span></>
+}
+
+/**
+ * This person's earlier change that is not finished yet. Saving a new CNIC
+ * takes that change over, so the choice below also decides what happens to
+ * the punches it has not moved.
+ */
+function EarlierChange({ job }: { job: CnicChangeJob }) {
+  const counts = stillToCorrect(job)
+  return (
+    <div className="message pattern-waiting cnic-change-warning cnic-change-earlier" role="note">
+      <Icon name="alert" />
+      <span>
+        <strong>An earlier CNIC change for this person is not finished yet</strong>
+        {' '}(from <EarlierCnic value={job.old_cnic_masked} /> to <EarlierCnic value={job.new_cnic_masked} />).
+        {counts && ` ${counts}`} Your choice below covers its punches too.
+      </span>
     </div>
   )
 }
@@ -94,6 +120,7 @@ export function PastAttendanceBlock({
   savedCnicMasked,
   value,
   onChange,
+  onUnchanged,
 }: {
   connectorId: string
   userKey: string
@@ -102,6 +129,8 @@ export function PastAttendanceBlock({
   savedCnicMasked?: string | null
   value: PastAttendanceChoice
   onChange: (value: PastAttendanceChoice) => void
+  /** The dashboard said this typed CNIC is the one already saved: there is no past attendance to choose about. */
+  onUnchanged?: (cnic: string) => void
 }) {
   const open = /^\d{13}$/.test(cnic)
   // The last full CNIC typed. The content stays for it while the block closes.
@@ -112,13 +141,18 @@ export function PastAttendanceBlock({
   const [answer, setAnswer] = useState<PreviewState>({ cnic: '', status: 'loading' })
   // The last answer that counted punches. It is about the current CNIC, so it
   // holds for whatever new CNIC is typed. An answer of "no punches" is never
-  // kept: it is only true for the CNIC it was asked for (the dashboard also
-  // answers that way when the CNIC already saved is typed again).
+  // kept: it is only true for the CNIC it was asked for (it is also the answer
+  // when the CNIC already saved is typed again).
   const [known, setKnown] = useState<CnicChangePreview | null>(null)
+  // This person's earlier change that is not finished, from the last answer
+  // that said. It is about the person, so it also holds for whatever is typed.
+  const [earlier, setEarlier] = useState<CnicChangeJob | null>(null)
   // The choice has been on screen. From then on it stays while another CNIC is checked.
   const [revealed, setRevealed] = useState(false)
-  const [oracleReady, setOracleReady] = useState<boolean | null>(null)
+  const [summary, setSummary] = useState<CnicChangeSummary | null>(null)
   const summaryAsked = useRef(false)
+  const unchangedRef = useRef(onUnchanged)
+  unchangedRef.current = onUnchanged
   const baseId = useId()
 
   useEffect(() => {
@@ -131,12 +165,20 @@ export function PastAttendanceBlock({
         .then((preview) => {
           if (controller.signal.aborted) return
           window.clearTimeout(slow)
+          if (preview.same_cnic === true) {
+            // Nothing is being changed: the form must not send a choice for it.
+            unchangedRef.current?.(cnic)
+          } else {
+            setEarlier(preview.active_job)
+          }
           if (preview.total > 0) {
             // Whether the current CNIC is another employee in HR does not depend
             // on the CNIC typed: keep it when Oracle could not be asked this time.
             setKnown((before) => ({ ...preview, old_cnic_in_hr: preview.old_cnic_in_hr ?? before?.old_cnic_in_hr ?? null }))
-            setRevealed(true)
           }
+          // An unfinished earlier change is taken over by this one, with its
+          // punches: the choice is needed even when no punch is counted here.
+          if (preview.total > 0 || preview.active_job) setRevealed(true)
           setAnswer({ cnic, status: 'ready', preview })
         })
         .catch((error) => {
@@ -149,7 +191,7 @@ export function PastAttendanceBlock({
       if (summaryAsked.current) return
       summaryAsked.current = true
       fetchCnicChangeSummary(controller.signal)
-        .then((summary) => { if (!controller.signal.aborted) setOracleReady(summary.oracle_ready) })
+        .then((value) => { if (!controller.signal.aborted) setSummary(value) })
         .catch(() => { summaryAsked.current = false })
     }, PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     return () => {
@@ -168,15 +210,22 @@ export function PastAttendanceBlock({
 
   const state: PreviewState = answer.cnic === typed ? answer : { cnic: typed, status: 'loading' }
   const preview = state.status === 'ready' ? state.preview : null
-  // "Nothing to correct" is said only by the answer for the CNIC typed now.
-  const nothingSaved = preview !== null && preview.total === 0
-  const facts = nothingSaved ? null : known
-  const oracleNotReady = oracleReady === false || (preview ?? known)?.oracle_ready === false
+  const sameCnic = preview?.same_cnic === true
+  // The answer for the CNIC typed now says whether an earlier change is
+  // unfinished; while that CNIC is still being checked, the last answer does.
+  const earlierJob = sameCnic ? null : preview ? preview.active_job : earlier
+  // The answer for the CNIC typed now counted no punches under the current CNIC.
+  const noneCounted = preview !== null && preview.total === 0
+  // "Nothing to correct" is said only by the answer for the CNIC typed now,
+  // and never while an earlier change still has punches to move.
+  const nothingSaved = noneCounted && !earlierJob
+  const facts = noneCounted ? null : known
+  const machines = facts ? facts.other_devices : preview ? preview.other_devices : []
+  const oracleWords = oracleNotReadyWords(summary, (preview ?? known)?.oracle_ready === false)
   const savedTail = (savedCnicMasked || '').replace(/\D/g, '').slice(-4)
   const sameTail = savedTail.length === 4 && typed.endsWith(savedTail)
   // The typed CNIC may be the one already saved, unless the dashboard said it is not.
   const maybeSame = sameTail && preview?.same_cnic !== false
-  const sameCnic = preview?.same_cnic === true
   const sentence = facts ? savedPunchesSentence(facts) : null
   const choiceName = `${baseId}-choice`
 
@@ -238,7 +287,8 @@ export function PastAttendanceBlock({
               {facts && sentence && (
                 <p className="cnic-change-past-count"><strong>{punchCount(facts.total)}</strong>{sentence.saved} {sentence.sent}</p>
               )}
-              {facts && <OtherMachines devices={facts.other_devices} />}
+              {!facts && noneCounted && <p className="cnic-change-past-count">No punches are saved under the current CNIC.</p>}
+              <OtherMachines devices={machines} />
             </div>
 
             {revealed && <>
@@ -252,21 +302,30 @@ export function PastAttendanceBlock({
                 </div>
               )}
 
+              {/* Beside the choice too: it changes which punches the choice is about. */}
+              {earlierJob && <EarlierChange job={earlierJob} />}
+
               <fieldset className="cnic-change-choices">
                 <legend>Is this still the same person?</legend>
                 {choice(
                   'UPDATE',
                   'Same person.',
                   'Also correct past attendance',
-                  facts
-                    ? `${facts.total === 1 ? 'The 1 punch moves' : `The ${formatCount(facts.total)} punches move`} to the new CNIC, in the dashboard and in Oracle.`
-                    : 'The punches saved under the current CNIC move to the new one, in the dashboard and in Oracle.',
+                  earlierJob
+                    ? noneCounted
+                      ? 'The punches the earlier change has not moved yet move to the new CNIC, in the dashboard and in Oracle.'
+                      : 'The punches saved under the current CNIC, and the ones the earlier change has not moved yet, move to the new CNIC, in the dashboard and in Oracle.'
+                    : facts
+                      ? `${facts.total === 1 ? 'The 1 punch moves' : `The ${formatCount(facts.total)} punches move`} to the new CNIC, in the dashboard and in Oracle.`
+                      : 'The punches saved under the current CNIC move to the new one, in the dashboard and in Oracle.',
                 )}
                 {choice(
                   'KEEP',
                   'A different person now uses this ID.',
                   'Leave past attendance as it is',
-                  'The old punches stay with the previous person. Only new punches use the new CNIC.',
+                  earlierJob
+                    ? 'The old punches stay as they are, and the earlier change stops. Only new punches use the new CNIC.'
+                    : 'The old punches stay with the previous person. Only new punches use the new CNIC.',
                 )}
               </fieldset>
 
@@ -284,7 +343,7 @@ export function PastAttendanceBlock({
                 )}
               </div>
 
-              {oracleNotReady && <OracleNotReadyBanner />}
+              {oracleWords && <OracleNotReadyBanner text={oracleWords} />}
             </>}
           </section>
         )}

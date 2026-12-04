@@ -4,8 +4,8 @@ import { dateTime, Dialog, idempotency } from '../App'
 import { Icon } from '../Icon'
 import {
   decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, isMovingCnicChange,
-  isUnfinishedCnicChange, listCnicChanges, listPastCnics, pauseCnicChange, resumeCnicChange, retryCnicChange,
-  startManualCnicChange,
+  isUnfinishedCnicChange, listCnicChanges, listPastCnics, oracleNotReadyWords, pauseCnicChange, resumeCnicChange,
+  retryCnicChange, startManualCnicChange,
 } from '../lib/cnicChangeApi'
 import { useThrottledRunner } from '../lib/throttle'
 import type {
@@ -14,8 +14,8 @@ import type {
 } from '../types'
 import { OracleNotReadyBanner } from './CnicChangePastAttendance'
 import {
-  attentionReason, checkedSoFar, countsInWords, countsSummary, formatCalendarDay, formatCount, formatDay,
-  formatWhen, hrNote, nextTryWords, outcomeWords, pakistanToday, punchCount, punchLabel,
+  attentionReason, checkedSoFar, cnicTail, countsInWords, countsSummary, formatCalendarDay, formatCount, formatDay,
+  formatWhen, hrNote, nextTryWords, outcomeWords, pakistanToday, punchCount, punchLabel, shownStatus,
   sourceLabel, statusIcon, statusLabel, statusLine, statusTone, type CnicChangeTone,
 } from './cnicChangeText'
 import './CnicChange.css'
@@ -33,6 +33,8 @@ const MAX_DECISION_CARDS = 2
 // Live updates can arrive in bursts; a full re-read runs at most this often.
 const LIVE_REFRESH_MS = 5_000
 const BADGE_PAGE = 50
+// The newest changes are read too, to find one that finished before it was ever seen unfinished.
+const RECENT_PAGE = 5
 // The unfinished changes are read in pages until none is left, up to this many pages.
 const UNFINISHED_PAGE = 100
 const UNFINISHED_MAX_PAGES = 10
@@ -59,6 +61,11 @@ const createdTime = (job: CnicChangeJob) => Date.parse(job.created_at || '') || 
 const awaitsDecision = (job: CnicChangeJob) => job.status === 'AWAITING_DECISION'
 /** The punches of this change were gone through: only then is it "100% corrected". */
 const wasCorrected = (job: CnicChangeJob) => job.status === 'COMPLETED' || job.status === 'COMPLETED_WITH_ATTENTION'
+/** The change reached its end within the last minute (by its own finish time). */
+const finishedJustNow = (job: CnicChangeJob, now: number) => {
+  const at = Date.parse(job.finished_at || '')
+  return !Number.isNaN(at) && Math.abs(now - at) <= CNIC_CHANGE_FINISHED_VISIBLE_MS
+}
 const replaceJob = (rows: CnicChangeJob[], job: CnicChangeJob) =>
   (rows.some((row) => row.job_id === job.job_id) ? rows.map((row) => (row.job_id === job.job_id ? job : row)) : [job, ...rows])
 const withoutJob = (rows: CnicChangeJob[], jobId: string) =>
@@ -118,9 +125,10 @@ export function startDateWarning(job: CnicChangeJob | null, asked: string | null
 
 /**
  * The CNIC changes of one machine: the unfinished ones (for the progress
- * cards), the one that just finished, how many need the operator, and the
- * actions on them. Everything is read from the dashboard's API, so it is the
- * same after a reload.
+ * cards), the one that just finished (also when it finished before it was
+ * ever seen unfinished), how many need the operator, and the actions on
+ * them. Everything is read from the dashboard's API, so it is the same after
+ * a reload.
  *
  * It re-reads when the users live revision changes and after every action. It
  * polls every 3 s only while punches are being corrected, slower while a
@@ -149,6 +157,18 @@ export function useCnicChanges(connectorId: string, revision: number) {
   connectorRef.current = connectorId
   // The next read also refreshes the badge counts and Oracle readiness.
   const wantFull = useRef(true)
+  // Oracle readiness is read on its own, never with the cards: one request at
+  // a time, and once more afterwards when it was asked for meanwhile.
+  const summaryRead = useRef({ busy: false, again: false })
+  // The changes that have had their "finished" card: each gets it once.
+  const announced = useRef(new Set<string>())
+  // The newest changes as of the last full read, and when that was (by this
+  // browser's clock): a change that is not among them appeared since.
+  const newest = useRef<{ ids: Set<string>; at: number } | null>(null)
+  const announce = useCallback((job: CnicChangeJob) => {
+    announced.current.add(job.job_id)
+    setFinished(job)
+  }, [])
   // One idempotency key per button of a change, kept only while that press is
   // being retried after a lost answer.
   const keys = useRef(new Map<string, string>())
@@ -166,14 +186,40 @@ export function useCnicChanges(connectorId: string, revision: number) {
   const cardsRef = useRef(cards)
   cardsRef.current = cards
 
-  const showFinished = useCallback(async (gone: CnicChangeJob[], connector: string) => {
+  /** `gone` left the unfinished list; `fresh` finished without ever being seen in it. The latest one gets the card. */
+  const showFinished = useCallback(async (gone: CnicChangeJob[], connector: string, fresh: CnicChangeJob | null) => {
     const read = await Promise.all(gone.slice(0, 3).map((job) =>
       fetchCnicChange(job.job_id).then((detail) => detail.job).catch(() => null)))
     if (connectorRef.current !== connector) return
-    const done = read
+    const done = [...read, fresh]
       .filter((job): job is CnicChangeJob => Boolean(job) && !isUnfinishedCnicChange(job as CnicChangeJob))
       .sort((left, right) => (Date.parse(right.finished_at || right.updated_at || '') || 0) - (Date.parse(left.finished_at || left.updated_at || '') || 0))
-    if (done[0]) setFinished(done[0])
+    // There is one card: the others are not brought up later in its place.
+    done.forEach((job) => announced.current.add(job.job_id))
+    if (done[0]) announce(done[0])
+  }, [announce])
+
+  // Oracle readiness (the same for every machine). The dashboard may wait
+  // several seconds for Oracle before it answers, so the cards never wait for
+  // this: it is read on its own.
+  const readSummary = useCallback(() => {
+    const state = summaryRead.current
+    if (state.busy) {
+      state.again = true
+      return
+    }
+    const read = () => {
+      state.busy = true
+      state.again = false
+      fetchCnicChangeSummary()
+        .then(setSummary)
+        .catch(() => undefined)
+        .finally(() => {
+          state.busy = false
+          if (state.again) read()
+        })
+    }
+    read()
   }, [])
 
   const load = useCallback(async () => {
@@ -182,12 +228,13 @@ export function useCnicChanges(connectorId: string, revision: number) {
     const full = wantFull.current
     wantFull.current = false
     const quiet = <T,>(request: Promise<T>) => request.catch(() => null)
+    if (full) readSummary()
     try {
-      const [activeList, awaitingList, attentionList, summaryValue] = await Promise.all([
+      const [activeList, awaitingList, attentionList, recentList] = await Promise.all([
         readUnfinished(connector),
         full ? quiet(listCnicChanges({ connectorId: connector, state: 'awaiting', limit: BADGE_PAGE })) : null,
         full ? quiet(listCnicChanges({ connectorId: connector, state: 'attention', limit: BADGE_PAGE })) : null,
-        full ? quiet(fetchCnicChangeSummary()) : null,
+        full ? quiet(listCnicChanges({ connectorId: connector, state: 'all', limit: RECENT_PAGE })) : null,
       ])
       if (connectorRef.current !== connector) return
       const before = cardsRef.current
@@ -197,7 +244,6 @@ export function useCnicChanges(connectorId: string, revision: number) {
       setActiveMore(activeList.more)
       if (awaitingList && nextAwaiting) setAwaiting({ rows: nextAwaiting, more: Boolean(awaitingList.next_cursor) })
       if (attentionList) setAttention({ ids: attentionList.rows.map((job) => job.job_id), more: Boolean(attentionList.next_cursor) })
-      if (summaryValue) setSummary(summaryValue)
       setReconnecting(false)
       setFailures(0)
       const statusNow = new Map<string, string>()
@@ -213,7 +259,28 @@ export function useCnicChanges(connectorId: string, revision: number) {
       // next press of the same button is a new request.
       before.forEach((job) => { if (statusNow.get(job.job_id) !== job.status) dropKeys(job.job_id) })
       if (full || moved || gone.length) setVersion((value) => value + 1)
-      if (gone.length) void showFinished(gone, connector)
+      // A small change can finish between two reads, before it was ever seen
+      // unfinished. It still gets its card, once: the newest change that
+      // finished within the last minute and has not had one. "Within the last
+      // minute" is told by its finish time, or, in case the clocks of this
+      // browser and the dashboard differ, by its not having been there at the
+      // last full read less than a minute ago. (A replaced change gets no
+      // card: the change that replaced it has its own.)
+      let fresh: CnicChangeJob | null = null
+      if (recentList) {
+        const now = Date.now()
+        const last = newest.current
+        const sinceLastRead = last && Math.abs(now - last.at) <= CNIC_CHANGE_FINISHED_VISIBLE_MS ? last.ids : null
+        const found = recentList.rows.filter((job) => !isUnfinishedCnicChange(job) && job.status !== 'SUPERSEDED'
+          && !statusNow.has(job.job_id) && !announced.current.has(job.job_id)
+          && (finishedJustNow(job, now) || Boolean(sinceLastRead && !sinceLastRead.has(job.job_id))))
+        // There is one card, for the newest of them: the others are not brought up later in its place.
+        found.forEach((job) => announced.current.add(job.job_id))
+        fresh = found[0] || null
+        newest.current = { ids: new Set(recentList.rows.map((job) => job.job_id)), at: now }
+      }
+      if (gone.length) void showFinished(gone, connector, fresh)
+      else if (fresh) announce(fresh)
     } catch {
       if (connectorRef.current !== connector) return
       if (full) {
@@ -226,7 +293,7 @@ export function useCnicChanges(connectorId: string, revision: number) {
     } finally {
       if (connectorRef.current === connector) setSettled((value) => value + 1)
     }
-  }, [dropKeys, showFinished])
+  }, [announce, dropKeys, readSummary, showFinished])
 
   const runner = useThrottledRunner(load, LIVE_REFRESH_MS)
   const refresh = useCallback(() => {
@@ -247,6 +314,8 @@ export function useCnicChanges(connectorId: string, revision: number) {
     setFailure(null)
     setBusy('')
     keys.current.clear()
+    announced.current.clear()
+    newest.current = null
     wantFull.current = true
     if (connectorId) void runner.runNow()
   }, [connectorId, runner])
@@ -303,10 +372,10 @@ export function useCnicChanges(connectorId: string, revision: number) {
         const rows = withoutJob(current.rows, job.job_id)
         return rows === current.rows ? current : { ...current, rows }
       })
-      setFinished(job)
+      announce(job)
     }
     setVersion((value) => value + 1)
-  }, [])
+  }, [announce])
 
   const perform = useCallback(async (
     job: CnicChangeJob,
@@ -377,9 +446,6 @@ export function useCnicChanges(connectorId: string, revision: number) {
 
 export type CnicChanges = ReturnType<typeof useCnicChanges>
 
-/** The digits a masked CNIC still shows ("*****-****567-8" -> "567-8"), for a screen reader. */
-const cnicTail = (masked: string) => masked.replace(/[^0-9-]/g, '').replace(/^-+|-+$/g, '')
-
 /** One masked CNIC: drawn with its stars, read out as its last digits. */
 function MaskedCnic({ value, spoken = 'CNIC ending', unknown }: { value: string; spoken?: string; unknown: string }) {
   if (!cnicTail(value)) return <code>{value || unknown}</code>
@@ -399,6 +465,7 @@ function CnicPair({ job }: { job: Pick<CnicChangeJob, 'old_cnic_masked' | 'new_c
   )
 }
 
+/** The badge of a change. `status` is the state it is shown in (`shownStatus`), so it agrees with the headline. */
 function CnicChangeBadge({ status }: { status: string }) {
   const label = statusLabel(status)
   return (
@@ -539,9 +606,11 @@ function CnicChangeCard({
   // A bar only where punches are, or were, really gone through: never on a
   // change that was left as it is, replaced, or had nothing to correct.
   const showBar = !awaiting && job.counts.total > 0 && (!done || wasCorrected(job))
+  // The colour and icon say what the headline says: "Waiting for Oracle" while the change waits.
+  const shown = shownStatus(job)
   return (
-    <article ref={card} tabIndex={-1} className={`cnic-change-card ${toneClass(statusTone(job.status))}`} aria-labelledby={titleId}>
-      <span className="command-symbol" aria-hidden="true"><Icon name={statusIcon(job.status)} /></span>
+    <article ref={card} tabIndex={-1} className={`cnic-change-card ${toneClass(statusTone(shown))}`} aria-labelledby={titleId}>
+      <span className="command-symbol" aria-hidden="true"><Icon name={statusIcon(shown)} /></span>
       <div className="cnic-change-card-main">
         <header className="cnic-change-card-head">
           <p className="eyebrow">{done ? 'CNIC change finished' : 'CNIC change'}</p>
@@ -775,7 +844,9 @@ function CnicChangeRow({
   }
 
   const who = job.source === 'TERMINAL' ? '' : job.created_by || ''
-  const tone = statusTone(job.status)
+  // The badge and the colour say what the status line says: "Waiting for Oracle" while the change waits.
+  const shown = shownStatus(job)
+  const tone = statusTone(shown)
   const note = hrNote(job)
   const stats: Array<[string, number]> = [
     ['Punches', job.counts.total],
@@ -811,7 +882,7 @@ function CnicChangeRow({
           {who && <small>{who}</small>}
         </span>
         <span className="cnic-change-row-state">
-          <CnicChangeBadge status={job.status} />
+          <CnicChangeBadge status={shown} />
           <small>{countsSummary(job)}</small>
         </span>
       </button>
@@ -875,7 +946,7 @@ function CnicChangeRow({
                   {/* The roles are spelled out because a narrow screen lays the rows
                       out as a grid, which would otherwise drop the table meaning. */}
                   <table className="cnic-change-table" role="table" aria-labelledby={`${detailId}-punches`}>
-                    <caption id={`${detailId}-punches`}>Punches that need a look. Nothing was changed for them.</caption>
+                    <caption id={`${detailId}-punches`}>Punches that need a look.</caption>
                     <thead role="rowgroup">
                       <tr role="row"><th role="columnheader" scope="col">When</th><th role="columnheader" scope="col">Punch</th><th role="columnheader" scope="col">What happened</th></tr>
                     </thead>
@@ -913,13 +984,14 @@ const listFilters: Array<{ id: CnicChangeListState; label: string }> = [
   { id: 'all', label: 'All' },
   { id: 'awaiting', label: 'Needs a decision' },
   { id: 'attention', label: 'Needs a look' },
-  { id: 'active', label: 'In progress' },
+  // Everything that has not reached its end: also waiting for a decision, or paused.
+  { id: 'active', label: 'Not finished' },
 ]
 const emptyWords: Record<CnicChangeListState, string> = {
   all: 'When a person’s CNIC is changed on this machine, the correction of their past attendance shows here.',
   awaiting: 'No change is waiting for your decision.',
   attention: 'No change has punches that need a look.',
-  active: 'No change is being worked on right now.',
+  active: 'Every change on this machine is finished.',
 }
 
 /** What a progress card asks the section to show: one change, or one of its filters. */
@@ -1101,6 +1173,9 @@ export function CnicChangesSection({
     setTarget(null)
   }, [shown, target])
 
+  // The dashboard's own reason when it gave one; "switched off" when that is why.
+  const oracleWords = oracleNotReadyWords(changes.summary)
+
   const toggle = (jobId: string) => {
     changes.clearFailure()
     setExpanded((current) => {
@@ -1120,7 +1195,7 @@ export function CnicChangesSection({
         </div>
         <button className="button secondary" type="button" onClick={() => void changes.refresh()}><Icon name="refresh" /> Refresh</button>
       </header>
-      {changes.summary?.oracle_ready === false && <OracleNotReadyBanner />}
+      {oracleWords && <OracleNotReadyBanner text={oracleWords} />}
       <div className="cnic-change-section-tools">
         <div className="segmented-control" role="group" aria-label="Show changes">
           {listFilters.map((item) => (

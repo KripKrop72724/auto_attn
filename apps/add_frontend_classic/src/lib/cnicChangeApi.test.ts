@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../api'
 import {
   decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, hideCnic, listCnicChanges,
-  listPastCnics, normalizeCnicChangeJob, normalizeCnicChangeList, normalizeCnicChangePreview, normalizePastCnics,
-  ORACLE_NOT_READY_TEXT, pauseCnicChange, previewCnicChange, resumeCnicChange, retryCnicChange, startManualCnicChange,
+  listPastCnics, normalizeCnicChangeJob, normalizeCnicChangeList, normalizeCnicChangePreview, normalizeCnicChangeSummary,
+  normalizePastCnics, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, PAST_ATTENDANCE_OFF_TEXT, pauseCnicChange,
+  previewCnicChange, resumeCnicChange, retryCnicChange, startManualCnicChange,
 } from './cnicChangeApi'
 
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
@@ -83,9 +84,11 @@ describe('CNIC change API', () => {
     expect(() => normalizeCnicChangePreview({ total: '0' })).toThrow(ApiError)
   })
 
-  it('reads a list under the key the dashboard sends (items), and under rows or jobs', () => {
+  it('reads a list under the keys the dashboard sends (rows or items, with next_cursor), and under jobs', () => {
     const one = { job_id: 'job-one', status: 'RUNNING' }
-    // zk_add/cnic_change.py list_jobs answers {items, next_cursor}.
+    // The route (zk_add/cnic_change_api.py) answers {rows, next_cursor}; the
+    // engine behind it (cnic_change.py list_jobs) names the same list `items`.
+    expect(normalizeCnicChangeList({ rows: [one, { nope: true }], next_cursor: '41' })).toEqual({ rows: [expect.objectContaining({ job_id: 'job-one' })], next_cursor: '41' })
     expect(normalizeCnicChangeList({ items: [one, { nope: true }], next_cursor: '41' })).toMatchObject({ rows: [{ job_id: 'job-one' }], next_cursor: '41' })
     expect(normalizeCnicChangeList({ rows: [one] }).rows).toHaveLength(1)
     expect(normalizeCnicChangeList({ jobs: [one] }).rows).toHaveLength(1)
@@ -103,6 +106,88 @@ describe('CNIC change API', () => {
     stubFetch({ data: [{ job_id: 'job-one', status: 'RUNNING' }] })
     await expect(listCnicChanges({ connectorId: 'connector-one' })).rejects.toMatchObject({ status: 502 })
     await expect(listPastCnics('connector-one', 'user-one')).rejects.toMatchObject({ status: 502 })
+  })
+
+  it('reads the unfinished earlier change the preview carries (active_job)', () => {
+    // The preview answer of zk_add/cnic_change_api.py.
+    const answer = {
+      current_cnic_masked: '*****-****567-8', new_cnic_masked: '*****-****567-1',
+      punches: { total: 0, in_oracle: 0, first_at: null, last_at: null },
+      oracle_ready: true, new_cnic_in_hr: true, old_cnic_in_hr: false, other_devices: [],
+      active_job: {
+        job_id: 'job-early', status: 'PAUSED', old_cnic_masked: '*****-****111-2', new_cnic_masked: '*****-****567-8',
+        counts: { total: 212, updated: 120, already: 2, not_sent_yet: 2, attention: 0, remaining: 88 },
+      },
+    }
+    const preview = normalizeCnicChangePreview(answer)
+    expect(preview.total).toBe(0)
+    expect(preview.active_job).toMatchObject({
+      job_id: 'job-early', status: 'PAUSED', old_cnic_masked: '*****-****111-2', new_cnic_masked: '*****-****567-8',
+      counts: { total: 212, remaining: 88 },
+    })
+    expect(normalizeCnicChangePreview({ ...answer, active_job: null }).active_job).toBeNull()
+    expect(normalizeCnicChangePreview({ total: 3 }).active_job).toBeNull()
+    // Something that is not a job is not taken for one.
+    expect(normalizeCnicChangePreview({ total: 3, active_job: { status: 'PAUSED' } }).active_job).toBeNull()
+  })
+
+  it('reads the refusal of the CNIC already saved (409 CNIC_UNCHANGED) as "the same CNIC", not as a failure', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => response({ detail: { code: 'CNIC_UNCHANGED', message: 'This person already has this CNIC.' } }, 409)))
+    await expect(previewCnicChange('connector-one', 'user-one', '3520212345678')).resolves.toEqual({
+      total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: null, old_cnic_in_hr: null,
+      other_devices: [], oracle_ready: null, same_cnic: true, active_job: null,
+    })
+    // Every other refusal is still a refusal.
+    vi.stubGlobal('fetch', vi.fn(async () => response({ detail: { code: 'CNIC_INVALID', message: 'A CNIC has exactly 13 digits.' } }, 422)))
+    await expect(previewCnicChange('connector-one', 'user-one', '35202')).rejects.toMatchObject({ status: 422, code: 'CNIC_INVALID' })
+    vi.stubGlobal('fetch', vi.fn(async () => response({ detail: 'down' }, 503)))
+    await expect(previewCnicChange('connector-one', 'user-one', '3520212345671')).rejects.toMatchObject({ status: 503 })
+  })
+
+  it('reads whether correcting is switched on and why Oracle is not ready from the summary', () => {
+    // The summary answer of zk_add/cnic_change_api.py.
+    const summary = normalizeCnicChangeSummary({
+      enabled: true,
+      oracle: { ready: false, checked_at: '2026-12-04T05:00:00Z', code: 'ORDS_AUTHENTICATION_FAILED', text: "Oracle did not accept the dashboard's sign-in." },
+      awaiting_decision: 1, active: 2, attention: 0, counts: { active: 2, awaiting: 1, attention: 0, total: 14 },
+    })
+    expect(summary).toEqual({
+      enabled: true, oracle_ready: false, oracle_code: 'ORDS_AUTHENTICATION_FAILED',
+      oracle_text: "Oracle did not accept the dashboard's sign-in.", counts: { active: 2, awaiting: 1, attention: 0 },
+    })
+    expect(normalizeCnicChangeSummary({ enabled: false, oracle: { ready: false, code: 'CNIC_CHANGE_DISABLED', text: 'Correcting past attendance is switched off.' } }))
+      .toMatchObject({ enabled: false, oracle_ready: false, oracle_code: 'CNIC_CHANGE_DISABLED' })
+    // Oracle was not asked yet: not known, which is not "not ready".
+    expect(normalizeCnicChangeSummary({ enabled: true, oracle: { ready: null, code: null, text: null }, awaiting_decision: 3 }))
+      .toEqual({ enabled: true, oracle_ready: null, oracle_code: null, oracle_text: null, counts: { active: 0, awaiting: 3, attention: 0 } })
+    expect(normalizeCnicChangeSummary({ oracle_ready: false })).toMatchObject({ enabled: null, oracle_ready: false, oracle_text: null })
+  })
+
+  it('says why past attendance is not being corrected in the dashboard\'s own words', () => {
+    const tail = 'CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready.'
+    const summary = (enabled: boolean | null, ready: boolean | null, code: string | null = null, text: string | null = null) =>
+      ({ enabled, oracle_ready: ready, oracle_code: code, oracle_text: text })
+    // Each reason the dashboard gives reads as itself, not as one fixed sentence.
+    expect(oracleNotReadyWords(summary(true, false, 'ORDS_AUTHENTICATION_FAILED', "Oracle did not accept the dashboard's sign-in.")))
+      .toBe(`Oracle did not accept the dashboard's sign-in. ${tail}`)
+    expect(oracleNotReadyWords(summary(true, false, 'ORDS_NOT_CONFIGURED', 'The dashboard has no Oracle address or sign-in for CNIC changes.')))
+      .toBe(`The dashboard has no Oracle address or sign-in for CNIC changes. ${tail}`)
+    expect(oracleNotReadyWords(summary(true, false, 'ORACLE_SIDE_NOT_INSTALLED', 'The Oracle side of CNIC change is not installed yet')))
+      .toBe(`The Oracle side of CNIC change is not installed yet. ${tail}`)
+    // Switched off: nothing is corrected by itself, so that is not promised.
+    const off = oracleNotReadyWords(summary(false, false, 'CNIC_CHANGE_DISABLED', 'Correcting past attendance is switched off.'))
+    expect(off).toBe(PAST_ATTENDANCE_OFF_TEXT)
+    expect(off).toBe('Correcting past attendance is switched off on this dashboard. CNIC changes are still saved, but past attendance stays as it is until this is switched on again.')
+    expect(off).not.toContain('by itself')
+    expect(oracleNotReadyWords(summary(null, false, 'CNIC_CHANGE_DISABLED'))).toBe(PAST_ATTENDANCE_OFF_TEXT)
+    // No reason given: the fixed sentence.
+    expect(oracleNotReadyWords(summary(true, false))).toBe(ORACLE_NOT_READY_TEXT)
+    expect(oracleNotReadyWords(null, true)).toBe(ORACLE_NOT_READY_TEXT)
+    expect(oracleNotReadyWords(summary(true, true), true)).toBe(ORACLE_NOT_READY_TEXT)
+    // Ready, or not known: nothing to say.
+    expect(oracleNotReadyWords(summary(true, true))).toBe('')
+    expect(oracleNotReadyWords(summary(true, null))).toBe('')
+    expect(oracleNotReadyWords(null)).toBe('')
   })
 
   it('sends the typed CNIC in the body of the preview, never in the address', async () => {
@@ -214,13 +299,15 @@ describe('CNIC change API', () => {
   })
 
   it('has plain words for every refusal code the dashboard sends, even as a bare code', () => {
-    // The codes of zk_add/cnic_change.py (ERROR_TEXT). Sent bare, without their
-    // sentence, each must still read as more than "could not do that".
+    // Every code of zk_add/cnic_change.py (ERROR_TEXT) and of the routes in
+    // zk_add/cnic_change_api.py. Sent bare, without their sentence, each must
+    // still read as more than "could not do that".
     const codes = [
       'CNIC_CHANGE_NOT_FOUND', 'CNIC_CHANGE_NOT_AWAITING_DECISION', 'CNIC_CHANGE_INVALID_ACTION', 'CNIC_CHANGE_INVALID_DATE',
       'CNIC_CHANGE_CANNOT_PAUSE', 'CNIC_CHANGE_CANNOT_RESUME', 'CNIC_CHANGE_CANNOT_RETRY', 'CNIC_CHANGE_PAUSED',
       'CNIC_CHANGE_NOTHING_TO_RETRY', 'CNIC_CHANGE_NEWER_CHANGE', 'CNIC_CHANGE_USER_NOT_ACTIVE', 'CNIC_CHANGE_NO_CNIC',
-      'CNIC_INVALID', 'CNIC_CHANGE_TOKEN_INVALID', 'CNIC_CHANGE_TOKEN_EXPIRED', 'CNIC_CHANGE_NOT_RECORDED',
+      'CNIC_INVALID', 'CNIC_UNCHANGED', 'CNIC_CHANGE_NO_MACHINE', 'CNIC_CHANGE_USER_NOT_FOUND', 'CNIC_CHANGE_BUSY',
+      'IDEMPOTENCY_KEY_REUSED', 'CNIC_CHANGE_TOKEN_INVALID', 'CNIC_CHANGE_TOKEN_EXPIRED', 'CNIC_CHANGE_NOT_RECORDED',
       'CNIC_CHANGE_SIGNING_UNAVAILABLE',
     ]
     const fallback = 'The dashboard could not do that. Try again.'
@@ -232,5 +319,14 @@ describe('CNIC change API', () => {
     })
     expect(explainCnicChangeError(new ApiError(409, 'CNIC_CHANGE_PAUSED'))).toBe('This change is paused. Resume it first.')
     expect(explainCnicChangeError(new ApiError(409, 'CNIC_CHANGE_TOKEN_EXPIRED'))).toBe('This list is out of date. Close it and open Past CNICs again.')
+    expect(explainCnicChangeError(new ApiError(409, 'This person already has this CNIC.', {}, null, 'CNIC_UNCHANGED')))
+      .toBe('This is the CNIC already saved for this person, so nothing changes.')
+    expect(explainCnicChangeError(new ApiError(409, 'x', {}, null, 'CNIC_CHANGE_NO_MACHINE')))
+      .toBe('This device has no attendance machine yet, so it has no people to change.')
+    // Sent with 404: the plain reason, not the general "no longer in the dashboard".
+    expect(explainCnicChangeError(new ApiError(404, 'x', {}, null, 'CNIC_CHANGE_USER_NOT_FOUND')))
+      .toBe('This person was not found on this machine. Refresh the list.')
+    expect(explainCnicChangeError(new ApiError(409, 'x', {}, null, 'CNIC_CHANGE_BUSY')))
+      .toBe('The dashboard is busy with this change right now. Try again in a few seconds.')
   })
 })

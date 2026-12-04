@@ -40,6 +40,8 @@ export function UserOperationDialog({
   const [cnic, setCnic] = useState('')
   // What happens to the punches saved under the old CNIC when it is replaced.
   const [pastAttendance, setPastAttendance] = useState<PastAttendanceChoice>('UPDATE')
+  // A typed CNIC the dashboard said is the one already saved: no CNIC change, so no choice is sent for it.
+  const [unchangedCnic, setUnchangedCnic] = useState('')
   // The unparsed name's "-S" marker never set the flag; keep it rather than drop it with the suffix.
   const [shiftWorker, setShiftWorker] = useState(user?.shift_worker || Boolean(suspectName && user?.suggested_shift_worker))
   const [privilege, setPrivilege] = useState<0 | 14>(user?.privilege || 0)
@@ -139,7 +141,9 @@ export function UserOperationDialog({
             body: JSON.stringify({
               display_name: displayName.trim(),
               ...(cnic ? { cnic } : {}),
-              ...(replacesStoredCnic && /^\d{13}$/.test(cnic) ? { past_attendance: pastAttendance } : {}),
+              // Only when the CNIC is really being replaced: not for a first CNIC, and
+              // not when the CNIC typed is the one already saved.
+              ...(replacesStoredCnic && /^\d{13}$/.test(cnic) && cnic !== unchangedCnic ? { past_attendance: pastAttendance } : {}),
               shift_worker: shiftWorker,
               privilege,
               ...(permanentElevation ? {
@@ -214,7 +218,7 @@ export function UserOperationDialog({
             </div>
             <label className="check-field"><input type="checkbox" checked={shiftWorker} onChange={(event) => setShiftWorker(event.target.checked)} /><span><strong>Shift worker</strong><small>Adds the -S- identity marker used for raw-punch handling.</small></span></label>
             <div className="preview-box"><span>Exact terminal name preview ({nameByteLimit} bytes)</span><code>{preview}</code><small>{previewBuilt ? `${utf8Length(preview)} / ${nameByteLimit} UTF-8 bytes${cnic ? '' : ' · stored CNIC kept (shown masked)'}${nameShortened ? ' · the name is shortened to fit the terminal' : ''}` : editRequiresCnic ? 'Verified CNIC is required before this update can be queued.' : 'Stored CNIC remains write-only.'}</small></div>
-            {replacesStoredCnic && user && <PastAttendanceBlock connectorId={device.connector_id} userKey={user.user_key} cnic={cnic} savedCnicMasked={user.cnic_masked} value={pastAttendance} onChange={setPastAttendance} />}
+            {replacesStoredCnic && user && <PastAttendanceBlock connectorId={device.connector_id} userKey={user.user_key} cnic={cnic} savedCnicMasked={user.cnic_masked} value={pastAttendance} onChange={setPastAttendance} onUnchanged={setUnchangedCnic} />}
           </>
         )}
         {state.mode === 'delete' && (

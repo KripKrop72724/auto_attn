@@ -73,6 +73,15 @@ export const statusLabel = (status: string) => statusWords[status]?.label || sen
 export const statusTone = (status: string): CnicChangeTone => statusWords[status]?.tone || 'notice'
 export const statusIcon = (status: string): CnicChangeIcon => statusWords[status]?.icon || 'info'
 
+/**
+ * The state a change is shown in: its badge, icon and colour. While Oracle is
+ * not ready the dashboard keeps a change "waiting to start" or "correcting",
+ * fills `waiting` and calls it "Waiting for Oracle" in its status line. The
+ * badge then says the same, so it never reads "Correcting" beside it.
+ */
+export const shownStatus = (job: Pick<CnicChangeJob, 'status' | 'waiting'>) =>
+  job.waiting && (job.status === 'QUEUED' || job.status === 'RUNNING') ? 'WAITING_ORACLE' : job.status
+
 const sourceWords: Record<string, string> = {
   OPERATOR_EDIT: 'Changed in the dashboard',
   TERMINAL: 'Changed on the machine',
@@ -81,8 +90,18 @@ const sourceWords: Record<string, string> = {
 /** Where a change came from, in words. */
 export const sourceLabel = (source: string) => sourceWords[source] || 'Changed'
 
-/** The server's own status line, or our words for the status when it sent none. */
-export const statusLine = (job: CnicChangeJob) => job.status_text || statusLabel(job.status)
+/** The server's own status line, or our words for the state it is shown in when it sent none. */
+export const statusLine = (job: CnicChangeJob) => job.status_text || statusLabel(shownStatus(job))
+
+/** The digits a masked CNIC still shows ("*****-****567-8" -> "567-8"), for a screen reader. */
+export const cnicTail = (masked: string) => masked.replace(/[^0-9-]/g, '').replace(/^-+|-+$/g, '')
+
+/** How much an unfinished change still has to do. Empty when its punches were not counted yet. */
+export function stillToCorrect(job: CnicChangeJob) {
+  const { total, remaining } = job.counts
+  if (!total || !remaining) return ''
+  return `${formatCount(remaining)} of its ${punchCount(total)} ${remaining === 1 ? 'is' : 'are'} still to be corrected.`
+}
 
 /** When Oracle is tried again. A time that has passed means the try is due any moment. */
 export function nextTryWords(value?: string | null, now = Date.now()) {

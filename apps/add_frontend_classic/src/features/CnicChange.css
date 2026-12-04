@@ -179,7 +179,7 @@
 .cnic-change-past-list { display: grid; gap: 10px; margin: 0 0 4px; padding: 0; list-style: none; }
 .cnic-change-past-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .cnic-change-past-item > div { min-width: 0; display: grid; justify-items: start; gap: 2px; }
-.cnic-change-past-item code, .cnic-change-plain-list code { padding: 2px 7px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--text); background: var(--surface-sunken); font-size: 12px; font-weight: 500; letter-spacing: .02em; white-space: nowrap; }
+.cnic-change-past-item code, .cnic-change-plain-list code, .cnic-change-earlier code { padding: 2px 7px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--text); background: var(--surface-sunken); font-size: 12px; font-weight: 500; letter-spacing: .02em; white-space: nowrap; }
 .cnic-change-past-item strong { margin-top: 6px; font-size: 15px; font-variant-numeric: tabular-nums; }
 .cnic-change-past-item small { color: var(--text-secondary); overflow-wrap: anywhere; }
 .cnic-change-plain-list { display: grid; gap: 6px; margin: 6px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
