@@ -360,8 +360,8 @@ def test_package_holds_back_while_the_hr_sync_job_runs() -> None:
     code = _code(body)
     flat = " ".join(code.split())
     assert ("procedure stop_if_sync_runs is l_count number; begin select count(*) into l_count"
-            " from user_scheduler_running_jobs where job_name = 'pr_sync_attn_from_raw_job';"
-            " if l_count > 0 then raise_application_error(-20953,") in flat
+            " from user_scheduler_running_jobs where job_name in ('pr_sync_attn_from_raw_job',"
+            " 'hr_attendance_daily_job'); if l_count > 0 then raise_application_error(-20953,") in flat
     # Looked at before anything is read or locked, and again as the last
     # thing before the one commit.
     assert code.count("stop_if_sync_runs;") == 3              # the END line and two calls

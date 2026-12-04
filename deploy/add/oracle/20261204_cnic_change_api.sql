@@ -236,14 +236,15 @@ end slic_zkt_cnic_change_api;~';
 
   -- The HR sync reads a punch first and marks it as synced later. A punch
   -- moved in between could be marked without ever reaching the new employee.
-  -- So no request starts, and none commits, while that job is running. The
+  -- So no request starts, and none commits, while that job (every 5 minutes)
+  -- or the daily job that runs the same sync each morning is running. The
   -- request then answers 500 with oracle_sqlcode -20953 and changes nothing,
   -- and the dashboard asks again.
   procedure stop_if_sync_runs is
     l_count number;
   begin
     select count(*) into l_count from user_scheduler_running_jobs
-     where job_name = 'PR_SYNC_ATTN_FROM_RAW_JOB';
+     where job_name in ('PR_SYNC_ATTN_FROM_RAW_JOB', 'HR_ATTENDANCE_DAILY_JOB');
     if l_count > 0 then
       raise_application_error(-20953, 'The HR sync job is running.');
     end if;
