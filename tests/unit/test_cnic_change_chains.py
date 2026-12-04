@@ -453,7 +453,10 @@ def test_a_cnic_no_change_of_the_dashboard_wrote_is_still_left_for_the_operator(
 # --------------------------------------------------------------------------
 
 
-def test_a_cnic_changed_again_in_a_list_that_recorded_nothing_stops_the_older_change(store):
+def test_a_cnic_changed_again_in_a_list_that_recorded_nothing_stops_the_older_change(
+    store, monkeypatch
+):
+    monkeypatch.setattr(cc, "backoff_seconds", lambda attempt: 600 * attempt)  # No race with the clock.
     oracle = FakeOracle()
     with store() as db:
         connector, _user, first, events = start(db, punches=2, in_oracle=oracle)  # A -> B, queued.

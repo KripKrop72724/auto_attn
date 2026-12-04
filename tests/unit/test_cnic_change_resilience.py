@@ -175,7 +175,11 @@ def test_a_punch_counted_as_delivered_that_oracle_does_not_have_is_shown_not_rew
 # --------------------------------------------------------------------------
 
 
-def test_a_waiting_job_whose_punches_are_all_being_sent_is_not_claimed_on_every_tick(store):
+def test_a_waiting_job_whose_punches_are_all_being_sent_is_not_claimed_on_every_tick(
+    store, monkeypatch
+):
+    # A punch left alone is due again after minutes here, so a slow machine cannot reach it.
+    monkeypatch.setattr(cc, "DEFER_DELAYS", (600,) * len(cc.DEFER_DELAYS))
     oracle = FakeOracle()
     with store() as db:
         connector, _user, job, _events = start(db)
@@ -225,6 +229,7 @@ def test_a_job_the_dashboard_cannot_work_on_is_set_back_and_the_others_go_on(sto
         return real(session, job, **more)
 
     monkeypatch.setattr(cc, "freeze", fails_for_one)
+    monkeypatch.setattr(cc, "backoff_seconds", lambda attempt: 600 * attempt)  # No race with the clock.
     set_back = step(oracle)  # Does not raise, and names the job in the log.
     assert not set_back.worked and f"job={broken.job_id}" in caplog.text
     held = reload_job(store, broken)
