@@ -16,7 +16,7 @@ import { OracleNotReadyBanner } from './CnicChangePastAttendance'
 import {
   attentionReason, checkedSoFar, cnicTail, countsInWords, countsSummary, formatCalendarDay, formatCount, formatDay,
   formatWhen, hrNote, nextTryWords, outcomeDetail, outcomeWords, pakistanToday, punchCount, punchLabel, shownStatus,
-  sourceLabel, statusIcon, statusLabel, statusLine, statusTone, type CnicChangeTone,
+  sourceLabel, statusIcon, statusLabel, statusLine, statusTone, ONLY_IF_SAME_PERSON, type CnicChangeTone,
 } from './cnicChangeText'
 import './CnicChange.css'
 
@@ -859,7 +859,7 @@ function CnicChangeRow({
       return
     }
     if (action === 'UPDATE' && decided === 'KEEP') {
-      toast.error(`Past attendance for ${name} was already left as it is. To correct it, open Past CNICs… from this person’s row in the Directory.`)
+      toast.error(`Past attendance for ${name} was already left as it is: this change was decided before. ${ONLY_IF_SAME_PERSON}`)
       return
     }
     const warning = action === 'UPDATE' ? startDateWarning(result.job, asked) : ''
@@ -869,7 +869,7 @@ function CnicChangeRow({
     }
     toast.notice(action === 'UPDATE'
       ? `Past attendance for ${name} will be corrected. Progress shows in this row and at the top of the Users page.`
-      : `Past attendance for ${name} is left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.`)
+      : `Past attendance for ${name} is left as it is. ${ONLY_IF_SAME_PERSON}`)
   }
 
   const who = job.source === 'TERMINAL' ? '' : job.created_by || ''

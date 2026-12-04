@@ -165,6 +165,14 @@ export function countsSummary(job: CnicChangeJob) {
   return parts.join(' · ')
 }
 
+/**
+ * Said after “a different person now uses this ID”. Past CNICs moves the old
+ * punches to the person who has the ID now, so it is only named for the case
+ * that the answer was a slip. The cards of the changes it stopped say “Do not
+ * use Past CNICs”, and this must not say the opposite.
+ */
+export const ONLY_IF_SAME_PERSON = 'Only if this turns out to be the same person after all, open Past CNICs… from this person’s row in the Directory to correct it.'
+
 /** What a finished change achieved. Empty while it is still unfinished. */
 export function outcomeWords(job: CnicChangeJob) {
   const { total, attention } = job.counts
@@ -175,7 +183,7 @@ export function outcomeWords(job: CnicChangeJob) {
   if (job.status === 'COMPLETED_WITH_ATTENTION') {
     return `${formatCount(Math.max(0, total - attention))} corrected, ${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look.`
   }
-  if (job.status === 'KEPT') return 'Past attendance was left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.'
+  if (job.status === 'KEPT') return `Past attendance was left as it is. ${ONLY_IF_SAME_PERSON}`
   if (job.status === 'SUPERSEDED') return replacedWords(job)[0]
   return ''
 }

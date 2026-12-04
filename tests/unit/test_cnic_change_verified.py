@@ -61,9 +61,28 @@ from zk_add.time_utils import ensure_utc, utc_now
 
 MARCH = datetime(2026, 3, 10, 4, tzinfo=timezone.utc)
 SEPTEMBER = datetime(2026, 9, 10, 4, tzinfo=timezone.utc)
-DIFFERENT_PERSON = (
+E = "3520255555555"
+# The card of a replaced change once a different person has the ID. It begins
+# with what stopped it: that very answer, or something else before the ID
+# changed hands.
+STOPPED_BY_IT = "A newer CNIC change says a different person now uses this ID, so this one stopped. "
+HANDED_ON_LATER = (
+    "A newer CNIC change replaced this one, "
+    "and a later one says a different person now uses this ID. "
+)
+WARNING = (
     "They belong to the person who had this ID before. "
     "Do not use Past CNICs for them: it would move them to the person who has the ID now."
+)
+# It never started: nothing was sent to Oracle, it is not listed, nothing is needed.
+NOT_SENT = (
+    f"{WARNING} Leave them as they are. "
+    "If they still have to be corrected for that person, ask IT."
+)
+# It had started: Oracle may hold the new CNIC for some, it is listed, and IT is asked.
+MAYBE_SENT = (
+    f"Oracle may already hold the new CNIC for some of them. {WARNING} "
+    "Ask IT to correct them for that person, in the dashboard and in Oracle."
 )
 
 
@@ -80,7 +99,10 @@ def card(db, job) -> dict:
 
 
 def attention(db) -> list[str]:
-    return [row["job_id"] for row in cc.list_jobs(db, state="attention")["items"]]
+    """The changes listed under "needs a look". The summary counts the very same ones."""
+    listed = [row["job_id"] for row in cc.list_jobs(db, state="attention")["items"]]
+    assert cc.summary(db)["counts"]["attention"] == len(listed)
+    return listed
 
 
 def tokens(db, user) -> dict[str, str]:
@@ -659,13 +681,13 @@ def test_after_a_different_person_the_stopped_correction_does_not_point_to_past_
         record(db, user, B, decision="KEEP")  # A different person now uses this ID.
         db.commit()
         said = card(db, first)["detail_text"]
-        assert said == (
-            "A newer CNIC change says a different person now uses this ID, so this one stopped. "
-            f"Its punches stay under the old CNIC. {DIFFERENT_PERSON}"
-        )
+        assert said == f"{STOPPED_BY_IT}Its punches stay under the old CNIC. {NOT_SENT}"
         assert "Use Past CNICs" not in said
-        assert attention(db) == [first.job_id]
-        assert cc.summary(db)["counts"]["attention"] == 1
+        # It had not started: nothing was sent to Oracle for it, and the only
+        # thing that would take it off the list is the Past CNICs move its
+        # card forbids. So it is not listed, and the card says what to do.
+        assert attention(db) == []
+        assert cc.summary(db)["counts"] == {"active": 0, "awaiting": 0, "attention": 0, "total": 2}
     drain(oracle)
     assert in_oracle(oracle, events) == [A] * 4
 
@@ -684,10 +706,9 @@ def test_a_lost_answer_and_then_a_different_person_is_flagged_not_called_unchang
     assert in_oracle(oracle, events) == [B, B, B]
     with store() as db:
         assert card(db, first)["detail_text"] == (
-            "A newer CNIC change says a different person now uses this ID, so this one stopped. "
-            "3 punches stay under the old CNIC. "
-            f"Oracle may already hold the new CNIC for some of them. {DIFFERENT_PERSON}"
+            f"{STOPPED_BY_IT}3 punches stay under the old CNIC. {MAYBE_SENT}"
         )
+        # It had started, so it stays under "needs a look".
         assert attention(db) == [first.job_id]
 
 
@@ -747,6 +768,216 @@ def test_a_correction_dropped_by_changes_nobody_decided_says_so_and_is_listed(st
     assert [event_cnic(store, event) for event in events] == [D, D, D]
     with store() as db:
         assert attention(db) == []  # Corrected: nothing is left to look at.
+
+
+# --------------------------------------------------------------------------
+# After "a different person" for the ID, no earlier change points to Past CNICs
+# --------------------------------------------------------------------------
+
+
+def test_a_paused_correction_replaced_by_unanswered_changes_stops_pointing_to_past_cnics(
+    store, monkeypatch
+):
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 1)
+    oracle = FakeOracle()
+    connector, first, events = paused_after_one_of_three(store, oracle)  # A -> B: 1 of 3, paused.
+    with store() as db:
+        connector = db.get(Connector, connector.id)
+        snapshot(db, connector, [person(C)])  # B -> C on the machine. Nobody answers.
+        db.commit()
+        snapshot(db, connector, [person(D)])  # C -> D on the machine.
+        db.commit()
+        _first, second, third = jobs_of(db)
+        # So far it is the same person as far as anyone has said.
+        assert card(db, first)["detail_text"] == (
+            "A newer CNIC change for this person replaced this one. "
+            "2 punches stay under the old CNIC. Use Past CNICs to correct them."
+        )
+        cc.decide(db, third, "KEEP", None, ADMIN)  # The last card: a different person.
+        db.commit()
+        assert [job.status for job in jobs_of(db)] == ["SUPERSEDED", "SUPERSEDED", "KEPT"]
+        # The paused correction was not replaced by that answer, but the ID
+        # changed hands after it: Past CNICs would move its two punches to
+        # the person who has the ID now.
+        assert card(db, first)["detail_text"] == (
+            f"{HANDED_ON_LATER}2 punches stay under the old CNIC. {MAYBE_SENT}"
+        )
+        assert card(db, second)["detail_text"] == (
+            f"{STOPPED_BY_IT}Its punches stay under the old CNIC. {NOT_SENT}")
+        assert all("Use Past CNICs" not in card(db, job)["detail_text"] for job in jobs_of(db))
+        assert attention(db) == [first.job_id]  # It had started.
+    drain(oracle)
+    assert sorted(in_oracle(oracle, events)) == [A, A, B]
+    assert sorted(event_cnic(store, event) for event in events) == [A, A, B]
+
+
+def test_a_different_person_long_after_a_correction_stopped_takes_the_past_cnics_advice_away(
+    store, monkeypatch
+):
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 1)
+    oracle = FakeOracle()
+    connector, first, events = paused_after_one_of_three(store, oracle)  # A -> B: 1 of 3, paused.
+    with store() as db:
+        connector = db.get(Connector, connector.id)
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=C,
+                                    key="edit-0002", past_attendance="UPDATE"))  # B -> C, same person.
+        db.commit()
+    for _ in range(4):
+        drain(oracle)
+    with store() as db:
+        assert card(db, first)["detail_text"].endswith("Use Past CNICs to correct them.")
+        assert attention(db) == [first.job_id]
+        # Much later the user ID is given to someone else: C -> D, a different person.
+        connector = db.get(Connector, connector.id)
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=D,
+                                    key="edit-0003", past_attendance="KEEP"))
+        db.commit()
+        _first, second, third = jobs_of(db)
+        assert (second.status, third.status) == ("COMPLETED", "KEPT")
+        assert card(db, first)["detail_text"] == (
+            f"{HANDED_ON_LATER}2 punches stay under the old CNIC. {MAYBE_SENT}"
+        )
+        assert attention(db) == [first.job_id]
+    drain(oracle)
+    assert sorted(in_oracle(oracle, events)) == [A, A, C]
+
+
+def test_changes_nobody_answered_stop_pointing_to_past_cnics_after_a_different_person(store):
+    oracle = FakeOracle()
+    with store() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A, "Ali")])
+        events = held(db, connector, oracle, A, 2)
+        db.commit()
+        for cnic in (B, C, D):  # Three changes on the machine. Nobody answers the first two.
+            snapshot(db, connector, [person(cnic, "Ali")])
+            db.commit()
+        first, second, third = jobs_of(db)
+        assert card(db, first)["detail_text"] == (
+            "A newer CNIC change for this person replaced this one before it was decided. "
+            "Its punches stay under the old CNIC. Use Past CNICs to correct them."
+        )
+        cc.decide(db, third, "KEEP", None, ADMIN)  # A different person now uses this ID.
+        db.commit()
+        # No card says "Use Past CNICs" while the one next to it says "Do not".
+        assert card(db, first)["detail_text"] == (
+            f"{HANDED_ON_LATER}Its punches stay under the old CNIC. {NOT_SENT}")
+        assert card(db, second)["detail_text"] == (
+            f"{STOPPED_BY_IT}Its punches stay under the old CNIC. {NOT_SENT}")
+        assert attention(db) == []
+    drain(oracle)
+    assert in_oracle(oracle, events) == [A, A]
+
+
+def test_a_correction_dropped_before_it_started_needs_no_look_after_a_later_different_person(
+    store,
+):
+    oracle = FakeOracle()
+    with store() as db:
+        connector, _user, first, events = start(db, punches=3, in_oracle=oracle)  # A -> B, queued.
+        snapshot(db, connector, [person(C)])  # Two changes on the machine nobody answers...
+        db.commit()
+        snapshot(db, connector, [person(D)])
+        db.commit()
+        cc.decide(db, jobs_of(db)[-1], "UPDATE", None, ADMIN)  # ...then "Same person" on the last.
+        db.commit()
+    drain(oracle)
+    with store() as db:
+        assert card(db, first)["detail_text"].endswith("Use Past CNICs to correct them.")
+        assert attention(db) == [first.job_id]
+        connector = db.get(Connector, connector.id)
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=E,
+                                    key="edit-0009", past_attendance="KEEP"))  # D -> E, someone else.
+        db.commit()
+        assert card(db, first)["detail_text"] == (
+            f"{HANDED_ON_LATER}Its punches stay under the old CNIC. {NOT_SENT}")
+        # Nothing was ever sent to Oracle for it, and Past CNICs is no longer
+        # the way: there is nothing left to look at.
+        assert attention(db) == []
+    drain(oracle)
+    assert in_oracle(oracle, events) == [A, A, A]
+    assert [event_cnic(store, event) for event in events] == [A, A, A]
+
+
+@pytest.mark.parametrize("back", ["UPDATE", "KEEP"])
+def test_past_cnics_is_the_way_again_when_the_id_carries_the_corrections_own_cnic_again(
+    store, monkeypatch, back
+):
+    """ "A different person" was a mistake and the CNIC was put back ("Same
+    person"), or the ID went back to the earlier person (again "a different
+    person"). Either way the ID carries the CNIC the correction was moving
+    its punches to, so Past CNICs does what the operator had decided for them."""
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 1)
+    oracle = FakeOracle()
+    connector, first, events = paused_after_one_of_three(store, oracle)  # A -> B: 1 of 3, paused.
+    with store() as db:
+        connector = db.get(Connector, connector.id)
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=C,
+                                    key="edit-0002", past_attendance="KEEP"))  # B -> C, someone else.
+        db.commit()
+        assert card(db, first)["detail_text"] == (
+            f"{STOPPED_BY_IT}2 punches stay under the old CNIC. {MAYBE_SENT}"
+        )
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=B,
+                                    key="edit-0003", past_attendance=back))  # C -> B again.
+        db.commit()
+        assert card(db, first)["detail_text"] == (
+            "A newer CNIC change for this person replaced this one. "
+            "2 punches stay under the old CNIC. Use Past CNICs to correct them."
+        )
+        assert attention(db) == [first.job_id]
+    for _ in range(4):
+        drain(oracle)
+    # Following the card moves the two punches to B, where the operator had decided they go.
+    with store() as db:
+        user = user_of(db, db.get(Connector, connector.id))
+        manual = cc.start_manual(db, user, tokens(db, user)[mask_cnic(A)], None, ADMIN)
+        db.commit()
+    for _ in range(4):
+        drain(oracle)
+        make_due(store, manual)
+    assert assert_counters(store, manual).status == "COMPLETED"
+    assert in_oracle(oracle, events) == [B, B, B]
+    assert [event_cnic(store, event) for event in events] == [B, B, B]
+    with store() as db:
+        assert attention(db) == []
+
+
+def test_an_undone_different_person_answer_counts_again_when_the_id_changes_hands_once_more(
+    store, monkeypatch
+):
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 1)
+    oracle = FakeOracle()
+    connector, first, _events = paused_after_one_of_three(store, oracle)  # A -> B: 1 of 3, paused.
+    with store() as db:
+        connector = db.get(Connector, connector.id)
+        for number, (cnic, choice) in enumerate([(C, "KEEP"), (B, "UPDATE"), (D, "KEEP")], 2):
+            succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=cnic,
+                                        key=f"edit-000{number}", past_attendance=choice))
+            db.commit()
+        # B -> C someone else, C -> B put back, B -> D someone else: the ID is not at B any more.
+        assert "Use Past CNICs" not in card(db, first)["detail_text"]
+        assert card(db, first)["detail_text"].endswith(MAYBE_SENT)
+
+
+def test_a_change_nobody_decided_keeps_the_warning_when_the_id_carries_its_new_cnic_again(store):
+    oracle = FakeOracle()
+    with store() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A, "Ali")])
+        held(db, connector, oracle, A, 2)
+        db.commit()
+        for cnic in (B, C):  # A -> B, then B -> C on the machine; nobody answers A -> B.
+            snapshot(db, connector, [person(cnic, "Ali")])
+            db.commit()
+        first, second = jobs_of(db)
+        cc.decide(db, second, "KEEP", None, ADMIN)  # A different person now uses this ID.
+        db.commit()
+        snapshot(db, connector, [person(B, "Ali")])  # C -> B on the machine.
+        db.commit()
+        # Nobody ever said the punches under A belong to the person with B.
+        assert card(db, first)["detail_text"] == (
+            f"{STOPPED_BY_IT}Its punches stay under the old CNIC. {NOT_SENT}")
 
 
 # --------------------------------------------------------------------------

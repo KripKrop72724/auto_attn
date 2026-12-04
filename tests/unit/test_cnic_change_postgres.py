@@ -851,6 +851,13 @@ def test_a_user_list_with_several_changes_waits_for_a_busy_audit_chain_only_once
         assert db.scalar(select(func.count(Job.id))) == 4 and not cc._UNRECORDED
 
 
+def listed(db, **scope) -> list[str]:
+    """The changes under "needs a look"; the summary counts the very same ones."""
+    rows = [row["job_id"] for row in cc.list_jobs(db, state="attention", **scope)["items"]]
+    assert cc.summary(db, **scope)["counts"]["attention"] == len(rows)
+    return rows
+
+
 def test_a_correction_left_behind_is_listed_until_its_punches_are_corrected(pg):
     """The "needs a look" filter for a replaced correction, on PostgreSQL."""
     oracle = FakeOracle()
@@ -859,33 +866,34 @@ def test_a_correction_left_behind_is_listed_until_its_punches_are_corrected(pg):
         other, _user, kept, _events = start(
             db, connector=make_connector(db, mac="e0:72:a1:00:00:61", zone="LF-ZONE-SWAT-02",
                                          serial="PGB1261300061"))
-        user = db.get(DeviceUser, user.id)
-        set_cnic(user, C)
-        record(db, user, B, decision="KEEP")  # A different person now uses this ID.
+        # Two changes on the machine that nobody answers: the queued correction is dropped.
+        snapshot(db, connector, [person(C)])
         db.commit()
-        listed = cc.list_jobs(db, state="attention")["items"]
-        assert [row["job_id"] for row in listed] == [first.job_id]
-        assert cc.summary(db)["counts"]["attention"] == 1
-        assert cc.summary(db, connector_id=other.connector_id)["counts"]["attention"] == 0
+        snapshot(db, connector, [person("3520244444444")])
+        db.commit()
+        assert db.get(Job, first.id).wait_code == cc.LEFT_BEHIND
+        assert listed(db) == [first.job_id]
+        assert listed(db, connector_id=connector.connector_id) == [first.job_id]
+        assert listed(db, connector_id=other.connector_id) == []
         # Its punches get another CNIC (corrected by other means): nothing is left to look at.
         for event in events:
             row = db.get(AttendanceEvent, event.id)
             row.cnic_encrypted, row.cnic_lookup_hash = encrypt_cnic(B), cnic_lookup(B)
         db.commit()
-        assert cc.list_jobs(db, state="attention")["items"] == []
-        assert cc.summary(db)["counts"]["attention"] == 0
+        assert listed(db) == []
     # A correction that never started, and the person has its old CNIC again:
     # those punches are where they belong, so there is nothing to look at.
     with pg() as db:
         connector = make_connector(db, mac="e0:72:a1:00:00:63", zone="LF-ZONE-SWAT-04",
                                    serial="PGB1261300063")
         _c, user, undone, _events = start(db, punches=2, in_oracle=oracle, connector=connector)
-        user = db.get(DeviceUser, user.id)
-        set_cnic(user, A)
-        record(db, user, B, decision="KEEP")  # Changed back, leaving past attendance.
+        snapshot(db, connector, [person(C)])  # B -> C on the machine takes it over, and waits.
+        db.commit()
+        assert listed(db) == []
+        snapshot(db, connector, [person(A)])  # C -> A before anyone answered: back at A.
         db.commit()
         assert db.get(Job, undone.id).wait_code == cc.LEFT_BEHIND
-        assert cc.list_jobs(db, state="attention")["items"] == []
+        assert listed(db) == []
     drain(oracle)  # The other device's change finishes; nothing else is due.
     # A correction that had started: listed while a punch it chose is still under the CNIC it saw.
     with pg() as db:
@@ -899,7 +907,54 @@ def test_a_correction_left_behind_is_listed_until_its_punches_are_corrected(pg):
         set_cnic(user, C)
         record(db, user, B, decision="KEEP")
         db.commit()
-        assert [row["job_id"] for row in cc.list_jobs(db, state="attention")["items"]] == [
-            started.job_id]
+        assert listed(db) == [started.job_id]
         assert "2 punches stay under the old CNIC" in cc.serialize(
             db.get(Job, started.id), db)["detail_text"]
+
+
+def test_a_correction_stopped_by_a_different_person_is_listed_only_when_it_had_started(
+    pg, monkeypatch
+):
+    """After "a different person now uses this ID": the card and the list, on PostgreSQL."""
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 1)
+    oracle = FakeOracle()
+    different_person = "Do not use Past CNICs for them"
+    # One that never started: nothing was sent to Oracle, so it needs no look.
+    with pg() as db:
+        connector, user, queued, untouched = start(db, punches=2, in_oracle=oracle)  # A -> B.
+        user = db.get(DeviceUser, user.id)
+        set_cnic(user, C)
+        record(db, user, B, decision="KEEP")  # A different person now uses this ID.
+        db.commit()
+        assert db.get(Job, queued.id).wait_code == cc.LEFT_BEHIND
+        assert different_person in cc.serialize(db.get(Job, queued.id), db)["detail_text"]
+        assert listed(db) == []
+    # One that had started, was paused and then replaced by changes nobody
+    # answered. The last of them is answered "a different person".
+    with pg() as db:
+        connector = make_connector(db, mac="e0:72:a1:00:00:62", zone="LF-ZONE-SWAT-03",
+                                   serial="PGB1261300062")
+        _c, _user, paused, events = start(db, punches=3, in_oracle=oracle, connector=connector)
+    assert step(oracle).worked  # One of three corrected.
+    with pg() as db:
+        connector = db.get(type(connector), connector.id)
+        cc.pause(db, db.get(Job, paused.id), ADMIN)
+        db.commit()
+        snapshot(db, connector, [person(C)])
+        db.commit()
+        snapshot(db, connector, [person("3520244444444")])
+        db.commit()
+        said = cc.serialize(db.get(Job, paused.id), db)["detail_text"]
+        assert said.endswith("2 punches stay under the old CNIC. Use Past CNICs to correct them.")
+        assert listed(db) == [paused.job_id]
+        last = db.scalars(select(Job).order_by(Job.id.desc())).first()
+        cc.decide(db, last, "KEEP", None, ADMIN)
+        db.commit()
+        said = cc.serialize(db.get(Job, paused.id), db)["detail_text"]
+        assert "Use Past CNICs" not in said and different_person in said
+        assert "Oracle may already hold the new CNIC for some of them." in said
+        assert listed(db) == [paused.job_id]
+        assert listed(db, connector_id=connector.connector_id) == [paused.job_id]
+    drain(oracle)
+    assert sorted(oracle.rows[event.event_uid]["cnic"] for event in events) == [A, A, B]
+    assert [oracle.rows[event.event_uid]["cnic"] for event in untouched] == [A, A]
