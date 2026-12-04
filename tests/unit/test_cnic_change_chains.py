@@ -708,6 +708,8 @@ def test_a_change_that_could_not_be_recorded_is_recorded_on_a_later_try(store, m
 def test_a_recording_that_failed_is_dropped_when_the_cnic_moved_on_or_nothing_was_saved(
     store, monkeypatch
 ):
+    real = cc._record
+
     def busy(*_args, **_kwargs):
         raise RuntimeError("no lock in time")
 
@@ -721,7 +723,7 @@ def test_a_recording_that_failed_is_dropped_when_the_cnic_moved_on_or_nothing_wa
         assert not cc._UNRECORDED
         snapshot(db, connector, [person(B)])
         db.commit()
-        monkeypatch.undo()
+        monkeypatch.setattr(cc, "_record", real)
         set_cnic(user_of(db, connector), C)  # Another CNIC by now.
         db.commit()
         assert len(cc._UNRECORDED) == 1 and cc.record_missed() == 0
