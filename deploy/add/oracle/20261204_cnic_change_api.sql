@@ -426,8 +426,8 @@ end slic_zkt_cnic_change_api;~';
       end loop;
     end lock_days;
 
-    -- Read only. Days of the old CNIC's employee whose check-in or check-out
-    -- time is a punch moved by this request: HR corrects those days itself.
+    -- Read only. Days of the employee who has the old CNIC whose check-in or
+    -- check-out time is a punch moved by this request: HR corrects those days.
     function old_employee_days return number is
       l_found t_flags;
       l_times t_flags;
@@ -466,7 +466,7 @@ end slic_zkt_cnic_change_api;~';
                  and h.attendance_date >= trunc(l_low) - 1
                  and h.attendance_date < trunc(l_high) + 1
             ) loop
-              -- The punch's calendar day, or the day before (night shifts).
+              -- The calendar day of the punch, or the day before (night shifts).
               if (a.check_in_time is not null
                   and l_times.exists(to_char(a.check_in_time, 'YYYYMMDDHH24MISS'))
                   and trunc(a.check_in_time) - trunc(a.attendance_date) in (0, 1))
@@ -782,7 +782,7 @@ end slic_zkt_cnic_change_api;~';
   end add_route;
 
   -- ABSENT, SAME (ours and exactly as defined here), DIFFERENT (ours, to be
-  -- defined again) or FOREIGN (the name or the URI prefix is someone else's).
+  -- defined again) or FOREIGN (the name or the URI prefix is not ours).
   -- Read through dynamic SQL: the test database has no ORDS views.
   function rest_state return varchar2 is
     l_named constant varchar2(200) := 'select count(*) from user_ords_modules where ';
@@ -815,8 +815,8 @@ end slic_zkt_cnic_change_api;~';
     return 'DIFFERENT';
   end rest_state;
 
-  -- Removes what this run created, or puts the previous version of this
-  -- script's own package back. Never touches anything else.
+  -- Removes what this run created, or puts back the previous version of the
+  -- package this script made. Never touches anything else.
   procedure undo is
     procedure note(p_text in varchar2) is
     begin

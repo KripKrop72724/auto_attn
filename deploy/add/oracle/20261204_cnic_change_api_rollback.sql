@@ -71,8 +71,8 @@ declare
 begin
   say('schema=' || l_owner);
 
-  -- 1. Look. Nothing is removed unless everything found is the install
-  -- script's own.
+  -- 1. Look. Nothing is removed unless everything found was made by the
+  -- install script.
   l_ords := ords_available;
   if l_ords and count_of(c_modules || 'name = ''add_cnic_change''') > 0 then
     if count_of(c_modules || 'name = ''add_cnic_change'' and uri_prefix = ''/add_cnic_change/''') <> 1

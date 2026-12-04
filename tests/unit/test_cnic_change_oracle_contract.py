@@ -79,6 +79,10 @@ def test_blocks_are_safe_to_paste_into_apex_sql_commands() -> None:
             assert runner.apex_syntax(form) == [], name
             assert runner.sqlplus_hazards(form) == [], name
             assert form.isascii(), name
+        # A comment never holds a lone quote, so no tool that tracks quotes
+        # can lose its place in the block.
+        comments = [line for line in block.split("\n") if line.strip().startswith("--")]
+        assert comments and not [line for line in comments if "'" in line], name
     install = _blocks()["install"]
     # The compact form (no comment lines, no indentation) fits a 32k statement.
     assert len(runner.compact(install)) < runner.COMPACT_LIMIT == 32767
