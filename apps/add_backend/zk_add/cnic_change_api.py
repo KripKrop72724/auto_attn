@@ -53,13 +53,18 @@ _oracle_gave_up_at: float | None = None
 _STATUS = {
     "CNIC_CHANGE_NOT_FOUND": 404,
     "CNIC_CHANGE_USER_NOT_FOUND": 404,
+    "CNIC_CHANGE_DEVICE_NOT_FOUND": 404,
     "CNIC_INVALID": 422,
     "CNIC_CHANGE_INVALID_ACTION": 422,
     "CNIC_CHANGE_INVALID_DATE": 422,
+    "CNIC_CHANGE_INVALID_CURSOR": 422,
     "CNIC_CHANGE_SIGNING_UNAVAILABLE": 503,
 }
 
 Auth = tuple[Session, AdminContext]
+# An idempotency key is plain printable text (no control characters: the
+# database cannot store a NUL, and a key is saved as it was sent).
+KEY_PATTERN = r"^[\x20-\x7e]+$"
 
 
 class CnicChangePreviewRequest(BaseModel):
@@ -68,19 +73,20 @@ class CnicChangePreviewRequest(BaseModel):
 
 class CnicChangeDecisionRequest(BaseModel):
     action: Literal["UPDATE", "KEEP"]
-    # A Pakistan date. Punches before it stay as they are.
+    # A Pakistan date, from the year 2000 up to today (the engine checks it
+    # and refuses in plain words). Punches before it stay as they are.
     from_date: date | None = None
-    idempotency_key: str = Field(min_length=8, max_length=120)
+    idempotency_key: str = Field(min_length=8, max_length=120, pattern=KEY_PATTERN)
 
 
 class CnicChangeActionRequest(BaseModel):
-    idempotency_key: str = Field(min_length=8, max_length=120)
+    idempotency_key: str = Field(min_length=8, max_length=120, pattern=KEY_PATTERN)
 
 
 class CnicChangeManualRequest(BaseModel):
     group_token: str = Field(min_length=1, max_length=200)
     from_date: date | None = None
-    idempotency_key: str = Field(min_length=8, max_length=120)
+    idempotency_key: str = Field(min_length=8, max_length=120, pattern=KEY_PATTERN)
 
 
 def _refusal(code: str, message: str | None = None) -> HTTPException:
@@ -110,8 +116,13 @@ def _refusals(db: Session):
         raise _refusal("CNIC_CHANGE_BUSY") from error
 
 
+def _unstorable(value: str) -> bool:
+    """An ID with a NUL in it: the database cannot even be asked for it."""
+    return "\x00" in value
+
+
 def _job(db: Session, job_id: str) -> CnicChangeJob:
-    job = cc.find_job(db, job_id)
+    job = None if _unstorable(job_id) else cc.find_job(db, job_id)
     if job is None:
         raise _refusal("CNIC_CHANGE_NOT_FOUND")
     return job
@@ -186,7 +197,17 @@ def build_router(
     )
 
     def _user(db: Session, connector_id: str, user_key: str) -> DeviceUser:
-        connector = connector_or_404(db, connector_id)
+        if _unstorable(connector_id):
+            raise _refusal("CNIC_CHANGE_DEVICE_NOT_FOUND")
+        if _unstorable(user_key):
+            raise _refusal("CNIC_CHANGE_USER_NOT_FOUND")
+        try:
+            connector = connector_or_404(db, connector_id)
+        except HTTPException as error:
+            if error.status_code != 404:
+                raise
+            # The same {code, message} shape as every other refusal here.
+            raise _refusal("CNIC_CHANGE_DEVICE_NOT_FOUND") from error
         zkt = connector.zkt_device
         if zkt is None:
             raise _refusal("CNIC_CHANGE_NO_MACHINE")

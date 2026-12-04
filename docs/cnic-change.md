@@ -288,8 +288,20 @@ Answers:
   "group_token": "..."}]}`. A token is good for 15 minutes.
 - A refusal: `{"detail": {"code": "CNIC_CHANGE_...", "message": "<plain
   sentence>"}}` with 409 (the change is not in a state for this action), 404
-  (`CNIC_CHANGE_NOT_FOUND`, `CNIC_CHANGE_USER_NOT_FOUND`) or 422 (a date in
-  the future, a CNIC that is not 13 digits).
+  (`CNIC_CHANGE_NOT_FOUND`, `CNIC_CHANGE_USER_NOT_FOUND`,
+  `CNIC_CHANGE_DEVICE_NOT_FOUND`) or 422 (`CNIC_CHANGE_INVALID_DATE`: a start
+  date before the year 2000 or in the future; `CNIC_INVALID`: a CNIC that is
+  not 13 digits; `CNIC_CHANGE_INVALID_CURSOR`: a `cursor` that is not one the
+  list gave). The 409 refusals that say why past attendance cannot be
+  corrected right now: `CNIC_CHANGED_AGAIN` (the person no longer has the CNIC
+  this change corrects to), `CNIC_CHANGE_USER_NOT_ACTIVE` (the person left the
+  machine), `CNIC_CHANGE_DUPLICATE_CNIC` (the CNIC is also on another person
+  of the machine; `can.decide` is false meanwhile) and
+  `CNIC_CHANGE_DECIDE_FIRST` (a manual start while a change of this person
+  waits for a decision). A job the worker finds in one of the first three
+  states is shown as `WAITING_ORACLE` with that code in `waiting` and the
+  status text "On hold"; the dashboard looks again by itself. An
+  `idempotency_key` is 8 to 120 printable characters.
 
 Job JSON:
 
@@ -356,14 +368,34 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
    and HR's own 5-minute job then builds the attendance.
 4. If the CNIC was changed on the machine itself, the change shows under
    "CNIC changes" as "Waiting for your decision". Pick one of the two choices.
+   Nothing is moved before you answer. If the CNIC is changed again before
+   you answer, the first question is closed and its punches stay where they
+   are; they can still be corrected under "Past CNICs…". When a correction
+   you already started is still running, the card of the new change says so:
+   "Same person" then also finishes that correction.
 5. "Waiting for Oracle" means Oracle did not answer. The dashboard keeps
    trying by itself; "Try again now" asks at once. "Pause" stops a change
    and "Resume" continues it. No punch is lost either way.
 6. "Finished, some punches need a look" lists those punches with the reason
    in plain words. "Try again now" asks Oracle again for the ones that can
-   work now.
-7. If the old CNIC belongs to another employee in HR, the card says how many
+   work now. Two reasons to know: "Oracle could not correct this punch" (Oracle
+   failed on that one punch every time; the others were corrected) and "The
+   dashboard has this punch as delivered, but Oracle does not have it" (the
+   punch was left exactly as it is; tell the dashboard team).
+7. "On hold" means the dashboard will not move punches right now because of
+   the person on the machine: the person's CNIC there is no longer the one
+   this change corrects to, the person was removed from the machine, or the
+   same CNIC is also on another person of that machine. Fix it on the machine.
+   The dashboard checks again by itself, and a CNIC that changed again shows
+   as a new change after the machine's next user list.
+8. If the old CNIC belongs to another employee in HR, the card says how many
    of that employee's days used the moved punches. Ask HR to resync those days.
-8. To correct punches left under an older CNIC, open the person's row menu,
-   "Past CNICs…", and choose "Correct these punches".
-9. To undo a correction, change the CNIC back the same way.
+9. To correct punches left under an older CNIC, open the person's row menu,
+   "Past CNICs…", and choose "Correct these punches". They go to the CNIC the
+   person has now. If a change of this person still waits for your decision,
+   decide that one first. A list that was open while the person's CNIC changed
+   is out of date: open it again.
+10. Choosing "A different person now uses this ID" while an earlier correction
+    for that ID is unfinished stops that correction. Its card then says how
+    many punches stayed under the old CNIC.
+11. To undo a correction, change the CNIC back the same way.
