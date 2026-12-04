@@ -376,6 +376,27 @@ def test_a_lost_answer_and_then_a_third_cnic_finds_the_punches_in_oracle(store):
     assert named == [{A}, {A}, {B}]  # The lost request, then A again, then B.
 
 
+def test_a_change_that_never_started_passes_on_what_it_had_taken_over(store):
+    oracle = FakeOracle()
+    _connector, user, first, events = lost_answer(store, oracle)  # A -> B, Oracle holds B.
+    with store() as db:
+        user = db.get(DeviceUser, user.id)
+        set_cnic(user, C)
+        second = record(db, user, B)  # B -> C: recorded, never started.
+        set_cnic(user, D)
+        third = record(db, user, C)  # C -> D.
+        db.commit()
+        assert [job.status for job in jobs_of(db)] == ["SUPERSEDED", "SUPERSEDED", "QUEUED"]
+        assert second.frozen_at is None
+        assert third.from_hashes == [cnic_lookup(C), cnic_lookup(B), cnic_lookup(A)]
+        assert [job.id for job in cc._carried_on(db, third)] == [first.id]
+    drain(oracle)
+    done = assert_counters(store, third)
+    assert done.status == "COMPLETED" and (done.total_items, done.oracle_updated) == (3, 3)
+    assert in_oracle(oracle, events) == [D, D, D]
+    assert [event_cnic(store, event) for event in events] == [D, D, D]
+
+
 def test_a_punch_only_the_dashboard_failed_to_save_is_found_again_from_past_cnics(
     store, monkeypatch
 ):

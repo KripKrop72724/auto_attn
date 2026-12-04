@@ -3403,17 +3403,24 @@ def explains_older_cnic(session: Session, event: AttendanceEvent, observed_hash:
     punch, the two differ. That is not a conflict between two sources: it is
     the old CNIC of a punch this dashboard corrected. True only when a change
     moved this punch away from exactly that CNIC, and a change gave it the
-    CNIC it carries now. One read by the punch's ID; nothing is written or
-    flushed.
+    CNIC it carries now. One read by the punch's ID, in a savepoint: a fault
+    of this read never breaks the saving of the terminal's record around it
+    (the answer is then False, which is how such a reading was always judged).
     """
+    # What the caller already changed goes to the database first, so an error
+    # in that is not mistaken for one in this read.
+    session.flush()
     try:
-        moves = session.execute(
-            select(Item.before_cnic_lookup_hash, Job.new_cnic_lookup_hash)
-            .join(Job, Job.id == Item.job_id)
-            .where(Item.attendance_event_id == event.id, Item.state.in_(MOVED_STATES))
-        ).all()
+        with session.begin_nested():
+            moves = session.execute(
+                select(Item.before_cnic_lookup_hash, Job.new_cnic_lookup_hash)
+                .join(Job, Job.id == Item.job_id)
+                .where(Item.attendance_event_id == event.id, Item.state.in_(MOVED_STATES))
+            ).all()
     except Exception as exc:
-        logger.warning("CNIC change history of a punch could not be read error=%s", type(exc).__name__)
+        logger.warning(
+            "CNIC change history of a punch could not be read error=%s", type(exc).__name__
+        )
         return False
     return any(before == observed_hash for before, _new in moves) and any(
         new == event.cnic_lookup_hash for _before, new in moves
