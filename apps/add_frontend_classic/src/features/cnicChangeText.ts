@@ -6,30 +6,18 @@ import type { CnicChangeAttentionItem, CnicChangeJob } from '../types'
 export const formatCount = (value: number) => value.toLocaleString('en-US')
 export const punchCount = (count: number) => `${formatCount(count)} ${count === 1 ? 'punch' : 'punches'}`
 
-const dayParts = new Intl.DateTimeFormat('en-US', {
-  day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Karachi',
-})
-const clock = new Intl.DateTimeFormat('en-GB', {
-  hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Karachi',
-})
+// The same date style as dateTime() in App.tsx, so a day reads the same here
+// as on the Attendance page and in the directory.
+const dayStyle = new Intl.DateTimeFormat('en-PK', { dateStyle: 'medium', timeZone: 'Asia/Karachi' })
 const relative = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
 
-/** "3 Mar 2026", in Pakistan time. */
+/** A day in Pakistan time, written like the rest of the dashboard ("03-Mar-2026"). */
 export function formatDay(value?: string | null) {
   const date = value ? new Date(value) : null
-  if (!date || Number.isNaN(date.getTime())) return ''
-  const parts = dayParts.formatToParts(date)
-  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === type)?.value || ''
-  return `${part('day')} ${part('month')} ${part('year')}`
+  return date && !Number.isNaN(date.getTime()) ? dayStyle.format(date) : ''
 }
 
-/** "3 Mar 2026, 09:14", in Pakistan time. */
-export function formatDayTime(value?: string | null) {
-  const dayText = formatDay(value)
-  return dayText && value ? `${dayText}, ${clock.format(new Date(value))}` : ''
-}
-
-/** A Pakistan calendar date ("2026-03-03") as "3 Mar 2026". */
+/** A Pakistan calendar date ("2026-03-03") as a day ("03-Mar-2026"). */
 export const formatCalendarDay = (value?: string | null) =>
   value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? formatDay(`${value}T12:00:00+05:00`) : ''
 
@@ -57,16 +45,23 @@ export function formatWhen(value?: string | null, now = Date.now()) {
 
 export type CnicChangeTone = 'active' | 'waiting' | 'confirmed' | 'notice'
 
-const statusWords: Record<string, { label: string; tone: CnicChangeTone }> = {
-  AWAITING_DECISION: { label: 'Needs your decision', tone: 'waiting' },
-  QUEUED: { label: 'Queued', tone: 'active' },
-  RUNNING: { label: 'Correcting', tone: 'active' },
-  WAITING_ORACLE: { label: 'Waiting for Oracle', tone: 'waiting' },
-  PAUSED: { label: 'Paused', tone: 'notice' },
-  COMPLETED: { label: 'Done', tone: 'confirmed' },
-  COMPLETED_WITH_ATTENTION: { label: 'Done, needs a look', tone: 'waiting' },
-  KEPT: { label: 'Left as it is', tone: 'notice' },
-  SUPERSEDED: { label: 'Replaced by a newer change', tone: 'notice' },
+const unfinishedStatuses = new Set(['AWAITING_DECISION', 'QUEUED', 'RUNNING', 'WAITING_ORACLE', 'PAUSED'])
+export type CnicChangeIcon = 'alert' | 'check' | 'clock' | 'info' | 'pause' | 'refresh'
+
+// The icon says what kind of state it is, not only its colour: a warning sign
+// when the operator has something to do or to look at, a clock only while the
+// dashboard itself waits for Oracle.
+const statusWords: Record<string, { label: string; tone: CnicChangeTone; icon: CnicChangeIcon }> = {
+  AWAITING_DECISION: { label: 'Needs your decision', tone: 'waiting', icon: 'alert' },
+  QUEUED: { label: 'Waiting to start', tone: 'active', icon: 'refresh' },
+  RUNNING: { label: 'Correcting', tone: 'active', icon: 'refresh' },
+  WAITING_ORACLE: { label: 'Waiting for Oracle', tone: 'waiting', icon: 'clock' },
+  PAUSED: { label: 'Paused', tone: 'notice', icon: 'pause' },
+  COMPLETED: { label: 'Done', tone: 'confirmed', icon: 'check' },
+  COMPLETED_WITH_ATTENTION: { label: 'Done, needs a look', tone: 'waiting', icon: 'alert' },
+  KEPT: { label: 'Left as it is', tone: 'notice', icon: 'info' },
+  // Short, so the badge is never cut; the open row says what replaced it.
+  SUPERSEDED: { label: 'Replaced', tone: 'notice', icon: 'info' },
 }
 
 const sentenceCase = (value: string) => {
@@ -76,6 +71,7 @@ const sentenceCase = (value: string) => {
 
 export const statusLabel = (status: string) => statusWords[status]?.label || sentenceCase(status)
 export const statusTone = (status: string): CnicChangeTone => statusWords[status]?.tone || 'notice'
+export const statusIcon = (status: string): CnicChangeIcon => statusWords[status]?.icon || 'info'
 
 const sourceWords: Record<string, string> = {
   OPERATOR_EDIT: 'Changed in the dashboard',
@@ -104,7 +100,8 @@ export function countsInWords(job: CnicChangeJob): string[] {
   if (already) parts.push(`${formatCount(already)} already correct there`)
   if (notSentYet) parts.push(`${formatCount(notSentYet)} fixed before sending to Oracle`)
   if (attention) parts.push(`${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look`)
-  if (remaining) parts.push(`${formatCount(remaining)} left`)
+  // "Still to do", never "left": "left" also means "left as it is" on these screens.
+  if (remaining) parts.push(`${formatCount(remaining)} still to do`)
   return parts
 }
 
@@ -124,7 +121,8 @@ export function countsSummary(job: CnicChangeJob) {
     return job.status === 'KEPT' || job.status === 'SUPERSEDED' ? '' : 'Counting the punches'
   }
   const parts = [punchCount(total)]
-  if (remaining) parts.push(`${formatCount(remaining)} left`)
+  // A change that ended early (replaced, or left as it is) does no more work.
+  if (remaining) parts.push(`${formatCount(remaining)} ${unfinishedStatuses.has(job.status) ? 'still to do' : 'not corrected'}`)
   if (attention) parts.push(`${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look`)
   return parts.join(' · ')
 }
@@ -139,7 +137,7 @@ export function outcomeWords(job: CnicChangeJob) {
   if (job.status === 'COMPLETED_WITH_ATTENTION') {
     return `${formatCount(Math.max(0, total - attention))} corrected, ${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look.`
   }
-  if (job.status === 'KEPT') return 'Past attendance was left as it is.'
+  if (job.status === 'KEPT') return 'Past attendance was left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.'
   if (job.status === 'SUPERSEDED') return 'A newer CNIC change for this person replaced this one.'
   return ''
 }
@@ -168,6 +166,6 @@ export function hrNote(job: CnicChangeJob) {
   const lead = 'The old CNIC belongs to another employee in HR.'
   if (!days) return `${lead} None of their days used these punches so far.`
   return days === 1
-    ? `${lead} 1 of their days used these punches. Ask HR to resync that day.`
-    : `${lead} ${formatCount(days)} of their days used these punches. Ask HR to resync those days.`
+    ? `${lead} 1 of their days used these punches. Ask HR to correct that day (HR calls this a punch resync).`
+    : `${lead} ${formatCount(days)} of their days used these punches. Ask HR to correct those days (HR calls this a punch resync).`
 }

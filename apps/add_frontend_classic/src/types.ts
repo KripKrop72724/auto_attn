@@ -2368,6 +2368,8 @@ export interface CnicChangePreview {
   /** Other machines where a user still has the old CNIC. */
   other_devices: Array<{ connector_id: string | null; device_name: string }>
   oracle_ready: boolean | null
+  /** True when the typed CNIC is the one already saved; null when the answer did not say. */
+  same_cnic: boolean | null
 }
 
 /** An older CNIC that is still on some of a user's punches. */

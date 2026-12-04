@@ -2,7 +2,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useToast } from '../App'
 import type { Device, DeviceUser } from '../types'
-import { PAST_ATTENDANCE_PREVIEW_DELAY_MS } from './CnicChangePastAttendance'
+import {
+  PAST_ATTENDANCE_CHOICE_AFTER_MS, PAST_ATTENDANCE_CLOSE_MS, PAST_ATTENDANCE_PREVIEW_DELAY_MS,
+} from './CnicChangePastAttendance'
 import { UserOperationDialog } from './Users'
 
 const device = {
@@ -65,6 +67,12 @@ const settle = async (ms = 0) => {
 }
 
 const NEW_CNIC = '3520212345671'
+// The saved CNIC of the test person ends in 567-8.
+const SAVED_CNIC = '3520212345678'
+const ORACLE_NOT_READY = 'Oracle is not ready to correct past attendance yet. CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready.'
+const radios = () => screen.queryAllByRole('radio')
+/** True when `first` comes before `second` on the page. */
+const before = (first: Element, second: Element) => Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING)
 const cnicField = () => screen.getByLabelText(/^Replacement CNIC/) as HTMLInputElement
 const typeCnic = (value: string) => fireEvent.change(cnicField(), { target: { value } })
 const block = () => screen.queryByRole('region', { name: 'Past attendance' })
@@ -127,7 +135,7 @@ describe('Past attendance in the edit user form', () => {
     expect(bodyOf(sent[0])).toEqual({ cnic: NEW_CNIC })
     expect(fetchMock.mock.calls.some(([input]) => /\d{13}/.test(String(input)))).toBe(false)
 
-    expect(block()?.textContent).toContain('212 punches are saved under the current CNIC, the first on 3 Mar 2026. 208 are already in Oracle.')
+    expect(block()?.textContent).toContain('212 punches are saved under the current CNIC, the first on 03-Mar-2026. 208 are already in Oracle.')
     expect(screen.getByText('HR already has the new CNIC.')).toBeTruthy()
     await settle(2_000)
     expect(calls(fetchMock, '/cnic-change-preview')).toHaveLength(1)
@@ -209,20 +217,40 @@ describe('Past attendance in the edit user form', () => {
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.getByText(/The current CNIC belongs to another employee in HR\. HR will need to re-check that employee’s days\./)).toBeTruthy()
     expect(block()?.textContent).toContain('Also change it on: LF-ZONE-SWAT-02, BLD9-01.')
+    // The warning sits right above the choice and says which answer fits which case.
+    const warning = screen.getByText('The current CNIC belongs to another employee in HR.').closest('[role="note"]') as HTMLElement
+    expect(warning.className).toContain('pattern-waiting')
+    expect(warning.textContent).toBe('The current CNIC belongs to another employee in HR. If that employee used this user ID before, choose “A different person now uses this ID”. If the old CNIC was simply typed wrong, keep “Same person”; HR then has to correct that employee’s days (HR calls this a punch resync).')
+    expect(warning.nextElementSibling).toBe(screen.getByRole('group', { name: 'Is this still the same person?' }))
+    // The default stays as it is: the warning informs, it does not decide.
+    expect((screen.getByRole('radio', { name: 'Same person. Also correct past attendance' }) as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('keeps the other-employee warning while another CNIC is checked and when Oracle cannot be asked again', async () => {
+    let oracleDown = false
+    stubFetch({ preview: () => response(previewAnswer(oracleDown ? { old_cnic_in_hr: null, new_cnic_in_hr: null } : { old_cnic_in_hr: true })) })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic('3520212345670')
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.getByText('The current CNIC belongs to another employee in HR.')).toBeTruthy()
+    oracleDown = true
+    typeCnic(NEW_CNIC)
+    expect(screen.getByText('The current CNIC belongs to another employee in HR.')).toBeTruthy()
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    // It is a fact about the current CNIC, which did not change.
+    expect(screen.getByText('The current CNIC belongs to another employee in HR.')).toBeTruthy()
   })
 
   it('offers the choice as two radio cards and sends the chosen value with the edit', async () => {
     const fetchMock = stubFetch()
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
-    // The choice is there before the answer arrives.
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     const same = screen.getByRole('radio', { name: 'Same person. Also correct past attendance' }) as HTMLInputElement
     const different = screen.getByRole('radio', { name: 'A different person now uses this ID. Leave past attendance as it is' }) as HTMLInputElement
     expect(same.checked).toBe(true)
     expect(different.checked).toBe(false)
-    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     expect(screen.getByText('The 212 punches move to the new CNIC, in the dashboard and in Oracle.')).toBeTruthy()
 
     fireEvent.click(different)
@@ -261,6 +289,162 @@ describe('Past attendance in the edit user form', () => {
     expect(sent).not.toHaveProperty('past_attendance')
   })
 
+  it('opens with the count still loading, then shows the choice with the answer, and never moves it afterwards', async () => {
+    const answers: Array<(value: Response) => void> = []
+    stubFetch({ preview: () => new Promise<Response>((resolve) => { answers.push(resolve) }) })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic('3520212345670')
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    // While the punches are counted: the heading and a placeholder, no choice yet.
+    expect(block()).not.toBeNull()
+    expect(screen.getByText('Counting the punches saved under the current CNIC…')).toBeTruthy()
+    expect(radios()).toHaveLength(0)
+
+    answers[0](response(previewAnswer({ new_cnic_in_hr: false, other_devices: ['LF-ZONE-SWAT-02'] })))
+    await settle()
+    expect(radios()).toHaveLength(2)
+    const choice = screen.getByRole('group', { name: 'Is this still the same person?' })
+    // What is known about the current CNIC is above the choice…
+    expect(before(screen.getByText(/are saved under the current CNIC/), choice)).toBe(true)
+    expect(before(screen.getByText(/Also change it on:/), choice)).toBe(true)
+    // …and what changes with every typed CNIC is below it, so it cannot push the choice.
+    expect(before(choice, screen.getByText('HR does not have the new CNIC yet.'))).toBe(true)
+
+    typeCnic(NEW_CNIC)
+    // Another CNIC is being checked: the choice and the count stay where they are.
+    expect(radios()).toHaveLength(2)
+    expect(screen.getByRole('group', { name: 'Is this still the same person?' })).toBe(choice)
+    expect(block()?.textContent).toContain('212 punches are saved under the current CNIC')
+    expect(before(choice, screen.getByText('Checking the new CNIC…'))).toBe(true)
+    expect(screen.queryByText('HR does not have the new CNIC yet.')).toBeNull()
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    answers[1](response(previewAnswer()))
+    await settle()
+    expect(before(choice, screen.getByText('HR already has the new CNIC.'))).toBe(true)
+    expect(screen.queryByText('Checking the new CNIC…')).toBeNull()
+  })
+
+  it('does not keep the choice back when the count is slow', async () => {
+    const fetchMock = stubFetch({ preview: () => new Promise<Response>(() => {}) })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(NEW_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS + PAST_ATTENDANCE_CHOICE_AFTER_MS - 1)
+    expect(radios()).toHaveLength(0)
+    await settle(1)
+    expect(radios()).toHaveLength(2)
+    expect((screen.getByRole('radio', { name: 'Same person. Also correct past attendance' }) as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByText('Counting the punches saved under the current CNIC…')).toBeTruthy()
+    fireEvent.click(screen.getByRole('radio', { name: 'A different person now uses this ID. Leave past attendance as it is' }))
+    await save()
+    expect(bodyOf(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH') as unknown[]).past_attendance).toBe('KEEP')
+  })
+
+  it('closes with its content still in place, hidden from assistive technology, then removes it', async () => {
+    stubFetch()
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(NEW_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(radios()).toHaveLength(2)
+    typeCnic(NEW_CNIC.slice(0, 12))
+    // Still drawn for the closing animation, but out of reach.
+    expect(block()).toBeNull()
+    expect(radios()).toHaveLength(0)
+    const inner = document.querySelector('.cnic-change-block-inner') as HTMLElement
+    expect(inner.getAttribute('aria-hidden')).toBe('true')
+    expect(inner.hasAttribute('inert')).toBe(true)
+    expect(inner.querySelector('.cnic-change-past')).not.toBeNull()
+    expect(document.querySelector('.cnic-change-block')?.className).not.toContain('is-open')
+    await settle(PAST_ATTENDANCE_CLOSE_MS)
+    expect(inner.querySelector('.cnic-change-past')).toBeNull()
+    // Typing the digit again opens it at once, with what was known.
+    typeCnic(NEW_CNIC)
+    expect(radios()).toHaveLength(2)
+    expect(inner.hasAttribute('inert')).toBe(false)
+  })
+
+  it('still warns about a new CNIC that HR does not know, and names the other machines, when no punches are saved', async () => {
+    stubFetch({
+      preview: () => response(previewAnswer({
+        total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: false, other_devices: ['LF-ZONE-SWAT-02'],
+      })),
+    })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(NEW_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.getByText('No punches are saved under the current CNIC, so there is no past attendance to correct.')).toBeTruthy()
+    // The one check that catches a mistyped CNIC is not dropped.
+    const warning = screen.getByText('HR does not have the new CNIC yet.').closest('[role="note"]')
+    expect(warning?.textContent).toContain('New punches will wait in Oracle until HR adds this CNIC. You can still save.')
+    expect(warning?.className).toContain('pattern-waiting')
+    expect(document.querySelector('.cnic-change-nothing')?.textContent).toContain('Also change it on: LF-ZONE-SWAT-02.')
+    expect(radios()).toHaveLength(0)
+  })
+
+  it('does not claim "no punches" for a CNIC whose last four digits match the saved one', async () => {
+    // The dashboard answers all zeros when the CNIC already saved is typed again.
+    stubFetch({ preview: () => response(previewAnswer({ total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: null, old_cnic_in_hr: null })) })
+    const view = render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(SAVED_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.getByText('There is no past attendance to correct: either this is the CNIC already saved (its last four digits match), or no punches are saved under the current CNIC.')).toBeTruthy()
+    expect(screen.queryByText(/^No punches are saved under the current CNIC/)).toBeNull()
+    // Oracle was not asked about a CNIC that is probably unchanged: no line about it.
+    expect(screen.queryByText(/Oracle could not be asked/)).toBeNull()
+    view.unmount()
+
+    // When the dashboard says outright that it is the same CNIC, so does the form.
+    stubFetch({ preview: () => response(previewAnswer({ total: 0, in_oracle: 0, first_at: null, last_at: null, same_cnic: true, new_cnic_in_hr: false })) })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(SAVED_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.getByText('This is the CNIC already saved for this person, so there is no past attendance to correct.')).toBeTruthy()
+    expect(screen.queryByText('HR does not have the new CNIC yet.')).toBeNull()
+  })
+
+  it('never reuses a "no punches" answer for the next CNIC: a failed count shows the note and the choice', async () => {
+    let mode: 'same' | 'fail' | 'count' = 'same'
+    const fetchMock = stubFetch({
+      preview: () => (mode === 'fail'
+        ? response({ detail: 'gateway' }, 502)
+        : response(previewAnswer(mode === 'same' ? { total: 0, in_oracle: 0, first_at: null, last_at: null } : {}))),
+    })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(SAVED_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.getByText(/There is no past attendance to correct/)).toBeTruthy()
+    expect(radios()).toHaveLength(0)
+
+    mode = 'fail'
+    typeCnic(NEW_CNIC)
+    // Nothing is known about this CNIC yet: the earlier sentence is gone at once.
+    expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
+    expect(block()?.textContent).toContain('The dashboard is busy right now. Try again in a moment. You can still save. Past attendance is corrected unless you choose otherwise above.')
+    // The operator sees the choice before the edit is sent with its default.
+    expect(radios()).toHaveLength(2)
+    await save()
+    expect(bodyOf(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH') as unknown[])).toMatchObject({ cnic: NEW_CNIC, past_attendance: 'UPDATE' })
+  })
+
+  it('keeps a real punch count, not a later "no punches" answer, while the next CNIC is checked', async () => {
+    let zero = false
+    stubFetch({ preview: () => response(previewAnswer(zero ? { total: 0, in_oracle: 0, first_at: null, last_at: null } : {})) })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(NEW_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(block()?.textContent).toContain('212 punches are saved under the current CNIC')
+    zero = true
+    typeCnic(SAVED_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.getByText(/There is no past attendance to correct/)).toBeTruthy()
+    zero = false
+    typeCnic('3520212345670')
+    expect(block()?.textContent).toContain('212 punches are saved under the current CNIC')
+    expect(radios()).toHaveLength(2)
+    expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
+  })
+
   it('collapses to one quiet line when no punches are saved under the current CNIC', async () => {
     stubFetch({ preview: () => response(previewAnswer({ total: 0, in_oracle: 0, first_at: null, last_at: null })) })
     render(<Harness state={{ mode: 'edit', user: user() }} />)
@@ -290,8 +474,10 @@ describe('Past attendance in the edit user form', () => {
     const view = render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    const text = 'Past attendance cannot be corrected in Oracle yet. Changes are saved and will be corrected automatically once it is ready.'
+    const text = ORACLE_NOT_READY
     expect(screen.getAllByText(text)).toHaveLength(1)
+    // Below the choice, so it cannot push the choice when it arrives.
+    expect(before(screen.getByRole('group', { name: 'Is this still the same person?' }), screen.getByText(text))).toBe(true)
     view.unmount()
 
     // The preview itself can say it too.

@@ -20,7 +20,8 @@
 .cnic-change-bar-value { min-width: 4ch; color: var(--text); font-size: 13px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
 
 .cnic-change-status { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
-.cnic-change-status strong { margin-right: 6px; }
+/* The gap between the headline and its detail is a real space in the text. */
+.cnic-change-status strong { margin-right: 2px; }
 .cnic-change-status span { color: var(--text-secondary); }
 
 .cnic-change-counts { display: flex; flex-wrap: wrap; margin: 0; padding: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.6; list-style: none; font-variant-numeric: tabular-nums; }
@@ -56,9 +57,13 @@
 .cnic-change-past-head { display: flex; align-items: center; gap: 12px; }
 .cnic-change-past-head h3 { margin: 0; font-size: 15px; }
 .cnic-change-past-head p { margin: 1px 0 0; color: var(--text-secondary); font-size: 13px; }
-/* Room for the count (two lines) and one HR line is kept while the answer
-   loads, so the choice below does not move when it arrives. */
-.cnic-change-past-facts { min-height: 72px; display: grid; align-content: start; gap: 8px; }
+/* Above the choice: what is known about the current CNIC. It is the same
+   whatever new CNIC is typed, so the choice below it does not move. */
+.cnic-change-past-facts { display: grid; align-content: start; gap: 8px; }
+.cnic-change-past-facts:empty { display: none; }
+/* Below the choice: what is known about the CNIC typed now. One line is
+   always kept, so the form below does not jump while a CNIC is checked. */
+.cnic-change-new-facts { min-height: 20px; display: grid; align-content: start; gap: 8px; }
 .cnic-change-past-count { margin: 0; color: var(--text); font-size: 14px; line-height: 1.55; }
 .cnic-change-past-count strong { font-variant-numeric: tabular-nums; }
 .cnic-change-fact { display: flex; align-items: flex-start; gap: 8px; margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
@@ -66,13 +71,16 @@
 .cnic-change-fact > span { min-width: 0; overflow-wrap: anywhere; }
 .cnic-change-fact.is-good > svg { color: var(--positive); }
 .cnic-change-fact.is-pending > svg { animation: spin 1s linear infinite; }
-.cnic-change-skeleton { display: grid; gap: 10px; margin: 0; padding: 5px 0; }
+/* A fixed height while the punches are counted. */
+.cnic-change-skeleton { height: 72px; box-sizing: border-box; display: grid; align-content: center; gap: 10px; margin: 0; padding: 5px 0; }
 .cnic-change-skeleton i { height: 12px; border-radius: var(--radius-full); background: linear-gradient(90deg, var(--surface-sunken) 25%, #f7f8fa 50%, var(--surface-sunken) 75%); background-size: 200% 100%; animation: cnic-change-shimmer 1.4s linear infinite; }
 .cnic-change-skeleton i:nth-child(3) { width: 78%; }
 .cnic-change-skeleton i:last-child { width: 46%; }
 @keyframes cnic-change-shimmer { to { background-position: -200% 0; } }
 .cnic-change-quiet { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 10px 12px; border-radius: var(--radius-md); color: var(--text-secondary); background: var(--surface-subtle); font-size: 13px; line-height: 1.5; }
-.cnic-change-quiet > svg { width: 15px; height: 15px; margin-top: 2px; color: var(--text-tertiary); }
+.cnic-change-quiet > svg { width: 15px; height: 15px; flex: none; margin-top: 2px; color: var(--text-tertiary); }
+.cnic-change-quiet > span { min-width: 0; overflow-wrap: anywhere; }
+.cnic-change-nothing { display: grid; gap: 8px; }
 
 .cnic-change-choices { min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; padding: 0; border: 0; }
 .cnic-change-choices legend { margin-bottom: 8px; padding: 0; color: var(--text); font-size: 13px; font-weight: 600; }
@@ -95,17 +103,26 @@
 .cnic-change-cards:focus { outline: none; }
 .cnic-change-cards:focus-visible { outline: 2px solid var(--brand); outline-offset: 4px; }
 /* Sits on the top edge of the first card, so nothing moves when it comes and goes. */
-.cnic-change-reconnecting { position: absolute; top: -10px; right: 16px; z-index: 1; max-width: calc(100% - 32px); height: 20px; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 0 8px; overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--radius-full); color: var(--text-secondary); background: var(--surface); font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
+.cnic-change-reconnecting { position: absolute; top: -10px; right: 16px; z-index: 1; max-width: calc(100% - 32px); height: 20px; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-full); color: var(--text-secondary); background: var(--surface); font-size: 11px; white-space: nowrap; }
 .cnic-change-reconnecting svg { width: 12px; height: 12px; flex: none; animation: spin 1.2s linear infinite; }
+/* The words are in their own box, so they end in "…" when the pill is too narrow. */
+.cnic-change-reconnecting > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .cnic-change-card { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: start; gap: 12px 16px; padding: 18px 20px; border: 1px solid var(--tone-border, var(--border)); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-xs); }
+/* A card takes the keyboard focus when its pressed button goes away. */
+.cnic-change-card:focus { outline: none; }
+.cnic-change-card:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .cnic-change-card-main { min-width: 0; display: grid; gap: 10px; }
 .cnic-change-card-head { min-width: 0; display: grid; justify-items: start; gap: 4px; }
 .cnic-change-card-head .eyebrow { margin: 0; }
 .cnic-change-card-head h3 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.cnic-change-card-from { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .cnic-change-card-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .cnic-change-card-actions .icon-button { width: var(--control-height-sm); min-height: var(--control-height-sm); border: 0; color: var(--text-tertiary); background: transparent; }
 .cnic-change-card-actions .icon-button:hover { color: var(--text); background: var(--surface-hover); }
 .cnic-change-card-actions .icon-button svg { width: 16px; height: 16px; }
+/* The changes that got no card of their own. */
+.cnic-change-more { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin: 0; padding: 10px 20px; border: 1px dashed var(--border-strong); border-radius: var(--radius-lg); color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.cnic-change-more > span { min-width: 0; flex: 1 1 200px; }
 
 /* Section ---------------------------------------------------------------- */
 .cnic-change-section > .cnic-change-oracle-note { margin: 16px 20px; }
@@ -124,7 +141,9 @@
 .cnic-change-row-head > svg { width: 16px; height: 16px; color: var(--text-tertiary); transition: transform var(--motion-content) var(--ease-corporate); }
 .cnic-change-row-head[aria-expanded="true"] > svg { color: var(--accent); transform: rotate(90deg); }
 .cnic-change-row-head > span { min-width: 0; }
-.cnic-change-row-person strong, .cnic-change-row-person small, .cnic-change-row-origin > span, .cnic-change-row-origin small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Names, the source and who made the change wrap onto a second line. They are
+   never cut: two people can share their first names. */
+.cnic-change-row-person strong, .cnic-change-row-person small, .cnic-change-row-origin > span, .cnic-change-row-origin small { display: block; overflow-wrap: anywhere; }
 .cnic-change-row-person strong { font-size: 14px; }
 .cnic-change-row-origin > span { font-size: 13px; }
 .cnic-change-row-head small { color: var(--text-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -198,6 +217,17 @@
   .cnic-change-waiting { grid-template-columns: 16px minmax(0, 1fr); align-items: start; }
   .cnic-change-waiting > svg { margin-top: 2px; }
   .cnic-change-waiting .button { grid-column: 1 / -1; width: 100%; }
+  .cnic-change-more { padding: 10px 16px; }
+  .cnic-change-more .button { width: 100%; }
+  /* The punches that need a look: time and punch on one line, the reason in
+     full under them. The column titles stay for screen readers only. */
+  .cnic-change-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .cnic-change-table, .cnic-change-table caption, .cnic-change-table tbody { display: block; }
+  .cnic-change-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .cnic-change-table td:nth-child(3) { grid-column: 1 / -1; padding-top: 0; overflow-wrap: anywhere; }
+  .cnic-change-table td:first-child, .cnic-change-table td:nth-child(2) { white-space: normal; }
+  .cnic-change-table tbody tr + tr td { border-top: 0; }
+  .cnic-change-table tbody tr + tr { border-top: 1px solid var(--border); }
   .cnic-change-card { grid-template-columns: minmax(0, 1fr); }
   .cnic-change-card > .command-symbol { display: none; }
   .cnic-change-choices { grid-template-columns: minmax(0, 1fr); }

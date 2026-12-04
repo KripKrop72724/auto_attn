@@ -12,7 +12,9 @@ export type {
 
 // Every call for "CNIC change" lives here (contract: docs/cnic-change.md), so
 // paths and field names can be adjusted in one place. Answers are read
-// defensively: a missing optional field never breaks a screen.
+// defensively: a missing optional field never breaks a screen. An answer whose
+// shape is not known at all is an error, never an empty list: "nothing here"
+// must only be said when the dashboard really said so.
 
 const root = '/api/v2/cnic-changes'
 const userPath = (connectorId: string, userKey: string) =>
@@ -46,6 +48,21 @@ const time = (value: unknown) => (typeof value === 'string' && !Number.isNaN(Dat
 const day = (value: unknown) => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null)
 const cursor = (value: unknown) => (typeof value === 'string' && value ? value : typeof value === 'number' ? value : null)
 const firstDefined = (...values: unknown[]) => values.find((value) => value !== undefined && value !== null)
+const unreadable = () => new ApiError(502, 'The dashboard sent an answer that could not be read.')
+
+/**
+ * The array of a list answer: the answer itself, or the one under a known key
+ * (`items` is what the dashboard sends; `rows` and `jobs` are read too).
+ * Anything else cannot be read and is refused.
+ */
+function listArray(value: unknown, keys: string[]): unknown[] {
+  if (Array.isArray(value)) return value
+  const body = record(value)
+  for (const key of keys) {
+    if (Array.isArray(body[key])) return body[key] as unknown[]
+  }
+  throw unreadable()
+}
 
 const unfinished = new Set(['AWAITING_DECISION', 'QUEUED', 'RUNNING', 'WAITING_ORACLE', 'PAUSED'])
 
@@ -130,10 +147,8 @@ const jobRows = (value: unknown): CnicChangeJob[] =>
     .map(normalizeCnicChangeJob)
     .filter((job): job is CnicChangeJob => Boolean(job))
 
-function normalizeList(value: unknown): CnicChangeList {
-  if (Array.isArray(value)) return { rows: jobRows(value), next_cursor: null }
-  const body = record(value)
-  return { rows: jobRows(firstDefined(body.rows, body.jobs)), next_cursor: cursor(body.next_cursor) }
+export function normalizeCnicChangeList(value: unknown): CnicChangeList {
+  return { rows: jobRows(listArray(value, ['items', 'rows', 'jobs'])), next_cursor: cursor(record(value).next_cursor) }
 }
 
 function normalizeItem(value: unknown): CnicChangeAttentionItem {
@@ -183,6 +198,9 @@ export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
   const punches = record(body.punches)
   const oracle = record(body.oracle)
   const others = Array.isArray(body.other_devices) ? body.other_devices : []
+  // Without a punch count the answer says nothing: reading it as "no punches"
+  // would hide the choice about past attendance.
+  if (typeof firstDefined(body.total, punches.total) !== 'number') throw unreadable()
   return {
     total: count(firstDefined(body.total, punches.total)),
     in_oracle: count(firstDefined(body.in_oracle, punches.in_oracle)),
@@ -201,14 +219,14 @@ export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
       })
       .filter((item) => item.device_name),
     oracle_ready: flag(firstDefined(body.oracle_ready, oracle.ready)),
+    same_cnic: flag(body.same_cnic),
   }
 }
 
-function normalizePastCnics(value: unknown): PastCnicList {
-  const body = Array.isArray(value) ? { rows: value } : record(value)
-  const rows = Array.isArray(body.rows) ? body.rows : []
+export function normalizePastCnics(value: unknown): PastCnicList {
+  const rows = listArray(value, ['items', 'rows', 'groups'])
   return {
-    current_cnic_masked: textOrNull(body.current_cnic_masked),
+    current_cnic_masked: textOrNull(record(value).current_cnic_masked),
     rows: rows
       .map((item): PastCnicGroup => {
         const row = record(item)
@@ -240,7 +258,7 @@ export const listCnicChanges = (
     signal?: AbortSignal
   },
 ) => api<unknown>(`${root}${queryString({ connector_id: connectorId, state, limit, cursor: after })}`, { signal })
-  .then(normalizeList)
+  .then(normalizeCnicChangeList)
 
 export const fetchCnicChangeSummary = (signal?: AbortSignal) =>
   api<unknown>(`${root}/summary`, { signal }).then(normalizeCnicChangeSummary)
@@ -251,7 +269,7 @@ export const fetchCnicChange = async (
   { cursor: after, signal }: { cursor?: string | number | null; signal?: AbortSignal } = {},
 ) => {
   const detail = normalizeDetail(await api<unknown>(`${root}/${encodeURIComponent(jobId)}${queryString({ cursor: after })}`, { signal }))
-  if (!detail) throw new ApiError(502, 'The dashboard sent an answer that could not be read.')
+  if (!detail) throw unreadable()
   return detail
 }
 
@@ -283,38 +301,38 @@ export const startManualCnicChange = (
   body: { group_token: string; from_date: string | null; idempotency_key: string },
 ) => post(`${userPath(connectorId, userKey)}/cnic-changes`, body)
 
-export const ORACLE_NOT_READY_TEXT = 'Past attendance cannot be corrected in Oracle yet. Changes are saved and will be corrected automatically once it is ready.'
+export const ORACLE_NOT_READY_TEXT = 'Oracle is not ready to correct past attendance yet. CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready.'
 
-// Plain words for the server's refusal codes.
+const LIST_OUT_OF_DATE = 'This list is out of date. Close it and open Past CNICs again.'
+const ORACLE_NOT_ANSWERING = 'Oracle is not answering right now. The dashboard keeps trying by itself.'
+
+// Plain words for the dashboard's refusal codes (zk_add/cnic_change.py). They
+// are used when a refusal arrives as a bare code; a refusal that carries its
+// own sentence for a code not listed here shows that sentence.
 const refusals: Record<string, string> = {
   CNIC_CHANGE_NOT_FOUND: 'This CNIC change is no longer in the dashboard. Refresh the list.',
-  JOB_NOT_FOUND: 'This CNIC change is no longer in the dashboard. Refresh the list.',
-  USER_NOT_FOUND: 'This person is no longer on this machine. Refresh the list.',
-  ALREADY_DECIDED: 'Someone has already decided this change.',
-  NOT_AWAITING_DECISION: 'This change is not waiting for a decision any more.',
-  NOT_PAUSABLE: 'This change is not running, so it cannot be paused.',
-  NOT_RUNNING: 'This change is not running, so it cannot be paused.',
-  NOT_PAUSED: 'This change is not paused, so there is nothing to resume.',
-  NOT_WAITING: 'This change is not waiting for Oracle, so there is nothing to try again.',
-  ALREADY_FINISHED: 'This change has already finished.',
-  JOB_FINISHED: 'This change has already finished.',
-  SUPERSEDED: 'A newer CNIC change for this person replaced this one.',
-  CHANGE_IN_PROGRESS: 'Another CNIC change for this person is still running. Wait for it to finish, then try again.',
-  UNFINISHED_CHANGE_EXISTS: 'Another CNIC change for this person is still running. Wait for it to finish, then try again.',
-  GROUP_TOKEN_INVALID: 'This list is out of date. Close it and open Past CNICs again.',
-  GROUP_TOKEN_EXPIRED: 'This list is out of date. Close it and open Past CNICs again.',
-  GROUP_CHANGED: 'These punches changed while the list was open. Close it and open Past CNICs again.',
-  NO_PUNCHES: 'No punches carry that CNIC any more, so there is nothing to correct.',
-  CNIC_UNCHANGED: 'This is the CNIC already saved for this person, so nothing changes.',
-  SAME_CNIC: 'This is the CNIC already saved for this person, so nothing changes.',
-  CNIC_MISSING: 'This person has no CNIC saved yet, so there is no past attendance to correct.',
-  NO_CURRENT_CNIC: 'This person has no CNIC saved yet, so there is no past attendance to correct.',
-  INVALID_CNIC: 'A CNIC has exactly 13 digits.',
-  INVALID_FROM_DATE: 'Pick a start date that is today or earlier.',
-  FROM_DATE_IN_FUTURE: 'Pick a start date that is today or earlier.',
-  ORACLE_NOT_READY: ORACLE_NOT_READY_TEXT,
+  CNIC_CHANGE_NOT_AWAITING_DECISION: 'This change is not waiting for a decision any more.',
+  CNIC_CHANGE_INVALID_ACTION: 'Choose to correct past attendance or to leave it as it is.',
+  CNIC_CHANGE_INVALID_DATE: 'Pick a start date that is today or earlier.',
+  CNIC_CHANGE_CANNOT_PAUSE: 'This change is not running, so it cannot be paused.',
+  CNIC_CHANGE_CANNOT_RESUME: 'This change is not paused, so there is nothing to resume.',
+  CNIC_CHANGE_CANNOT_RETRY: 'This change cannot be tried again.',
+  CNIC_CHANGE_PAUSED: 'This change is paused. Resume it first.',
+  CNIC_CHANGE_NOTHING_TO_RETRY: 'Nothing in this change can be tried again.',
+  CNIC_CHANGE_NEWER_CHANGE: 'This person’s CNIC was changed again later. Use the newer change.',
+  CNIC_CHANGE_USER_NOT_ACTIVE: 'This person is no longer on this machine. Refresh the list.',
+  CNIC_CHANGE_NO_CNIC: 'This person has no CNIC saved yet, so there is no past attendance to correct.',
+  CNIC_INVALID: 'A CNIC has exactly 13 digits.',
+  CNIC_CHANGE_TOKEN_INVALID: LIST_OUT_OF_DATE,
+  CNIC_CHANGE_TOKEN_EXPIRED: LIST_OUT_OF_DATE,
+  CNIC_CHANGE_NOT_RECORDED: 'The dashboard could not start this change. Try again.',
+  CNIC_CHANGE_SIGNING_UNAVAILABLE: 'The dashboard cannot start a change by hand right now. Try again later.',
+  CNIC_CHANGE_DISABLED: 'Correcting past attendance is switched off on this dashboard.',
+  ORACLE_SIDE_NOT_INSTALLED: ORACLE_NOT_READY_TEXT,
+  ORACLE_SIDE_NOT_READY: ORACLE_NOT_READY_TEXT,
   NOT_READY: ORACLE_NOT_READY_TEXT,
-  ORDS_UNAVAILABLE: 'Oracle is not answering right now. The dashboard keeps trying by itself.',
+  ORDS_UNAVAILABLE: ORACLE_NOT_ANSWERING,
+  ORDS_BUSY: ORACLE_NOT_ANSWERING,
   BACKUP_READ_ONLY: 'This is a backup device. Make this change on its main device.',
   IDEMPOTENCY_KEY_REUSED: 'This request was already used for a different action. Try again.',
 }
