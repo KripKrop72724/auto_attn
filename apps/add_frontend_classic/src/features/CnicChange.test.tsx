@@ -73,7 +73,8 @@ type ApiState = {
 
 /**
  * A small stand-in for the CNIC change API. Tests change `state` to move time
- * on. Lists are answered the way the dashboard does: {items, next_cursor}.
+ * on. Lists are answered the way the dashboard's route does (zk_add/
+ * cnic_change_api.py, docs/cnic-change.md "Answers"): {rows, next_cursor}.
  */
 function stubApi(initial: Partial<ApiState> = {}, extra?: (path: string, init?: RequestInit) => Response | Promise<Response> | undefined) {
   const state: ApiState = {
@@ -90,15 +91,15 @@ function stubApi(initial: Partial<ApiState> = {}, extra?: (path: string, init?: 
       const which = url.searchParams.get('state')
       if (which === 'active') {
         if (state.failActive) return response({ detail: 'down' }, 503)
-        if (url.searchParams.has('cursor')) return response({ items: state.activeOlder, next_cursor: null })
-        return response({ items: state.active, next_cursor: state.activeOlder.length ? 'older' : null })
+        if (url.searchParams.has('cursor')) return response({ rows: state.activeOlder, next_cursor: null })
+        return response({ rows: state.active, next_cursor: state.activeOlder.length ? 'older' : null })
       }
-      if (which === 'awaiting') return response({ items: state.awaiting, next_cursor: state.awaitingCursor })
-      if (which === 'attention') return response({ items: state.attention, next_cursor: null })
+      if (which === 'awaiting') return response({ rows: state.awaiting, next_cursor: state.awaitingCursor })
+      if (which === 'attention') return response({ rows: state.attention, next_cursor: null })
       if (state.failAll) return response({ detail: 'down' }, 503)
       return url.searchParams.has('cursor')
-        ? response({ items: state.pageTwo, next_cursor: null })
-        : response({ items: state.all, next_cursor: state.nextCursor })
+        ? response({ rows: state.pageTwo, next_cursor: null })
+        : response({ rows: state.all, next_cursor: state.nextCursor })
     }
     if (url.pathname.startsWith('/api/v2/cnic-changes/')) {
       const [jobId, action] = url.pathname.slice('/api/v2/cnic-changes/'.length).split('/')
@@ -1528,7 +1529,7 @@ describe('CNIC changes section: staying true to the dashboard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Needs a decision' }))
     expect(await screen.findByText('Nothing here')).toBeTruthy()
     await act(async () => {
-      late(response({ items: [older], next_cursor: 'cursor-12' }))
+      late(response({ rows: [older], next_cursor: 'cursor-12' }))
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
     // Neither its rows nor its cursor reach the list that is on screen now.
@@ -1784,6 +1785,120 @@ describe('CNIC changes: agreeing with what the dashboard sends', () => {
     expect(cards).toHaveLength(1)
     expect(within(cards[0]).queryByText('CNIC change finished')).toBeNull()
     expect(within(cards[0]).getByText('Correcting past attendance')).toBeTruthy()
+  })
+
+  it('gives the card to the change that took over, not to the one it replaced, when both ended at the same moment', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    // A change found on the machine waits for a decision.
+    const earlier = awaitingJob()
+    const { state } = stubApi({ active: [earlier], awaiting: [earlier] })
+    const view = render(<CardsHarness />)
+    await settle()
+    expect(within(screen.getByRole('article', { name: 'Sana Gul' })).getByText('Waiting for your decision')).toBeTruthy()
+
+    // The operator saves another CNIC for this person with "A different person
+    // now uses this ID". The dashboard ends the earlier change as replaced and
+    // records the new one as left as it is, both with the very same finish time.
+    const at = ago(2_000)
+    const replaced = awaitingJob({
+      status: 'SUPERSEDED', status_text: 'Replaced by a newer change', detail_text: 'A newer CNIC change for this person took over.',
+      finished_at: at, updated_at: at, can: settled,
+    })
+    const kept = awaitingJob({
+      job_id: 'job-kept', source: 'OPERATOR_EDIT', status: 'KEPT', status_text: 'Past attendance left as it is',
+      detail_text: 'Past attendance stays under the old CNIC.', decision: 'KEEP', decided_by: 'StateHealthAdmin', decided_at: at,
+      old_cnic_masked: '*****-****333-4', new_cnic_masked: '*****-****555-6',
+      created_at: at, created_by: 'StateHealthAdmin', finished_at: at, updated_at: at, can: settled,
+    })
+    state.active = []
+    state.awaiting = []
+    state.all = [kept, replaced]
+    state.details['job-await'] = { job: replaced, items: [] }
+    view.rerender(<CardsHarness revision={1} />)
+    await settle(5_000)
+    // One card, and it is the new change's: what the operator just chose.
+    const cards = screen.getAllByRole('article')
+    expect(cards).toHaveLength(1)
+    expect(within(cards[0]).getByText('CNIC change finished')).toBeTruthy()
+    expect(within(cards[0]).getByText(/^Past attendance was left as it is\./)).toBeTruthy()
+    expect(seen(cards[0])).toContain('*****-****333-4')
+    expect(seen(cards[0])).toContain('*****-****555-6')
+    expect(screen.queryByText('A newer CNIC change for this person replaced this one.')).toBeNull()
+    // Dismissed: the replaced change is not brought up in its place.
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss the finished change for Sana Gul' }))
+    view.rerender(<CardsHarness revision={2} />)
+    await settle(5_000)
+    expect(screen.queryByRole('article')).toBeNull()
+  })
+
+  it('still says that a change was replaced when the change that took over is not finished and has its own card', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    const earlier = awaitingJob()
+    const { state } = stubApi({ active: [earlier], awaiting: [earlier] })
+    const view = render(<CardsHarness />)
+    await settle()
+    const at = ago(2_000)
+    const replaced = awaitingJob({ status: 'SUPERSEDED', status_text: 'Replaced by a newer change', finished_at: at, updated_at: at, can: settled })
+    const taking = job({
+      job_id: 'job-new', status: 'QUEUED', status_text: 'Waiting to start', detail_text: '', progress_percent: 0,
+      user: { user_key: 'user-two', user_id: '2051', display_name: 'Sana Gul' },
+      old_cnic_masked: '*****-****333-4', new_cnic_masked: '*****-****555-6', created_at: at, started_at: null, updated_at: at,
+      counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 },
+    })
+    state.active = [taking]
+    state.awaiting = []
+    state.all = [taking, replaced]
+    state.details['job-await'] = { job: replaced, items: [] }
+    view.rerender(<CardsHarness revision={1} />)
+    await settle(5_000)
+    const cards = screen.getAllByRole('article')
+    expect(cards).toHaveLength(2)
+    expect(within(cards[0]).getByText('Waiting to start')).toBeTruthy()
+    expect(within(cards[1]).getByText('A newer CNIC change for this person replaced this one.')).toBeTruthy()
+  })
+
+  it('does not bring a dismissed card back when another machine is picked and this one is picked again', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    // Only the first machine has a change.
+    stubApi({ all: [quick()] }, (path) => (
+      new URL(path, 'https://add.test').searchParams.get('connector_id') === 'connector-two' ? response({ rows: [], next_cursor: null }) : undefined
+    ))
+    const view = render(<CardsHarness />)
+    await settle()
+    expect(within(screen.getByRole('article', { name: 'Hamid Khan' })).getByText('All 12 punches now carry the new CNIC.')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss the finished change for Hamid Khan' }))
+    expect(screen.queryByRole('article')).toBeNull()
+
+    view.rerender(<CardsHarness connector="connector-two" />)
+    await settle()
+    expect(screen.queryByRole('article')).toBeNull()
+    // Back within the minute: the change is still among the newest, and it was dismissed.
+    view.rerender(<CardsHarness connector="connector-one" />)
+    await settle()
+    expect(screen.queryByRole('article')).toBeNull()
+    view.rerender(<CardsHarness connector="connector-one" revision={1} />)
+    await settle(5_000)
+    expect(screen.queryByRole('article')).toBeNull()
+  })
+
+  it('shows a finished card again that was only left behind, not dismissed, when its machine is picked again', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    stubApi({ all: [quick()] }, (path) => (
+      new URL(path, 'https://add.test').searchParams.get('connector_id') === 'connector-two' ? response({ rows: [], next_cursor: null }) : undefined
+    ))
+    const view = render(<CardsHarness />)
+    await settle()
+    expect(screen.getByRole('article', { name: 'Hamid Khan' })).toBeTruthy()
+    view.rerender(<CardsHarness connector="connector-two" />)
+    await settle()
+    expect(screen.queryByRole('article')).toBeNull()
+    view.rerender(<CardsHarness connector="connector-one" />)
+    await settle()
+    expect(screen.getByRole('article', { name: 'Hamid Khan' })).toBeTruthy()
   })
 
   it('shows the cards without waiting for the answer about Oracle, which can take seconds', async () => {

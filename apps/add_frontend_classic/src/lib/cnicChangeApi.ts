@@ -52,8 +52,8 @@ const unreadable = () => new ApiError(502, 'The dashboard sent an answer that co
 
 /**
  * The array of a list answer: the answer itself, or the one under a known key
- * (`items` is what the dashboard sends; `rows` and `jobs` are read too).
- * Anything else cannot be read and is refused.
+ * (`rows` is what the dashboard's routes send; `items`, `jobs` and `groups`
+ * are read too). Anything else cannot be read and is refused.
  */
 function listArray(value: unknown, keys: string[]): unknown[] {
   if (Array.isArray(value)) return value
@@ -148,7 +148,7 @@ const jobRows = (value: unknown): CnicChangeJob[] =>
     .filter((job): job is CnicChangeJob => Boolean(job))
 
 export function normalizeCnicChangeList(value: unknown): CnicChangeList {
-  return { rows: jobRows(listArray(value, ['items', 'rows', 'jobs'])), next_cursor: cursor(record(value).next_cursor) }
+  return { rows: jobRows(listArray(value, ['rows', 'items', 'jobs'])), next_cursor: cursor(record(value).next_cursor) }
 }
 
 function normalizeItem(value: unknown): CnicChangeAttentionItem {
@@ -237,7 +237,7 @@ const unchangedCnicPreview = (): CnicChangePreview => ({
 })
 
 export function normalizePastCnics(value: unknown): PastCnicList {
-  const rows = listArray(value, ['items', 'rows', 'groups'])
+  const rows = listArray(value, ['rows', 'items', 'groups'])
   return {
     current_cnic_masked: textOrNull(record(value).current_cnic_masked),
     rows: rows
@@ -260,11 +260,16 @@ export function normalizePastCnics(value: unknown): PastCnicList {
  * What correcting past attendance would touch. The CNIC travels in the body,
  * never in a URL. The dashboard refuses the CNIC the person already has (409
  * CNIC_UNCHANGED); that is not a failure, it is the answer "the same CNIC".
+ * So `same_cnic` is always said here: the dashboard answers only for a CNIC
+ * that is not the saved one, and an answer that does not say is read as that.
  */
 export const previewCnicChange = (connectorId: string, userKey: string, cnic: string, signal?: AbortSignal) =>
   api<unknown>(`${userPath(connectorId, userKey)}/cnic-change-preview`, {
     method: 'POST', body: JSON.stringify({ cnic }), signal,
-  }).then(normalizeCnicChangePreview, (error: unknown) => {
+  }).then((answer): CnicChangePreview => {
+    const preview = normalizeCnicChangePreview(answer)
+    return preview.same_cnic === null ? { ...preview, same_cnic: false } : preview
+  }, (error: unknown) => {
     if (cnicChangeErrorCode(error) === 'CNIC_UNCHANGED') return unchangedCnicPreview()
     throw error
   })
@@ -326,21 +331,31 @@ const SAVED_UNTIL_ORACLE_IS_READY = 'CNIC changes are still saved, and the past 
 export const ORACLE_NOT_READY_TEXT = `Oracle is not ready to correct past attendance yet. ${SAVED_UNTIL_ORACLE_IS_READY}`
 /** Said when correcting past attendance is switched off: nothing is corrected by itself then. */
 export const PAST_ATTENDANCE_OFF_TEXT = 'Correcting past attendance is switched off on this dashboard. CNIC changes are still saved, but past attendance stays as it is until this is switched on again.'
+/**
+ * Said in the edit form when its preview says "not ready" and the dashboard has
+ * not said why. Correcting may be switched off, so nothing is promised.
+ */
+export const PAST_ATTENDANCE_NOT_NOW_TEXT = 'Past attendance cannot be corrected right now. CNIC changes are still saved.'
 
 /**
  * Why past attendance is not being corrected right now, in one plain line, or
  * '' when nothing holds it up. The dashboard's own reason is used when it sent
  * one (the sign-in was refused, the Oracle side is not installed, ...).
- * `previewNotReady`: the preview of the edit form said Oracle is not ready.
+ * `summary` is null while the dashboard has not said (not asked yet, or the
+ * request failed). `previewNotReady`: the preview of the edit form said Oracle
+ * is not ready. The preview gives no reason, and it says the same when
+ * correcting is switched off, so without the summary "it is corrected by
+ * itself once Oracle is ready" is not promised.
  */
 export function oracleNotReadyWords(
   summary: Pick<CnicChangeSummary, 'enabled' | 'oracle_ready' | 'oracle_code' | 'oracle_text'> | null,
   previewNotReady = false,
 ): string {
-  if (summary?.enabled === false || summary?.oracle_code === 'CNIC_CHANGE_DISABLED') return PAST_ATTENDANCE_OFF_TEXT
-  const notReady = summary?.oracle_ready === false
+  if (!summary) return previewNotReady ? PAST_ATTENDANCE_NOT_NOW_TEXT : ''
+  if (summary.enabled === false || summary.oracle_code === 'CNIC_CHANGE_DISABLED') return PAST_ATTENDANCE_OFF_TEXT
+  const notReady = summary.oracle_ready === false
   if (!notReady && !previewNotReady) return ''
-  const reason = notReady ? (summary?.oracle_text || '').trim() : ''
+  const reason = notReady ? (summary.oracle_text || '').trim() : ''
   if (!reason) return ORACLE_NOT_READY_TEXT
   return `${/[.!?]$/.test(reason) ? reason : `${reason}.`} ${SAVED_UNTIL_ORACLE_IS_READY}`
 }

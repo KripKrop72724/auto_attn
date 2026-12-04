@@ -86,7 +86,7 @@ function OtherMachines({ devices }: { devices: CnicChangePreview['other_devices'
 }
 
 /** What HR knows about the CNIC typed now. `waiting` says which punches wait when HR does not have it. */
-function NewCnicInHr({ known, waiting, quietWhenUnknown = false }: { known: boolean | null; waiting: string; quietWhenUnknown?: boolean }) {
+function NewCnicInHr({ known, waiting }: { known: boolean | null; waiting: string }) {
   if (known === true) return <p className="cnic-change-fact is-good"><Icon name="check" /><span>HR already has the new CNIC.</span></p>
   if (known === false) {
     return (
@@ -96,7 +96,6 @@ function NewCnicInHr({ known, waiting, quietWhenUnknown = false }: { known: bool
       </div>
     )
   }
-  if (quietWhenUnknown) return null
   return <p className="cnic-change-fact"><Icon name="info" /><span>Oracle could not be asked just now, so it is not known yet whether HR has the new CNIC. You can still save.</span></p>
 }
 
@@ -223,9 +222,10 @@ export function PastAttendanceBlock({
   const machines = facts ? facts.other_devices : preview ? preview.other_devices : []
   const oracleWords = oracleNotReadyWords(summary, (preview ?? known)?.oracle_ready === false)
   const savedTail = (savedCnicMasked || '').replace(/\D/g, '').slice(-4)
-  const sameTail = savedTail.length === 4 && typed.endsWith(savedTail)
-  // The typed CNIC may be the one already saved, unless the dashboard said it is not.
-  const maybeSame = sameTail && preview?.same_cnic !== false
+  // Every answer says whether the typed CNIC is the one already saved (the
+  // dashboard refuses that one). Only when the dashboard could not be asked is
+  // it left open, and then only for a CNIC with the saved one's last four digits.
+  const maybeSame = state.status === 'failed' && savedTail.length === 4 && typed.endsWith(savedTail)
   const sentence = facts ? savedPunchesSentence(facts) : null
   const choiceName = `${baseId}-choice`
 
@@ -258,13 +258,11 @@ export function PastAttendanceBlock({
               <Icon name="check" />
               <span>{sameCnic
                 ? 'This is the CNIC already saved for this person, so there is no past attendance to correct.'
-                : maybeSame
-                  ? 'There is no past attendance to correct: either this is the CNIC already saved (its last four digits match), or no punches are saved under the current CNIC.'
-                  : 'No punches are saved under the current CNIC, so there is no past attendance to correct.'}</span>
+                : 'No punches are saved under the current CNIC, so there is no past attendance to correct.'}</span>
             </p>
             {/* Still said without past punches: a CNIC that HR does not know is often a typing mistake. */}
             {!sameCnic && <>
-              <NewCnicInHr known={preview.new_cnic_in_hr} waiting="New punches will wait in Oracle until HR adds this CNIC." quietWhenUnknown={maybeSame} />
+              <NewCnicInHr known={preview.new_cnic_in_hr} waiting="New punches will wait in Oracle until HR adds this CNIC." />
               <OtherMachines devices={preview.other_devices} />
             </>}
           </div>
