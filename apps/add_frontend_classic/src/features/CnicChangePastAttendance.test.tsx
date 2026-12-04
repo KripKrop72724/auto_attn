@@ -612,44 +612,92 @@ describe('Past attendance in the edit user form', () => {
     expect(block()?.textContent).not.toContain('by itself')
   })
 
-  it('offers the choice when an earlier change for this person is not finished, even with no punches under the current CNIC', async () => {
+  it('does not promise to move the punches of an earlier change that still waits for a decision', async () => {
     // The CNIC was changed on the machine (111-2 to 567-8) and nobody decided yet.
-    // No punch carries 567-8, but a new change takes the earlier one over with its punches.
+    // Nobody said those punches belong to this person: the dashboard never
+    // moves them with a later change. Saving only closes the open question.
     const fetchMock = stubFetch({ preview: () => response(dashboardPreview({ active_job: earlierJob() })) })
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    // Never "nothing to correct": the earlier CNIC's punches would move without a word.
+    // Not the quiet "nothing to correct" line: the open question is closed by saving, and that is said.
     expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
     expect(block()).not.toBeNull()
     expect(block()?.textContent).toContain('No punches are saved under the current CNIC.')
-    const note = screen.getByText('An earlier CNIC change for this person is not finished yet').closest('[role="note"]')
-    expect(seen(note)).toBe('An earlier CNIC change for this person is not finished yet (from *****-****111-2 to *****-****567-8). Your choice below covers its punches too.')
+    const note = screen.getByText('An earlier CNIC change for this person still waits for a decision').closest('[role="note"]')
+    expect(seen(note)).toBe('An earlier CNIC change for this person still waits for a decision (from *****-****111-2 to *****-****567-8). Saving a new CNIC closes that question. Its punches are not moved: they stay under the older CNIC.')
     // Read out by the last digits, not star by star.
     expect(note?.textContent).toContain('the CNIC ending 111-2')
     expect(note?.className).toContain('pattern-waiting')
     const choice = screen.getByRole('group', { name: 'Is this still the same person?' })
     expect(before(note as Element, choice)).toBe(true)
     expect(radios()).toHaveLength(2)
-    expect(screen.getByText('The punches the earlier change has not moved yet move to the new CNIC, in the dashboard and in Oracle.')).toBeTruthy()
-    expect(screen.getByText('The old punches stay as they are, and the earlier change stops. Only new punches use the new CNIC.')).toBeTruthy()
+    // Nothing on screen says the earlier change's punches move.
+    expect(block()?.textContent).not.toContain('Your choice below covers its punches too')
+    expect(block()?.textContent).not.toContain('the earlier change has not moved yet')
+    expect(block()?.textContent).not.toContain('the earlier change stops')
+    expect(screen.getByText('No punches are saved under the current CNIC, so nothing moves now. The punches of the earlier change stay where they are. To correct them afterwards, open Past CNICs… from this person’s row in the Directory.')).toBeTruthy()
+    expect(screen.getByText('The old punches stay with the previous person. Only new punches use the new CNIC.')).toBeTruthy()
     // The operator can say "a different person", and that is what is sent.
     fireEvent.click(screen.getByRole('radio', { name: 'A different person now uses this ID. Leave past attendance as it is' }))
     await save()
     expect(bodyOf(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH') as unknown[])).toMatchObject({ cnic: NEW_CNIC, past_attendance: 'KEEP' })
   })
 
-  it('says how much an unfinished earlier change still has to do, and that the count shown is not everything', async () => {
+  it('offers the choice when an earlier correction is under way, even with no punches under the current CNIC', async () => {
+    // The operator decided to correct 111-2 to 567-8 and it has not started yet.
+    // No punch carries 567-8, but a new change takes that correction over with its punches.
+    const queued = earlierJob({
+      source: 'OPERATOR_EDIT', status: 'QUEUED', status_text: 'Waiting to start', decision: 'UPDATE',
+      can: { decide: false, pause: true, resume: false, retry: false },
+    })
+    stubFetch({ preview: () => response(dashboardPreview({ active_job: queued })) })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(NEW_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    // Never "nothing to correct": the earlier CNIC's punches would move without a word.
+    expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
+    const note = screen.getByText('An earlier CNIC change for this person is not finished yet').closest('[role="note"]')
+    expect(seen(note)).toBe('An earlier CNIC change for this person is not finished yet (from *****-****111-2 to *****-****567-8). Your choice below covers its punches too.')
+    expect(radios()).toHaveLength(2)
+    expect(screen.getByText('The punches the earlier change has not moved yet move to the new CNIC, in the dashboard and in Oracle.')).toBeTruthy()
+    expect(screen.getByText('The old punches stay as they are, and the earlier change stops. Only new punches use the new CNIC.')).toBeTruthy()
+  })
+
+  it('says that a paused earlier correction is replaced, not carried on', async () => {
+    // The operator paused the correction. A new change does not finish it behind their back.
     const paused = earlierJob({
       source: 'OPERATOR_EDIT', status: 'PAUSED', status_text: 'Paused', decision: 'UPDATE',
       counts: { total: 212, updated: 120, already: 2, not_sent_yet: 2, attention: 0, remaining: 88 }, progress_percent: 58,
       can: { decide: false, pause: false, resume: true, retry: false },
     })
+    stubFetch({
+      preview: () => response(dashboardPreview({
+        punches: { total: 40, in_oracle: 40, first_at: '2026-11-01T04:10:00Z', last_at: '2026-12-01T04:00:00Z' },
+        active_job: paused,
+      })),
+    })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(NEW_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    const note = screen.getByText('An earlier CNIC change for this person is paused').closest('[role="note"]')
+    expect(seen(note)).toBe('An earlier CNIC change for this person is paused (from *****-****111-2 to *****-****567-8). 88 of its 212 punches are still to be corrected. Saving a new CNIC replaces it. The punches it has not moved stay under the older CNIC.')
+    expect(screen.getByText('The 40 punches move to the new CNIC, in the dashboard and in Oracle. The punches of the earlier change stay where they are. To correct them afterwards, open Past CNICs… from this person’s row in the Directory.')).toBeTruthy()
+    expect(screen.getByText('The old punches stay with the previous person. Only new punches use the new CNIC.')).toBeTruthy()
+    expect(block()?.textContent).not.toContain('Your choice below covers its punches too')
+  })
+
+  it('says how much an unfinished earlier change still has to do, and that the count shown is not everything', async () => {
+    const underWay = earlierJob({
+      source: 'OPERATOR_EDIT', status: 'WAITING_ORACLE', status_text: 'Waiting for Oracle', decision: 'UPDATE',
+      counts: { total: 212, updated: 120, already: 2, not_sent_yet: 2, attention: 0, remaining: 88 }, progress_percent: 58,
+      can: { decide: false, pause: true, resume: false, retry: true },
+    })
     let withEarlier = true
     stubFetch({
       preview: () => response(dashboardPreview({
         punches: { total: 40, in_oracle: 40, first_at: '2026-11-01T04:10:00Z', last_at: '2026-12-01T04:00:00Z' },
-        active_job: withEarlier ? paused : null,
+        active_job: withEarlier ? underWay : null,
       })),
     })
     render(<Harness state={{ mode: 'edit', user: user() }} />)

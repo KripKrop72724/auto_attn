@@ -353,5 +353,8 @@ describe('CNIC change API', () => {
       .toBe('This person was not found on this machine. Refresh the list.')
     expect(explainCnicChangeError(new ApiError(409, 'x', {}, null, 'CNIC_CHANGE_BUSY')))
       .toBe('The dashboard is busy with this change right now. Try again in a few seconds.')
+    // A start date before the year 2000 is refused too: "today or earlier" would send the operator the wrong way.
+    expect(explainCnicChangeError(new ApiError(422, 'Choose a start date from the year 2000 up to today.', {}, null, 'CNIC_CHANGE_INVALID_DATE')))
+      .toBe('Pick a start date from the year 2000 up to today.')
   })
 })

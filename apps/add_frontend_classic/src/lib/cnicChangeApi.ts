@@ -370,7 +370,7 @@ const refusals: Record<string, string> = {
   CNIC_CHANGE_NOT_FOUND: 'This CNIC change is no longer in the dashboard. Refresh the list.',
   CNIC_CHANGE_NOT_AWAITING_DECISION: 'This change is not waiting for a decision any more.',
   CNIC_CHANGE_INVALID_ACTION: 'Choose to correct past attendance or to leave it as it is.',
-  CNIC_CHANGE_INVALID_DATE: 'Pick a start date that is today or earlier.',
+  CNIC_CHANGE_INVALID_DATE: 'Pick a start date from the year 2000 up to today.',
   CNIC_CHANGE_CANNOT_PAUSE: 'This change is not running, so it cannot be paused.',
   CNIC_CHANGE_CANNOT_RESUME: 'This change is not paused, so there is nothing to resume.',
   CNIC_CHANGE_CANNOT_RETRY: 'This change cannot be tried again.',

@@ -15,7 +15,7 @@ import type {
 import { OracleNotReadyBanner } from './CnicChangePastAttendance'
 import {
   attentionReason, checkedSoFar, cnicTail, countsInWords, countsSummary, formatCalendarDay, formatCount, formatDay,
-  formatWhen, hrNote, nextTryWords, outcomeWords, pakistanToday, punchCount, punchLabel, shownStatus,
+  formatWhen, hrNote, nextTryWords, outcomeDetail, outcomeWords, pakistanToday, punchCount, punchLabel, shownStatus,
   sourceLabel, statusIcon, statusLabel, statusLine, statusTone, type CnicChangeTone,
 } from './cnicChangeText'
 import './CnicChange.css'
@@ -553,12 +553,16 @@ function RetryButton({ job, changes, run }: { job: CnicChangeJob; changes: CnicC
 function WaitingReason({ job, changes, run }: { job: CnicChangeJob; changes: CnicChanges; run: RunAction }) {
   if (!job.waiting) return null
   const next = nextTryWords(job.waiting.next_try_at)
+  // The reason is not said twice: a change on hold already opens its detail line with it.
+  const said = Boolean(job.waiting.text && (job.detail_text || '').startsWith(job.waiting.text))
+  const reason = said ? '' : job.waiting.text || 'Waiting for Oracle.'
+  if (!reason && !next && !job.can.retry) return null
   return (
     <div className="cnic-change-waiting">
       <Icon name="clock" />
       <span>
-        {job.waiting.text || 'Waiting for Oracle.'}
-        {next && <small> {next}</small>}
+        {reason}
+        {next && <small>{reason ? ' ' : ''}{next}</small>}
       </span>
       {job.can.retry && <RetryButton job={job} changes={changes} run={run} />}
     </div>
@@ -610,8 +614,9 @@ function CnicChangeCard({
   const name = personName(job)
   const outcome = outcomeWords(job)
   const headline = done ? outcome || statusLabel(job.status) : statusLine(job)
+  // A replaced change says what became of its punches, in the dashboard's own words.
   const detail = done
-    ? ''
+    ? outcomeDetail(job)
     : job.detail_text || (awaiting
       ? 'Say whether this is still the same person, so the dashboard knows what to do with past attendance.'
       : checkedSoFar(job))
@@ -739,7 +744,7 @@ export function CnicChangeProgress({
               </h3>
             </header>
             <p className="cnic-change-status">
-              <span>These CNICs were changed on the machine. For each one, say whether it is still the same person. Past attendance stays as it is until you decide.</span>
+              <span>These CNICs were changed on the machine, or in the dashboard without a choice for past attendance. For each one, say whether it is still the same person. Past attendance stays as it is until you decide.</span>
             </p>
           </div>
           <div className="cnic-change-card-actions">
@@ -762,11 +767,14 @@ export function CnicChangeProgress({
   )
 }
 
+/** The first start date the dashboard takes (zk_add/cnic_change.py, EARLIEST_FROM_DATE). */
+const EARLIEST_START_DATE = '2000-01-01'
+
 function FromDateField({ id, value, onChange }: { id: string; value: string; onChange: (value: string) => void }) {
   return (
     <div className="cnic-change-from-date">
       <label htmlFor={id}>Only punches from <span>(optional)</span></label>
-      <input id={id} type="date" value={value} max={pakistanToday()} aria-describedby={`${id}-hint`} onChange={(event) => onChange(event.target.value)} />
+      <input id={id} type="date" value={value} min={EARLIEST_START_DATE} max={pakistanToday()} aria-describedby={`${id}-hint`} onChange={(event) => onChange(event.target.value)} />
       <small id={`${id}-hint`}>Leave it empty to correct every punch. If this user ID belonged to someone else before, pick the first day this person used it. Older punches are left alone.</small>
     </div>
   )
@@ -913,7 +921,9 @@ function CnicChangeRow({
             <div className="cnic-change-decision">
               <div>
                 <h4>Is this still the same person?</h4>
-                <p>The CNIC of {name} was changed on the machine. Past attendance stays as it is until you decide.</p>
+                {/* The dashboard's own words where it sent them: they also say when "Same person"
+                    finishes an earlier correction, or that an earlier one is not part of this decision. */}
+                <p>{job.detail_text || `The CNIC of ${name} was changed on the machine.`} Past attendance stays as it is until you decide.</p>
               </div>
               <FromDateField id={`cnic-change-from-${job.job_id}`} value={fromDate} onChange={setFromDate} />
               <div className="cnic-change-decision-actions">
@@ -932,6 +942,7 @@ function CnicChangeRow({
               <p className="cnic-change-status">
                 <strong>{unfinished ? statusLine(job) : outcomeWords(job) || statusLabel(job.status)}</strong>
                 {unfinished && <>{' '}<span>{job.detail_text || checkedSoFar(job)}</span></>}
+                {!unfinished && outcomeDetail(job) && <>{' '}<span>{outcomeDetail(job)}</span></>}
               </p>
               {unfinished && !awaitsDecision(job) && job.counts.total > 0 && (
                 <ProgressBar job={job} label={`Past attendance corrected for ${name}`} />

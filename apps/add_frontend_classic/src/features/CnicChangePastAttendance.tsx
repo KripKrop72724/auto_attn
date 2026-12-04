@@ -41,19 +41,44 @@ function EarlierCnic({ value }: { value: string }) {
 }
 
 /**
- * This person's earlier change that is not finished yet. Saving a new CNIC
- * takes that change over, so the choice below also decides what happens to
- * the punches it has not moved.
+ * What saving a new CNIC does to this person's earlier, unfinished change
+ * (zk_add/cnic_change.py decides it):
+ * - `taken-over`: the operator had decided to correct it and it is under way.
+ *   "Same person" for the new change also finishes it.
+ * - `undecided`: it still waits for a decision. Nobody said its punches belong
+ *   to this person, so the new change never moves them.
+ * - `paused`: the operator stopped it. It is not finished behind their back.
+ * In the last two cases the earlier change is closed and its punches stay
+ * under the older CNIC.
  */
+export type EarlierChangeFate = 'taken-over' | 'undecided' | 'paused'
+export const earlierChangeFate = (job: Pick<CnicChangeJob, 'decision' | 'status'>): EarlierChangeFate => {
+  if (job.decision !== 'UPDATE') return 'undecided'
+  return job.status === 'PAUSED' ? 'paused' : 'taken-over'
+}
+
+const earlierTitle: Record<EarlierChangeFate, string> = {
+  'taken-over': 'An earlier CNIC change for this person is not finished yet',
+  undecided: 'An earlier CNIC change for this person still waits for a decision',
+  paused: 'An earlier CNIC change for this person is paused',
+}
+const earlierOutcome: Record<EarlierChangeFate, string> = {
+  'taken-over': 'Your choice below covers its punches too.',
+  undecided: 'Saving a new CNIC closes that question. Its punches are not moved: they stay under the older CNIC.',
+  paused: 'Saving a new CNIC replaces it. The punches it has not moved stay under the older CNIC.',
+}
+
+/** This person's earlier change that is not finished yet, and what saving a new CNIC does to it. */
 function EarlierChange({ job }: { job: CnicChangeJob }) {
   const counts = stillToCorrect(job)
+  const fate = earlierChangeFate(job)
   return (
     <div className="message pattern-waiting cnic-change-warning cnic-change-earlier" role="note">
       <Icon name="alert" />
       <span>
-        <strong>An earlier CNIC change for this person is not finished yet</strong>
+        <strong>{earlierTitle[fate]}</strong>
         {' '}(from <EarlierCnic value={job.old_cnic_masked} /> to <EarlierCnic value={job.new_cnic_masked} />).
-        {counts && ` ${counts}`} Your choice below covers its punches too.
+        {counts && ` ${counts}`} {earlierOutcome[fate]}
       </span>
     </div>
   )
@@ -175,8 +200,9 @@ export function PastAttendanceBlock({
             // on the CNIC typed: keep it when Oracle could not be asked this time.
             setKnown((before) => ({ ...preview, old_cnic_in_hr: preview.old_cnic_in_hr ?? before?.old_cnic_in_hr ?? null }))
           }
-          // An unfinished earlier change is taken over by this one, with its
-          // punches: the choice is needed even when no punch is counted here.
+          // An unfinished earlier change is taken over by this one with its
+          // punches, or closed by it: the choice is shown even when no punch
+          // is counted here, beside the note that says which.
           if (preview.total > 0 || preview.active_job) setRevealed(true)
           setAnswer({ cnic, status: 'ready', preview })
         })
@@ -213,6 +239,10 @@ export function PastAttendanceBlock({
   // The answer for the CNIC typed now says whether an earlier change is
   // unfinished; while that CNIC is still being checked, the last answer does.
   const earlierJob = sameCnic ? null : preview ? preview.active_job : earlier
+  // "Same person" moves the earlier change's punches too only when the new
+  // change takes it over. Otherwise they stay where they are.
+  const takesOver = earlierJob ? earlierChangeFate(earlierJob) === 'taken-over' : false
+  const earlierStays = ' The punches of the earlier change stay where they are. To correct them afterwards, open Past CNICs… from this person’s row in the Directory.'
   // The answer for the CNIC typed now counted no punches under the current CNIC.
   const noneCounted = preview !== null && preview.total === 0
   // "Nothing to correct" is said only by the answer for the CNIC typed now,
@@ -309,19 +339,21 @@ export function PastAttendanceBlock({
                   'UPDATE',
                   'Same person.',
                   'Also correct past attendance',
-                  earlierJob
+                  takesOver
                     ? noneCounted
                       ? 'The punches the earlier change has not moved yet move to the new CNIC, in the dashboard and in Oracle.'
                       : 'The punches saved under the current CNIC, and the ones the earlier change has not moved yet, move to the new CNIC, in the dashboard and in Oracle.'
-                    : facts
-                      ? `${facts.total === 1 ? 'The 1 punch moves' : `The ${formatCount(facts.total)} punches move`} to the new CNIC, in the dashboard and in Oracle.`
-                      : 'The punches saved under the current CNIC move to the new one, in the dashboard and in Oracle.',
+                    : `${noneCounted
+                      ? 'No punches are saved under the current CNIC, so nothing moves now.'
+                      : facts
+                        ? `${facts.total === 1 ? 'The 1 punch moves' : `The ${formatCount(facts.total)} punches move`} to the new CNIC, in the dashboard and in Oracle.`
+                        : 'The punches saved under the current CNIC move to the new one, in the dashboard and in Oracle.'}${earlierJob ? earlierStays : ''}`,
                 )}
                 {choice(
                   'KEEP',
                   'A different person now uses this ID.',
                   'Leave past attendance as it is',
-                  earlierJob
+                  takesOver
                     ? 'The old punches stay as they are, and the earlier change stops. Only new punches use the new CNIC.'
                     : 'The old punches stay with the previous person. Only new punches use the new CNIC.',
                 )}

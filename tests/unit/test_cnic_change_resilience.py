@@ -122,10 +122,18 @@ def test_a_delivery_tried_while_oracle_is_asked_leaves_the_punch_for_the_next_as
     monkeypatch.setattr(oracle, "_move", tried_meanwhile)
     step(oracle)
     assert event_cnic(store, queued) == A and item_of(store, job, queued).state == "PENDING"
-    # Asked again later with no delivery in between: it really is not in Oracle.
+    # Asked again half a minute after that try: the request that timed out may
+    # still arrive in Oracle, so the punch is not given the new CNIC yet.
     monkeypatch.setattr(oracle, "_move", real)
     with store() as db:
         outbox_of(db, queued).last_attempt_at = utc_now() - timedelta(seconds=30)
+        db.commit()
+    make_due(store, job)
+    step(oracle)
+    assert event_cnic(store, queued) == A and item_of(store, job, queued).state == "PENDING"
+    # Asked again long after the try, with no delivery in between: it really is not in Oracle.
+    with store() as db:
+        outbox_of(db, queued).last_attempt_at = utc_now() - cc._delivery_window() - timedelta(seconds=5)
         db.commit()
     make_due(store, job)
     drain(oracle)
@@ -189,16 +197,24 @@ def test_a_waiting_job_whose_punches_are_all_being_sent_is_not_claimed_on_every_
     make_due(store, job)
     first = step(oracle)
     waiting = reload_job(store, job)
-    assert waiting.status == "WAITING_ORACLE" and len(oracle.calls("changes")) == 1
-    # Moved on to when the punch is due, and the browsers are told nothing new.
-    assert ensure_utc(waiting.next_attempt_at) > utc_now() and not first.events
+    assert len(oracle.calls("changes")) == 1  # Nothing could be asked.
+    # Its wait for Oracle is over and its only punch is being sent: the card
+    # no longer blames Oracle, it shows the progress.
+    assert (waiting.status, waiting.wait_code, waiting.wait_message) == ("RUNNING", None, None)
+    assert [event["status"] for event in first.events] == ["RUNNING"]
+    with store() as db:
+        card = cc.serialize(db.get(Job, job.id), db)
+        assert (card["status_text"], card["waiting"]) == ("Correcting past attendance", None)
+        assert card["detail_text"] == "0 of 1 punch corrected in Oracle."
+    # Moved on to when the punch is due.
+    assert ensure_utc(waiting.next_attempt_at) > utc_now()
     with store() as db:
         _c, _u, second, events = second_device(db, punches=1, oracle=oracle)
     ticks = [step(oracle) for _ in range(4)]
     assert [tick.job_id for tick in ticks if tick.job_id] == [second.job_id]  # Never the first.
     assert not [event for tick in ticks for event in tick.events if event["job_id"] == job.job_id]
     assert reload_job(store, second).status == "COMPLETED" and event_cnic(store, events[0]) == B
-    assert reload_job(store, job).status == "WAITING_ORACLE"
+    assert reload_job(store, job).status == "RUNNING"
 
 
 def test_due_jobs_take_turns_one_request_at_a_time(store, monkeypatch):

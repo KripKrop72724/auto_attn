@@ -2042,3 +2042,139 @@ describe('CNIC changes: agreeing with what the dashboard sends', () => {
     expect(table.textContent).not.toContain('Nothing was changed')
   })
 })
+
+describe('CNIC changes: saying what the dashboard says about a change', () => {
+  const settled = { decide: false, pause: false, resume: false, retry: false }
+  const NOW = '2026-12-04T06:00:00Z'
+  const ago = (ms: number) => new Date(Date.parse(NOW) - ms).toISOString()
+  const none = { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 }
+  const NOT_DECIDED = 'A newer CNIC change for this person replaced this one before it was decided. Its punches stay under the old CNIC. Use Past CNICs to correct them.'
+  const DIFFERENT_PERSON = 'A newer CNIC change says a different person now uses this ID, so this one stopped. 3 punches stay under the old CNIC. Oracle may already hold the new CNIC for some of them. They belong to the person who had this ID before. Do not use Past CNICs for them: it would move them to the person who has the ID now.'
+
+  it('says in the open row what became of the punches of a replaced change', async () => {
+    // Two changes on the machine in a row; the operator said "Same person" on the newer one.
+    const newer = finishedJob({ job_id: 'job-newer', source: 'TERMINAL', detail_text: 'No past punches needed correcting.', counts: none })
+    const replaced = awaitingJob({ status: 'SUPERSEDED', status_text: 'Replaced by a newer change', detail_text: NOT_DECIDED, finished_at: '2026-12-04T05:02:00Z', can: settled })
+    stubApi({ all: [newer, replaced] })
+    render(<SectionHarness />)
+    const rows = await screen.findAllByRole('listitem')
+    expect(rows[1].querySelector('.status-badge')?.textContent).toBe('Replaced')
+    fireEvent.click(within(rows[1]).getByRole('button', { expanded: false }))
+    const line = rows[1].querySelector('.cnic-change-row-detail .cnic-change-status')
+    // Not only "replaced": the punches stay under the old CNIC, and where to correct them.
+    expect(line?.textContent).toBe(NOT_DECIDED)
+    expect(line?.querySelector('strong')?.textContent).toBe('A newer CNIC change for this person replaced this one before it was decided.')
+    // The newer change's own row does not claim anything about them.
+    fireEvent.click(within(rows[0]).getByRole('button', { expanded: false }))
+    expect(rows[0].querySelector('.cnic-change-row-detail .cnic-change-status')?.textContent).toBe('There were no past punches to correct.')
+  })
+
+  it('never sends the operator to Past CNICs for a change stopped by "a different person"', async () => {
+    const stopped = finishedJob({
+      status: 'SUPERSEDED', status_text: 'Replaced by a newer change', detail_text: DIFFERENT_PERSON, progress_percent: 40,
+      counts: { total: 5, updated: 2, already: 0, not_sent_yet: 0, attention: 0, remaining: 3 },
+    })
+    // The dashboard lists it under "needs a look", although no single punch is flagged.
+    stubApi({ all: [stopped], attention: [stopped] })
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Hamid Khan/, expanded: false }))
+    const detail = screen.getByRole('region', { name: 'Details of the CNIC change for Hamid Khan' })
+    expect(detail.querySelector('.cnic-change-status')?.textContent).toBe(DIFFERENT_PERSON)
+    expect(detail.textContent).not.toContain('Use Past CNICs')
+    expect(within(detail).queryByRole('table')).toBeNull()
+  })
+
+  it('shows the dashboard\'s words on the finished card of a replaced change', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    const earlier = awaitingJob()
+    const { state } = stubApi({ active: [earlier], awaiting: [earlier] })
+    const view = render(<CardsHarness />)
+    await settle()
+    const at = ago(2_000)
+    const replaced = awaitingJob({ status: 'SUPERSEDED', status_text: 'Replaced by a newer change', detail_text: NOT_DECIDED, finished_at: at, updated_at: at, can: settled })
+    state.active = []
+    state.awaiting = []
+    state.all = [replaced]
+    state.details['job-await'] = { job: replaced, items: [] }
+    view.rerender(<CardsHarness revision={1} />)
+    await settle(5_000)
+    const card = screen.getByRole('article', { name: 'Sana Gul' })
+    expect(card.querySelector('.cnic-change-status')?.textContent).toBe(NOT_DECIDED)
+    expect(card.querySelector('.cnic-change-status strong')?.textContent).toBe('A newer CNIC change for this person replaced this one before it was decided.')
+  })
+
+  it('calls a change that is on hold "On hold", not "Waiting for Oracle", and says the reason once', async () => {
+    const reason = 'This person\'s CNIC on the machine is no longer the one this change corrects to.'
+    const held = job({
+      status: 'WAITING_ORACLE', status_text: 'On hold',
+      detail_text: `${reason} Past attendance is not corrected meanwhile. The dashboard checks again by itself.`,
+      waiting: { code: 'CNIC_CHANGED_AGAIN', text: reason, since: '2026-12-04T05:01:00Z', next_try_at: null },
+      counts: none, progress_percent: 0, started_at: null, can: { ...settled, pause: true, retry: true },
+    })
+    stubApi({ all: [held], active: [held] })
+    render(<SectionHarness withCards />)
+    const [row] = await screen.findAllByRole('listitem')
+    const badge = row.querySelector('.status-badge') as HTMLElement
+    // The reason is on the machine, not in Oracle; and no punches are being counted.
+    expect([badge.textContent, badge.getAttribute('aria-label'), badge.querySelector('svg')?.getAttribute('data-icon')])
+      .toEqual(['On hold', 'Status: On hold', 'alert'])
+    expect(row.querySelector('.cnic-change-row-state small')?.textContent).toBe('')
+    const card = screen.getByRole('article', { name: 'Hamid Khan' })
+    expect(card.querySelector('.cnic-change-status strong')?.textContent).toBe('On hold')
+    expect(seen(card).split(reason)).toHaveLength(2)
+    expect(within(card).getByRole('button', { name: 'Try again now' })).toBeTruthy()
+    fireEvent.click(within(row).getByRole('button', { expanded: false }))
+    expect(seen(row).split(reason)).toHaveLength(2)
+    // The state it is shown in, whether the dashboard names it or only gives the code.
+    expect(shownStatus({ status: 'WAITING_ORACLE', status_text: 'On hold', waiting: null })).toBe('ON_HOLD')
+    for (const code of ['CNIC_CHANGED_AGAIN', 'CNIC_CHANGE_USER_NOT_ACTIVE', 'CNIC_CHANGE_DUPLICATE_CNIC', 'DASHBOARD_ERROR']) {
+      expect(shownStatus({ status: 'WAITING_ORACLE', waiting: { code, text: '', since: null, next_try_at: null } }), code).toBe('ON_HOLD')
+    }
+    // A change that really waits for Oracle keeps its own words.
+    expect(shownStatus(waitingJob() as never)).toBe('WAITING_ORACLE')
+  })
+
+  it('says a wait for Oracle once, with when the next try is', async () => {
+    useFakeClock()
+    vi.setSystemTime(new Date(NOW))
+    // After two minutes of HR's job running, the next try is minutes away.
+    const waiting = waitingJob({
+      waiting: { code: 'ORACLE_HR_SYNC_RUNNING', text: 'HR\'s attendance job is running in Oracle.', since: ago(180_000), next_try_at: new Date(Date.parse(NOW) + 320_000).toISOString() },
+    })
+    stubApi({ active: [waiting] })
+    render(<CardsHarness />)
+    await settle()
+    const box = screen.getByRole('article', { name: 'Hamid Khan' }).querySelector('.cnic-change-waiting span')
+    expect(box?.textContent).toBe('HR\'s attendance job is running in Oracle. Next try in 5 minutes.')
+    expect(box?.textContent).not.toContain('a few seconds')
+  })
+
+  it('shows in the decision box what the dashboard says about the change', async () => {
+    const carried = 'The CNIC was changed on the machine. Choose what to do with past attendance. An earlier correction for this person was not finished. Choosing the same person also finishes it.'
+    const waiting = awaitingJob({ detail_text: carried })
+    const { state } = stubApi({ all: [waiting], awaiting: [waiting], active: [waiting] })
+    const view = render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Sana Gul/, expanded: false }))
+    const words = () => screen.getByText('Is this still the same person?').closest('.cnic-change-decision')?.querySelector('p')?.textContent
+    // "Same person" would also finish the earlier correction: said where the decision is taken.
+    expect(words()).toBe(`${carried} Past attendance stays as it is until you decide.`)
+    // A start date before the year 2000 cannot be picked.
+    const date = screen.getByLabelText(/Only punches from/)
+    expect(date.getAttribute('min')).toBe('2000-01-01')
+    expect(date.getAttribute('max')).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    view.unmount()
+
+    // A change the dashboard asks about because the edit carried no choice.
+    const noChoice = awaitingJob({
+      source: 'OPERATOR_EDIT', created_by: 'StateHealthAdmin',
+      detail_text: 'The CNIC was changed in the dashboard without a choice for past attendance. Choose what to do with past attendance.',
+    })
+    state.all = [noChoice]; state.awaiting = [noChoice]; state.active = [noChoice]
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Sana Gul/, expanded: false }))
+    expect(words()).toBe('The CNIC was changed in the dashboard without a choice for past attendance. Choose what to do with past attendance. Past attendance stays as it is until you decide.')
+    expect(words()).not.toContain('on the machine')
+    view.unmount()
+  })
+})

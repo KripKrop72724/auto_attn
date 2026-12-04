@@ -715,3 +715,160 @@ def test_what_postgresql_cannot_store_or_compare_is_refused_not_a_server_error(p
     assert api.client.get(
         f"/api/v2/devices/{connector.connector_id}/users/{user.user_key}/past-cnics"
     ).status_code == 200
+
+
+# --------------------------------------------------------------------------
+# Found by the independent verification, on real PostgreSQL
+# --------------------------------------------------------------------------
+
+
+def test_a_delivery_that_timed_out_before_oracle_was_asked_is_asked_again_not_called_unsent(
+    pg, monkeypatch
+):
+    """The real delivery worker (claim_ords_batch, apply_ords_batch_results).
+
+    A delivery POST with the old CNIC gets no answer and is given up 25 s
+    before the CNIC question. Oracle answers "not here", then finishes that
+    insert after all. The punch must not be settled as "not sent yet".
+    """
+    from zk_add import worker
+
+    oracle = FakeOracle()
+    with pg() as db:
+        connector, _user, job, _events = start(db)
+        zkt = connector.zkt_device  # What the delivery claim wants from the terminal.
+        zkt.confirmed_serial = zkt.serial
+        zkt.terminal_binding_state = "CONFIRMED"
+        queued = punch(db, connector, status="PENDING")
+        db.get(Job, job.id).next_attempt_at = utc_now() + timedelta(hours=1)  # Delivery goes first.
+        db.commit()
+    real_now = worker.utc_now
+    monkeypatch.setattr(worker, "utc_now", lambda: real_now() - timedelta(seconds=25))
+    claims = worker.claim_ords_batch(10)
+    monkeypatch.setattr(worker, "utc_now", real_now)
+    assert len(claims) == 1 and claims[0][1]["cnic"] == A
+    row_id, _payload, connector_id, _retry = claims[0]
+    # The client gave up after its timeout: no answer. Oracle is still working on the insert.
+    worker.apply_ords_batch_results(
+        claims, [], None, [(row_id, connector_id, None, None, "ReadTimeout", False)])
+    with pg() as db:
+        assert db.get(OrdsOutbox, row_id).status == "FAILED_RETRYABLE"
+        db.get(Job, job.id).next_attempt_at = utc_now() - timedelta(seconds=1)
+        db.commit()
+    # The CNIC change asks Oracle, which has not committed the insert yet.
+    drain(oracle)
+    [item] = items_of(pg, job)
+    waiting = assert_counters(pg, job)
+    assert (item.state, waiting.status, event_cnic(pg, queued)) == ("PENDING", "RUNNING", A)
+    # The insert Oracle was working on commits: the punch is there, with the old CNIC,
+    # and the delivery retry finds it and counts the punch as delivered.
+    with pg() as db:
+        oracle.hold(db.get(AttendanceEvent, queued.id), A)
+        db.get(OrdsOutbox, row_id).next_attempt_at = utc_now() - timedelta(seconds=1)
+        db.commit()
+    again = worker.claim_ords_batch(10)
+    assert len(again) == 1 and again[0][1]["cnic"] == A
+    worker.apply_ords_batch_results(again, [again[0][0]], None, [])
+    with pg() as db:
+        assert db.get(AttendanceEvent, queued.id).ords_status in cc.DELIVERED_STATUSES
+    # Asked again, Oracle has it and corrects it: both sides end with the new CNIC.
+    make_due(pg, job)
+    drain(oracle)
+    done = assert_counters(pg, job)
+    assert (done.status, done.oracle_updated, done.local_updated) == ("COMPLETED", 1, 0)
+    assert event_cnic(pg, queued) == B and oracle.rows[queued.event_uid]["cnic"] == B
+
+
+def test_a_user_list_with_several_changes_waits_for_a_busy_audit_chain_only_once(pg):
+    people = [("7", "1034", A), ("8", "1035", B), ("9", "1036", C)]
+    new = {"1034": "3520255555555", "1035": "3520266666666", "1036": "3520277777777"}
+    with pg() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [
+            person(cnic, uid=uid, user_id=user_id) for uid, user_id, cnic in people])
+        db.commit()
+        connector_pk = connector.id
+    with pg() as holder, pg() as db:
+        holder.scalar(select(AuditChainHead).where(AuditChainHead.id == 1).with_for_update())
+        db.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        connector = db.get(type(connector), connector_pk)
+        started = time.monotonic()
+        snapshot(db, connector, [
+            person(new[user_id], uid=uid, user_id=user_id) for uid, user_id, _cnic in people])
+        waited = time.monotonic() - started
+        assert db.scalar(text("SELECT 1")) == 1  # The list's transaction is whole.
+        db.commit()
+        holder.rollback()
+    # One wait for the lock (0.5 s), not one for each of the three changes (1.5 s).
+    assert 0.45 <= waited < 1.3
+    with pg() as db:
+        for user_id, cnic in new.items():
+            assert user_of(db, connector, user_id).cnic_lookup_hash == cnic_lookup(cnic)
+        assert db.scalar(select(func.count(Job.id))) == 0
+    # All three were kept, and the worker loop records them once the chain is free.
+    assert len(cc._UNRECORDED) == 3 and cc.record_missed() == 3
+    with pg() as db:
+        assert db.scalar(
+            select(func.count(Job.id)).where(Job.status == "AWAITING_DECISION")) == 3
+    # The next list is another transaction: a change in it is recorded at once.
+    with pg() as db:
+        connector = db.get(type(connector), connector_pk)
+        snapshot(db, connector, [
+            person("3520288888888" if user_id == "1034" else new[user_id], uid=uid, user_id=user_id)
+            for uid, user_id, _cnic in people])
+        db.commit()
+        assert db.scalar(select(func.count(Job.id))) == 4 and not cc._UNRECORDED
+
+
+def test_a_correction_left_behind_is_listed_until_its_punches_are_corrected(pg):
+    """The "needs a look" filter for a replaced correction, on PostgreSQL."""
+    oracle = FakeOracle()
+    with pg() as db:
+        connector, user, first, events = start(db, punches=2, in_oracle=oracle)  # A -> B, queued.
+        other, _user, kept, _events = start(
+            db, connector=make_connector(db, mac="e0:72:a1:00:00:61", zone="LF-ZONE-SWAT-02",
+                                         serial="PGB1261300061"))
+        user = db.get(DeviceUser, user.id)
+        set_cnic(user, C)
+        record(db, user, B, decision="KEEP")  # A different person now uses this ID.
+        db.commit()
+        listed = cc.list_jobs(db, state="attention")["items"]
+        assert [row["job_id"] for row in listed] == [first.job_id]
+        assert cc.summary(db)["counts"]["attention"] == 1
+        assert cc.summary(db, connector_id=other.connector_id)["counts"]["attention"] == 0
+        # Its punches get another CNIC (corrected by other means): nothing is left to look at.
+        for event in events:
+            row = db.get(AttendanceEvent, event.id)
+            row.cnic_encrypted, row.cnic_lookup_hash = encrypt_cnic(B), cnic_lookup(B)
+        db.commit()
+        assert cc.list_jobs(db, state="attention")["items"] == []
+        assert cc.summary(db)["counts"]["attention"] == 0
+    # A correction that never started, and the person has its old CNIC again:
+    # those punches are where they belong, so there is nothing to look at.
+    with pg() as db:
+        connector = make_connector(db, mac="e0:72:a1:00:00:63", zone="LF-ZONE-SWAT-04",
+                                   serial="PGB1261300063")
+        _c, user, undone, _events = start(db, punches=2, in_oracle=oracle, connector=connector)
+        user = db.get(DeviceUser, user.id)
+        set_cnic(user, A)
+        record(db, user, B, decision="KEEP")  # Changed back, leaving past attendance.
+        db.commit()
+        assert db.get(Job, undone.id).wait_code == cc.LEFT_BEHIND
+        assert cc.list_jobs(db, state="attention")["items"] == []
+    drain(oracle)  # The other device's change finishes; nothing else is due.
+    # A correction that had started: listed while a punch it chose is still under the CNIC it saw.
+    with pg() as db:
+        connector = make_connector(db, mac="e0:72:a1:00:00:62", zone="LF-ZONE-SWAT-03",
+                                   serial="PGB1261300062")
+        _c, user, started, events = start(db, punches=2, in_oracle=oracle, connector=connector)
+    oracle.lose_next_answer = True
+    step(oracle)
+    with pg() as db:
+        user = db.get(DeviceUser, user.id)
+        set_cnic(user, C)
+        record(db, user, B, decision="KEEP")
+        db.commit()
+        assert [row["job_id"] for row in cc.list_jobs(db, state="attention")["items"]] == [
+            started.job_id]
+        assert "2 punches stay under the old CNIC" in cc.serialize(
+            db.get(Job, started.id), db)["detail_text"]

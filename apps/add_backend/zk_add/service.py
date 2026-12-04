@@ -6007,7 +6007,7 @@ def update_device_user_command(
     }
     if current_cnic and next_cnic != current_cnic:
         # A replacement CNIC: remember the one being replaced and the operator's
-        # choice for past attendance (UPDATE when none was made).
+        # choice for past attendance (when none was made, the operator is asked).
         desired["previous_cnic"] = current_cnic
         if past_attendance in {"UPDATE", "KEEP"}:
             desired["past_attendance"] = past_attendance
@@ -7415,7 +7415,8 @@ def apply_user_command_terminal_state(
         )
     if command.command_type == "UPDATE_USER":
         record_user_update_cnic_change(
-            session, command=command, user=user, desired=desired, cnic_before=cnic_before
+            session, command=command, user=user, desired=desired, cnic_before=cnic_before,
+            edited_user_id=payload.get("user_id"),
         )
 
 
@@ -7426,15 +7427,22 @@ def record_user_update_cnic_change(
     user: DeviceUser,
     desired: dict,
     cnic_before: tuple[str | None, str | None, str | None],
+    edited_user_id: object = None,
 ) -> None:
     """Record the CNIC change of a successful user update (docs/cnic-change.md).
 
     The device sends its fresh user list before the result of the edit, so the
     user row may already hold the new CNIC here. The CNIC being replaced was
     saved with the request for that case.
+
+    ``edited_user_id`` is the terminal user ID the edit was made for. When the
+    row holds another user ID by now (its place on the machine was handed on),
+    that is another person and no change is recorded.
     """
     from zk_add.cnic_change import record_change
 
+    if edited_user_id is not None and str(edited_user_id) != user.user_id:
+        return
     old_encrypted, old_hash, old_last4 = cnic_before
     try:
         if old_hash == user.cnic_lookup_hash:
@@ -7455,7 +7463,9 @@ def record_user_update_cnic_change(
         old_cnic_last4=old_last4,
         source="OPERATOR_EDIT",
         actor=command.actor,
-        decision=decision if decision in {"UPDATE", "KEEP"} else "UPDATE",
+        # No choice came with the edit (a screen that does not ask for one):
+        # nothing is moved, the operator is asked on the change's card.
+        decision=decision if decision in {"UPDATE", "KEEP"} else "PENDING",
         command_id=command.id,
     )
 

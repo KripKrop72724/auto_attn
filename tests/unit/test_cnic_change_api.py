@@ -441,7 +441,9 @@ def device_confirms(api, connector, response) -> DeviceCommand:
 
 
 @pytest.mark.parametrize("choice,decision,status", [
-    (None, "UPDATE", "QUEUED"), ("UPDATE", "UPDATE", "QUEUED"), ("KEEP", "KEEP", "KEPT"),
+    # No choice (a screen that does not ask for one): nothing is moved, the operator is asked.
+    (None, "PENDING", "AWAITING_DECISION"),
+    ("UPDATE", "UPDATE", "QUEUED"), ("KEEP", "KEEP", "KEPT"),
 ])
 def test_an_edit_with_a_new_cnic_records_the_operators_choice(api, choice, decision, status):
     connector = make_connector(api.db)
@@ -460,7 +462,8 @@ def test_an_edit_with_a_new_cnic_records_the_operators_choice(api, choice, decis
     device_confirms(api, connector, response)
     job = api.db.scalars(select(Job)).one()
     assert (job.source, job.decision, job.status) == ("OPERATOR_EDIT", decision, status)
-    assert job.command_id == command.id and job.decided_by == ADMIN
+    assert job.command_id == command.id and job.created_by == ADMIN
+    assert job.decided_by == (ADMIN if choice else None)
     assert job.old_cnic_lookup_hash == cnic_lookup(A) and job.new_cnic_lookup_hash == cnic_lookup(B)
     # The worker loop tells the browsers once the result has committed.
     assert cc.recorded_events() == [

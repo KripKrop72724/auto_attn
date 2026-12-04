@@ -56,6 +56,9 @@ const statusWords: Record<string, { label: string; tone: CnicChangeTone; icon: C
   QUEUED: { label: 'Waiting to start', tone: 'active', icon: 'refresh' },
   RUNNING: { label: 'Correcting', tone: 'active', icon: 'refresh' },
   WAITING_ORACLE: { label: 'Waiting for Oracle', tone: 'waiting', icon: 'clock' },
+  // Not a state of its own on the server: a change that waits because of the
+  // person on the machine (or the dashboard itself), not because of Oracle.
+  ON_HOLD: { label: 'On hold', tone: 'waiting', icon: 'alert' },
   PAUSED: { label: 'Paused', tone: 'notice', icon: 'pause' },
   COMPLETED: { label: 'Done', tone: 'confirmed', icon: 'check' },
   COMPLETED_WITH_ATTENTION: { label: 'Done, needs a look', tone: 'waiting', icon: 'alert' },
@@ -63,6 +66,20 @@ const statusWords: Record<string, { label: string; tone: CnicChangeTone; icon: C
   // Short, so the badge is never cut; the open row says what replaced it.
   SUPERSEDED: { label: 'Replaced', tone: 'notice', icon: 'info' },
 }
+
+type ShownJob = Pick<CnicChangeJob, 'status' | 'waiting'> & { status_text?: string | null }
+
+// Why the dashboard holds a change back itself (zk_add/cnic_change.py): the
+// person's CNIC on the machine changed again, the person left the machine,
+// the CNIC is also on someone else there, or the dashboard had a fault.
+const holdCodes = new Set(['CNIC_CHANGED_AGAIN', 'CNIC_CHANGE_USER_NOT_ACTIVE', 'CNIC_CHANGE_DUPLICATE_CNIC', 'DASHBOARD_ERROR'])
+
+/**
+ * A change the dashboard holds back for a reason that is not Oracle's. The
+ * server keeps it in WAITING_ORACLE and calls it "On hold" in its status line.
+ */
+export const isOnHold = (job: ShownJob) =>
+  job.status === 'WAITING_ORACLE' && (job.status_text === 'On hold' || holdCodes.has(job.waiting?.code || ''))
 
 const sentenceCase = (value: string) => {
   const words = value.replaceAll('_', ' ').toLowerCase()
@@ -79,8 +96,10 @@ export const statusIcon = (status: string): CnicChangeIcon => statusWords[status
  * fills `waiting` and calls it "Waiting for Oracle" in its status line. The
  * badge then says the same, so it never reads "Correcting" beside it.
  */
-export const shownStatus = (job: Pick<CnicChangeJob, 'status' | 'waiting'>) =>
-  job.waiting && (job.status === 'QUEUED' || job.status === 'RUNNING') ? 'WAITING_ORACLE' : job.status
+export const shownStatus = (job: ShownJob) => {
+  if (isOnHold(job)) return 'ON_HOLD'
+  return job.waiting && (job.status === 'QUEUED' || job.status === 'RUNNING') ? 'WAITING_ORACLE' : job.status
+}
 
 const sourceWords: Record<string, string> = {
   OPERATOR_EDIT: 'Changed in the dashboard',
@@ -136,8 +155,8 @@ export function countsSummary(job: CnicChangeJob) {
   if (!total) {
     if (job.status === 'AWAITING_DECISION') return 'Not started'
     if (job.status === 'COMPLETED') return 'No past punches'
-    // Left as it is, or replaced: the punches were never counted.
-    return job.status === 'KEPT' || job.status === 'SUPERSEDED' ? '' : 'Counting the punches'
+    // Left as it is, replaced, or on hold: the punches are not being counted.
+    return job.status === 'KEPT' || job.status === 'SUPERSEDED' || isOnHold(job) ? '' : 'Counting the punches'
   }
   const parts = [punchCount(total)]
   // A change that ended early (replaced, or left as it is) does no more work.
@@ -157,9 +176,26 @@ export function outcomeWords(job: CnicChangeJob) {
     return `${formatCount(Math.max(0, total - attention))} corrected, ${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look.`
   }
   if (job.status === 'KEPT') return 'Past attendance was left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.'
-  if (job.status === 'SUPERSEDED') return 'A newer CNIC change for this person replaced this one.'
+  if (job.status === 'SUPERSEDED') return replacedWords(job)[0]
   return ''
 }
+
+/**
+ * A replaced change in the dashboard's own words (its detail line): first
+ * what replaced it, then what became of its punches and what to do about
+ * them. Only the dashboard knows that: whether the newer change took the
+ * punches over, or they stay under the old CNIC, and whether Past CNICs is
+ * the way to correct them.
+ */
+function replacedWords(job: CnicChangeJob): [string, string] {
+  const text = (job.detail_text || '').trim()
+  if (!text) return ['A newer CNIC change for this person replaced this one.', '']
+  const end = text.indexOf('. ')
+  return end < 0 ? [text, ''] : [text.slice(0, end + 1), text.slice(end + 2)]
+}
+
+/** What a finished change says under its outcome: for a replaced change, what became of its punches. */
+export const outcomeDetail = (job: CnicChangeJob) => (job.status === 'SUPERSEDED' ? replacedWords(job)[1] : '')
 
 const attentionWords: Record<string, string> = {
   OTHER_CNIC: 'Oracle holds a different CNIC for this punch.',

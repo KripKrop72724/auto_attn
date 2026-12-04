@@ -9,8 +9,11 @@ docs/cnic-change.md is the design contract; this module is the dashboard side.
   a failure is logged and audited and the user update still succeeds. A newer
   change takes over an unfinished older one (``SUPERSEDED``). It also finishes
   what the older one had not moved, but only when the operator had decided
-  that older change (UPDATE) and the two follow on from each other. A change
-  nobody decided on is never moved by a later one.
+  that older change (UPDATE), had not paused it, the two follow on from each
+  other and both are changes of the same terminal user ID on the same
+  terminal. A change nobody decided on is never moved by a later one, and a
+  change of another user ID is never carried on (a UID slot of the machine
+  can be handed to another user ID; that is another person).
 * Which punches. ``freeze`` selects the punches once, by the terminal user ID,
   the terminal serial and the CNIC lookup hashes, and writes one
   ``add_cnic_change_items`` row for each.
@@ -112,6 +115,10 @@ ORACLE_STATES = frozenset({"UPDATED", "ALREADY", "NOT_IN_ORACLE", "REVIEW"})
 # A job waiting with one of these codes is not tried again by itself; the
 # operator presses "Try again now".
 MANUAL_WAIT_CODES = frozenset({"ORACLE_REJECTED", "CNIC_UNREADABLE"})
+# Kept in ``wait_code`` of a SUPERSEDED change: the operator had decided to
+# correct it, and the change that replaced it does not finish it. Such a
+# change is listed under "needs a look" while it has punches left.
+LEFT_BEHIND = "LEFT_BEHIND"
 # The change is on hold because of the person on the machine, not because of
 # Oracle. The dashboard looks again by itself.
 HOLD_CODES = frozenset(
@@ -178,12 +185,10 @@ WAIT_TEXT = {
     "ORDS_UNAVAILABLE": "Oracle is not answering.",
     "ORDS_BUSY": "Oracle is busy.",
     "ORDS_SERVER_ERROR": "Oracle reported a problem.",
-    "ORACLE_HR_SYNC_RUNNING": (
-        "HR's attendance job is running in Oracle. Trying again in a few seconds."
-    ),
-    "ORACLE_ROWS_BUSY": (
-        "Oracle is saving other punches of these days right now. Trying again in a few seconds."
-    ),
+    # No "in a few seconds" here: after two minutes of it the next try is
+    # further away, and the job JSON says when it is (waiting.next_try_at).
+    "ORACLE_HR_SYNC_RUNNING": "HR's attendance job is running in Oracle.",
+    "ORACLE_ROWS_BUSY": "Oracle is saving other punches of these days right now.",
     "ORDS_MALFORMED_RESPONSE": "Oracle sent an answer the dashboard could not read.",
     "ORDS_AUTHENTICATION_FAILED": "Oracle did not accept the dashboard's sign-in.",
     "ORDS_NOT_CONFIGURED": "The dashboard has no Oracle address or sign-in for CNIC changes.",
@@ -356,6 +361,29 @@ def _try_record(
     except Exception:  # A detached or half-built user is never a reason to fail.
         return None, False
     actor = (actor or "system")[:120]
+    later = {
+        "user_pk": user.id, "user_id": user.user_id, "new_hash": user.cnic_lookup_hash,
+        "old": (old_encrypted, old_hash, old_last4), "source": source, "actor": actor,
+        "decision": decision, "command_id": command_id, "from_date": from_date,
+        "tries": 0, "not_before": 0.0,
+    }
+    busy_in = session.info.get(_BUSY_IN)
+    if (
+        again
+        and source != "MANUAL"
+        and busy_in is not None
+        and busy_in is session.get_transaction()
+    ):
+        # Another change of this same transaction (a user list with several
+        # changes) just found the database busy. Waiting for the same lock
+        # once more per change would only hold the list up: this one goes
+        # straight to the worker loop, which records it after the commit.
+        logger.warning(
+            "CNIC change will be recorded after this update (the database is busy) "
+            "user=%s source=%s", getattr(user, "user_key", None), source,
+        )
+        _record_again_after_commit(session, later)
+        return None, True
     # Send what the surrounding update already changed to the database first.
     # It would be sent at its commit anyway; doing it here keeps an error in
     # that update (not in this recording) from being hidden below.
@@ -394,12 +422,10 @@ def _try_record(
                     "CNIC change failure could not be audited error=%s", type(audit_exc).__name__
                 )
         if again and source != "MANUAL":  # The operator starts a manual change again.
-            _record_again_after_commit(session, {
-                "user_pk": user.id, "new_hash": user.cnic_lookup_hash,
-                "old": (old_encrypted, old_hash, old_last4), "source": source, "actor": actor,
-                "decision": decision, "command_id": command_id, "from_date": from_date,
-                "tries": 0, "not_before": 0.0,
-            })
+            if database_busy(exc):
+                # Remembered for this transaction only (the next one is another object).
+                session.info[_BUSY_IN] = session.get_transaction()
+            _record_again_after_commit(session, later)
         return None, True
     if job is not None:
         _announce_after_commit(session, job)
@@ -416,6 +442,8 @@ _RECORDED: deque[dict] = deque(maxlen=1000)
 # from its saved request (record_missed_commands).
 _UNRECORDED: deque[dict] = deque(maxlen=1000)
 _UNRECORDED_TRIES = 12
+# Session.info key: the transaction in which a recording found the database busy.
+_BUSY_IN = "cnic_change_busy_in"
 # How often the worker loop looks at recent user updates for a lost recording.
 MISSED_COMMANDS_SECONDS = 60.0
 # User updates already looked at by record_missed_commands: every one up to
@@ -505,7 +533,13 @@ def record_missed() -> int:
         try:
             with session_scope() as session:
                 user = session.get(DeviceUser, entry["user_pk"])
-                if user is None or user.cnic_lookup_hash != entry["new_hash"]:
+                if (
+                    user is None
+                    or user.cnic_lookup_hash != entry["new_hash"]
+                    # The row was given to another terminal user ID meanwhile:
+                    # that is another person, whatever CNIC they have.
+                    or user.user_id != entry.get("user_id", user.user_id)
+                ):
                     continue
                 job, failed = _try_record(
                     session, user=user, old=entry["old"], source=entry["source"],
@@ -587,6 +621,9 @@ def _record_missed_command(session: Session, command: DeviceCommand) -> bool:
     user = session.scalar(select(DeviceUser).where(DeviceUser.user_key == user_key))
     if user is None or user.cnic_lookup_hash != cnic_lookup(given):
         return False  # The person has another CNIC by now.
+    edited = payload.get("user_id")
+    if edited is not None and str(edited) != user.user_id:
+        return False  # The row holds another terminal user ID by now: another person.
     known = session.scalar(
         select(Job.id)
         .where(
@@ -603,7 +640,8 @@ def _record_missed_command(session: Session, command: DeviceCommand) -> bool:
     _job, failed = _try_record(
         session, user=user, old=(encrypt_cnic(previous), cnic_lookup(previous), previous[-4:]),
         source="OPERATOR_EDIT", actor=command.actor,
-        decision=choice if choice in {"UPDATE", "KEEP"} else "UPDATE",
+        # No choice was sent with the edit: the operator is asked.
+        decision=choice if choice in {"UPDATE", "KEEP"} else "PENDING",
         command_id=command.id, again=False,
     )
     return failed
@@ -619,6 +657,118 @@ def _continues(older: Job, old_hash: str, new_hash: str) -> bool:
     person.
     """
     return older.decision == "UPDATE" and older.new_cnic_lookup_hash in {old_hash, new_hash}
+
+
+def _same_terminal_user(older: Job, user_id: str, serial: str | None) -> bool:
+    """True when ``older`` is a change of this terminal user ID on this terminal.
+
+    The saved user row does not say that. A UID slot of the machine can be
+    handed to another user ID, and a board can be moved to another machine:
+    the same row then holds someone else, and a change found through it is
+    another person's.
+    """
+    return older.user_id == user_id and older.terminal_serial == serial
+
+
+def _carries_on(
+    older: Job, *, user_id: str, serial: str | None, old_hash: str, new_hash: str, decision: str
+) -> bool:
+    """True when a new change (old to new) of this terminal user also finishes ``older``."""
+    if decision == "KEEP":
+        return False  # A change that leaves past attendance as it is carries nothing on.
+    if not _same_terminal_user(older, user_id, serial):
+        return False
+    if not _continues(older, old_hash, new_hash):
+        return False
+    # A correction the operator paused is not finished behind their back; its
+    # punches stay reachable under Past CNICs. Going back to the CNIC it moved
+    # away from only undoes what it did, so that is still carried on.
+    return older.status != "PAUSED" or older.old_cnic_lookup_hash == new_hash
+
+
+def _took_over(newer: Job, older: Job) -> bool:
+    """True when ``newer`` was recorded as also finishing ``older``.
+
+    Read from what was saved, so it gives the same answer long after both
+    were recorded: the two are changes of the same terminal user, they follow
+    on from each other, the newer one does not leave past attendance as it
+    is, and the newer one covers the CNIC the older one moved away from.
+    """
+    if newer.decision == "KEEP":
+        return False
+    if not _same_terminal_user(older, newer.user_id, newer.terminal_serial):
+        return False
+    if not _continues(older, newer.old_cnic_lookup_hash, newer.new_cnic_lookup_hash):
+        return False
+    return older.old_cnic_lookup_hash in {newer.new_cnic_lookup_hash, *_coverage(newer)}
+
+
+def _taken_over(session: Session, job: Job) -> list[Job]:
+    """Every older change ``job`` also finishes, directly or through one in between."""
+    found: list[Job] = []
+    seen = {job.id}
+    waiting = [job]
+    while waiting:
+        newer = waiting.pop()
+        for older in session.scalars(
+            select(Job).where(Job.superseded_by_id == newer.id).order_by(Job.id)
+        ).all():
+            if older.id in seen or not _took_over(newer, older):
+                continue
+            seen.add(older.id)
+            found.append(older)
+            waiting.append(older)
+    return found
+
+
+def _note_left_behind(session: Session, jobs: list[Job]) -> None:
+    """These replaced changes will not be finished by the change that replaced them.
+
+    One the operator had decided to correct, and that has punches it did not
+    correct, is marked. It is then counted and listed under "needs a look",
+    and its card says what was left (``_superseded_text``).
+    """
+    for job in jobs:
+        if job.status != "SUPERSEDED" or job.decision != "UPDATE":
+            continue
+        if job.frozen_at is not None:
+            left = int(job.remaining or 0) > 0
+        else:  # It never started: are there punches it would have corrected?
+            left = bool(_from_hashes(job)) and session.scalar(
+                select(AttendanceEvent.id).where(*job_punches(job)).limit(1)
+            ) is not None
+        if left:
+            job.wait_code = LEFT_BEHIND
+            job.wait_message = None
+
+
+def _answered_since(
+    session: Session, user: DeviceUser, old_hash: str, new_hash: str, command_id: int
+) -> Job | None:
+    """This very change, when the operator answered it after the edit was sent.
+
+    The machine's user list can arrive before the result of the edit. The
+    change then waits on its card, and the operator may answer it there
+    (leave past attendance, or correct it from a start date) before the
+    result lands. That answer stands: the result must not record the same
+    change a second time with the choice of the edit dialog.
+    """
+    command = session.get(DeviceCommand, command_id)
+    if command is None or command.created_at is None:
+        return None
+    return session.scalar(
+        select(Job)
+        .where(
+            Job.device_user_id == user.id,
+            Job.user_id == user.user_id,
+            Job.old_cnic_lookup_hash == old_hash,
+            Job.new_cnic_lookup_hash == new_hash,
+            Job.decision != "PENDING",
+            Job.created_at >= command.created_at,
+        )
+        .order_by(Job.id.desc())
+        .limit(1)
+    )
 
 
 def _record(
@@ -672,6 +822,7 @@ def _record(
     for same in unfinished:
         if (
             same.device_user_id != user.id
+            or same.user_id != user.user_id  # The row was given to another user ID.
             or same.old_cnic_lookup_hash != old_hash
             or same.new_cnic_lookup_hash != new_hash
         ):
@@ -687,16 +838,29 @@ def _record(
                 command_id=command_id, idempotency_key=idempotency_key,
                 from_date=from_date, now=now,
             )
-        if decision == "UPDATE" and same.decision == "UPDATE":
+        if same.decision == "UPDATE" and decision in {"UPDATE", "PENDING"}:
             return same  # This very correction is already under way.
+    if source == "OPERATOR_EDIT" and command_id is not None:
+        answered = _answered_since(session, user, old_hash, new_hash, command_id)
+        # The operator answered this change on its card while the result of
+        # the edit was still on its way. That answer stands. Only "a different
+        # person" in the edit against "same person" on the card is recorded
+        # as before: when the two disagree, nothing more is moved.
+        if answered is not None and not (decision == "KEEP" and answered.decision == "UPDATE"):
+            if answered.command_id is None:
+                answered.command_id = command_id
+                session.flush()
+            return answered
     # What this change moves away from: its own old CNIC, and what an older
     # change it carries on had not finished (each with its own start date).
     covers: list = [old_hash]
     known = {old_hash, new_hash}
     carried_on: list[Job] = []
     for older in unfinished:
-        # A change that leaves past attendance as it is carries nothing on.
-        if decision == "KEEP" or not _continues(older, old_hash, new_hash):
+        if not _carries_on(
+            older, user_id=user.user_id, serial=zkt.serial, old_hash=old_hash,
+            new_hash=new_hash, decision=decision,
+        ):
             continue
         carried_on.append(older)
         for value, since in _coverage(older).items():
@@ -743,6 +907,9 @@ def _record(
     session.flush()
     for older in unfinished:
         older.superseded_by_id = job.id
+        if older not in carried_on:
+            # Nothing finishes it now, nor what it had taken over itself.
+            _note_left_behind(session, [older, *_taken_over(session, older)])
         _audit(
             session, older, "CNIC_CHANGE_SUPERSEDED", actor,
             extra={"superseded_by": job.job_id, "carried_on": older in carried_on},
@@ -762,9 +929,12 @@ def _record(
 
 
 def _partner_jobs(
-    session: Session, connector: Connector, zkt: ZKTDevice, user: DeviceUser
+    session: Session, connector: Connector, zkt: ZKTDevice, user: DeviceUser, *, lock: bool = True
 ) -> list[Job]:
-    """The newest change of the same terminal user recorded from each partner board."""
+    """The newest change of the same terminal user recorded from each partner board.
+
+    ``lock`` False only reads (for a caller that does not hold the audit lock yet).
+    """
     from zk_add.redundancy import partner_ids
 
     if not zkt.serial:
@@ -772,7 +942,7 @@ def _partner_jobs(
     partners = partner_ids(session, connector)
     if not partners:
         return []
-    rows = session.scalars(
+    statement = (
         select(Job)
         .where(
             Job.connector_id.in_(partners),
@@ -781,8 +951,8 @@ def _partner_jobs(
             Job.device_user_id != user.id,
         )
         .order_by(Job.id.desc())
-        .with_for_update()
-    ).all()
+    )
+    rows = session.scalars(statement.with_for_update() if lock else statement).all()
     newest: dict[int, Job] = {}
     for row in rows:
         newest.setdefault(row.device_user_id, row)
@@ -821,6 +991,8 @@ def _decide(
     session: Session, job: Job, action: str, from_date: date | None, actor: str, now: datetime,
     *, request_id: str | None = None, ip_address: str | None = None,
 ) -> None:
+    # What this change would also have finished, read before the answer is saved.
+    behind = _taken_over(session, job) if action != "UPDATE" else []
     job.decision = action
     job.decided_by = actor[:120]
     job.decided_at = job.updated_at = now
@@ -832,6 +1004,8 @@ def _decide(
         job.status = "KEPT"
         job.finished_at = now
         job.next_attempt_at = None
+        # A different person: the earlier correction it had taken over stops here.
+        _note_left_behind(session, behind)
     _audit(
         session, job, "CNIC_CHANGE_DECIDED", actor, request_id=request_id, ip_address=ip_address
     )
@@ -1057,9 +1231,7 @@ def _carried_on(session: Session, job: Job) -> list[Job]:
         for older in session.scalars(
             select(Job).where(Job.superseded_by_id == newer.id).order_by(Job.id)
         ).all():
-            if older.id in seen or not _continues(
-                older, newer.old_cnic_lookup_hash, newer.new_cnic_lookup_hash
-            ):
+            if older.id in seen or not _took_over(newer, older):
                 continue
             seen.add(older.id)
             if older.frozen_at is not None:
@@ -1752,9 +1924,11 @@ def _defer(
 def _holder(session: Session, job: Job) -> DeviceUser | None:
     """The person who has the job's terminal user ID on the machine today."""
     user = session.get(DeviceUser, job.device_user_id)
-    if user is not None and user.lifecycle_state == "ACTIVE":
+    if user is not None and user.lifecycle_state == "ACTIVE" and user.user_id == job.user_id:
         return user
-    # The saved row was replaced: the person was enrolled again under the same ID.
+    # The saved row was replaced, or its place on the machine was given to
+    # another user ID (that is another person): look for the job's own user
+    # ID, under which the person may have been enrolled again.
     return session.scalar(
         select(DeviceUser)
         .where(
@@ -1930,11 +2104,22 @@ def _being_sent(session: Session, event: AttendanceEvent) -> bool:
     return outbox.status in SENDING_STATUSES and _bound_to_old_cnic(session, event, None)
 
 
+def _delivery_window() -> timedelta:
+    """How long after a delivery try its request may still arrive in Oracle.
+
+    The delivery gives up on a request after ords_timeout_seconds, but Oracle
+    may still finish the insert it was working on. The same span after which
+    the delivery worker itself takes back a punch that stayed IN_FLIGHT.
+    """
+    return timedelta(seconds=max(60, int(settings.ords_timeout_seconds * 3)))
+
+
 def _not_in_oracle(session: Session, event: AttendanceEvent, asked_at: datetime | None) -> str:
     """What the dashboard knows about a punch Oracle says it does not have.
 
     FREE: not delivered and nothing is sending it; it may get the new CNIC here.
-    BUSY: it is being sent, or was tried while Oracle was asked; ask again.
+    BUSY: it is being sent, was tried while Oracle was asked, or is still
+    queued after a try so recent that its request may yet arrive; ask again.
     DELIVERED_NOW: the dashboard counts it as delivered, and that happened
     while Oracle was asked (or at a time nobody wrote down); ask again.
     DELIVERED: it was delivered before Oracle was asked, and Oracle still does
@@ -1965,6 +2150,16 @@ def _not_in_oracle(session: Session, event: AttendanceEvent, asked_at: datetime 
     if outbox is not None:
         if asked_at is not None and tried_at is not None and tried_at >= asked_at - CLOCK_MARGIN:
             return "BUSY"  # A delivery was tried while Oracle was asked; it may have arrived.
+        if (
+            asked_at is not None
+            and tried_at is not None
+            and outbox.status in SENDING_STATUSES
+            and tried_at >= asked_at - _delivery_window()
+        ):
+            # A try shortly before Oracle was asked ended without an answer
+            # (a timeout): Oracle may still be saving that punch with the old
+            # CNIC. Asked again later, Oracle answers UPDATED if it arrived.
+            return "BUSY"
         if outbox.status in SENDING_STATUSES and _bound_to_old_cnic(session, event, None):
             return "BUSY"
     return "FREE"
@@ -2075,9 +2270,13 @@ def _next_item_due(session: Session, job: Job, now: datetime) -> datetime | None
 
 def _finish_step(
     session: Session, job: Job, now: datetime, *, oracle_answered: bool, events: list[dict],
-    audits: list[dict],
+    audits: list[dict], nothing_to_ask: bool = False,
 ) -> None:
-    """Counters, the wait, and COMPLETED when nothing is pending any more."""
+    """Counters, the wait, and COMPLETED when nothing is pending any more.
+
+    ``nothing_to_ask``: the job was due and no punch could be put to Oracle
+    (the step made no request).
+    """
     before = (job.status, job.wait_code, _counts(job))
     _refresh_counters(session, job)
     job.updated_at = now
@@ -2100,6 +2299,13 @@ def _finish_step(
             )
         else:
             due = _next_item_due(session, job, now)
+            if job.status == "WAITING_ORACLE" and nothing_to_ask and due is not None:
+                # Its wait for Oracle is over, and every punch left is being
+                # sent right now. That is not an Oracle fault any more: the
+                # card shows the progress. The back-off count is kept in case
+                # Oracle fails again at the next request.
+                job.status = "RUNNING"
+                job.wait_code = job.wait_message = job.wait_since = None
             if job.status == "RUNNING":
                 job.next_attempt_at = due
             elif (
@@ -2307,7 +2513,8 @@ def _claim_job(batch_limit: int, working: dict) -> _Claim | None:
                 claim.events.append(_event(session, job))
         else:
             _finish_step(
-                session, job, now, oracle_answered=False, events=claim.events, audits=claim.audits
+                session, job, now, oracle_answered=False, events=claim.events,
+                audits=claim.audits, nothing_to_ask=True,
             )
             if claim.worked and not claim.events:
                 claim.events.append(_event(session, job))  # It started, or its hold is over.
@@ -2376,6 +2583,12 @@ def _save_failure(claim: _Claim, error: OracleError) -> list[dict]:
         retry_at = now + timedelta(seconds=backoff_seconds(max(1, job.attempt_count)))
         if error.quick and job.attempt_count <= QUICK_RETRY_LIMIT:
             retry_at = now + timedelta(seconds=QUICK_RETRY_SECONDS)
+        elif error.quick:
+            # The quick tries are used up: the usual back-off, from its
+            # beginning (5 s, doubling), not from its 15-minute end.
+            retry_at = now + timedelta(
+                seconds=backoff_seconds(job.attempt_count - QUICK_RETRY_LIMIT)
+            )
         if goes_on:
             # The punch Oracle refused is out of the way (or each will be asked
             # on its own): go on after a short wait, without the operator.
@@ -2801,38 +3014,191 @@ def retry(
 # --------------------------------------------------------------------------
 
 
+def _fate(job: Job, session: Session | None) -> str:
+    """What became of a change a newer one replaced.
+
+    CARRIED: a newer change the operator decided to correct finishes it.
+    WAITING: the newer change that would finish it waits for a decision.
+    OTHER_PERSON: a newer change says a different person now uses the ID.
+    OTHER_ID: the user's place on the machine was given to another user ID.
+    DROPPED: nothing finishes it (it, or a change between it and the newest
+    one, was never decided, was paused, or does not follow on).
+
+    The whole chain of replacements is followed, not only the next change: a
+    change that took this one over may itself have been replaced by one that
+    did not.
+    """
+    older, seen = job, {job.id}
+    while session is not None:
+        newer = session.get(Job, older.superseded_by_id) if older.superseded_by_id else None
+        if newer is None or newer.id in seen:
+            break
+        seen.add(newer.id)
+        if newer.user_id != older.user_id:
+            return "OTHER_ID"
+        if newer.decision == "KEEP":
+            return "OTHER_PERSON"
+        if not _took_over(newer, older):
+            break
+        if newer.status != "SUPERSEDED":
+            return "WAITING" if newer.decision == "PENDING" else "CARRIED"
+        older = newer
+    return "DROPPED"
+
+
 def _superseded_text(job: Job, session: Session | None) -> str:
     """What became of a change a newer one replaced: carried on, or left as it was."""
-    newer = (
-        session.get(Job, job.superseded_by_id)
-        if session is not None and job.superseded_by_id
-        else None
-    )
-    if (
-        newer is not None
-        and newer.decision != "KEEP"
-        and _continues(job, newer.old_cnic_lookup_hash, newer.new_cnic_lookup_hash)
-    ):
-        if newer.decision == "PENDING":
-            return (
-                "A newer CNIC change for this person took over. "
-                "It is waiting for your decision."
-            )
+    fate = _fate(job, session)
+    if fate == "CARRIED":
         return "A newer CNIC change for this person took over."
-    left = int(job.remaining or 0)
-    if job.decision == "UPDATE" and job.frozen_at and left:
-        stay = "stays" if left == 1 else "stay"
+    if fate == "WAITING":
+        return "A newer CNIC change for this person took over. It is waiting for your decision."
+    decided, started = job.decision == "UPDATE", job.frozen_at is not None
+    left = _left(job, session) if decided and started else 0
+    nothing_left = decided and started and not left
+    if decided and started:
+        what = f"{_count(left)} {'stays' if left == 1 else 'stay'} under the old CNIC."
+    else:
+        what = "Its punches stay under the old CNIC."
+    if fate == "OTHER_ID":
+        lead = (
+            "This user ID's place on the machine was given to another user ID, "
+            "so this change stopped."
+        )
+        return lead if nothing_left else f"{lead} {what}"
+    if nothing_left:
+        return "A newer CNIC change for this person replaced this one."
+    if fate == "OTHER_PERSON":
+        # The person who has the ID now is someone else. "Past CNICs" would
+        # move these punches to that person, so it is not the way to go.
+        text = (
+            "A newer CNIC change says a different person now uses this ID, "
+            f"so this one stopped. {what}"
+        )
+        if decided and started:
+            # A request whose answer never arrived may have moved some.
+            text += " Oracle may already hold the new CNIC for some of them."
+        return (
+            f"{text} They belong to the person who had this ID before. "
+            "Do not use Past CNICs for them: it would move them to the person who has the ID now."
+        )
+    if decided and started:
         return (
             "A newer CNIC change for this person replaced this one. "
-            f"{_count(left)} {stay} under the old CNIC. Use Past CNICs to correct them."
+            f"{what} Use Past CNICs to correct them."
         )
-    if job.decision == "UPDATE" and job.frozen_at:
-        return "A newer CNIC change for this person replaced this one."
-    before = "it started" if job.decision == "UPDATE" else "it was decided"
+    before = "it started" if decided else "it was decided"
     return (
         f"A newer CNIC change for this person replaced this one before {before}. "
-        "Its punches stay under the old CNIC. Use Past CNICs to correct them."
+        f"{what} Use Past CNICs to correct them."
     )
+
+
+def _left(job: Job, session: Session | None) -> int:
+    """How many punches a replaced change chose and did not correct, and that
+    still carry the CNIC it saw (nobody corrected them since)."""
+    left = int(job.remaining or 0)
+    if not left or session is None:
+        return left
+    return int(
+        session.scalar(
+            select(func.count(Item.id))
+            .join(AttendanceEvent, AttendanceEvent.id == Item.attendance_event_id)
+            .where(
+                Item.job_id == job.id,
+                Item.state == "PENDING",
+                AttendanceEvent.cnic_lookup_hash == Item.before_cnic_lookup_hash,
+            )
+        )
+        or 0
+    )
+
+
+def _left_behind_now():
+    """SQL: a replaced change marked LEFT_BEHIND that still has punches left today.
+
+    One that had started: a punch it chose and did not correct still carries
+    the CNIC it saw. One that never started: a punch of its terminal user is
+    still under its old CNIC, and that is not the CNIC the person has today
+    (after a change back those punches are where they belong; nothing was
+    ever sent for them). Once those punches are corrected (by hand, under
+    Past CNICs) the change is no longer listed.
+    """
+    punch = AttendanceEvent.__table__.alias("left_punch")
+    item = Item.__table__.alias("left_item")
+    holder = DeviceUser.__table__.alias("left_holder")
+    back_at_old_cnic = (
+        select(literal(1))
+        .select_from(holder)
+        .where(
+            holder.c.id == Job.device_user_id,
+            holder.c.user_id == Job.user_id,
+            holder.c.lifecycle_state == "ACTIVE",
+            holder.c.cnic_lookup_hash == Job.old_cnic_lookup_hash,
+        )
+        .exists()
+    )
+    chosen = (
+        select(literal(1))
+        .select_from(item.join(punch, punch.c.id == item.c.attendance_event_id))
+        .where(
+            item.c.job_id == Job.id,
+            item.c.state == "PENDING",
+            punch.c.cnic_lookup_hash == item.c.before_cnic_lookup_hash,
+        )
+        .exists()
+    )
+    own_board = and_(punch.c.device_serial.is_(None), punch.c.zkt_device_id == Job.zkt_device_id)
+    never_chosen = (
+        select(literal(1))
+        .select_from(punch)
+        .where(
+            punch.c.cnic_lookup_hash == Job.old_cnic_lookup_hash,
+            punch.c.cnic_encrypted.is_not(None),
+            punch.c.user_id == Job.user_id,
+            or_(punch.c.device_serial == Job.terminal_serial, own_board),
+        )
+        .exists()
+    )
+    return and_(
+        Job.status == "SUPERSEDED",
+        Job.wait_code == LEFT_BEHIND,
+        or_(
+            and_(Job.frozen_at.is_not(None), chosen),
+            and_(Job.frozen_at.is_(None), never_chosen, ~back_at_old_cnic),
+        ),
+    )
+
+
+def _earlier_correction_dropped(job: Job, session: Session | None) -> bool:
+    """True when a correction the operator had decided ends at ``job`` without being part of it.
+
+    The changes between the two were never decided (or the correction was
+    paused), so answering ``job`` does not finish that correction.
+    """
+    if session is None or job.id is None:
+        return False
+    marked = session.scalars(
+        select(Job).where(
+            Job.device_user_id == job.device_user_id,
+            Job.id < job.id,
+            Job.status == "SUPERSEDED",
+            Job.wait_code == LEFT_BEHIND,
+        )
+    ).all()
+    for older in marked:
+        if not _same_terminal_user(older, job.user_id, job.terminal_serial):
+            continue  # Another user ID had this place on the machine before.
+        seen = {older.id}
+        while older.superseded_by_id and older.superseded_by_id not in seen:
+            newer = session.get(Job, older.superseded_by_id)
+            if newer is None:
+                break
+            if newer.id == job.id:
+                return True
+            seen.add(newer.id)
+            older = newer
+    return False
 
 
 def _on_hold(job: Job) -> bool:
@@ -2850,7 +3216,12 @@ def _detail_text(
     progress = f"{done} of {_count(total)} corrected in Oracle."
     status = job.status
     if status == "AWAITING_DECISION":
-        text = "The CNIC was changed on the machine."
+        if job.source == "OPERATOR_EDIT":
+            # The edit carried no choice for past attendance (a screen that
+            # does not ask for one), so nothing is moved before it is made.
+            text = "The CNIC was changed in the dashboard without a choice for past attendance."
+        else:
+            text = "The CNIC was changed on the machine."
         if in_conflict:
             return f"{text} {WAIT_TEXT['CNIC_CHANGE_DUPLICATE_CNIC']}"
         text += " Choose what to do with past attendance."
@@ -2859,6 +3230,11 @@ def _detail_text(
             text += (
                 " An earlier correction for this person was not finished. "
                 "Choosing the same person also finishes it."
+            )
+        if _earlier_correction_dropped(job, session):
+            text += (
+                " An earlier correction for this person stopped before it finished "
+                "and is not part of this decision. It is listed under the changes that need a look."
             )
         return text
     if status == "QUEUED":
@@ -2913,6 +3289,10 @@ def serialize(job: Job, session: Session | None = None, *, can_reopen: bool | No
     session = session or object_session(job)
     connector = session.get(Connector, job.connector_id) if session is not None else None
     user = session.get(DeviceUser, job.device_user_id) if session is not None else None
+    if user is not None and user.user_id != job.user_id:
+        # The saved row holds another user ID by now (the UID slot was handed
+        # on). That is another person: the card keeps the name it was recorded with.
+        user = None
     status = job.status
     shared = None
     if status in {"QUEUED", "RUNNING"}:
@@ -3040,7 +3420,12 @@ def _state_filter(state: str):
     if state == "awaiting":
         return Job.status == "AWAITING_DECISION"
     if state == "attention":
-        return and_(Job.needs_review > 0, Job.status.not_in(("SUPERSEDED", "KEPT")))
+        return or_(
+            and_(Job.needs_review > 0, Job.status.not_in(("SUPERSEDED", "KEPT"))),
+            # A correction the operator had decided, replaced by a change that
+            # does not finish it, with punches still not corrected.
+            _left_behind_now(),
+        )
     return None
 
 
@@ -3209,10 +3594,18 @@ def user_preview(session: Session, user: DeviceUser, new_cnic: str) -> dict:
 
 
 def unfinished_job(session: Session, user: DeviceUser) -> Job | None:
-    """The user's change that has not finished yet, if there is one."""
+    """The user's change that has not finished yet, if there is one.
+
+    Only a change of this user ID: the saved row may have held another user
+    ID before (a UID slot handed on), and that person's change is not theirs.
+    """
     return session.scalar(
         select(Job)
-        .where(Job.device_user_id == user.id, Job.status.in_(UNFINISHED))
+        .where(
+            Job.device_user_id == user.id,
+            Job.user_id == user.user_id,
+            Job.status.in_(UNFINISHED),
+        )
         .order_by(Job.id.desc())
         .limit(1)
     )
@@ -3297,10 +3690,21 @@ def start_manual(
 ) -> Job:
     """Start a MANUAL change: move an older CNIC's punches to the user's CNIC of today."""
     now = ensure_utc(now or utc_now())
+    expires_text, _, signature = str(group_token or "").partition(".")
+    well_formed = expires_text.isdigit() and re.fullmatch(r"[0-9a-f]{64}", signature) is not None
     if idempotency_key:
         replay = session.scalar(select(Job).where(Job.idempotency_key == idempotency_key))
         if replay is not None:
-            if replay.device_user_id != user.id or replay.from_date != from_date:
+            # The same request: the same person, the same start date and a
+            # token for the very CNICs that change was started for.
+            same_group = well_formed and hmac.compare_digest(
+                _sign_group(
+                    user.user_key, replay.old_cnic_lookup_hash, replay.new_cnic_lookup_hash,
+                    int(expires_text),
+                ),
+                signature,
+            )
+            if replay.device_user_id != user.id or replay.from_date != from_date or not same_group:
                 raise CnicChangeError("IDEMPOTENCY_KEY_REUSED")
             return replay
         used = session.scalar(
@@ -3314,8 +3718,7 @@ def start_manual(
         raise CnicChangeError("CNIC_CHANGE_NO_CNIC")
     if _in_cnic_conflict(session, user):
         raise CnicChangeError("CNIC_CHANGE_DUPLICATE_CNIC")
-    expires_text, _, signature = str(group_token or "").partition(".")
-    if not expires_text.isdigit() or not re.fullmatch(r"[0-9a-f]{64}", signature):
+    if not well_formed:
         raise CnicChangeError("CNIC_CHANGE_TOKEN_INVALID")
     expires = int(expires_text)
     if _date_refusal(from_date, now):
@@ -3335,15 +3738,21 @@ def start_manual(
         raise CnicChangeError("CNIC_CHANGE_TOKEN_INVALID")
     if expires <= int(now.timestamp()):
         raise CnicChangeError("CNIC_CHANGE_TOKEN_EXPIRED")
-    waiting = unfinished_job(session, user)
-    if (
-        waiting is not None
-        and waiting.status == "AWAITING_DECISION"
-        and waiting.old_cnic_lookup_hash != group["hash"]
-    ):
-        # Starting this would replace the change that waits, and nobody would
-        # be asked about its punches any more.
-        raise CnicChangeError("CNIC_CHANGE_DECIDE_FIRST")
+    zkt = _user_terminal(session, user)
+    connector = session.get(Connector, zkt.connector_id)
+    asked = [unfinished_job(session, user)]
+    if connector is not None:
+        # The same person's change recorded from a backup board of this machine.
+        asked += _partner_jobs(session, connector, zkt, user, lock=False)
+    for waiting in asked:
+        if waiting is None or waiting.status != "AWAITING_DECISION":
+            continue
+        if waiting.old_cnic_lookup_hash != group["hash"] or len(_coverage(waiting)) > 1:
+            # Starting this would replace the change that waits, and nobody
+            # would be asked about its punches any more. And a waiting change
+            # that also finishes an earlier correction moves more punches than
+            # this one older CNIC: its card says so, so it is answered there.
+            raise CnicChangeError("CNIC_CHANGE_DECIDE_FIRST")
     sample = session.get(AttendanceEvent, group["sample_event_id"])
     try:
         old_cnic = normalize_cnic(decrypt_cnic(sample.cnic_encrypted)) if sample is not None else None
@@ -3407,6 +3816,10 @@ def record_changes_seen_late(
                 .where(
                     Job.connector_id == connector.id,
                     Job.status.in_(UNFINISHED),
+                    # The row may hold another user ID by now (the UID slot was
+                    # handed on). That is another person, not this person's CNIC
+                    # changing: nothing is recorded and the change goes on hold.
+                    DeviceUser.user_id == Job.user_id,
                     DeviceUser.lifecycle_state == "ACTIVE",
                     DeviceUser.cnic_lookup_hash.is_not(None),
                     DeviceUser.cnic_lookup_hash != Job.new_cnic_lookup_hash,

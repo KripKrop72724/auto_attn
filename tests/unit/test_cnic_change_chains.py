@@ -131,7 +131,7 @@ def test_an_operator_edit_does_not_move_a_change_that_still_waits_for_a_decision
         snapshot(db, connector, [person(B)])  # Found on the machine: waits for a decision.
         user = user_of(db, connector)
         assert cc.user_preview(db, user, C)["total"] == 0  # Nothing is under B.
-        command = edit(db, connector, user, cnic=C)  # The default: correct past attendance.
+        command = edit(db, connector, user, cnic=C, past_attendance="UPDATE")  # Same person.
         succeed(db, connector, command)
         db.commit()
         first, second = jobs_of(db)
@@ -194,13 +194,22 @@ def test_a_decided_change_is_carried_on_and_the_cards_say_so(store):
         recorded = audits(store, "CNIC_CHANGE_RECORDED")[-1]
         assert recorded.after["carries_on"] == [first.job_id]
         assert audits(store, "CNIC_CHANGE_SUPERSEDED")[0].after["carried_on"] is True
+        assert cc.summary(db)["counts"]["attention"] == 0
         # A different person: nothing is carried on, and the older card says what was left.
+        # It does not point to Past CNICs: that would move the punches of the
+        # person who had the ID before to the person who has it now.
         cc.decide(db, second, "KEEP", None, ADMIN)
         db.commit()
         assert cc.serialize(db.get(Job, first.id), db)["detail_text"] == (
-            "A newer CNIC change for this person replaced this one before it started. "
-            "Its punches stay under the old CNIC. Use Past CNICs to correct them."
+            "A newer CNIC change says a different person now uses this ID, so this one stopped. "
+            "Its punches stay under the old CNIC. "
+            "They belong to the person who had this ID before. "
+            "Do not use Past CNICs for them: it would move them to the person who has the ID now."
         )
+        # The correction that stopped is listed under "needs a look".
+        assert cc.summary(db)["counts"]["attention"] == 1
+        assert [row["job_id"] for row in cc.list_jobs(db, state="attention")["items"]] == [
+            first.job_id]
 
 
 def test_leaving_past_attendance_stops_an_unfinished_correction_and_says_what_was_left(
@@ -220,9 +229,13 @@ def test_leaving_past_attendance_stops_an_unfinished_correction_and_says_what_wa
         assert (first.status, kept.status) == ("SUPERSEDED", "KEPT")
         assert kept.from_hashes == [cnic_lookup(B)]  # It carries nothing on.
         assert cc.serialize(first, db)["detail_text"] == (
-            "A newer CNIC change for this person replaced this one. "
-            "3 punches stay under the old CNIC. Use Past CNICs to correct them."
+            "A newer CNIC change says a different person now uses this ID, so this one stopped. "
+            "3 punches stay under the old CNIC. "
+            "Oracle may already hold the new CNIC for some of them. "
+            "They belong to the person who had this ID before. "
+            "Do not use Past CNICs for them: it would move them to the person who has the ID now."
         )
+        assert cc.summary(db)["counts"]["attention"] == 1
         assert audits(store, "CNIC_CHANGE_SUPERSEDED")[0].after["carried_on"] is False
     assert not step(oracle).worked and len(oracle.calls("changes")) == 1
     assert sorted(in_oracle(oracle, events)) == [A, A, A, B, B]
@@ -252,7 +265,7 @@ def test_a_start_date_is_kept_when_a_newer_change_takes_over(store):
         db.commit()
         # Before that correction ran, a typo in the new CNIC is fixed.
         user = user_of(db, connector)
-        succeed(db, connector, edit(db, connector, user, cnic=C))
+        succeed(db, connector, edit(db, connector, user, cnic=C, past_attendance="UPDATE"))
         db.commit()
         first, second = jobs_of(db)
         assert first.status == "SUPERSEDED" and second.from_date is None
@@ -730,7 +743,9 @@ def test_a_recording_that_failed_is_dropped_when_the_cnic_moved_on_or_nothing_wa
         assert not cc._UNRECORDED and db.scalar(select(func.count(Job.id))) == 0
 
 
-@pytest.mark.parametrize("choice,status", [(None, "QUEUED"), ("KEEP", "KEPT")])
+@pytest.mark.parametrize("choice,status", [
+    (None, "AWAITING_DECISION"), ("UPDATE", "QUEUED"), ("KEEP", "KEPT"),
+])
 def test_a_user_update_whose_change_was_not_recorded_is_found_again_after_a_restart(
     store, monkeypatch, choice, status
 ):

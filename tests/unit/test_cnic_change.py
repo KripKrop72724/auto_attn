@@ -629,7 +629,9 @@ def succeed(db, connector, command, status="SUCCEEDED"):
 
 
 @pytest.mark.parametrize("choice,decision,status", [
-    (None, "UPDATE", "QUEUED"), ("UPDATE", "UPDATE", "QUEUED"), ("KEEP", "KEEP", "KEPT"),
+    # No choice came with the edit: nothing is moved before the operator is asked.
+    (None, "PENDING", "AWAITING_DECISION"),
+    ("UPDATE", "UPDATE", "QUEUED"), ("KEEP", "KEEP", "KEPT"),
 ])
 def test_a_successful_operator_edit_records_the_change_with_its_decision(store, choice, decision, status):
     with store() as db:
@@ -648,7 +650,8 @@ def test_a_successful_operator_edit_records_the_change_with_its_decision(store, 
         db.commit()
         job = db.scalars(select(Job)).one()
         assert job.source == "OPERATOR_EDIT" and job.decision == decision and job.status == status
-        assert job.command_id == command.id and job.created_by == ADMIN and job.decided_by == ADMIN
+        assert job.command_id == command.id and job.created_by == ADMIN
+        assert job.decided_by == (ADMIN if choice else None)
         assert job.old_cnic_lookup_hash == cnic_lookup(A) and job.new_cnic_lookup_hash == cnic_lookup(B)
         # The result arriving again changes nothing, and the next snapshot sees no difference.
         succeed(db, connector, command)
