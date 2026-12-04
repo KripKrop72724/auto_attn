@@ -190,6 +190,18 @@ class AddSettings(BaseSettings):
     telemetry_retention_days: int = 30
     session_retention_days: int = 90
 
+    # CNIC change: correct past attendance in Oracle (docs/cnic-change.md).
+    # Jobs are always recorded; they are sent to Oracle only while this is on
+    # and Oracle's cnic-changes capability check answers ready. It signs in
+    # with the dedicated repair credential (attendance_repair_ords_*).
+    cnic_change_enabled: bool = True
+    # Default: ords_base_url with its last path segment replaced by add_cnic_change.
+    cnic_change_ords_base_url: str | None = None
+    cnic_change_batch_size: int = Field(default=100, ge=1, le=100)
+    cnic_change_lease_seconds: int = Field(default=120, ge=45, le=15 * 60)
+    cnic_change_idle_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
+    cnic_change_capability_seconds: int = Field(default=60, ge=10, le=3600)
+    cnic_change_retry_max_seconds: int = Field(default=15 * 60, ge=30, le=60 * 60)
     ords_base_url: str | None = None
     ords_username: str | None = None
     ords_password: str | None = None
