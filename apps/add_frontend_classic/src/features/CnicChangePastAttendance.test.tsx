@@ -71,6 +71,10 @@ const NEW_CNIC = '3520212345671'
 const SAVED_CNIC = '3520212345678'
 const ORACLE_NOT_READY = 'Oracle is not ready to correct past attendance yet. CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready.'
 const PAST_ATTENDANCE_OFF = 'Correcting past attendance is switched off on this dashboard. CNIC changes are still saved, but past attendance stays as it is until this is switched on again.'
+const PAST_ATTENDANCE_NOT_NOW = 'Past attendance cannot be corrected right now. CNIC changes are still saved.'
+// Another CNIC than the saved one, with the same last four digits: a wrong digit early in the number was corrected.
+const CORRECTED_CNIC = '3520112345678'
+const SAME_LAST_FOUR = 'The last four digits match the CNIC already saved. If you typed the same CNIC again, nothing changes.'
 const radios = () => screen.queryAllByRole('radio')
 /** The words as drawn on screen: without what only a screen reader hears. */
 const seen = (node: Element | null | undefined) => {
@@ -407,39 +411,88 @@ describe('Past attendance in the edit user form', () => {
     expect(radios()).toHaveLength(0)
   })
 
-  it('does not claim "no punches" for a CNIC whose last four digits match the saved one', async () => {
-    // An answer of all zeros that does not say whether the CNIC is the one already
-    // saved. (Today the dashboard refuses that CNIC outright; see the test below.)
-    stubFetch({ preview: () => response(previewAnswer({ total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: null, old_cnic_in_hr: null })) })
-    const view = render(<Harness state={{ mode: 'edit', user: user() }} />)
-    typeCnic(SAVED_CNIC)
-    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.getByText('There is no past attendance to correct: either this is the CNIC already saved (its last four digits match), or no punches are saved under the current CNIC.')).toBeTruthy()
-    expect(screen.queryByText(/^No punches are saved under the current CNIC/)).toBeNull()
-    // Oracle was not asked about a CNIC that is probably unchanged: no line about it.
-    expect(screen.queryByText(/Oracle could not be asked/)).toBeNull()
-    view.unmount()
-
-    // When the dashboard says outright that it is the same CNIC, so does the form.
-    stubFetch({ preview: () => response(previewAnswer({ total: 0, in_oracle: 0, first_at: null, last_at: null, same_cnic: true, new_cnic_in_hr: false })) })
+  it('does not claim "no punches" for the CNIC already saved when an answer says so in a field of its own', async () => {
+    // The dashboard refuses the saved CNIC outright (409; see the test further
+    // down). An answer that carries `same_cnic` instead is read the same way.
+    const fetchMock = stubFetch({ preview: () => response(previewAnswer({ total: 0, in_oracle: 0, first_at: null, last_at: null, same_cnic: true, new_cnic_in_hr: false })) })
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(SAVED_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     expect(screen.getByText('This is the CNIC already saved for this person, so there is no past attendance to correct.')).toBeTruthy()
+    expect(screen.queryByText(/^No punches are saved under the current CNIC/)).toBeNull()
     expect(screen.queryByText('HR does not have the new CNIC yet.')).toBeNull()
+    expect(radios()).toHaveLength(0)
+    await save()
+    expect(bodyOf(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH') as unknown[])).not.toHaveProperty('past_attendance')
+  })
+
+  it('takes another CNIC that ends in the same four digits for the change it is: every answer is about a CNIC that is not the saved one', async () => {
+    // The answer of zk_add/cnic_change_api.py: it never says `same_cnic`,
+    // because it refuses the saved CNIC before it counts anything.
+    const fetchMock = stubFetch({
+      preview: () => response(dashboardPreview({ punches: { total: 40, in_oracle: 40, first_at: '2026-11-01T04:10:00Z', last_at: '2026-12-01T04:00:00Z' } })),
+    })
+    const view = render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(CORRECTED_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(block()?.textContent).toContain('40 punches are saved under the current CNIC')
+    expect(radios()).toHaveLength(2)
+    expect(screen.getByText('HR already has the new CNIC.')).toBeTruthy()
+    // Nothing about "the same CNIC": the dashboard has ruled that out.
+    expect(screen.queryByText(SAME_LAST_FOUR)).toBeNull()
+    expect(document.querySelector('.cnic-change-block')?.textContent).not.toMatch(/last four digits|same CNIC|CNIC already saved/)
+    await save()
+    expect(bodyOf(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH') as unknown[])).toMatchObject({ cnic: CORRECTED_CNIC, past_attendance: 'UPDATE' })
+    view.unmount()
+
+    // No punches under the current CNIC: said outright, not as "either… or…".
+    stubFetch({ preview: () => response(dashboardPreview({ new_cnic_in_hr: null, old_cnic_in_hr: null })) })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(CORRECTED_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.getByText('No punches are saved under the current CNIC, so there is no past attendance to correct.')).toBeTruthy()
+    expect(document.querySelector('.cnic-change-block')?.textContent).not.toMatch(/last four digits|same CNIC|CNIC already saved/)
+    // It is a new CNIC, so what is known about it in HR is still said.
+    expect(screen.getByText(/Oracle could not be asked just now, so it is not known yet whether HR has the new CNIC\./)).toBeTruthy()
+    expect(radios()).toHaveLength(0)
+  })
+
+  it('says "if you typed the same CNIC again" only when the dashboard could not be asked about a CNIC with the same last four digits', async () => {
+    let fail = true
+    stubFetch({ preview: () => (fail ? response({ detail: 'down' }, 503) : response(previewAnswer())) })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(CORRECTED_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    // Not known whether this is the saved CNIC: the choice shows, and so does the hint.
+    expect(radios()).toHaveLength(2)
+    expect(screen.getByText(SAME_LAST_FOUR)).toBeTruthy()
+    // Other last four digits: it cannot be the saved CNIC.
+    typeCnic(NEW_CNIC)
+    expect(screen.queryByText(SAME_LAST_FOUR)).toBeNull()
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(block()?.textContent).toContain('You can still save.')
+    expect(screen.queryByText(SAME_LAST_FOUR)).toBeNull()
+    // Still being checked: nothing is said before the answer, and nothing after it.
+    fail = false
+    typeCnic(CORRECTED_CNIC)
+    expect(screen.getByText('Checking the new CNIC…')).toBeTruthy()
+    expect(screen.queryByText(SAME_LAST_FOUR)).toBeNull()
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(screen.getByText('HR already has the new CNIC.')).toBeTruthy()
+    expect(screen.queryByText(SAME_LAST_FOUR)).toBeNull()
   })
 
   it('never reuses a "no punches" answer for the next CNIC: a failed count shows the note and the choice', async () => {
-    let mode: 'same' | 'fail' | 'count' = 'same'
+    let mode: 'none' | 'fail' | 'count' = 'none'
     const fetchMock = stubFetch({
       preview: () => (mode === 'fail'
         ? response({ detail: 'gateway' }, 502)
-        : response(previewAnswer(mode === 'same' ? { total: 0, in_oracle: 0, first_at: null, last_at: null } : {}))),
+        : response(previewAnswer(mode === 'none' ? { total: 0, in_oracle: 0, first_at: null, last_at: null } : {}))),
     })
     render(<Harness state={{ mode: 'edit', user: user() }} />)
-    typeCnic(SAVED_CNIC)
+    typeCnic(CORRECTED_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.getByText(/There is no past attendance to correct/)).toBeTruthy()
+    expect(screen.getByText(/no past attendance to correct/)).toBeTruthy()
     expect(radios()).toHaveLength(0)
 
     mode = 'fail'
@@ -455,18 +508,18 @@ describe('Past attendance in the edit user form', () => {
     expect(bodyOf(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH') as unknown[])).toMatchObject({ cnic: NEW_CNIC, past_attendance: 'UPDATE' })
   })
 
-  it('keeps a real punch count, not a later "no punches" answer, while the next CNIC is checked', async () => {
-    let zero = false
-    stubFetch({ preview: () => response(previewAnswer(zero ? { total: 0, in_oracle: 0, first_at: null, last_at: null } : {})) })
+  it('keeps a real punch count, not the later answer for the CNIC already saved, while the next CNIC is checked', async () => {
+    stubFetch({
+      preview: (init) => (JSON.parse(String(init?.body)).cnic === SAVED_CNIC ? unchangedRefusal() : response(previewAnswer())),
+    })
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     expect(block()?.textContent).toContain('212 punches are saved under the current CNIC')
-    zero = true
     typeCnic(SAVED_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.getByText(/There is no past attendance to correct/)).toBeTruthy()
-    zero = false
+    expect(screen.getByText(/no past attendance to correct/)).toBeTruthy()
+    expect(radios()).toHaveLength(0)
     typeCnic('3520212345670')
     expect(block()?.textContent).toContain('212 punches are saved under the current CNIC')
     expect(radios()).toHaveLength(2)
@@ -508,12 +561,55 @@ describe('Past attendance in the edit user form', () => {
     expect(before(screen.getByRole('group', { name: 'Is this still the same person?' }), screen.getByText(text))).toBe(true)
     view.unmount()
 
-    // The preview itself can say it too.
-    stubFetch({ preview: () => response(previewAnswer({ oracle_ready: false })), summary: () => response({}, 500) })
+    // The preview itself can say it too: Oracle did not answer it, and the
+    // dashboard (correcting is switched on) has no reason of its own yet.
+    stubFetch({
+      preview: () => response(previewAnswer({ oracle_ready: false, new_cnic_in_hr: null, old_cnic_in_hr: null })),
+      summary: () => response({
+        enabled: true, oracle: { ready: null, checked_at: null, code: null, text: null },
+        awaiting_decision: 0, active: 0, attention: 0, counts: { active: 0, awaiting: 0, attention: 0, total: 0 },
+      }),
+    })
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     expect(screen.getAllByText(text)).toHaveLength(1)
+  })
+
+  it('does not promise that past attendance is corrected by itself while the dashboard has not said why it is held up', async () => {
+    // Correcting is switched off. The preview only says "not ready"; the answer
+    // that says why (the summary) did not arrive.
+    let summaryDown = true
+    const off = {
+      enabled: false, oracle: { ready: false, checked_at: null, code: 'CNIC_CHANGE_DISABLED', text: 'Correcting past attendance is switched off.' },
+      awaiting_decision: 0, active: 0, attention: 0, counts: { active: 0, awaiting: 0, attention: 0, total: 0 },
+    }
+    const fetchMock = stubFetch({
+      summary: () => (summaryDown ? response({ detail: 'down' }, 503) : response(off)),
+      preview: () => response(dashboardPreview({
+        punches: { total: 40, in_oracle: 40, first_at: '2026-11-01T04:10:00Z', last_at: '2026-12-01T04:00:00Z' },
+        oracle_ready: false, new_cnic_in_hr: null, old_cnic_in_hr: null,
+      })),
+    })
+    render(<Harness state={{ mode: 'edit', user: user() }} />)
+    typeCnic(NEW_CNIC)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(calls(fetchMock, '/api/v2/cnic-changes/summary')).toHaveLength(1)
+    expect(radios()).toHaveLength(2)
+    expect(screen.getAllByText(PAST_ATTENDANCE_NOT_NOW)).toHaveLength(1)
+    expect(screen.getByText(PAST_ATTENDANCE_NOT_NOW).closest('[role="note"]')).toBeTruthy()
+    // Nothing is corrected "by itself" while correcting is switched off, and the form cannot tell.
+    expect(block()?.textContent).not.toContain('by itself')
+    expect(screen.queryByText(ORACLE_NOT_READY)).toBeNull()
+
+    // The reason is asked for again with the next CNIC; once it is known, it is said.
+    summaryDown = false
+    typeCnic('3520212345670')
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(calls(fetchMock, '/api/v2/cnic-changes/summary')).toHaveLength(2)
+    expect(screen.getAllByText(PAST_ATTENDANCE_OFF)).toHaveLength(1)
+    expect(screen.queryByText(PAST_ATTENDANCE_NOT_NOW)).toBeNull()
+    expect(block()?.textContent).not.toContain('by itself')
   })
 
   it('offers the choice when an earlier change for this person is not finished, even with no punches under the current CNIC', async () => {

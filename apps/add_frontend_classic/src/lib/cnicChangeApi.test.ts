@@ -3,7 +3,7 @@ import { ApiError } from '../api'
 import {
   decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, hideCnic, listCnicChanges,
   listPastCnics, normalizeCnicChangeJob, normalizeCnicChangeList, normalizeCnicChangePreview, normalizeCnicChangeSummary,
-  normalizePastCnics, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, PAST_ATTENDANCE_OFF_TEXT, pauseCnicChange,
+  normalizePastCnics, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, PAST_ATTENDANCE_NOT_NOW_TEXT, PAST_ATTENDANCE_OFF_TEXT, pauseCnicChange,
   previewCnicChange, resumeCnicChange, retryCnicChange, startManualCnicChange,
 } from './cnicChangeApi'
 
@@ -84,7 +84,7 @@ describe('CNIC change API', () => {
     expect(() => normalizeCnicChangePreview({ total: '0' })).toThrow(ApiError)
   })
 
-  it('reads a list under the keys the dashboard sends (rows or items, with next_cursor), and under jobs', () => {
+  it('reads a list under the key the dashboard sends (rows, with next_cursor), and under items or jobs', () => {
     const one = { job_id: 'job-one', status: 'RUNNING' }
     // The route (zk_add/cnic_change_api.py) answers {rows, next_cursor}; the
     // engine behind it (cnic_change.py list_jobs) names the same list `items`.
@@ -144,6 +144,26 @@ describe('CNIC change API', () => {
     await expect(previewCnicChange('connector-one', 'user-one', '3520212345671')).rejects.toMatchObject({ status: 503 })
   })
 
+  it('reads every answered preview as "not the CNIC already saved": the dashboard refuses that one before it counts', async () => {
+    // The preview answer of zk_add/cnic_change_api.py: no `same_cnic` in it.
+    const answer = {
+      current_cnic_masked: '*****-****567-8', new_cnic_masked: '*****-****567-8',
+      punches: { total: 0, in_oracle: 0, first_at: null, last_at: null },
+      oracle_ready: true, new_cnic_in_hr: true, old_cnic_in_hr: false, other_devices: [], active_job: null,
+    }
+    stubFetch(answer)
+    await expect(previewCnicChange('connector-one', 'user-one', '3520112345678')).resolves.toMatchObject({ total: 0, same_cnic: false })
+    stubFetch({ ...answer, punches: { total: 40, in_oracle: 40, first_at: '2026-11-01T04:10:00Z', last_at: '2026-12-01T04:00:00Z' } })
+    await expect(previewCnicChange('connector-one', 'user-one', '3520112345678')).resolves.toMatchObject({ total: 40, same_cnic: false })
+    // An answer that does say is believed, either way.
+    stubFetch({ ...answer, same_cnic: true })
+    await expect(previewCnicChange('connector-one', 'user-one', '3520212345678')).resolves.toMatchObject({ same_cnic: true })
+    stubFetch({ ...answer, same_cnic: false })
+    await expect(previewCnicChange('connector-one', 'user-one', '3520112345678')).resolves.toMatchObject({ same_cnic: false })
+    // Reading an answer on its own stays tolerant: what it does not say is not known.
+    expect(normalizeCnicChangePreview(answer).same_cnic).toBeNull()
+  })
+
   it('reads whether correcting is switched on and why Oracle is not ready from the summary', () => {
     // The summary answer of zk_add/cnic_change_api.py.
     const summary = normalizeCnicChangeSummary({
@@ -182,8 +202,13 @@ describe('CNIC change API', () => {
     expect(oracleNotReadyWords(summary(null, false, 'CNIC_CHANGE_DISABLED'))).toBe(PAST_ATTENDANCE_OFF_TEXT)
     // No reason given: the fixed sentence.
     expect(oracleNotReadyWords(summary(true, false))).toBe(ORACLE_NOT_READY_TEXT)
-    expect(oracleNotReadyWords(null, true)).toBe(ORACLE_NOT_READY_TEXT)
     expect(oracleNotReadyWords(summary(true, true), true)).toBe(ORACLE_NOT_READY_TEXT)
+    expect(oracleNotReadyWords(summary(true, null), true)).toBe(ORACLE_NOT_READY_TEXT)
+    // The edit form's preview says "not ready" but the dashboard has not said
+    // why: it may be switched off, so "corrected by itself" is not promised.
+    expect(oracleNotReadyWords(null, true)).toBe(PAST_ATTENDANCE_NOT_NOW_TEXT)
+    expect(PAST_ATTENDANCE_NOT_NOW_TEXT).toBe('Past attendance cannot be corrected right now. CNIC changes are still saved.')
+    expect(PAST_ATTENDANCE_NOT_NOW_TEXT).not.toContain('by itself')
     // Ready, or not known: nothing to say.
     expect(oracleNotReadyWords(summary(true, true))).toBe('')
     expect(oracleNotReadyWords(summary(true, null))).toBe('')

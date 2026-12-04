@@ -162,6 +162,10 @@ export function useCnicChanges(connectorId: string, revision: number) {
   const summaryRead = useRef({ busy: false, again: false })
   // The changes that have had their "finished" card: each gets it once.
   const announced = useRef(new Set<string>())
+  // The changes whose "finished" card the operator closed. Unlike `announced`
+  // this is kept when another machine is picked (a change belongs to one
+  // machine only), so a closed card does not come back on returning to it.
+  const dismissed = useRef(new Set<string>())
   // The newest changes as of the last full read, and when that was (by this
   // browser's clock): a change that is not among them appeared since.
   const newest = useRef<{ ids: Set<string>; at: number } | null>(null)
@@ -186,17 +190,26 @@ export function useCnicChanges(connectorId: string, revision: number) {
   const cardsRef = useRef(cards)
   cardsRef.current = cards
 
-  /** `gone` left the unfinished list; `fresh` finished without ever being seen in it. The latest one gets the card. */
+  /**
+   * `gone` left the unfinished list; `fresh` finished without ever being seen
+   * in it. The latest one gets the card. A replaced change gives way to any
+   * other: the change that replaced it ends at the very same moment when the
+   * operator chose to leave past attendance as it is, and that is the one to
+   * show. A replaced change gets the card only when it is alone (the change
+   * that took over is still unfinished and has a card of its own).
+   */
   const showFinished = useCallback(async (gone: CnicChangeJob[], connector: string, fresh: CnicChangeJob | null) => {
     const read = await Promise.all(gone.slice(0, 3).map((job) =>
       fetchCnicChange(job.job_id).then((detail) => detail.job).catch(() => null)))
     if (connectorRef.current !== connector) return
     const done = [...read, fresh]
       .filter((job): job is CnicChangeJob => Boolean(job) && !isUnfinishedCnicChange(job as CnicChangeJob))
-      .sort((left, right) => (Date.parse(right.finished_at || right.updated_at || '') || 0) - (Date.parse(left.finished_at || left.updated_at || '') || 0))
     // There is one card: the others are not brought up later in its place.
     done.forEach((job) => announced.current.add(job.job_id))
-    if (done[0]) announce(done[0])
+    const outcomes = done.filter((job) => job.status !== 'SUPERSEDED')
+    const [latest] = (outcomes.length ? outcomes : done)
+      .sort((left, right) => (Date.parse(right.finished_at || right.updated_at || '') || 0) - (Date.parse(left.finished_at || left.updated_at || '') || 0))
+    if (latest) announce(latest)
   }, [announce])
 
   // Oracle readiness (the same for every machine). The dashboard may wait
@@ -265,14 +278,15 @@ export function useCnicChanges(connectorId: string, revision: number) {
       // minute" is told by its finish time, or, in case the clocks of this
       // browser and the dashboard differ, by its not having been there at the
       // last full read less than a minute ago. (A replaced change gets no
-      // card: the change that replaced it has its own.)
+      // card: the change that replaced it has its own. A card the operator
+      // closed stays closed.)
       let fresh: CnicChangeJob | null = null
       if (recentList) {
         const now = Date.now()
         const last = newest.current
         const sinceLastRead = last && Math.abs(now - last.at) <= CNIC_CHANGE_FINISHED_VISIBLE_MS ? last.ids : null
         const found = recentList.rows.filter((job) => !isUnfinishedCnicChange(job) && job.status !== 'SUPERSEDED'
-          && !statusNow.has(job.job_id) && !announced.current.has(job.job_id)
+          && !statusNow.has(job.job_id) && !announced.current.has(job.job_id) && !dismissed.current.has(job.job_id)
           && (finishedJustNow(job, now) || Boolean(sinceLastRead && !sinceLastRead.has(job.job_id))))
         // There is one card, for the newest of them: the others are not brought up later in its place.
         found.forEach((job) => announced.current.add(job.job_id))
@@ -301,7 +315,8 @@ export function useCnicChanges(connectorId: string, revision: number) {
     return runner.runNow()
   }, [runner])
 
-  // Another machine: forget everything and read again.
+  // Another machine: forget everything and read again. (Not the cards the
+  // operator closed: those stay closed when this machine is picked again.)
   useEffect(() => {
     runner.cancel()
     setActive([])
@@ -422,7 +437,13 @@ export function useCnicChanges(connectorId: string, revision: number) {
       'The decision could not be saved. Try again.',
     ), [perform])
 
-  const dismissFinished = useCallback(() => setFinished(null), [])
+  const finishedRef = useRef(finished)
+  finishedRef.current = finished
+  /** Closes the "finished" card for good: it is not shown again, on this machine or after coming back to it. */
+  const dismissFinished = useCallback(() => {
+    if (finishedRef.current) dismissed.current.add(finishedRef.current.job_id)
+    setFinished(null)
+  }, [])
   const jumpToCards = useCallback(() => setFocusToken((value) => value + 1), [])
   const clearFailure = useCallback(() => setFailure(null), [])
 

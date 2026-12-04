@@ -2372,7 +2372,11 @@ export interface CnicChangePreview {
   /** Other machines where a user still has the old CNIC. */
   other_devices: Array<{ connector_id: string | null; device_name: string }>
   oracle_ready: boolean | null
-  /** True when the typed CNIC is the one already saved; null when the answer did not say. */
+  /**
+   * True when the typed CNIC is the one already saved; null when the answer did
+   * not say. The preview call always says: the dashboard refuses the saved CNIC
+   * (true) and answers only for another one (false).
+   */
   same_cnic: boolean | null
   /**
    * This person's earlier change that is not finished yet, if there is one.
