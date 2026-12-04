@@ -5,7 +5,8 @@ The container must carry our test label and sit alone on a labelled internal-onl
 Schemas CNIC_CHG_MAIN (no ORDS: the behaviour proof), CNIC_CHG_ORDS (a stand-in for ORDS: the
 REST step) and CNIC_CHG_GUARD (refusals and the automatic undo) are recreated and filled only
 with synthetic rows. The install and rollback blocks that run are the exact text of the deploy
-files, as a person pastes them: from DECLARE to the final END;.
+files, as a person pastes them: from DECLARE to the final END;. In CNIC_CHG_ORDS they run as
+the schema's own user with only its own rights, the way APEX runs them.
 """
 from pathlib import Path
 import argparse
@@ -28,8 +29,8 @@ MAIN, ORDS, GUARD = "cnic_chg_main", "cnic_chg_ords", "cnic_chg_guard"
 USERNAME = "synthetic-cnic-change"
 PASSWORD = "synthetic-cnic-change-password"
 ROTATED_PASSWORD = "synthetic-rotated-password"
-# The one line of the install block the runner may change, for the schemas
-# without ORDS. The install script refuses the test value when ORDS exists.
+# The one line of the install and rollback blocks the runner may change, for
+# the schemas without ORDS. Both scripts refuse the test value when ORDS exists.
 REST_REQUIRED = "  c_rest_mode constant varchar2(30) := 'REQUIRED';"
 REST_TEST = "  c_rest_mode constant varchar2(30) := 'TEST_WITHOUT_ORDS';"
 # APEX SQL Commands runs one statement and may refuse a very long one.
@@ -41,6 +42,26 @@ HEADER = (
     "set serveroutput on size unlimited format wrapped\n"
     "variable cnic_before varchar2(4000)\nvariable cnic_stamp varchar2(4000)\n"
 )
+# For the schema with the ORDS stand-in: the rights the install needs, granted
+# to the schema itself (preflight query 10), and a way to run a block as that
+# schema's own user. Inside a definer-rights procedure the current user and the
+# current schema are both the owner and only rights granted to the owner itself
+# count, exactly as when APEX runs a statement for its parsing schema.
+OWNER_RUN = """grant create table, create procedure, create sequence to {schema};
+create or replace procedure cnic_test_run_as_owner(p_block in clob) authid definer
+as
+begin
+    execute immediate p_block;
+end cnic_test_run_as_owner;
+/
+"""
+# Quotes a pasted block as one PL/SQL text literal: q'!...!'.
+OWNER_QUOTE = "!"
+DROP_SYNC_JOB = """begin
+    dbms_scheduler.drop_job('{schema}.PR_SYNC_ATTN_FROM_RAW_JOB', force => true);
+end;
+/
+"""
 STUB_RECOMPUTE = """create or replace procedure slic_zkt_recompute_daily_flags(
     p_body in clob
 ) authid definer
@@ -92,10 +113,18 @@ def compact(block):
 
 
 def without_ords(block):
-    """The install block for a test schema that has no ORDS."""
+    """The install or rollback block for a test schema that has no ORDS."""
     if block.count(REST_REQUIRED.strip()) != 1:
-        raise SystemExit("The install block must set c_rest_mode to REQUIRED exactly once")
+        raise SystemExit("The block must set c_rest_mode to REQUIRED exactly once")
     return block.replace(REST_REQUIRED.strip(), REST_TEST.strip())
+
+
+def as_owner(block):
+    """The block, unchanged, run as the test schema's own user (see OWNER_RUN)."""
+    if OWNER_QUOTE in block or len(block.encode()) > COMPACT_LIMIT:
+        raise SystemExit("The block cannot be passed on as one PL/SQL text literal")
+    return (f"declare\n    l_block clob := q'{OWNER_QUOTE}{block}{OWNER_QUOTE}';\n"
+            "begin\n    cnic_test_run_as_owner(l_block);\nend;")
 
 
 def apex_syntax(block):
@@ -136,8 +165,10 @@ def check_sources():
         if len(compact(block)) >= COMPACT_LIMIT:
             raise SystemExit(f"The compact {name} block is {len(compact(block))} characters; "
                              f"it must stay under {COMPACT_LIMIT}")
-    without_ords(install)
-    without_ords(compact(install))
+    for block in (install, rollback):
+        without_ords(block)
+        without_ords(compact(block))
+        as_owner(compact(block))
     for name in ("c_spec", "c_body"):
         if "~" in literal(INSTALL.read_text(), name):
             raise SystemExit(f"{name} must not contain the q-quote delimiter")
@@ -189,8 +220,9 @@ def use(schema):
 def build_scripts():
     """Return the setup, main, ORDS and guard sqlplus scripts."""
     install, rollback = check_sources()
-    install_test = without_ords(install)
+    install_test, rollback_test = without_ords(install), without_ords(rollback)
     template = (TESTS / "cnic_change_schema.sql").read_text()
+    sync_job = between(template, "-- __SYNC_JOB_START__\n", "-- __SYNC_JOB_END__")
     truth_spec = between(template, "-- __TRUTH_API_SPEC_START__\n", "-- __TRUTH_API_SPEC_END__")
     date_for = "    function attendance_date_for(p_event_ts in timestamp with time zone) return date;\n"
     if truth_spec.count(date_for) != 1:
@@ -216,6 +248,7 @@ def build_scripts():
     setup += schema(ORDS, real_recompute,
                     identity_body(USERNAME, sha256(PASSWORD).upper(), split_line=True))
     setup += use(ORDS) + (TESTS / "cnic_change_ords_stub.sql").read_text() + fixture
+    setup += OWNER_RUN.format(schema=ORDS)
     setup += schema(GUARD, stub_recompute, identity_body(USERNAME, sha256(PASSWORD)))
     # SQL*Plus drops DBMS_OUTPUT of a failing block, so list errors first, then fail.
     setup += """
@@ -249,24 +282,34 @@ exit success commit
 
     check = steps("cnic_change_main_checks.sql")
     main_sql = HEADER + use(MAIN)
+    # The full block, then the compact one: the same package, so nothing is
+    # replaced. After the rollback the other way round.
     main_sql += check["snapshot"] + run(install_test) + check["installed"]
-    main_sql += run(install_test) + check["reinstalled"]
-    main_sql += run(rollback) + check["removed"] + run(rollback)
-    main_sql += run(install_test) + check["behaviour"]
-    main_sql += run(rollback) + check["log_kept"] + run(rollback)
+    main_sql += run(compact(install_test)) + check["reinstalled"]
+    main_sql += run(rollback_test) + check["removed"] + run(rollback_test)
+    main_sql += run(compact(install_test)) + check["installed"]
+    main_sql += run(install_test) + check["reinstalled"] + check["behaviour"]
+    main_sql += run(rollback_test) + check["log_kept"] + run(rollback_test)
     main_sql += run(install_test) + check["final"]
     main_sql += "exit success commit\n"
 
-    # The REST step runs the compact form of the checked-in blocks, unchanged.
+    # The REST step runs the compact form of the checked-in blocks, unchanged,
+    # as the schema's own user.
     check = steps("cnic_change_ords_checks.sql")
     small_install, small_rollback = compact(install), compact(rollback)
+    owner_install, owner_rollback = as_owner(small_install), as_owner(small_rollback)
     ords_sql = HEADER + use(ORDS)
-    ords_sql += check["ords_snapshot"] + run(small_install) + check["ords_installed"]
-    ords_sql += run(small_install) + check["ords_tamper"]
-    ords_sql += run(small_install) + check["ords_repaired"]
-    ords_sql += run(small_rollback) + check["ords_removed"]
-    ords_sql += check["ords_foreign_prefix"] + must_fail(small_install)
-    ords_sql += check["ords_foreign_module"] + must_fail(small_rollback) + must_fail(small_install)
+    # Pasted by the DBA login itself (current schema set, another user): refused.
+    ords_sql += check["ords_snapshot"] + must_fail(small_install) + must_fail(small_rollback)
+    ords_sql += check["ords_not_owner"]
+    ords_sql += run(owner_install) + check["ords_installed"]
+    ords_sql += run(owner_install) + check["ords_tamper"]
+    ords_sql += run(owner_install) + check["ords_repaired"]
+    ords_sql += run(owner_rollback) + check["ords_removed"]
+    # A REST step that fails after the table and the package were created.
+    ords_sql += check["ords_break_rest"] + must_fail(owner_install) + check["ords_rest_undone"]
+    ords_sql += check["ords_foreign_prefix"] + must_fail(owner_install)
+    ords_sql += check["ords_foreign_module"] + must_fail(owner_rollback) + must_fail(owner_install)
     ords_sql += check["ords_refusals_done"]
     ords_sql += "exit success commit\n"
 
@@ -277,32 +320,44 @@ exit success commit
                                  "REPLACE" + "_WITH_ADD_64_CHARACTER_SHA256_HEX", split_line=True)
     configured = identity_body(USERNAME, sha256(PASSWORD))
     rotated = identity_body(USERNAME, sha256(ROTATED_PASSWORD))
+    create_job = sync_job.replace("__SCHEMA__", GUARD)
+    drop_job = DROP_SYNC_JOB.format(schema=GUARD)
     guard_sql = HEADER + use(GUARD)
     # The checked-in block needs ORDS: without it nothing may be created.
     guard_sql += snapshot + must_fail(install) + unchanged
     # A package of that name that is not ours.
     guard_sql += ("create or replace package slic_zkt_cnic_change_api as\n"
                   "    procedure something_else;\nend slic_zkt_cnic_change_api;\n/\n")
-    guard_sql += snapshot + must_fail(install_test) + must_fail(rollback) + unchanged
+    guard_sql += snapshot + must_fail(install_test) + must_fail(rollback_test) + unchanged
     # A table of that name that is not ours.
     guard_sql += "drop package slic_zkt_cnic_change_api;\n"
     guard_sql += "create table slic_zkt_cnic_change_log (id number);\n"
-    guard_sql += snapshot + must_fail(install_test) + must_fail(rollback) + unchanged
+    guard_sql += snapshot + must_fail(install_test) + must_fail(rollback_test) + unchanged
     # A credential that was never configured.
     guard_sql += "drop table slic_zkt_cnic_change_log purge;\n" + unconfigured
     guard_sql += snapshot + must_fail(install_test) + unchanged
+    # The HR sync job is not a job of this schema: the package could not tell
+    # when that sync runs.
+    guard_sql += configured + drop_job
+    guard_sql += snapshot + must_fail(install_test) + unchanged + create_job
     # A first install whose package body cannot compile: everything is removed again.
-    guard_sql += configured + truth_spec_reduced + truth_body
+    guard_sql += truth_spec_reduced + truth_body
     guard_sql += snapshot + must_fail(install_test) + unchanged
-    # A good install, then an upgrade (new credential) that cannot compile:
-    # the exact previous package is put back.
+    # A good install. The checked-in rollback needs ORDS to look at the REST
+    # module first: without it nothing may be removed.
     guard_sql += truth_spec + truth_body + run(install_test) + check["guard_installed"]
+    guard_sql += must_fail(rollback) + check["guard_kept"]
+    # An upgrade (new credential) that cannot compile: the exact previous
+    # package is put back.
     guard_sql += truth_spec_reduced + truth_body + rotated
     guard_sql += must_fail(install_test) + check["guard_restored"]
-    # The upgrade goes through once the package can compile again.
+    # The upgrade goes through once the package can compile again. This
+    # session called the package before it was replaced: a package that kept
+    # state would raise ORA-04068 at the next call.
     guard_sql += truth_spec + truth_body + run(install_test)
     guard_sql += broken_recompute + check["guard_not_ready"]
-    guard_sql += stub_recompute + check["guard_ready"]
+    guard_sql += stub_recompute + drop_job + check["guard_no_sync_job"]
+    guard_sql += create_job + check["guard_ready"]
     guard_sql += "exit success commit\n"
     return setup, main_sql, ords_sql, guard_sql
 
@@ -386,23 +441,24 @@ def main():
                            "install, behaviour and rollback on synthetic punches (no ORDS)")
     judge("the main proof", code, output, {
         "cnic_change_result=installed": 3,
-        "cnic_change_result=already installed; nothing changed": 1,
-        "cnic_change_rest_module=SKIPPED": 4,
+        "cnic_change_result=already installed; nothing changed": 2,
+        "cnic_change_rest_module=SKIPPED": 5,
         "cnic_change_log_table=created": 2,
-        "cnic_change_log_table=already present; not created": 2,
+        "cnic_change_log_table=already present; not created": 3,
         "cnic_change_package=created": 3,
-        "cnic_change_package=already installed; not replaced": 1,
+        "cnic_change_package=already installed; not replaced": 2,
+        "cnic_change_package=replaced": 0,
         "cnic_change_package=dropped": 2,
         "cnic_change_package=not present; nothing dropped": 2,
         "cnic_change_log_table=dropped (it was empty)": 1,
         "cnic_change_log_table=not present; nothing dropped": 1,
         "cnic_change_log_table=KEPT with 8 rows": 2,
-        "cnic_change_rest_module=not checked, package ORDS is not available here": 4,
-        "cnic_change_attendance_rows_changed=0": 8,
+        "cnic_change_rest_module=NOT CHECKED, test database without ORDS": 4,
+        "cnic_change_attendance_rows_changed=0": 9,
+        "CNIC_CHANGE_INSTALL_IDEMPOTENT_PASSED": 2,
         "ORA-": 0,
-    }, ("CNIC_CHANGE_INSTALL_IDEMPOTENT_PASSED", "CNIC_CHANGE_ROLLBACK_CLEAN_PASSED",
-        "CNIC_CHANGE_BEHAVIOUR_PASSED", "CNIC_CHANGE_ROLLBACK_KEEPS_LOG_PASSED",
-        "CNIC_CHANGE_CHECKS_PASSED"))
+    }, ("CNIC_CHANGE_ROLLBACK_CLEAN_PASSED", "CNIC_CHANGE_BEHAVIOUR_PASSED",
+        "CNIC_CHANGE_ROLLBACK_KEEPS_LOG_PASSED", "CNIC_CHANGE_CHECKS_PASSED"))
 
     code, output = sqlplus(args.container, ords_sql,
                            "REST step against a stand-in for ORDS (compact blocks)")
@@ -411,13 +467,22 @@ def main():
         "cnic_change_rest_module=already defined; not changed": 1,
         "cnic_change_result=installed": 2,
         "cnic_change_result=already installed; nothing changed": 1,
-        "cnic_change_package=created": 1,
         "cnic_change_package=already installed; not replaced": 2,
+        "cnic_change_package=replaced": 0,
         "cnic_change_rest_module=add_cnic_change removed": 1,
         "cnic_change_rest_module=SKIPPED": 0,
+        "cnic_change_rest_module=NOT CHECKED": 0,
+        "ORA-20965": 1,
+        "ORA-20955": 1,
+        "ORA-20968": 1,
         "ORA-20966": 2,
         "ORA-20956": 1,
-    }, ("CNIC_CHANGE_ORDS_PASSED", "CNIC_CHANGE_ORDS_REFUSALS_PASSED"))
+        "ORA-20967": 0,
+    }, ("This block runs as SYS on schema CNIC_CHG_ORDS. Run it as CNIC_CHG_ORDS itself",
+        "cnic_change_test=another user was refused",
+        "failed at the rest step; the new package was dropped and the new log table was dropped",
+        "CNIC_CHANGE_ORDS_PASSED", "CNIC_CHANGE_ORDS_UNDO_PASSED",
+        "CNIC_CHANGE_ORDS_REFUSALS_PASSED"))
 
     code, output = sqlplus(args.container, guard_sql, "refusals and the automatic undo")
     judge("the guard proof", code, output, {
@@ -427,14 +492,22 @@ def main():
         "ORA-20964": 1,
         "ORA-20958": 1,
         "ORA-20962": 1,
+        "ORA-20961": 1,
+        "ORA-20955": 1,
         "ORA-20967": 0,
+        "ORA-04068": 0,
         "cnic_change_result=installed": 2,
         "cnic_change_package=created": 1,
         "cnic_change_package=replaced": 1,
-        "cnic_change_test=nothing changed": 5,
-    }, ("the new package was dropped and the new log table was dropped",
+        "cnic_change_test=nothing changed": 6,
+    }, ("Package ORDS is not available and c_rest_mode is REQUIRED, so the REST routes",
+        "Package ORDS is not available and c_rest_mode is REQUIRED, so the REST module",
+        "Scheduler job PR_SYNC_ATTN_FROM_RAW_JOB (the HR attendance sync) is not a job of",
+        "the new package was dropped and the new log table was dropped",
         "the previous version of the package was put back",
         "Compile errors: package body line",
+        "cnic_change_test=rollback refused without ORDS",
+        "cnic_change_test=not ready without the HR sync job",
         "CNIC_CHANGE_RESTORE_PASSED", "CNIC_CHANGE_GUARDS_PASSED"))
     print("Oracle CNIC change checks passed: CNIC_CHANGE_CHECKS_PASSED, CNIC_CHANGE_ORDS_PASSED, "
           "CNIC_CHANGE_GUARDS_PASSED", flush=True)

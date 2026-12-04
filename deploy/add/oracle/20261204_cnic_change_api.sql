@@ -25,13 +25,29 @@ whenever sqlerror exit failure rollback
   - POST changes: for each named punch (by EVENT_UID) it checks the row is a
     biometric punch of the named terminal and terminal user, changes CNIC from
     the old to the new value, sets DATASYNC = 0, writes one log row, and calls
-    SLIC_ZKT_RECOMPUTE_DAILY_FLAGS once for the old and new CNIC on those
-    days. HR's own 5-minute sync then applies the punch to the new employee.
-    That procedure is used as it is: as for every live punch, it also sets
-    DATASYNC = 0 on the other flagged punches of those days, so HR's sync
-    reads them again;
+    SLIC_ZKT_RECOMPUTE_DAILY_FLAGS once for the old and new CNIC on the
+    stored ATTENDANCE_DATE of those punches, and on no other day. HR's own
+    5-minute sync then applies the punch to the new employee.
+    That procedure is used as it is. It also sets DATASYNC = 0 on the other
+    flagged punches of those days; where such a punch still has the two
+    flags it had, the package puts its DATASYNC back. So a punch the request
+    does not move (a phone punch, a punch answered REVIEW, another person's
+    punch) is left exactly as it was, unless moving a punch really changed
+    which punch is the first or the last of that day;
+  - it holds back while HR's sync job PR_SYNC_ATTN_FROM_RAW_JOB is running:
+    that job reads a punch first and marks it as synced later, so a punch
+    moved in between could be marked without reaching the new employee. The
+    request then changes nothing and answers 500 with oracle_sqlcode -20953,
+    and the dashboard asks again. The package looks before it starts and
+    again just before it commits. It reports ready = false if that job is no
+    longer a job of this schema under that name;
   - it only reads HR_EMPLOYEE and HR_EMPLOYEE_ATTENDANCE, never changes a
     MOBILE row's CNIC, and never returns a name or a CNIC;
+  - old_employee_days counts the punches this change moved: in this request,
+    or in an earlier delivery of the same request (same change_id) that the
+    log shows, so a repeat after a lost answer gives the same number;
+  - the package keeps no state (every package-level constant is a literal),
+    so a session that used it before a reinstall does not get ORA-04068;
   - locks: every affected employee-day is locked first, in the order
     SLIC_ZKT_RECOMPUTE_DAILY_FLAGS uses (CNIC, then date, then punch time),
     and without waiting. If another session holds one of those rows the
@@ -42,25 +58,30 @@ whenever sqlerror exit failure rollback
 
   Guards: nothing is created (ORA-20960 to ORA-20966) unless the tables have
   the expected columns, SLIC_ZKT_RECOMPUTE_DAILY_FLAGS and SLIC_ZKT_TRUTH_API
-  are VALID, the credential can be read, the new names are free or are this
-  script's own, and package ORDS can be called. If the new package does not
-  compile, or the REST routes cannot be defined, what this run created is
-  removed again (or the previous version of this package is put back) and
-  ORA-20969 or ORA-20968 says so with the cause. Running the script again is
-  safe: it reports "already installed" and changes nothing.
+  are VALID, PR_SYNC_ATTN_FROM_RAW_JOB is a scheduler job of this schema, the
+  credential can be read, the new names are free or are this script's own,
+  package ORDS can be called, and the block is run by the schema's own user
+  (package ORDS defines routes for the user who runs it, so a DBA login that
+  only switches its current schema to this one is refused). If the new
+  package does not compile, or the REST routes cannot be defined, what this
+  run created is removed again (or the previous version of this package is
+  put back) and ORA-20969 or ORA-20968 says so with the cause. Running the
+  script again is safe, in the full or in the compact form, whichever was
+  used before: it reports "already installed" and changes nothing.
 
   How to apply, as the schema that owns HR_RAW_ATTN_CAPTURE_EVENTS (the APEX
   parsing schema, SLIC_HRM):
   - APEX > SQL Workshop > SQL Commands: paste only the block from DECLARE to
     the final END; and Run. The SET and WHENEVER lines above it are for
     SQL*Plus. DBMS Output lines starting with cnic_change_ report each step.
-    The block is about 39,000 characters. If SQL Commands refuses that size,
+    The block is about 42,000 characters. If SQL Commands refuses that size,
     "python3 tests/oracle/run_cnic_change_checks.py --write-paste DIR" writes
     the same block without comment lines and indentation (under 32,767
     characters); CI proves that form as well.
   - Look first: 20261204_cnic_change_api_preflight.sql (read-only queries).
   - Undo: 20261204_cnic_change_api_rollback.sql removes the REST module and
-    the package, and the log table only when it is empty.
+    the package, and the log table only when it is empty. It removes nothing
+    when it cannot see the REST module.
 */
 declare
   -- REQUIRED: the REST routes must be defined, and the script stops when
@@ -92,9 +113,8 @@ end slic_zkt_cnic_change_api;~';
   c_body constant varchar2(32767) := q'~create or replace package body slic_zkt_cnic_change_api as
   c_add_api_username constant varchar2(128) := 'CNIC_CHANGE_USERNAME_GOES_HERE';
   c_add_api_password_sha256 constant varchar2(64) := 'CNIC_CHANGE_DIGEST_GOES_HERE';
-  c_colon constant varchar2(1) := chr(58);
-  c_ts_format constant varchar2(40) :=
-    'YYYY-MM-DD"T"HH24' || c_colon || 'MI' || c_colon || 'SSTZH' || c_colon || 'TZM';
+  -- Every constant here is a plain literal, so the package keeps no state
+  -- and no session meets ORA-04068 after it is installed again.
   c_batch_limit constant pls_integer := 100;
   c_lock_attempts constant pls_integer := 5;
   e_response_sent exception;
@@ -199,21 +219,36 @@ end slic_zkt_cnic_change_api;~';
     return l_count = 1;
   end in_hr;
 
+  -- The log table, a VALID recompute procedure, and the HR sync job under
+  -- the name stop_if_sync_runs looks for.
   function ready return boolean is
     l_count number;
   begin
-    select count(*) into l_count from user_tables where table_name = 'SLIC_ZKT_CNIC_CHANGE_LOG';
-    if l_count <> 1 then
-      return false;
-    end if;
-    select count(*)
+    select (select count(*) from user_tables where table_name = 'SLIC_ZKT_CNIC_CHANGE_LOG')
+           * (select count(*) from user_scheduler_jobs where job_name = 'PR_SYNC_ATTN_FROM_RAW_JOB')
+           * (select count(*) from user_objects
+               where object_name = 'SLIC_ZKT_RECOMPUTE_DAILY_FLAGS'
+                 and object_type = 'PROCEDURE' and status = 'VALID')
       into l_count
-      from user_objects
-     where object_name = 'SLIC_ZKT_RECOMPUTE_DAILY_FLAGS'
-       and object_type = 'PROCEDURE'
-       and status = 'VALID';
+      from dual;
     return l_count = 1;
   end ready;
+
+  -- The HR sync reads a punch first and marks it as synced later. A punch
+  -- moved in between could be marked without ever reaching the new employee.
+  -- So no request starts, and none commits, while that job (every 5 minutes)
+  -- or the daily job that runs the same sync each morning is running. The
+  -- request then answers 500 with oracle_sqlcode -20953 and changes nothing,
+  -- and the dashboard asks again.
+  procedure stop_if_sync_runs is
+    l_count number;
+  begin
+    select count(*) into l_count from user_scheduler_running_jobs
+     where job_name in ('PR_SYNC_ATTN_FROM_RAW_JOB', 'HR_ATTENDANCE_DAILY_JOB');
+    if l_count > 0 then
+      raise_application_error(-20953, 'The HR sync job is running.');
+    end if;
+  end stop_if_sync_runs;
 
   procedure get_capabilities is
   begin
@@ -282,15 +317,19 @@ end slic_zkt_cnic_change_api;~';
       raw_id number,
       old_datasync number,
       att_date date,
-      ts_text varchar2(40),
-      noon_text varchar2(40),
-      punch_time date
+      punch_time date,
+      moved boolean
     );
+    type t_was is record (flags varchar2(9), datasync number);
     type t_items is table of t_item index by pls_integer;
     type t_flags is table of boolean index by varchar2(200);
+    type t_locked is table of t_was index by varchar2(40);
     type t_numbers is table of number;
     type t_texts is table of varchar2(13);
     type t_dates is table of date;
+    -- Written with CHR so this text holds no colon followed by a letter,
+    -- which APEX SQL Commands would take for a bind variable.
+    c_colon constant varchar2(1) := chr(58);
     l_request json_object_t;
     l_array json_array_t;
     l_element json_element_t;
@@ -302,7 +341,9 @@ end slic_zkt_cnic_change_api;~';
     l_first t_items;
     l_seen t_flags;
     l_checked t_flags;
-    l_locked t_flags;
+    l_locked t_locked;
+    l_was t_was;
+    l_key varchar2(40);
     l_change_id varchar2(36);
     l_requested_by varchar2(120);
     l_serial varchar2(400);
@@ -324,17 +365,12 @@ end slic_zkt_cnic_change_api;~';
       l_row_serial hr_raw_attn_capture_events.device_serial%type;
       l_row_user hr_raw_attn_capture_events.user_id%type;
       l_source hr_raw_attn_capture_events.source%type;
-      l_derived date;
     begin
       p_item.code := null;
-      p_item.noon_text := null;
       select d.raw_capture_id, d.cnic, d.device_serial, d.user_id, d.source, d.datasync,
-             d.attendance_date,
-             to_char(d.event_timestamp at time zone 'Asia/Karachi', c_ts_format),
-             cast(d.event_timestamp as date),
-             slic_zkt_truth_api.attendance_date_for(d.event_timestamp)
+             d.attendance_date, cast(d.event_timestamp as date)
         into p_item.raw_id, l_cnic, l_row_serial, l_row_user, l_source, p_item.old_datasync,
-             p_item.att_date, p_item.ts_text, p_item.punch_time, l_derived
+             p_item.att_date, p_item.punch_time
         from hr_raw_attn_capture_events d
        where d.event_uid = p_item.event_uid;
       if nvl(l_source, 'BIOMETRIC') <> 'BIOMETRIC' then
@@ -350,12 +386,6 @@ end slic_zkt_cnic_change_api;~';
         p_item.code := 'OTHER_CNIC';
       else
         p_item.state := 'UPDATED';
-        -- The flags of a row belong to its stored ATTENDANCE_DATE. When that
-        -- is not the day its time gives, name the stored day as well.
-        if l_derived is null or l_derived <> p_item.att_date then
-          p_item.noon_text := to_char(p_item.att_date, 'YYYY-MM-DD') || 'T12' || c_colon || '00'
-            || c_colon || '00+05' || c_colon || '00';
-        end if;
       end if;
     exception
       when no_data_found then
@@ -363,37 +393,36 @@ end slic_zkt_cnic_change_api;~';
         p_item.raw_id := null;
     end look;
 
-    -- The request body for SLIC_ZKT_RECOMPUTE_DAILY_FLAGS: every punch to be
-    -- moved, once under its old CNIC and once under the new CNIC.
+    -- The request body for SLIC_ZKT_RECOMPUTE_DAILY_FLAGS. The flags of a
+    -- punch belong to its stored ATTENDANCE_DATE, so that day is named (at
+    -- noon, Pakistan time) for the old and for the new CNIC, and no other day.
     function events_json return clob is
       l_text clob;
-      procedure put_event(p_cnic in varchar2, p_time in varchar2) is
-      begin
-        l_text := l_text || case when l_text is not null then ',' end
-          || '{"cnic": "' || p_cnic || '", "timestamp": "' || p_time || '"}';
-      end put_event;
+      l_noon varchar2(60);
     begin
       for i in 1 .. l_items.count loop
         if l_items(i).state = 'UPDATED' then
-          put_event(l_items(i).old_text, l_items(i).ts_text);
-          put_event(l_new_text, l_items(i).ts_text);
-          if l_items(i).noon_text is not null then
-            put_event(l_items(i).old_text, l_items(i).noon_text);
-            put_event(l_new_text, l_items(i).noon_text);
-          end if;
+          l_noon := '", "timestamp": "' || to_char(l_items(i).att_date, 'YYYY-MM-DD') || 'T12'
+            || c_colon || '00' || c_colon || '00+05' || c_colon || '00"}';
+          l_text := l_text || case when l_text is not null then ',' end
+            || '{"cnic": "' || l_items(i).old_text || l_noon
+            || ',{"cnic": "' || l_new_text || l_noon;
         end if;
       end loop;
       return '{"events": [' || l_text || ']}';
     end events_json;
 
     -- Locks every affected employee-day, old and new CNIC alike, before any
-    -- row changes. The query is the one SLIC_ZKT_RECOMPUTE_DAILY_FLAGS uses,
-    -- so the order is the same (CNIC text, date, punch time). NOWAIT: this
-    -- request never waits for a lock, so it cannot be part of a deadlock.
+    -- row changes, and remembers the flags and DATASYNC of each row. The
+    -- query is the one SLIC_ZKT_RECOMPUTE_DAILY_FLAGS uses, so the order is
+    -- the same (CNIC text, date, punch time). NOWAIT: this request never
+    -- waits for a lock, so it cannot be part of a deadlock.
     procedure lock_days is
       l_cnics t_texts;
       l_dates t_dates;
       l_ids t_numbers;
+      l_marks t_texts;
+      l_syncs t_numbers;
     begin
       l_events := events_json;
       select distinct
@@ -413,21 +442,26 @@ end slic_zkt_cnic_change_api;~';
          and slic_zkt_truth_api.parse_event_timestamp(j.event_timestamp) is not null
        order by cnic, attendance_date;
       for i in 1 .. l_cnics.count loop
-        select d.raw_capture_id
-          bulk collect into l_ids
+        select d.raw_capture_id, d.check_in || '/' || d.check_out, d.datasync
+          bulk collect into l_ids, l_marks, l_syncs
           from hr_raw_attn_capture_events d
          where d.cnic = to_number(l_cnics(i))
            and d.attendance_date = l_dates(i)
          order by d.event_timestamp, d.event_uid
            for update nowait;
         for k in 1 .. l_ids.count loop
-          l_locked(to_char(l_ids(k))) := true;
+          l_was.flags := l_marks(k);
+          l_was.datasync := l_syncs(k);
+          l_locked(to_char(l_ids(k))) := l_was;
         end loop;
       end loop;
     end lock_days;
 
-    -- Read only. Days of the old CNIC's employee whose check-in or check-out
-    -- time is a punch moved by this request: HR corrects those days itself.
+    -- Read only. Days of the employee who has the old CNIC whose check-in or
+    -- check-out time is a punch moved by this request: HR corrects those days.
+    -- A punch counts when this request moved it now, or when the log shows
+    -- that an earlier delivery of the same request moved it (its answer was
+    -- lost), so a repeat gives the number the lost answer carried.
     function old_employee_days return number is
       l_found t_flags;
       l_times t_flags;
@@ -435,9 +469,19 @@ end slic_zkt_cnic_change_api;~';
       l_employee number;
       l_low date;
       l_high date;
+      l_logged number;
     begin
       for i in 1 .. l_items.count loop
-        if l_items(i).state = 'UPDATED' and not l_done.exists(l_items(i).old_text) then
+        l_logged := 0;
+        if l_items(i).state = 'ALREADY' then
+          select count(*) into l_logged from slic_zkt_cnic_change_log g
+           where g.event_uid = l_items(i).event_uid and g.change_id = l_change_id
+             and g.old_cnic = l_items(i).old_cnic and g.new_cnic = l_new;
+        end if;
+        l_items(i).moved := l_items(i).state = 'UPDATED' or l_logged > 0;
+      end loop;
+      for i in 1 .. l_items.count loop
+        if l_items(i).moved and not l_done.exists(l_items(i).old_text) then
           l_done(l_items(i).old_text) := true;
           begin
             select e.employee_id
@@ -453,7 +497,7 @@ end slic_zkt_cnic_change_api;~';
             l_low := null;
             l_high := null;
             for k in 1 .. l_items.count loop
-              if l_items(k).state = 'UPDATED' and l_items(k).old_cnic = l_items(i).old_cnic then
+              if l_items(k).moved and l_items(k).old_cnic = l_items(i).old_cnic then
                 l_times(to_char(l_items(k).punch_time, 'YYYYMMDDHH24MISS')) := true;
                 l_low := least(nvl(l_low, l_items(k).punch_time), l_items(k).punch_time);
                 l_high := greatest(nvl(l_high, l_items(k).punch_time), l_items(k).punch_time);
@@ -466,7 +510,7 @@ end slic_zkt_cnic_change_api;~';
                  and h.attendance_date >= trunc(l_low) - 1
                  and h.attendance_date < trunc(l_high) + 1
             ) loop
-              -- The punch's calendar day, or the day before (night shifts).
+              -- The calendar day of the punch, or the day before (night shifts).
               if (a.check_in_time is not null
                   and l_times.exists(to_char(a.check_in_time, 'YYYYMMDDHH24MISS'))
                   and trunc(a.check_in_time) - trunc(a.attendance_date) in (0, 1))
@@ -539,6 +583,7 @@ end slic_zkt_cnic_change_api;~';
       when others then
         fail(400, 'INVALID_REQUEST');
     end;
+    stop_if_sync_runs;
 
     -- 2. Read the named rows, lock their employee-days, then read them again.
     -- A row to be moved must be one this request locked and must read the
@@ -559,8 +604,6 @@ end slic_zkt_cnic_change_api;~';
              and (l_first(i).state <> 'UPDATED'
                   or l_first(i).raw_id <> l_items(i).raw_id
                   or l_first(i).att_date <> l_items(i).att_date
-                  or l_first(i).ts_text <> l_items(i).ts_text
-                  or nvl(l_first(i).noon_text, '-') <> nvl(l_items(i).noon_text, '-')
                   or not l_locked.exists(to_char(l_items(i).raw_id))) then
             l_stable := false;
           end if;
@@ -598,15 +641,32 @@ end slic_zkt_cnic_change_api;~';
           l_change_id, l_items(i).event_uid, l_items(i).raw_id, l_serial, l_user_id,
           l_items(i).old_cnic, l_new, l_items(i).old_datasync, l_items(i).att_date, l_requested_by
         );
+        l_locked.delete(to_char(l_items(i).raw_id));
         l_updated := l_updated + 1;
       end if;
     end loop;
 
-    -- 4. Recompute the CHECK_IN and CHECK_OUT flags of those days, once.
+    -- 4. Recompute the CHECK_IN and CHECK_OUT flags of those days, once. The
+    -- procedure also sets DATASYNC = 0 on every flagged punch of those days.
+    -- Where a punch this request did not move still has the two flags it
+    -- had, its DATASYNC is put back, so that punch is left exactly as it was.
+    -- Only a punch that had a flag can be one of those.
     if l_updated > 0 then
       l_events := events_json;
       execute immediate 'begin slic_zkt_recompute_daily_flags(' || c_colon || 'events); end;'
         using l_events;
+      l_key := l_locked.first;
+      while l_key is not null loop
+        l_was := l_locked(l_key);
+        if nvl(l_was.datasync, 1) <> 0 and l_was.flags <> 'F/F' then
+          update hr_raw_attn_capture_events d
+             set d.datasync = l_was.datasync
+           where d.raw_capture_id = to_number(l_key)
+             and d.check_in || '/' || d.check_out = l_was.flags
+             and d.datasync = 0;
+        end if;
+        l_key := l_locked.next(l_key);
+      end loop;
     end if;
 
     -- 5. Build the answer, commit, then write it.
@@ -630,6 +690,7 @@ end slic_zkt_cnic_change_api;~';
     l_response.put('results', l_results);
     l_response.put('old_employee_days', l_days);
     l_json := l_response.to_clob;
+    stop_if_sync_runs;
     commit;
     send_json(200, l_json);
   exception
@@ -709,15 +770,19 @@ end slic_zkt_cnic_change_api;~';
     return l_source;
   end source_of;
 
-  -- Same source text, whatever the line breaks and spacing.
+  -- Same source text, whatever the comment lines, line breaks and spacing:
+  -- the full and the compact form of this block install the same package.
   function same(p_installed in clob, p_ddl in clob) return boolean is
+    function bare(p_text in clob) return clob is
+    begin
+      return regexp_replace(regexp_replace(regexp_replace(
+        p_text, '^\s*-{2}.*$', '', 1, 0, 'm'), '\s+', ''), '^createorreplace', '', 1, 1, 'i');
+    end bare;
   begin
     if p_installed is null or p_ddl is null then
       return false;
     end if;
-    return nvl(dbms_lob.compare(
-      regexp_replace(regexp_replace(p_installed, '\s+', ''), '^createorreplace', '', 1, 1, 'i'),
-      regexp_replace(regexp_replace(p_ddl, '\s+', ''), '^createorreplace', '', 1, 1, 'i')), 1) = 0;
+    return nvl(dbms_lob.compare(bare(p_installed), bare(p_ddl)), 1) = 0;
   end same;
 
   procedure need_col(p_table in varchar2, p_column in varchar2, p_type in varchar2) is
@@ -782,7 +847,7 @@ end slic_zkt_cnic_change_api;~';
   end add_route;
 
   -- ABSENT, SAME (ours and exactly as defined here), DIFFERENT (ours, to be
-  -- defined again) or FOREIGN (the name or the URI prefix is someone else's).
+  -- defined again) or FOREIGN (the name or the URI prefix is not ours).
   -- Read through dynamic SQL: the test database has no ORDS views.
   function rest_state return varchar2 is
     l_named constant varchar2(200) := 'select count(*) from user_ords_modules where ';
@@ -815,8 +880,8 @@ end slic_zkt_cnic_change_api;~';
     return 'DIFFERENT';
   end rest_state;
 
-  -- Removes what this run created, or puts the previous version of this
-  -- script's own package back. Never touches anything else.
+  -- Removes what this run created, or puts back the previous version of the
+  -- package this script made. Never touches anything else.
   procedure undo is
     procedure note(p_text in varchar2) is
     begin
@@ -871,6 +936,13 @@ begin
   need_valid('SLIC_ZKT_RECOMPUTE_DAILY_FLAGS', 'PROCEDURE');
   need_valid('SLIC_ZKT_TRUTH_API', 'PACKAGE');
   need_valid('SLIC_ZKT_TRUTH_API', 'PACKAGE BODY');
+  -- The package holds back while the HR sync job runs; it must find that job.
+  select count(*) into l_count from all_scheduler_jobs
+   where owner = l_owner and job_name = 'PR_SYNC_ATTN_FROM_RAW_JOB';
+  if l_count <> 1 then
+    stop(-20961, 'Scheduler job PR_SYNC_ATTN_FROM_RAW_JOB (the HR attendance sync) is not a'
+      || ' job of this schema, so the new package could not tell when that sync runs.');
+  end if;
 
   -- The dashboard repair credential, copied and never shown.
   l_head := dbms_lob.substr(source_of('SLIC_ZKT_IDENTITY_REPAIR_API', 'PACKAGE BODY', 12), 16000, 1);
@@ -926,6 +998,12 @@ begin
     stop(-20965, 'Package ORDS ' || case when l_ords then 'is' else 'is not' end
       || ' available and c_rest_mode is ' || c_rest_mode
       || ', so the REST routes cannot be defined as required.');
+  end if;
+  -- Package ORDS works on the user who runs it, not on the current schema.
+  if l_ords and sys_context('userenv', 'current_user') <> l_owner then
+    stop(-20965, 'This block runs as ' || sys_context('userenv', 'current_user')
+      || ' on schema ' || l_owner || '. Run it as ' || l_owner
+      || ' itself, so the REST routes are defined in that schema.');
   end if;
   if l_ords then
     begin

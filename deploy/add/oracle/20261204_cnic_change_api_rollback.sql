@@ -15,15 +15,23 @@ whenever sqlerror exit failure rollback
      that were moved: it is kept and the output says so.
 
   It looks at all three first. If any of them exists but is not that
-  script's own, it stops (ORA-20956 to ORA-20958) and removes nothing. No
-  other object is touched and no row of attendance data is changed: punches
-  that were already moved stay under their new CNIC. Running it again is
-  safe: it reports what is no longer there.
+  script's own, it stops (ORA-20956 to ORA-20958) and removes nothing. It
+  also stops and removes nothing (ORA-20955) when package ORDS cannot be
+  called, or when the block is run by another user than the schema's own:
+  then it could not see the REST module, and dropping the package would
+  leave the three routes published with nothing behind them. No other
+  object is touched and no row of attendance data is changed: punches that
+  were already moved stay under their new CNIC. Running it again is safe:
+  it reports what is no longer there.
 
-  Apply it like the install: as SLIC_HRM, in APEX SQL Workshop > SQL
+  Apply it like the install: as SLIC_HRM itself, in APEX SQL Workshop > SQL
   Commands, pasting only the block from DECLARE to the final END;.
 */
 declare
+  -- REQUIRED: the REST module is looked at first, and the script stops when
+  -- package ORDS cannot be called. Only the CI runner changes this value, for
+  -- its test database without ORDS; the script refuses that value when ORDS exists.
+  c_rest_mode constant varchar2(30) := 'REQUIRED';
   c_api constant varchar2(30) := 'SLIC_ZKT_CNIC_CHANGE_API';
   c_log constant varchar2(30) := 'SLIC_ZKT_CNIC_CHANGE_LOG';
   c_marker constant varchar2(30) := 'cnic_change_api_marker';
@@ -71,9 +79,21 @@ declare
 begin
   say('schema=' || l_owner);
 
-  -- 1. Look. Nothing is removed unless everything found is the install
-  -- script's own.
+  -- 1. Look. Nothing is removed unless everything found was made by the
+  -- install script, and unless the REST module can be seen from here.
   l_ords := ords_available;
+  if (c_rest_mode = 'REQUIRED' and not l_ords)
+     or (c_rest_mode <> 'REQUIRED' and (l_ords or c_rest_mode <> 'TEST_WITHOUT_ORDS')) then
+    refuse(-20955, 'Package ORDS ' || case when l_ords then 'is' else 'is not' end
+      || ' available and c_rest_mode is ' || c_rest_mode
+      || ', so the REST module cannot be looked at and removed first.');
+  end if;
+  -- Package ORDS works on the user who runs it, not on the current schema.
+  if l_ords and sys_context('userenv', 'current_user') <> l_owner then
+    refuse(-20955, 'This block runs as ' || sys_context('userenv', 'current_user')
+      || ' on schema ' || l_owner || '. Run it as ' || l_owner
+      || ' itself, so the REST module of that schema is the one removed.');
+  end if;
   if l_ords and count_of(c_modules || 'name = ''add_cnic_change''') > 0 then
     if count_of(c_modules || 'name = ''add_cnic_change'' and uri_prefix = ''/add_cnic_change/''') <> 1
        or count_of('select count(*) from user_ords_modules m'
@@ -131,7 +151,7 @@ begin
   elsif l_ords then
     say('rest_module=not present; nothing removed');
   else
-    say('rest_module=not checked, package ORDS is not available here; nothing removed');
+    say('rest_module=NOT CHECKED, test database without ORDS (c_rest_mode=' || c_rest_mode || ')');
   end if;
 
   if l_package then

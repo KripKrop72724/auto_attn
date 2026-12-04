@@ -41,6 +41,24 @@ begin
 end;
 /
 
+-- STEP guard_kept
+-- The unchanged rollback block was just run here, where package ORDS cannot
+-- be called. It could not look at the REST module, so it must have removed
+-- nothing.
+declare
+    l_source varchar2(200);
+    -- __CNIC_CHANGE_HELPERS__
+begin
+    require(our_objects = 6 and our_objects(true) = 6, 'a refused rollback removed something');
+    select count(*) || '/' || sum(ora_hash(s.type || '|' || s.line || '|' || s.text))
+      into l_source
+      from dba_source s
+     where s.owner = c_owner and s.name = 'SLIC_ZKT_CNIC_CHANGE_API';
+    require(l_source = :cnic_stamp, 'a refused rollback changed the package');
+    dbms_output.put_line('cnic_change_test=rollback refused without ORDS');
+end;
+/
+
 -- STEP guard_restored
 -- After an upgrade that did not compile: the exact previous source is back
 -- and the log table is still there.
@@ -80,7 +98,26 @@ begin
 end;
 /
 
+-- STEP guard_no_sync_job
+-- The recompute procedure is VALID again, and the runner has just dropped the
+-- job the package takes for the HR sync. Without it the package could not
+-- tell when that sync runs, so it is not ready.
+declare
+    -- __CNIC_CHANGE_HELPERS__
+begin
+    require(our_objects(true) = 6, 'the package must stay VALID without the job');
+    http('capabilities', null, 'synthetic-rotated-password');
+    require(g_status = '200' and not g_json.get_boolean('ready'),
+            'capabilities without the HR sync job: ' || substr(g_text, 1, 300));
+    http('changes', '{"contract_version":"1"}', 'synthetic-rotated-password');
+    require(g_status = '409' and g_json.get_string('error_code') = 'NOT_READY',
+            'changes without the HR sync job: ' || substr(g_text, 1, 300));
+    dbms_output.put_line('cnic_change_test=not ready without the HR sync job');
+end;
+/
+
 -- STEP guard_ready
+-- The job is back.
 declare
     -- __CNIC_CHANGE_HELPERS__
 begin

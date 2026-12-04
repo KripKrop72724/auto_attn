@@ -7,7 +7,7 @@ declare
     -- __CNIC_CHANGE_HELPERS__
 begin
     :cnic_before := schema_digest(false);
-    require(instr(:cnic_before, ' HR_RAW_ATTN_CAPTURE_EVENTS=17/') > 0
+    require(instr(:cnic_before, ' HR_RAW_ATTN_CAPTURE_EVENTS=20/') > 0
             and instr(:cnic_before, ' HR_EMPLOYEE_ATTENDANCE=5/') > 0,
             'fixture not loaded: ' || :cnic_before);
     require(our_objects = 0, 'objects of the install script exist before the install');
@@ -77,8 +77,11 @@ declare
     c_new constant varchar2(13) := '3520212345671';
     c_change constant varchar2(36) := '0b6f6f0e-6c0c-4d5e-9a67-1f0e7f8a2b11';
     c_undo constant varchar2(36) := '7d2c1a4e-91b3-4f0a-8c55-3e9d2b6a7f10';
+    c_other constant varchar2(36) := '3a9e5c70-2f41-4b8d-9d06-c1e7a4b5d892';
     c_moved constant varchar2(40) := 'a1 a2 b1 b2 b3 b4 c8';
-    c_untouched constant varchar2(40) := 'c1 c2 c3 c4 c5 c6 d1';
+    -- Named but not to be moved (c1 to c7), never named (d1, b5, b6), and a
+    -- phone punch on a day two punches are moved away from (a4).
+    c_untouched constant varchar2(40) := 'c1 c2 c3 c4 c5 c6 c7 d1 a4 b5 b6';
     type t_texts is table of varchar2(4000) index by varchar2(10);
     l_fixed t_texts;
     l_moving t_texts;
@@ -213,7 +216,7 @@ begin
         item('a1') || ',' || item('a2') || ',' || item('b1') || ',' || item('b2', c_old2) || ','
         || item('b3', c_old2) || ',' || item('b4') || ',' || item('c8') || ',' || item('c1') || ','
         || item('c2') || ',' || item('c3') || ',' || item('c4') || ',' || item('c5') || ','
-        || item('c6') || ',' || item('ff'));
+        || item('c6') || ',' || item('c7') || ',' || item('ff'));
 
     -- Capabilities.
     http('capabilities');
@@ -234,12 +237,12 @@ begin
     http('changes', l_main, c_password, 'synthetic-connector');
     expect_error('changes with another user name', '401', 'ADD_ONLY_AUTH_REQUIRED');
 
-    -- Preview: booleans and counts over biometric punches only. Old 1 has 11
-    -- punches, 2 of them from the phone app; 2 of the other 9 are not synced.
+    -- Preview: booleans and counts over biometric punches only. Old 1 has 13
+    -- punches, 2 of them from the phone app; 2 of the other 11 are not synced.
     http('preview', preview_request(c_old1, c_new));
     require(g_status = '200' and g_json.get_boolean('success')
             and not g_json.get_boolean('old_cnic_in_hr') and g_json.get_boolean('new_cnic_in_hr')
-            and g_json.get_number('old_cnic_rows') = 9
+            and g_json.get_number('old_cnic_rows') = 11
             and g_json.get_number('old_cnic_unsynced_rows') = 2,
             'preview old 1: ' || substr(g_text, 1, 300));
     http('preview', preview_request(c_old2, c_old1));
@@ -313,22 +316,64 @@ begin
             'request behind a row lock: ' || substr(g_text, 1, 300));
     expect_no_change('a request behind a row lock');
 
-    -- The real request: 7 punches to move from two old CNICs, 7 to leave.
+    -- The HR sync job is running when the request arrives (here: a job of
+    -- the test schema with that name that only sleeps). The request does not
+    -- start: it answers 500 with code -20953 and changes nothing, and the
+    -- dashboard asks again later.
+    sync_job('RUNNING');
+    http('changes', l_main);
+    require(g_status = '500' and g_json.get_string('error_code') = 'CNIC_CHANGE_FAILED'
+            and g_json.get_number('oracle_sqlcode') = -20953
+            and g_json.get_number('failure_line') > 0 and not g_json.get_boolean('success'),
+            'request while the HR sync job runs: ' || substr(g_text, 1, 300));
+    sync_job('STOPPED');
+    expect_no_change('a request while the HR sync job runs');
+
+    -- The HR sync job starts while the request is at work (here: a test
+    -- trigger starts it when the first log row is written, after the first
+    -- punch was moved). The request looks again just before it commits, so
+    -- everything it did is undone and the answer is the same 500.
+    sync_job('FRESH');
+    execute immediate 'create or replace trigger cnic_test_sync_starts'
+        || ' before insert on slic_zkt_cnic_change_log'
+        || ' declare pragma autonomous_transaction; l_running number;'
+        || ' begin dbms_scheduler.enable(''PR_SYNC_ATTN_FROM_RAW_JOB'');'
+        || ' for i in 1 .. 600 loop'
+        || ' select count(*) into l_running from user_scheduler_running_jobs'
+        || ' where job_name = ''PR_SYNC_ATTN_FROM_RAW_JOB'';'
+        || ' exit when l_running > 0; dbms_session.sleep(0.2); end loop;'
+        || ' commit; end;';
+    http('changes', l_main);
+    execute immediate 'drop trigger cnic_test_sync_starts';
+    require(g_status = '500' and g_json.get_string('error_code') = 'CNIC_CHANGE_FAILED'
+            and g_json.get_number('oracle_sqlcode') = -20953 and not g_json.get_boolean('success'),
+            'request the HR sync job starts in the middle of: ' || substr(g_text, 1, 300));
+    sync_job('STOPPED');
+    expect_no_change('a request the HR sync job starts in the middle of');
+
+    -- The real request: 7 punches to move from two old CNICs, 8 to leave.
     for code in (
-        select regexp_substr(c_moved || ' ' || c_untouched || ' a3 a4 a5', '[^ ]+', 1, level) code
+        select regexp_substr(c_moved || ' ' || c_untouched || ' a3 a5', '[^ ]+', 1, level) code
           from dual
-       connect by level <= 17
+       connect by level <= 20
     ) loop
         l_fixed(code.code) := fixed_text(code.code);
         l_moving(code.code) := moving_text(code.code);
     end loop;
-    http('changes', l_main);
+    -- b4 is stored under 7 Nov although its time gives 8 Nov. Only the stored
+    -- day is part of the change. So while another session (here: this
+    -- session's own outer transaction) holds a punch of 8 Nov, the request
+    -- still goes through, and nothing of 8 Nov is changed (checked below).
+    select d.raw_capture_id into l_id from hr_raw_attn_capture_events d
+     where d.event_uid = rpad('b5', 64, 'b5') for update;
+    http_in_own_transaction(l_main);
+    rollback;
     require(g_status = '200' and g_json.get_boolean('success'),
             'changes: ' || substr(g_text, 1, 300));
     require(states = 'a1=UPDATED a2=UPDATED b1=UPDATED b2=UPDATED b3=UPDATED b4=UPDATED'
             || ' c8=UPDATED c1=ALREADY c2=REVIEW/OTHER_CNIC c3=REVIEW/NOT_BIOMETRIC'
             || ' c4=REVIEW/SOURCE_MISMATCH c5=REVIEW/SOURCE_MISMATCH c6=REVIEW/SOURCE_MISMATCH'
-            || ' ff=NOT_IN_ORACLE',
+            || ' c7=REVIEW/SOURCE_MISMATCH ff=NOT_IN_ORACLE',
             'states: ' || states);
     -- Old 2 is employee 502: two of that employee's days used b2 and b3.
     require(g_json.get_boolean('new_cnic_in_hr') and g_json.get_boolean('old_cnic_in_hr')
@@ -344,26 +389,32 @@ begin
         require(moving_text(code.code) like c_new || ' sync=0 in=%',
                 code.code || ' not moved: ' || moving_text(code.code));
     end loop;
-    -- Every other named punch, and the bystander: not one column changed.
+    -- Every other named punch and every bystander: not one column changed,
+    -- CNIC, DATASYNC and the two flags included. That covers a punch answered
+    -- REVIEW on a day another punch left (c7), the phone punch that stays the
+    -- first punch of its day (a4), and both punches of 8 Nov (b5, b6).
     for code in (
-        select regexp_substr(c_untouched, '[^ ]+', 1, level) code from dual connect by level <= 7
+        select regexp_substr(c_untouched, '[^ ]+', 1, level) code from dual connect by level <= 11
     ) loop
         require(fixed_text(code.code) = l_fixed(code.code)
                 and moving_text(code.code) = l_moving(code.code),
                 code.code || ' changed: ' || moving_text(code.code));
     end loop;
-    -- Punches nobody named stay under their CNIC; a phone punch too.
-    require(fixed_text('a3') = l_fixed('a3') and fixed_text('a4') = l_fixed('a4')
-            and fixed_text('a5') = l_fixed('a5')
-            and moving_text('a3') like c_old1 || ' %' and moving_text('a4') like c_old1 || ' %'
-            and moving_text('a5') like c_new || ' %',
-            'an unnamed punch moved');
+    require(l_moving('a4') = c_old1 || ' sync=1 in=T out=F'
+            and l_moving('c7') = c_old1 || ' sync=1 in=T out=F'
+            and l_moving('b5') = c_new || ' sync=1 in=T out=F'
+            and l_moving('b6') = c_old1 || ' sync=1 in=T out=F',
+            'the fixture no longer has flagged, synced punches to leave alone');
+    -- The two other punches nobody named stay under their CNIC. Moving a1 and
+    -- a2 really changed their place in the day, so their flags changed and
+    -- HR's sync reads them again.
+    require(fixed_text('a3') = l_fixed('a3') and fixed_text('a5') = l_fixed('a5'),
+            'an unnamed punch lost a fixed column');
     -- Daily flags of both CNICs after the move.
     require(moving_text('a1') = c_new || ' sync=0 in=T out=F'
             and moving_text('a2') = c_new || ' sync=0 in=F out=T'
-            and moving_text('a5') like c_new || ' sync=% in=F out=F'
-            and moving_text('a4') like c_old1 || ' sync=% in=T out=F'
-            and moving_text('a3') like c_old1 || ' sync=% in=F out=T'
+            and moving_text('a5') = c_new || ' sync=0 in=F out=F'
+            and moving_text('a3') = c_old1 || ' sync=0 in=F out=T'
             and moving_text('b2') = c_new || ' sync=0 in=T out=F'
             and moving_text('b1') = c_new || ' sync=0 in=F out=T'
             and moving_text('b3') = c_new || ' sync=0 in=T out=F'
@@ -415,16 +466,25 @@ begin
     rollback;
     expect_no_change('the fresh recompute, once rolled back,');
 
-    -- The same request again: everything moved answers ALREADY, nothing changes.
+    -- The same request again, as after a lost answer: everything moved
+    -- answers ALREADY and nothing changes. The log shows that this change
+    -- moved b2 and b3, so the answer carries the same 2 days for HR.
     http('changes', l_main);
     require(g_status = '200'
             and states = 'a1=ALREADY a2=ALREADY b1=ALREADY b2=ALREADY b3=ALREADY b4=ALREADY'
             || ' c8=ALREADY c1=ALREADY c2=REVIEW/OTHER_CNIC c3=REVIEW/NOT_BIOMETRIC'
             || ' c4=REVIEW/SOURCE_MISMATCH c5=REVIEW/SOURCE_MISMATCH c6=REVIEW/SOURCE_MISMATCH'
-            || ' ff=NOT_IN_ORACLE'
-            and g_json.get_number('old_employee_days') = 0,
-            'repeat: ' || states);
+            || ' c7=REVIEW/SOURCE_MISMATCH ff=NOT_IN_ORACLE'
+            and g_json.get_boolean('old_cnic_in_hr')
+            and g_json.get_number('old_employee_days') = 2,
+            'repeat: ' || states || ' ' || substr(g_text, 1, 200));
     expect_no_change('the repeated request');
+    -- Another change naming the same punches moved none of them: 0 days.
+    http('changes', replace(l_main, c_change, c_other));
+    require(g_status = '200' and regexp_count(states, '=ALREADY') = 8
+            and g_json.get_number('old_employee_days') = 0,
+            'the same punches under another change: ' || substr(g_text, 1, 200));
+    expect_no_change('the same punches under another change');
 
     -- Undo by the same route: a1 back from the new CNIC to old 1. The new
     -- CNIC is employee 501, whose 3 Nov day used a1 as its check-in.
@@ -434,11 +494,12 @@ begin
             and g_json.get_number('old_employee_days') = 1,
             'undo: ' || substr(g_text, 1, 300));
     require(fixed_text('a1') = l_fixed('a1') and moving_text('a1') = c_old1 || ' sync=0 in=F out=F'
-            and moving_text('a4') like c_old1 || ' sync=% in=T out=F'
-            and moving_text('a3') like c_old1 || ' sync=% in=F out=T'
-            and moving_text('a5') like c_new || ' sync=% in=T out=F'
-            and moving_text('a2') like c_new || ' sync=% in=F out=T',
-            'after the undo: a1 ' || moving_text('a1') || ', a5 ' || moving_text('a5'));
+            and moving_text('a4') = l_moving('a4')
+            and moving_text('a3') = c_old1 || ' sync=0 in=F out=T'
+            and moving_text('a5') = c_new || ' sync=0 in=T out=F'
+            and moving_text('a2') = c_new || ' sync=0 in=F out=T',
+            'after the undo: a1 ' || moving_text('a1') || ', a4 ' || moving_text('a4')
+            || ', a5 ' || moving_text('a5'));
     select count(*) into l_count from slic_zkt_cnic_change_log l
      where l.change_id = c_undo and l.event_uid = rpad('a1', 64, 'a1')
        and l.old_cnic = to_number(c_new) and l.new_cnic = to_number(c_old1)
@@ -477,6 +538,8 @@ begin
     execute immediate 'select count(*) from slic_zkt_cnic_change_log' into l_count;
     require(l_count = 8, 'the last install lost log rows: ' || l_count);
     require(schema_digest(true) = :cnic_before, 'the last install changed something else');
+    -- This session called the package before it was dropped and created
+    -- again. A package that kept state would now raise ORA-04068 once.
     http('capabilities');
     require(g_status = '200' and g_json.get_boolean('ready'), 'capabilities after the last install');
     dbms_output.put_line('CNIC_CHANGE_CHECKS_PASSED');

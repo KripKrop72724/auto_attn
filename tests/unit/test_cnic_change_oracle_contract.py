@@ -79,6 +79,10 @@ def test_blocks_are_safe_to_paste_into_apex_sql_commands() -> None:
             assert runner.apex_syntax(form) == [], name
             assert runner.sqlplus_hazards(form) == [], name
             assert form.isascii(), name
+        # A comment never holds a lone quote, so no tool that tracks quotes
+        # can lose its place in the block.
+        comments = [line for line in block.split("\n") if line.strip().startswith("--")]
+        assert comments and not [line for line in comments if "'" in line], name
     install = _blocks()["install"]
     # The compact form (no comment lines, no indentation) fits a 32k statement.
     assert len(runner.compact(install)) < runner.COMPACT_LIMIT == 32767
@@ -122,7 +126,7 @@ def test_scripts_create_alter_and_drop_only_their_own_objects() -> None:
 def test_preflight_only_reads() -> None:
     text = PREFLIGHT.read_text(encoding="utf-8")
     statements = [part.strip() for part in _code(text).split(";") if part.strip()]
-    assert len(statements) == 12
+    assert len(statements) == 15
     for statement in statements:
         assert statement.startswith("select "), statement[:60]
         assert not re.search(r"\b(insert|update|delete|merge|alter|drop|truncate|grant|begin|"
@@ -132,8 +136,13 @@ def test_preflight_only_reads() -> None:
         assert tables, statement[:60]
         for table in tables:
             assert (table.startswith("user_")
-                    or table in ("all_procedures", "slic_zkt_cnic_change_log")), table
+                    or table in ("all_procedures", "dual", "slic_zkt_cnic_change_log")), table
     assert runner.apex_syntax(text) == []
+    # It shows the two things the install refuses without: the HR sync job and
+    # the user the statements run as.
+    assert "from user_scheduler_jobs where job_name = 'pr_sync_attn_from_raw_job'" in " ".join(
+        _code(text).split())
+    assert "sys_context('userenv', 'current_user')" in _code(text)
 
 
 def test_every_dynamic_statement_outside_the_package_is_known() -> None:
@@ -177,12 +186,29 @@ def test_package_writes_only_cnic_datasync_and_its_own_log() -> None:
     writes = re.findall(r"\b(insert\s+into|merge\s+into|delete\s+from|(?<!for )update)\s+(\w+)",
                         code)
     assert sorted(writes) == [("insert into", "slic_zkt_cnic_change_log"),
+                              ("update", "hr_raw_attn_capture_events"),
                               ("update", "hr_raw_attn_capture_events")]
-    update = re.search(r"update hr_raw_attn_capture_events d\s+set(.*?)where(.*?);", code,
-                       flags=re.S)
-    assert " ".join(update.group(1).split()) == "d.cnic = l_new, d.datasync = 0"
-    assert " ".join(update.group(2).split()) == (
+    move, put_back = re.findall(r"update hr_raw_attn_capture_events d\s+set(.*?)where(.*?);",
+                                code, flags=re.S)
+    # The move: CNIC and DATASYNC of a named punch that still holds the old CNIC.
+    assert " ".join(move[0].split()) == "d.cnic = l_new, d.datasync = 0"
+    assert " ".join(move[1].split()) == (
         "d.raw_capture_id = l_items(i).raw_id and d.cnic = l_items(i).old_cnic")
+    # After the recompute: DATASYNC only, back to what a punch this request
+    # did not move had before, and only where its two flags are as they were.
+    assert " ".join(put_back[0].split()) == "d.datasync = l_was.datasync"
+    assert " ".join(put_back[1].split()) == (
+        "d.raw_capture_id = to_number(l_key) and d.check_in || '/' || d.check_out = l_was.flags"
+        " and d.datasync = 0")
+    # Tried only for a punch that had a flag and was not at DATASYNC 0 already.
+    assert re.search(r"if nvl\(l_was\.datasync, 1\) <> 0 and l_was\.flags <> 'f/f' then\s+"
+                     r"update hr_raw_attn_capture_events d\s+set d\.datasync = l_was\.datasync",
+                     code)
+    # A moved punch is taken off that list before the recompute runs.
+    assert (code.index("l_locked.delete(to_char(l_items(i).raw_id));")
+            < code.index("slic_zkt_recompute_daily_flags(")
+            < code.index("set d.datasync = l_was.datasync"))
+    assert "select d.raw_capture_id, d.check_in || '/' || d.check_out, d.datasync" in code
     # One dynamic call, to the existing recompute procedure, and nothing else.
     assert re.findall(r"execute\s+immediate\s+(.{0,70})", code) == [
         "'begin slic_zkt_recompute_daily_flags(' || c_colon || 'events); end;'"]
@@ -214,9 +240,15 @@ def test_hr_tables_are_only_read() -> None:
         for found in re.finditer(r"hr_employee(_attendance)?\b", outside):
             assert outside[found.start() - 1] == "'", (name, outside[found.start() - 30:])
     # HR's own code and the August repair add-on are never called.
-    for other in ("hr_attendance_pkg", "slic_zkt_downstream", "slic_zkt_id_repair", "pr_sync",
-                  "slic_zkt_identity_repair_api"):
+    for other in ("hr_attendance_pkg", "slic_zkt_downstream", "slic_zkt_id_repair",
+                  "slic_zkt_identity_repair_api", "dbms_scheduler", "dbms_job"):
         assert other not in code, other
+    # HR's sync job is only ever looked up by name in two dictionary views.
+    flat = " ".join(code.split())
+    assert flat.count("pr_sync") == 2
+    assert "from user_scheduler_jobs where job_name = 'pr_sync_attn_from_raw_job'" in flat
+    assert ("from user_scheduler_running_jobs where job_name in ('pr_sync_attn_from_raw_job',"
+            " 'hr_attendance_daily_job')") in flat
 
 
 def test_rest_routes_live_in_a_module_of_their_own() -> None:
@@ -261,6 +293,149 @@ def test_production_cannot_skip_the_rest_routes() -> None:
     assert refusal < install.index("l_stage := 'table';") < install.index("create table")
     # The step is skipped only when ORDS is missing, and it says so.
     assert re.search(r"if not l_ords then\s+say\('rest_module=skipped", install)
+
+
+def test_rollback_removes_nothing_when_it_cannot_see_the_rest_module() -> None:
+    block = _blocks()["rollback"]
+    rollback = _installer_code()["rollback"]
+    # The same switch as the install, and the same single replacement by the runner.
+    assert block.count(runner.REST_REQUIRED) == 1
+    assert block.count("TEST_WITHOUT_ORDS") == 1
+    assert runner.without_ords(block).count("'TEST_WITHOUT_ORDS';") == 1
+    assert "(c_rest_mode = 'required' and not l_ords)" in rollback
+    assert ("c_rest_mode <> 'required' and (l_ords or c_rest_mode <> 'test_without_ords')"
+            in rollback)
+    # Refused before the module, the package or the table is looked at or removed.
+    refusal = rollback.index("refuse(-20955")
+    assert refusal < rollback.index("refuse(-20956") < rollback.index("ords.delete_module")
+    assert refusal < rollback.index("'drop package slic_zkt_cnic_change_api'")
+    assert refusal < rollback.index("'drop table slic_zkt_cnic_change_log purge'")
+    # Without ORDS the module is reported as not checked only in the test mode.
+    assert re.search(r"else\s+say\('rest_module=not checked, test database without ords",
+                     rollback)
+
+
+def test_both_blocks_refuse_to_run_for_another_user_than_the_schema() -> None:
+    # Package ORDS works on the user who runs it, the object checks on the
+    # current schema. When the two differ nothing may be created or removed.
+    codes = _installer_code()
+    test = "if l_ords and sys_context('userenv', 'current_user') <> l_owner then"
+    for name, first_change in (("install", "l_stage := 'table';"),
+                               ("rollback", "ords.delete_module")):
+        code = codes[name]
+        assert code.count(test) == 1, name
+        assert "l_owner constant varchar2(128) := sys_context('userenv', 'current_schema');" in code
+        assert code.index("l_ords := ords_available;") < code.index(test) < code.index(
+            first_change), name
+    assert re.search(re.escape(test) + r"\s+stop\(-20965,", codes["install"])
+    assert re.search(re.escape(test) + r"\s+refuse\(-20955,", codes["rollback"])
+    assert codes["rollback"].index(test) < codes["rollback"].index("'drop package")
+
+
+def test_package_keeps_no_state() -> None:
+    # A package whose package-level items are all literal constants (and
+    # exceptions) has no state, so replacing it never gives a session that
+    # used it ORA-04068. A constant built from an expression, such as
+    # chr(58), does not count as a literal.
+    for source in _package_source():
+        code = _code(source)
+        head = re.split(r"\n\s*(?:function|procedure)\s", code, maxsplit=1)[0]
+        declarations = [" ".join(part.split()) for part in head.split(";")[:-1]]
+        declarations[0] = declarations[0].split(" as ", 1)[1]
+        assert declarations
+        for declaration in declarations:
+            assert re.fullmatch(
+                r"\w+ constant (?:varchar2\(\d+\)|pls_integer) := (?:'[^']*'|\d+)"
+                r"|\w+ exception|pragma exception_init\(\w+, -\d+\)", declaration), declaration
+    _, body = _package_source()
+    code = _code(body)
+    # The colon the package needs is a local constant of the one procedure that uses it.
+    assert code.count("c_colon constant varchar2(1) := chr(58);") == 1
+    assert code.index("procedure post_change(p_body in clob) is") < code.index("c_colon constant")
+    assert "c_ts_format" not in code
+
+
+def test_package_holds_back_while_the_hr_sync_job_runs() -> None:
+    _, body = _package_source()
+    code = _code(body)
+    flat = " ".join(code.split())
+    assert ("procedure stop_if_sync_runs is l_count number; begin select count(*) into l_count"
+            " from user_scheduler_running_jobs where job_name in ('pr_sync_attn_from_raw_job',"
+            " 'hr_attendance_daily_job'); if l_count > 0 then raise_application_error(-20953,") in flat
+    # Looked at before anything is read or locked, and again as the last
+    # thing before the one commit.
+    assert code.count("stop_if_sync_runs;") == 3              # the END line and two calls
+    change = code[code.index("procedure post_change(p_body in clob) is"):]
+    assert change.count("stop_if_sync_runs;") == 2
+    assert change.index("stop_if_sync_runs;") < change.index("look(l_items(i));")
+    assert re.search(r"stop_if_sync_runs;\s+commit;\s+send_json\(200, l_json\);", change)
+    # Not ready when that job is not a job of this schema; the install checks it too.
+    assert "from user_scheduler_jobs where job_name = 'pr_sync_attn_from_raw_job'" in flat
+    install = " ".join(_installer_code()["install"].split())
+    assert ("from all_scheduler_jobs where owner = l_owner and job_name ="
+            " 'pr_sync_attn_from_raw_job'; if l_count <> 1 then stop(-20961,") in install
+    assert install.index("from all_scheduler_jobs") < install.index("l_stage := 'table';")
+
+
+def test_only_the_stored_day_of_a_moved_punch_is_recomputed() -> None:
+    _, body = _package_source()
+    code = _code(body)
+    # The day sent to the recompute procedure is the stored ATTENDANCE_DATE,
+    # never a day worked out from the punch time.
+    assert "to_char(l_items(i).att_date, 'yyyy-mm-dd') || 't12'" in code
+    events = code[code.index("function events_json return clob is"):code.index("end events_json;")]
+    assert "att_date" in events and "punch_time" not in events and "event_timestamp" not in events
+    assert events.count("l_items(i).old_text || l_noon") == 1
+    assert events.count("l_new_text || l_noon") == 1
+    for gone in ("ts_text", "noon_text", "attendance_date_for(d.event_timestamp)"):
+        assert gone not in code, gone
+
+
+def test_old_employee_days_counts_what_this_change_moved() -> None:
+    _, body = _package_source()
+    code = _code(body)
+    days = code[code.index("function old_employee_days return number is"):
+                code.index("end old_employee_days;")]
+    flat = " ".join(days.split())
+    # A punch answered ALREADY counts when the log shows this change moved it.
+    assert ("if l_items(i).state = 'already' then select count(*) into l_logged"
+            " from slic_zkt_cnic_change_log g where g.event_uid = l_items(i).event_uid"
+            " and g.change_id = l_change_id and g.old_cnic = l_items(i).old_cnic"
+            " and g.new_cnic = l_new; end if;") in flat
+    assert "l_items(i).moved := l_items(i).state = 'updated' or l_logged > 0;" in flat
+    assert flat.count(".moved and ") == 2 and "state = 'updated' and" not in flat
+
+
+def test_full_and_compact_blocks_install_the_same_package() -> None:
+    def bare(text: str) -> str:
+        # What the install script's same() compares.
+        text = re.sub(r"^\s*--.*$", "", text, flags=re.M)
+        return re.sub(r"^createorreplace", "", re.sub(r"\s+", "", text), flags=re.I)
+
+    full, small = _package_source(), tuple(
+        runner.literal(runner.compact(INSTALL.read_text(encoding="utf-8")), name)
+        for name in ("c_spec", "c_body"))
+    for whole, compact in zip(full, small):
+        # The compact block drops the comment lines of the package as well ...
+        assert re.sub(r"\s+", "", whole) != re.sub(r"\s+", "", compact)
+        # ... so same() must not count them, or a second run in the other
+        # form would replace the installed package.
+        assert bare(whole) == bare(compact)
+    install = _installer_code()["install"]
+    # Written as -{2}: two hyphens in a row never stand inside a text literal,
+    # so nothing that looks for comments can take the rest of the line for one.
+    assert ("p_text, '^\\s*-{2}.*$', '', 1, 0, 'm'), '\\s+', ''), '^createorreplace', '', 1, 1, 'i');"
+            in install)
+    for block in _blocks().values():
+        for line in block.split("\n"):
+            assert "--" not in line or line.strip().startswith("--"), line
+    assert "return nvl(dbms_lob.compare(bare(p_installed), bare(p_ddl)), 1) = 0;" in install
+    # No comment follows code on a line of the package: only whole comment
+    # lines differ between the two forms.
+    for source in full:
+        for line in source.split("\n"):
+            if "--" in line and not line.strip().startswith("--"):
+                raise AssertionError(line)
 
 
 def test_answers_never_carry_oracle_error_text_names_or_cnics() -> None:
@@ -341,6 +516,11 @@ def test_install_and_rollback_agree_on_what_is_theirs() -> None:
         "stop(-20966") < install.index("l_stage := 'table';")
     assert rollback.index("refuse(-20958") < rollback.index("ords.delete_module") < rollback.index(
         "'drop package slic_zkt_cnic_change_api'")
+    # Each error number of a refusal is used for one kind of reason only.
+    assert sorted(set(re.findall(r"stop\((-\d+)", install))) == [
+        "-20960", "-20961", "-20962", "-20963", "-20964", "-20965", "-20966"]
+    assert sorted(set(re.findall(r"refuse\((-\d+)", rollback))) == [
+        "-20955", "-20956", "-20957", "-20958"]
     # The rollback keeps a log that has rows.
     assert re.search(r"if l_count = 0 then\s+execute immediate 'drop table", rollback)
     assert "log_table=kept with" in rollback
@@ -383,17 +563,39 @@ def test_ci_proves_the_procedure_on_oracle() -> None:
 def test_runner_builds_every_session_from_the_real_files() -> None:
     setup, main_sql, ords_sql, guard_sql = runner.build_scripts()
     install, rollback = runner.paste_block(INSTALL), runner.paste_block(ROLLBACK)
-    # The main proof pastes the checked-in block with only the one test line changed.
-    assert main_sql.count(runner.without_ords(install)) == 4 and main_sql.count(rollback) == 4
-    # The REST proof pastes the checked-in blocks, compact and otherwise unchanged.
-    assert ords_sql.count(runner.compact(install)) == 5
-    assert ords_sql.count(runner.compact(rollback)) == 2
+    install_test, rollback_test = runner.without_ords(install), runner.without_ords(rollback)
+    # The main proof pastes the checked-in blocks with only the one test line
+    # changed: the install in full and in compact form, each after the other.
+    assert main_sql.count(install_test) == 3 and main_sql.count(rollback_test) == 4
+    assert main_sql.count(runner.compact(install_test)) == 2
+    assert (main_sql.index(install_test) < main_sql.index(runner.compact(install_test))
+            < main_sql.rindex(runner.compact(install_test)) < main_sql.rindex(install_test))
+    assert install not in main_sql and rollback not in main_sql
+    # The REST proof pastes the checked-in blocks, compact and otherwise
+    # unchanged: once each as the DBA login (refused), the rest as the
+    # schema's own user.
+    small_install, small_rollback = runner.compact(install), runner.compact(rollback)
+    assert ords_sql.count(small_install) == 7 and ords_sql.count(small_rollback) == 3
+    assert ords_sql.count(runner.as_owner(small_install)) == 6
+    assert ords_sql.count(runner.as_owner(small_rollback)) == 2
+    assert runner.as_owner(small_install) == (
+        "declare\n    l_block clob := q'!" + small_install + "!';\n"
+        "begin\n    cnic_test_run_as_owner(l_block);\nend;")
+    assert "!" not in small_install and "!" not in small_rollback
     assert "'TEST_WITHOUT_ORDS';" not in ords_sql
-    # The guard proof runs the unchanged block once: without ORDS it must refuse.
-    assert guard_sql.count(install) == 1 and guard_sql.count(runner.without_ords(install)) == 7
+    # That user has only the rights preflight query 10 asks for.
+    assert ("grant create table, create procedure, create sequence to cnic_chg_ords;\n"
+            "create or replace procedure cnic_test_run_as_owner(p_block in clob) authid definer\n"
+            in setup)
+    # The guard proof runs each unchanged block once: without ORDS both must refuse.
+    assert guard_sql.count(install) == 1 and guard_sql.count(install_test) == 8
+    assert guard_sql.count(rollback) == 1 and guard_sql.count(rollback_test) == 2
     for script in (main_sql, ords_sql, guard_sql):
         assert "__CNIC_CHANGE_HELPERS__" not in script and "-- STEP" not in script
         assert script.rstrip().endswith("exit success commit")
+    # Every test schema has a stand-in for the HR sync job, created disabled.
+    assert setup.count(".PR_SYNC_ATTN_FROM_RAW_JOB',") == 3
+    assert setup.count("enabled => false,") == 3 and "__SYNC_JOB" not in guard_sql
     # The real recompute procedure is the one the package calls in the proof.
     assert setup.count("create or replace procedure slic_zkt_recompute_daily_flags(") == 3
     assert setup.count("l_cnics(i)") >= 8
