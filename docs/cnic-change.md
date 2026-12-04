@@ -52,10 +52,21 @@ For each punch ADD names (by `EVENT_UID`) it:
    punch that arrived late;
 3. writes one log row (who, which punch, old and new CNIC, old `DATASYNC`);
 4. recomputes the raw `CHECK_IN` / `CHECK_OUT` flags for the old and the new
-   CNIC on that day with `SLIC_ZKT_RECOMPUTE_DAILY_FLAGS`.
+   CNIC on that day with `SLIC_ZKT_RECOMPUTE_DAILY_FLAGS`, used as it is. A
+   punch that was not moved keeps its `DATASYNC` unless its own flag changed
+   (moving a punch can change which punch is first or last that day).
 
 It never writes `HR_EMPLOYEE_ATTENDANCE`, `HR_EMPLOYEE` or any other HR
-table, never touches a `MOBILE` row, and never returns a name or a CNIC.
+table, never changes the CNIC of a `MOBILE` row, and never returns a name or a
+CNIC.
+
+It holds back while HR's own job is running. HR's sync reads a punch first and
+marks it as processed afterwards, so a punch moved in between could be marked
+without ever reaching the new employee. While `PR_SYNC_ATTN_FROM_RAW_JOB` or
+`HR_ATTENDANCE_DAILY_JOB` is running, a request changes nothing and answers
+500 with `oracle_sqlcode` -20953; the dashboard asks again a few seconds later.
+It never waits for a lock either: rows in use answer -54 (or -20951) the same
+way.
 
 One limit, stated to the operator: when the old CNIC belongs to another real
 employee in HR, that employee's attendance days were built partly from these
@@ -80,8 +91,10 @@ fleet credentials get 401.
 {"contract_version": "1", "add_only_auth": true, "batch_limit": 100, "ready": true}
 ```
 
-`ready` is true only when the log table exists and
-`SLIC_ZKT_RECOMPUTE_DAILY_FLAGS` is VALID.
+`ready` is true only when the log table exists,
+`SLIC_ZKT_RECOMPUTE_DAILY_FLAGS` is VALID and HR's sync job
+`PR_SYNC_ATTN_FROM_RAW_JOB` exists (without it nothing would apply the moved
+punches).
 
 `POST preview`
 
@@ -138,13 +151,18 @@ lost-response story; there are no operation IDs to reconcile.
 
 `old_employee_days`: distinct attendance days of the old CNIC's employee whose
 `CHECK_IN_TIME` or `CHECK_OUT_TIME` equals one of the punches moved by this
-request (read-only check). 0 when the old CNIC is not an employee.
+change, counting a punch answered `ALREADY` when the log shows this change
+moved it (so a repeat after a lost answer counts the same). Read-only check. 0
+when the old CNIC is not an employee.
 
 Errors: 400 `{"success": false, "error_code": ...}` for a malformed request
 (`CONTRACT_VERSION_UNSUPPORTED`, `BATCH_LIMIT`, `INVALID_REQUEST`,
 `INVALID_ITEM`, `DUPLICATE_EVENT_UID`), 401 `ADD_ONLY_AUTH_REQUIRED`, 409
 `NOT_READY`, 500 `CNIC_CHANGE_FAILED` with `oracle_sqlcode` and `failure_line`
-only (never `SQLERRM`). Any error rolls the whole request back.
+only (never `SQLERRM`). Any error rolls the whole request back. The dashboard
+treats `oracle_sqlcode` -20953, -54 and -20951 as "busy for a moment": it asks
+again every 5 seconds (for about two minutes, then with the usual back-off) and
+never blames a punch for them.
 
 Undo: change the CNIC back in ADD (the same procedure moves the punches back),
 or use the log. `deploy/add/oracle/20261204_cnic_change_api_rollback.sql`

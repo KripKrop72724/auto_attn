@@ -178,6 +178,12 @@ WAIT_TEXT = {
     "ORDS_UNAVAILABLE": "Oracle is not answering.",
     "ORDS_BUSY": "Oracle is busy.",
     "ORDS_SERVER_ERROR": "Oracle reported a problem.",
+    "ORACLE_HR_SYNC_RUNNING": (
+        "HR's attendance job is running in Oracle. Trying again in a few seconds."
+    ),
+    "ORACLE_ROWS_BUSY": (
+        "Oracle is saving other punches of these days right now. Trying again in a few seconds."
+    ),
     "ORDS_MALFORMED_RESPONSE": "Oracle sent an answer the dashboard could not read.",
     "ORDS_AUTHENTICATION_FAILED": "Oracle did not accept the dashboard's sign-in.",
     "ORDS_NOT_CONFIGURED": "The dashboard has no Oracle address or sign-in for CNIC changes.",
@@ -1173,6 +1179,7 @@ class OracleError(RuntimeError):
     def __init__(
         self, code: str, message: str | None = None, *, retryable: bool = False,
         stop_all: bool = False, status_code: int | None = None, about_request: bool = False,
+        quick: bool = False,
     ) -> None:
         self.code = code
         self.message = message or WAIT_TEXT.get(code, "Oracle could not be asked.")
@@ -1184,6 +1191,9 @@ class OracleError(RuntimeError):
         self.stop_all = stop_all
         self.status_code = status_code
         self.about_request = about_request
+        # quick: Oracle held back on purpose for a moment (HR's job is running,
+        # or the rows are in use); ask again in seconds, and blame no punch.
+        self.quick = quick
         super().__init__(self.message)
 
 
@@ -1317,6 +1327,29 @@ def _oracle_error_code(response: httpx.Response) -> str | None:
     return value if isinstance(value, str) and _CODE.fullmatch(value) else None
 
 
+# What the Oracle procedure answers (500, with only a number) when it held
+# back on purpose and changed nothing: -20953 while HR's attendance job runs,
+# -54 and -20951 while other sessions hold or keep changing the same rows.
+ORACLE_BUSY_SQLCODES = {
+    -20953: "ORACLE_HR_SYNC_RUNNING",
+    -54: "ORACLE_ROWS_BUSY",
+    -20951: "ORACLE_ROWS_BUSY",
+}
+QUICK_RETRY_SECONDS = 5
+QUICK_RETRY_LIMIT = 24  # About two minutes of quick tries, then the usual back-off.
+
+
+def _oracle_busy_code(response: httpx.Response) -> str | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("error_code") != "CNIC_CHANGE_FAILED":
+        return None
+    sqlcode = body.get("oracle_sqlcode")
+    return ORACLE_BUSY_SQLCODES.get(sqlcode) if type(sqlcode) is int else None
+
+
 def _oracle_failure_numbers(response: httpx.Response) -> str:
     """The SQL code and package line Oracle gives for a 500; numbers only."""
     try:
@@ -1368,6 +1401,9 @@ class OracleClient:
         if status in {408, 429}:
             raise OracleError("ORDS_BUSY", retryable=True, status_code=status)
         if status >= 500:
+            busy = _oracle_busy_code(response)
+            if busy:
+                raise OracleError(busy, retryable=True, status_code=status, quick=True)
             raise OracleError(
                 "ORDS_SERVER_ERROR",
                 WAIT_TEXT["ORDS_SERVER_ERROR"][:-1] + _oracle_failure_numbers(response) + ".",
@@ -2338,6 +2374,8 @@ def _save_failure(claim: _Claim, error: OracleError) -> list[dict]:
         )
         job.attempt_count = int(job.attempt_count or 0) + (1 if error.retryable or goes_on else 0)
         retry_at = now + timedelta(seconds=backoff_seconds(max(1, job.attempt_count)))
+        if error.quick and job.attempt_count <= QUICK_RETRY_LIMIT:
+            retry_at = now + timedelta(seconds=QUICK_RETRY_SECONDS)
         if goes_on:
             # The punch Oracle refused is out of the way (or each will be asked
             # on its own): go on after a short wait, without the operator.

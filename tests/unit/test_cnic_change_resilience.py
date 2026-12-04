@@ -549,3 +549,66 @@ def test_the_first_day_of_the_calendar_cannot_stop_the_worker(store):
         db.commit()
     drain(oracle)
     assert assert_counters(store, job).status == "COMPLETED" and event_cnic(store, events[0]) == B
+
+
+# --------------------------------------------------------------------------
+# Oracle holds back on purpose (HR's job is running, or the rows are in use)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sqlcode", "code"),
+    [(-20953, "ORACLE_HR_SYNC_RUNNING"), (-54, "ORACLE_ROWS_BUSY"), (-20951, "ORACLE_ROWS_BUSY")],
+)
+def test_oracle_holding_back_on_purpose_is_asked_again_in_seconds_and_blames_no_punch(
+    store, sqlcode, code
+):
+    oracle = FakeOracle()
+    with store() as db:
+        _connector, _user, job, events = start(db, punches=2, in_oracle=oracle)
+    answer = {"success": False, "error_code": "CNIC_CHANGE_FAILED",
+              "oracle_sqlcode": sqlcode, "failure_line": 12}
+    # More times than a failing request is allowed before its punches are asked one by one.
+    for _ in range(6):
+        oracle.script.append(httpx.Response(500, json=answer))
+        assert step(oracle).reason == code
+        waiting = reload_job(store, job)
+        assert (waiting.status, waiting.wait_code) == ("WAITING_ORACLE", code)
+        assert waiting.wait_message == cc.WAIT_TEXT[code]
+        delay = (ensure_utc(waiting.next_attempt_at) - utc_now()).total_seconds()
+        assert 0 < delay <= cc.QUICK_RETRY_SECONDS + 1  # Seconds, never the doubling back-off.
+        make_due(store, job, age_items=False)
+    # No punch was blamed: none set aside, none marked to be asked on its own.
+    rows = items_of(store, job)
+    assert [(row.state, row.result_code, row.attempt_count) for row in rows] == [("PENDING", None, 0)] * 2
+    drain(oracle)
+    done = assert_counters(store, job)
+    assert done.status == "COMPLETED" and done.wait_code is None
+    assert [event_cnic(store, event) for event in events] == [B, B]
+    # Both punches went in one request again: the batch was never split.
+    assert len(oracle.calls("changes")[-1]["items"]) == 2
+
+
+def test_many_quick_tries_in_a_row_fall_back_to_the_usual_back_off(store):
+    oracle = FakeOracle()
+    with store() as db:
+        _connector, _user, job, _events = start(db, punches=1, in_oracle=oracle)
+    answer = {"success": False, "error_code": "CNIC_CHANGE_FAILED", "oracle_sqlcode": -20953}
+    for _ in range(cc.QUICK_RETRY_LIMIT + 2):
+        oracle.script.append(httpx.Response(500, json=answer))
+        step(oracle)
+        make_due(store, job, age_items=False)
+    oracle.script.append(httpx.Response(500, json=answer))
+    step(oracle)
+    waiting = reload_job(store, job)
+    delay = (ensure_utc(waiting.next_attempt_at) - utc_now()).total_seconds()
+    assert delay > cc.QUICK_RETRY_SECONDS + 5
+
+
+def test_an_ordinary_oracle_failure_is_not_a_quick_retry(store):
+    oracle = FakeOracle()
+    with store() as db:
+        _connector, _user, job, _events = start(db, punches=1, in_oracle=oracle)
+    oracle.script.append(httpx.Response(500, json={
+        "success": False, "error_code": "CNIC_CHANGE_FAILED", "oracle_sqlcode": -1, "failure_line": 7}))
+    assert step(oracle).reason == "ORDS_SERVER_ERROR"
