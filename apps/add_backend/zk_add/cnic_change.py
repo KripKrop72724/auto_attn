@@ -3025,18 +3025,20 @@ def _fate(job: Job, session: Session | None) -> str:
     OTHER_PERSON_LATER: something else stopped it (a pause, changes nobody
     answered), and a later change of the same terminal user ID says a
     different person now uses the ID.
+    OTHER_PERSON_EARLIER: something else stopped it, and the ID is now with a
+    person an earlier "a different person" answer keeps apart from these
+    punches (the ID went back to the person who had it before that answer).
     OTHER_ID: the user's place on the machine was given to another user ID.
     DROPPED: nothing finishes it (it, or a change between it and the newest
     one, was never decided, was paused, or does not follow on).
 
     The whole chain of replacements is followed, not only the next change: a
     change that took this one over may itself have been replaced by one that
-    did not. And "a different person" counts whenever it was answered after
-    this change, not only by a change of that chain
-    (``_different_person_now``): from then on Past CNICs would move this
-    change's punches to someone else. Only DROPPED ("use Past CNICs") and the
-    two OTHER_PERSON fates ("do not") make the card speak of Past CNICs
-    (``_superseded_text``).
+    did not. Whose punches it left is read from every answer given for the
+    terminal user ID, not only from that chain (``_different_person``): Past
+    CNICs would move them to the person who has the ID now. Only DROPPED
+    ("use Past CNICs") and the three OTHER_PERSON fates ("do not") make the
+    card speak of Past CNICs (``_superseded_text``).
     """
     older, seen = job, {job.id}
     stopped_by_it = False
@@ -3055,73 +3057,160 @@ def _fate(job: Job, session: Session | None) -> str:
         if newer.status != "SUPERSEDED":
             return "WAITING" if newer.decision == "PENDING" else "CARRIED"
         older = newer
-    if session is not None and _different_person_since(job, session):
-        return "OTHER_PERSON" if stopped_by_it else "OTHER_PERSON_LATER"
+    if session is not None:
+        different, later = _different_person(job, session)
+        if different:
+            if stopped_by_it:
+                return "OTHER_PERSON"
+            return "OTHER_PERSON_LATER" if later else "OTHER_PERSON_EARLIER"
     return "DROPPED"
 
 
-def _different_person_now():
-    """SQL: "a different person now uses this ID" was answered after this change.
+def _answered_at(change: Job) -> tuple[datetime, int]:
+    """When the operator gave this change its answer (the row ID breaks a tie)."""
+    moment = change.decided_at or change.created_at
+    return (ensure_utc(moment) if moment else datetime.min.replace(tzinfo=timezone.utc), change.id)
 
-    A later change (a higher id) of the same terminal user ID was answered
-    that way. Such a change is KEPT, and only such a change is (KEPT goes
-    with the decision KEEP and is final); the status column is indexed. The
-    same terminal is what Past CNICs reads (``_terminal_punches``): the same
-    serial, or the same board when this change has no serial. A later change
-    of the same saved row counts as well, so the change that replaced this
-    one directly always counts, even when the board's serial changed between
-    the two. The punches from before that answer belong to someone else than
-    the person who has the ID, whatever replaced this change first.
 
-    Except when the person who has the ID today carries the very CNIC a
-    decided correction was moving its punches to: "a different person" was a
-    slip and the CNIC was put back ("same person"), or the ID went back to
-    that person. Past CNICs then moves these punches exactly where the
-    operator had decided they go, so the answer no longer stands in the way.
-    With any other CNIC on the ID it does again, also after a later "same
-    person" change (such chains are not followed). A change nobody decided
-    has no such exception: nobody said whose punches those are.
+class _People:
+    """Who is who among the CNICs of one terminal user ID, by the operator's own answers.
 
-    The card (``_fate``) and the "needs a look" list (``_left_behind_now``)
+    "Same person" (a decided correction, also one started under Past CNICs)
+    puts the CNICs it moves away from and its new CNIC together. "A different
+    person now uses this ID" keeps its old and its new CNIC apart. The
+    answers are read newest first, and one that a newer answer contradicts
+    is left out: "same person" back to a CNIC after "a different person"
+    undoes it (that answer was a slip), and "a different person" in the edit
+    dialog after "same person" on the card stands (when the two disagree,
+    nothing more is moved).
+    """
+
+    def __init__(self, changes: list[Job]) -> None:
+        self._parent: dict[str, str] = {}
+        self._apart: list[tuple[str, str]] = []
+        for change in sorted(changes, key=_answered_at, reverse=True):
+            new = change.new_cnic_lookup_hash
+            if change.decision == "UPDATE":
+                for old in (change.old_cnic_lookup_hash, *_coverage(change)):
+                    if not self.apart(old, new):
+                        self._join(old, new)
+            elif change.decision == "KEEP" and not self.same(change.old_cnic_lookup_hash, new):
+                self._apart.append((change.old_cnic_lookup_hash, new))
+
+    def _root(self, value: str) -> str:
+        while self._parent.get(value, value) != value:
+            value = self._parent[value]
+        return value
+
+    def _join(self, one: str, other: str) -> None:
+        one, other = self._root(one), self._root(other)
+        if one != other:
+            self._parent[one] = other
+
+    def same(self, one: str, other: str) -> bool:
+        return self._root(one) == self._root(other)
+
+    def apart(self, one: str, other: str) -> bool:
+        """True when the answers say these two CNICs are two different people."""
+        roots = {self._root(one), self._root(other)}
+        return len(roots) == 2 and any(
+            {self._root(first), self._root(second)} == roots for first, second in self._apart
+        )
+
+
+def _changes_of_this_id(session: Session, job: Job) -> list[Job]:
+    """Every change of this terminal user ID on this terminal, this one included.
+
+    The same terminal is what Past CNICs reads (``_terminal_punches``): the
+    same serial, or the same board when this change has no serial. A change
+    of the same saved row counts as well, also when the board's serial
+    changed between the two.
+    """
+    terminal = (
+        Job.terminal_serial == job.terminal_serial
+        if job.terminal_serial
+        else Job.zkt_device_id == job.zkt_device_id
+    )
+    return list(
+        session.scalars(
+            select(Job).where(
+                Job.user_id == job.user_id,
+                or_(Job.device_user_id == job.device_user_id, terminal),
+            )
+        ).all()
+    )
+
+
+def _cnic_now(session: Session, job: Job) -> str | None:
+    """The CNIC (lookup hash) the change's terminal user ID has today on its saved row.
+
+    None when the row holds another user ID by now (the UID slot was handed
+    on), or the person is no longer on the machine.
+    """
+    user = session.get(DeviceUser, job.device_user_id)
+    if user is None or user.user_id != job.user_id or user.lifecycle_state != "ACTIVE":
+        return None
+    return user.cnic_lookup_hash or None
+
+
+def _different_person(job: Job, session: Session) -> tuple[bool, bool]:
+    """Would Past CNICs move this change's punches to someone else?
+
+    The second value: "a different person now uses this ID" was answered
+    after this change (a later change of the same terminal user ID ended
+    KEPT; KEPT goes with KEEP and is final, so rows written by any version
+    read the same).
+
+    Read from every answer given for this terminal user ID on this terminal
+    (``_changes_of_this_id``). True when
+
+    - by those answers (``_People``), a CNIC this change moves away from
+      belongs to another person than the CNIC the ID has now. That holds both
+      ways: "a different person" answered after this change, and one
+      answered before it when the ID went back to the person who had it
+      then (to that very CNIC, or to one a "same person" answer ties to it).
+      It also holds when "a different person" in the edit dialog stopped
+      this very correction decided "same person" on the card;
+    - or "a different person" was answered after this change, and nothing
+      ties these punches to the person who has the ID now: they belong to
+      whoever had the ID before that answer. Only a decided correction is
+      let off: while the ID carries again the very CNIC it was moving its
+      punches to, and the answers do not keep that CNIC apart from them (the
+      answer was undone: "same person" back to that CNIC, or the ID went
+      back to that person), Past CNICs moves them exactly where the operator
+      had decided they go. A change nobody decided is not let off: nobody
+      said whose punches those are.
+
+    The card (``_fate``) and the "needs a look" list (``_never_started_left``)
     both ask this, so they cannot disagree.
     """
-    later = Job.__table__.alias("later_change")
-    holder = DeviceUser.__table__.alias("holder_now")
-    no_serial = func.coalesce(Job.terminal_serial, "") == ""
-    answered = (
-        select(literal(1))
-        .select_from(later)
-        .where(
-            later.c.status == "KEPT",
-            later.c.id > Job.id,
-            later.c.user_id == Job.user_id,
-            or_(
-                later.c.device_user_id == Job.device_user_id,
-                and_(~no_serial, later.c.terminal_serial == Job.terminal_serial),
-                and_(no_serial, later.c.zkt_device_id == Job.zkt_device_id),
-            ),
-        )
-        .exists()
-    )
-    has_its_cnic_again = (
-        select(literal(1))
-        .select_from(holder)
-        .where(
-            holder.c.id == Job.device_user_id,
-            holder.c.user_id == Job.user_id,
-            holder.c.lifecycle_state == "ACTIVE",
-            holder.c.cnic_lookup_hash == Job.new_cnic_lookup_hash,
-        )
-        .exists()
-    )
-    return and_(answered, ~and_(Job.decision == "UPDATE", has_its_cnic_again))
+    changes = _changes_of_this_id(session, job)
+    later = any(change.id > job.id and change.status == "KEPT" for change in changes)
+    holder = _cnic_now(session, job)
+    if holder is not None:
+        people = _People(changes)
+        moved_from = {job.old_cnic_lookup_hash, *_coverage(job)} - {holder}
+        if any(people.apart(value, holder) for value in moved_from):
+            return True, later
+    back = job.decision == "UPDATE" and holder == job.new_cnic_lookup_hash
+    return later and not back, later
 
 
-def _different_person_since(job: Job, session: Session) -> bool:
-    """True when ``_different_person_now`` holds for this change."""
-    return session.scalar(
-        select(Job.id).where(Job.id == job.id, _different_person_now())
-    ) is not None
+# What stopped a change whose punches belong to someone else than the person
+# who has the ID now (``_fate``).
+OTHER_PERSON_LEAD = {
+    "OTHER_PERSON": (
+        "A newer CNIC change says a different person now uses this ID, so this one stopped."
+    ),
+    "OTHER_PERSON_LATER": (
+        "A newer CNIC change replaced this one, "
+        "and a later one says a different person now uses this ID."
+    ),
+    "OTHER_PERSON_EARLIER": (
+        "A newer CNIC change replaced this one, "
+        "and an earlier one says the person who has this ID now is a different person."
+    ),
+}
 
 
 def _superseded_text(job: Job, session: Session | None) -> str:
@@ -3146,16 +3235,10 @@ def _superseded_text(job: Job, session: Session | None) -> str:
         return lead if nothing_left else f"{lead} {what}"
     if nothing_left:
         return "A newer CNIC change for this person replaced this one."
-    if fate in {"OTHER_PERSON", "OTHER_PERSON_LATER"}:
+    if fate in OTHER_PERSON_LEAD:
         # The person who has the ID now is someone else. "Past CNICs" would
         # move these punches to that person, so it is never the way here.
-        if fate == "OTHER_PERSON":
-            lead = "A newer CNIC change says a different person now uses this ID, so this one stopped."
-        else:  # Something else stopped it; the ID changed hands later.
-            lead = (
-                "A newer CNIC change replaced this one, "
-                "and a later one says a different person now uses this ID."
-            )
+        lead = OTHER_PERSON_LEAD[fate]
         warning = (
             "They belong to the person who had this ID before. "
             "Do not use Past CNICs for them: it would move them to the person who has the ID now."
@@ -3166,12 +3249,13 @@ def _superseded_text(job: Job, session: Session | None) -> str:
             # (``_left_behind_now``) until those punches are corrected.
             return (
                 f"{lead} {what} Oracle may already hold the new CNIC for some of them. "
-                f"{warning} Ask IT to correct them for that person, in the dashboard and in Oracle."
+                f"{warning} Ask IT to correct them for the person who had this ID before, "
+                "in the dashboard and in Oracle."
             )
         # Nothing was sent to Oracle for them. Not listed: nothing is needed.
         return (
             f"{lead} {what} {warning} Leave them as they are. "
-            "If they still have to be corrected for that person, ask IT."
+            "If they still have to be corrected for the person who had this ID before, ask IT."
         )
     if decided and started:
         return (
@@ -3205,39 +3289,22 @@ def _left(job: Job, session: Session | None) -> int:
     )
 
 
-def _left_behind_now():
+def _left_behind_now(never_started: list[int]):
     """SQL: a replaced change marked LEFT_BEHIND that still has punches left today.
 
     One that had started: a punch it chose and did not correct still carries
-    the CNIC it saw. One that never started: a punch of its terminal user is
-    still under its old CNIC, and that is not the CNIC the person has today
-    (after a change back those punches are where they belong; nothing was
-    ever sent for them). Once those punches are corrected (by hand, under
-    Past CNICs) the change is no longer listed.
+    the CNIC it saw. Once those punches are corrected (by hand, under Past
+    CNICs) it is no longer listed. It stays listed also after "a different
+    person now uses this ID": it was frozen in the step that sends its first
+    request, so Oracle may already hold the new CNIC for some of its punches
+    (an answer that never arrived leaves no trace on them); its card says to
+    ask IT.
 
-    One that never started is not listed either once "a different person now
-    uses this ID" was answered (``_different_person_now``): nothing was sent
-    to Oracle for it, its punches belong to the earlier person, and Past
-    CNICs, the only thing that would take it off the list, is the one thing
-    its card forbids. One that had started stays listed: it was frozen in
-    the step that sends its first request, so Oracle may already hold the new
-    CNIC for some of its punches (an answer that never arrived leaves no
-    trace on them); its card says to ask IT.
+    One that never started: ``never_started``, the ones
+    ``_never_started_listed`` found (``_never_started_left`` says which).
     """
     punch = AttendanceEvent.__table__.alias("left_punch")
     item = Item.__table__.alias("left_item")
-    holder = DeviceUser.__table__.alias("left_holder")
-    back_at_old_cnic = (
-        select(literal(1))
-        .select_from(holder)
-        .where(
-            holder.c.id == Job.device_user_id,
-            holder.c.user_id == Job.user_id,
-            holder.c.lifecycle_state == "ACTIVE",
-            holder.c.cnic_lookup_hash == Job.old_cnic_lookup_hash,
-        )
-        .exists()
-    )
     chosen = (
         select(literal(1))
         .select_from(item.join(punch, punch.c.id == item.c.attendance_event_id))
@@ -3248,38 +3315,79 @@ def _left_behind_now():
         )
         .exists()
     )
-    own_board = and_(punch.c.device_serial.is_(None), punch.c.zkt_device_id == Job.zkt_device_id)
-    never_chosen = (
-        select(literal(1))
-        .select_from(punch)
-        .where(
-            punch.c.cnic_lookup_hash == Job.old_cnic_lookup_hash,
-            punch.c.cnic_encrypted.is_not(None),
-            punch.c.user_id == Job.user_id,
-            or_(punch.c.device_serial == Job.terminal_serial, own_board),
-        )
-        .exists()
-    )
     return and_(
         Job.status == "SUPERSEDED",
         Job.wait_code == LEFT_BEHIND,
         or_(
             and_(Job.frozen_at.is_not(None), chosen),
-            and_(
-                Job.frozen_at.is_(None),
-                never_chosen,
-                ~back_at_old_cnic,
-                ~_different_person_now(),
-            ),
+            and_(Job.frozen_at.is_(None), Job.id.in_(never_started)),
         ),
     )
 
 
+def _never_started_left(session: Session, job: Job) -> bool:
+    """A replaced correction that never started still has punches to look at.
+
+    A punch of its terminal user is still under its old CNIC, from its start
+    date when it has one (the punches before it were never its own), and
+    that is not the CNIC the person has today (after a change back those
+    punches are where they belong; nothing was ever sent for them). Once
+    those punches are corrected (under Past CNICs, with that start date) it
+    is no longer listed.
+
+    Not listed either when Past CNICs would move its punches to someone else
+    (``_different_person``): nothing was sent to Oracle for it, its punches
+    belong to the earlier person, and Past CNICs, the only thing that would
+    take it off the list, is the one thing its card forbids.
+    """
+    if _cnic_now(session, job) == job.old_cnic_lookup_hash:
+        return False
+    punches = [
+        AttendanceEvent.cnic_lookup_hash == job.old_cnic_lookup_hash,
+        AttendanceEvent.cnic_encrypted.is_not(None),
+        _terminal_punches(job.user_id, job.terminal_serial, job.zkt_device_id),
+    ]
+    if job.from_date is not None:  # The same first day as its own punches (``job_punches``).
+        punches.append(AttendanceEvent.device_event_time >= _pakistan_day_start(job.from_date))
+    if session.scalar(select(AttendanceEvent.id).where(*punches).limit(1)) is None:
+        return False
+    return not _different_person(job, session)[0]
+
+
+def _never_started_listed(session: Session) -> list[int]:
+    """The replaced corrections that never started and are listed under "needs a look".
+
+    Asked one by one (``_never_started_left``): there are few, and whose
+    punches they left is read from the answers of their terminal user ID.
+    """
+    candidates = session.scalars(
+        select(Job)
+        .where(
+            Job.status == "SUPERSEDED",
+            Job.wait_code == LEFT_BEHIND,
+            Job.frozen_at.is_(None),
+        )
+        .order_by(Job.id)
+    ).all()
+    return [job.id for job in candidates if _never_started_left(session, job)]
+
+
+def _still_left_behind(session: Session, job: Job) -> bool:
+    """True when this change is listed under "needs a look" as left behind (``_left_behind_now``)."""
+    if job.status != "SUPERSEDED" or job.wait_code != LEFT_BEHIND:
+        return False
+    if job.frozen_at is None:
+        return _never_started_left(session, job)
+    return session.scalar(select(Job.id).where(Job.id == job.id, _left_behind_now([]))) is not None
+
+
 def _earlier_correction_dropped(job: Job, session: Session | None) -> bool:
-    """True when a correction the operator had decided ends at ``job`` without being part of it.
+    """True when a correction the operator had decided ends at ``job`` without
+    being part of it, and is listed under "needs a look".
 
     The changes between the two were never decided (or the correction was
-    paused), so answering ``job`` does not finish that correction.
+    paused), so answering ``job`` does not finish that correction. The card
+    of ``job`` says where it is listed, so only one that is listed counts.
     """
     if session is None or job.id is None:
         return False
@@ -3291,16 +3399,18 @@ def _earlier_correction_dropped(job: Job, session: Session | None) -> bool:
             Job.wait_code == LEFT_BEHIND,
         )
     ).all()
-    for older in marked:
-        if not _same_terminal_user(older, job.user_id, job.terminal_serial):
+    for dropped in marked:
+        if not _same_terminal_user(dropped, job.user_id, job.terminal_serial):
             continue  # Another user ID had this place on the machine before.
-        seen = {older.id}
+        older, seen = dropped, {dropped.id}
         while older.superseded_by_id and older.superseded_by_id not in seen:
             newer = session.get(Job, older.superseded_by_id)
             if newer is None:
                 break
             if newer.id == job.id:
-                return True
+                if _still_left_behind(session, dropped):
+                    return True
+                break
             seen.add(newer.id)
             older = newer
     return False
@@ -3519,7 +3629,7 @@ def _connector_pk(session: Session, connector_id: str | None) -> int | None:
     return session.scalar(select(Connector.id).where(Connector.connector_id == str(connector_id)))
 
 
-def _state_filter(state: str):
+def _state_filter(state: str, session: Session):
     if state == "active":
         return Job.status.in_(UNFINISHED)
     if state == "awaiting":
@@ -3529,7 +3639,7 @@ def _state_filter(state: str):
             and_(Job.needs_review > 0, Job.status.not_in(("SUPERSEDED", "KEPT"))),
             # A correction the operator had decided, replaced by a change that
             # does not finish it, with punches still not corrected.
-            _left_behind_now(),
+            _left_behind_now(_never_started_listed(session)),
         )
     return None
 
@@ -3564,7 +3674,7 @@ def list_jobs(
         if connector_pk is None:
             return {"items": [], "next_cursor": None}
         statement = statement.where(Job.connector_id == connector_pk)
-    condition = _state_filter(state)
+    condition = _state_filter(state, session)
     if condition is not None:
         statement = statement.where(condition)
     if after is not None:
@@ -3587,7 +3697,8 @@ def summary(session: Session, *, connector_id: str | None = None) -> dict:
     counts = {}
     for name in ("active", "awaiting", "attention"):
         counts[name] = int(
-            session.scalar(select(func.count(Job.id)).where(_state_filter(name), *scope)) or 0
+            session.scalar(select(func.count(Job.id)).where(_state_filter(name, session), *scope))
+            or 0
         )
     counts["total"] = int(session.scalar(select(func.count(Job.id)).where(*scope)) or 0)
     oracle = oracle_status()

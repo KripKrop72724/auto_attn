@@ -636,7 +636,7 @@ describe('Past attendance in the edit user form', () => {
     expect(block()?.textContent).not.toContain('Your choice below covers its punches too')
     expect(block()?.textContent).not.toContain('the earlier change has not moved yet')
     expect(block()?.textContent).not.toContain('the earlier change stops')
-    expect(screen.getByText('No punches are saved under the current CNIC, so nothing moves now. The punches of the earlier change stay where they are. To correct them afterwards, open Past CNICs… from this person’s row in the Directory.')).toBeTruthy()
+    expect(screen.getByText('No punches are saved under the current CNIC, so nothing moves now. The punches of the earlier change stay where they are. Only if they are this person’s, open Past CNICs… from this person’s row in the Directory afterwards to correct them.')).toBeTruthy()
     expect(screen.getByText('The old punches stay with the previous person. Only new punches use the new CNIC.')).toBeTruthy()
     // The operator can say "a different person", and that is what is sent.
     fireEvent.click(screen.getByRole('radio', { name: 'A different person now uses this ID. Leave past attendance as it is' }))
@@ -682,7 +682,7 @@ describe('Past attendance in the edit user form', () => {
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     const note = screen.getByText('An earlier CNIC change for this person is paused').closest('[role="note"]')
     expect(seen(note)).toBe('An earlier CNIC change for this person is paused (from *****-****111-2 to *****-****567-8). 88 of its 212 punches are still to be corrected. Saving a new CNIC replaces it. The punches it has not moved stay under the older CNIC.')
-    expect(screen.getByText('The 40 punches move to the new CNIC, in the dashboard and in Oracle. The punches of the earlier change stay where they are. To correct them afterwards, open Past CNICs… from this person’s row in the Directory.')).toBeTruthy()
+    expect(screen.getByText('The 40 punches move to the new CNIC, in the dashboard and in Oracle. The punches of the earlier change stay where they are. Only if they are this person’s, open Past CNICs… from this person’s row in the Directory afterwards to correct them.')).toBeTruthy()
     expect(screen.getByText('The old punches stay with the previous person. Only new punches use the new CNIC.')).toBeTruthy()
     expect(block()?.textContent).not.toContain('Your choice below covers its punches too')
   })

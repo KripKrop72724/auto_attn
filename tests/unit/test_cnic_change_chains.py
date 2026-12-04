@@ -206,7 +206,7 @@ def test_a_decided_change_is_carried_on_and_the_cards_say_so(store):
             "They belong to the person who had this ID before. "
             "Do not use Past CNICs for them: it would move them to the person who has the ID now. "
             "Leave them as they are. "
-            "If they still have to be corrected for that person, ask IT."
+            "If they still have to be corrected for the person who had this ID before, ask IT."
         )
         # The correction had not started: nothing was sent to Oracle for it,
         # so it is not listed under "needs a look".
@@ -236,7 +236,8 @@ def test_leaving_past_attendance_stops_an_unfinished_correction_and_says_what_wa
             "Oracle may already hold the new CNIC for some of them. "
             "They belong to the person who had this ID before. "
             "Do not use Past CNICs for them: it would move them to the person who has the ID now. "
-            "Ask IT to correct them for that person, in the dashboard and in Oracle."
+            "Ask IT to correct them for the person who had this ID before, "
+            "in the dashboard and in Oracle."
         )
         # It had started, so it is listed under "needs a look".
         assert cc.summary(db)["counts"]["attention"] == 1

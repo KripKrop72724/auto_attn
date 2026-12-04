@@ -29,6 +29,7 @@ from test_cnic_change import (
     ADMIN,
     B,
     C,
+    D,
     ORDS,
     PASSWORD,
     SERIAL,
@@ -958,3 +959,65 @@ def test_a_correction_stopped_by_a_different_person_is_listed_only_when_it_had_s
     drain(oracle)
     assert sorted(oracle.rows[event.event_uid]["cnic"] for event in events) == [A, A, B]
     assert [oracle.rows[event.event_uid]["cnic"] for event in untouched] == [A, A]
+
+
+def test_corrections_that_never_started_are_listed_by_whose_punches_and_their_start_date(pg):
+    """The never-started half of "needs a look", on PostgreSQL. It is decided
+    one change at a time and handed to the list's SQL as row IDs; the summary
+    counts the very same ones."""
+    oracle = FakeOracle()
+    e = "3520255555555"
+    # Ali (A) -> Bilal (B): "a different person". Bilal's correction B -> D is
+    # taken over by the machine's D -> A (Ali is back) and dropped by A -> E.
+    with pg() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A, "Ali")])
+        db.commit()
+        for key, cnic, choice in (("edit-0001", B, "KEEP"), ("edit-0002", D, "UPDATE")):
+            if cnic == D:
+                for event in [punch(db, connector, cnic=B) for _ in range(2)]:
+                    oracle.hold(event, B)
+            succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=cnic, key=key,
+                                        past_attendance=choice))
+            db.commit()
+        snapshot(db, connector, [person(A, "Ali")])
+        db.commit()
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=e, key="edit-0003",
+                                    past_attendance="UPDATE"))
+        db.commit()
+        bilal_fix = db.scalars(select(Job).order_by(Job.id)).all()[1]
+        assert (bilal_fix.status, bilal_fix.wait_code) == ("SUPERSEDED", cc.LEFT_BEHIND)
+        said = cc.serialize(bilal_fix, db)["detail_text"]
+        assert said.startswith(
+            "A newer CNIC change replaced this one, and an earlier one says "
+            "the person who has this ID now is a different person.")
+        assert "Use Past CNICs" not in said and "Do not use Past CNICs" in said
+        assert listed(db) == []
+    # A correction from 1 September (the ID was someone else's before),
+    # paused before it started and replaced by the next change.
+    with pg() as db:
+        connector = make_connector(db, mac="e0:72:a1:00:00:62", zone="LF-ZONE-SWAT-03",
+                                   serial="PGB1261300062")
+        snapshot(db, connector, [person(A)])
+        march = punch(db, connector, cnic=A, when=datetime(2026, 3, 10, 4, tzinfo=timezone.utc))
+        september = punch(db, connector, cnic=A, when=datetime(2026, 9, 10, 4, tzinfo=timezone.utc))
+        snapshot(db, connector, [person(B)])
+        db.commit()
+        dated = db.scalars(select(Job).where(Job.connector_id == connector.id)).one()
+        cc.decide(db, dated, "UPDATE", date(2026, 9, 1), ADMIN)
+        db.commit()
+        cc.pause(db, dated, ADMIN)
+        db.commit()
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=C, key="edit-0004",
+                                    past_attendance="UPDATE"))
+        db.commit()
+        assert db.get(Job, dated.id).wait_code == cc.LEFT_BEHIND
+        assert listed(db) == [dated.job_id]
+        assert listed(db, connector_id=connector.connector_id) == [dated.job_id]
+        # Its September punch is corrected (Past CNICs from 1 September does
+        # that). Only the March punch is left under A: never its own.
+        row = db.get(AttendanceEvent, september.id)
+        row.cnic_encrypted, row.cnic_lookup_hash = encrypt_cnic(C), cnic_lookup(C)
+        db.commit()
+        assert listed(db) == []
+        assert db.get(AttendanceEvent, march.id).cnic_lookup_hash == cnic_lookup(A)

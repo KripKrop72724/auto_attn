@@ -2066,7 +2066,7 @@ describe('CNIC changes: saying what the dashboard says about a change', () => {
   const ago = (ms: number) => new Date(Date.parse(NOW) - ms).toISOString()
   const none = { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 }
   const NOT_DECIDED = 'A newer CNIC change for this person replaced this one before it was decided. Its punches stay under the old CNIC. Use Past CNICs to correct them.'
-  const DIFFERENT_PERSON = 'A newer CNIC change says a different person now uses this ID, so this one stopped. 3 punches stay under the old CNIC. Oracle may already hold the new CNIC for some of them. They belong to the person who had this ID before. Do not use Past CNICs for them: it would move them to the person who has the ID now. Ask IT to correct them for that person, in the dashboard and in Oracle.'
+  const DIFFERENT_PERSON = 'A newer CNIC change says a different person now uses this ID, so this one stopped. 3 punches stay under the old CNIC. Oracle may already hold the new CNIC for some of them. They belong to the person who had this ID before. Do not use Past CNICs for them: it would move them to the person who has the ID now. Ask IT to correct them for the person who had this ID before, in the dashboard and in Oracle.'
 
   it('says in the open row what became of the punches of a replaced change', async () => {
     // Two changes on the machine in a row; the operator said "Same person" on the newer one.
