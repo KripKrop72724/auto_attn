@@ -29,6 +29,7 @@ from test_cnic_change import (
     PASSWORD,
     FakeOracle,
     drain,
+    forget_other_tests,
     make_connector,
     person,
     punch,
@@ -82,7 +83,7 @@ def signed_in(sessions, monkeypatch, *, on_request=None):
         published.append((kind, data))
 
     monkeypatch.setattr(cnic_change_api.browser_events, "publish", publish)
-    cc.recorded_events()  # Start with none kept from another test.
+    forget_other_tests()  # Start with nothing kept from another test.
 
     def request_session():
         # As in production: every request has its own session, committed at its end.
@@ -108,7 +109,7 @@ def signed_in(sessions, monkeypatch, *, on_request=None):
             )
     finally:
         app.dependency_overrides.clear()
-        cc.recorded_events()
+        forget_other_tests()
 
 
 @pytest.fixture()
@@ -603,6 +604,75 @@ def test_a_decision_that_cannot_be_taken_is_refused_with_its_reason(api):
     assert api.db.get(Job, second.id).status == "AWAITING_DECISION"
 
 
+def test_the_same_key_with_another_answer_is_refused_not_answered(api):
+    _connector, job, _events = found_on_the_terminal(api)
+    assert act(api, job, "decision", action="KEEP").status_code == 200
+    # The same key now says something else: refused, and the first answer stands.
+    refused(act(api, job, "decision", action="UPDATE"), 409, "IDEMPOTENCY_KEY_REUSED")
+    refused(
+        act(api, job, "decision", action="UPDATE", from_date="2026-01-01"), 409, "IDEMPOTENCY_KEY_REUSED")
+    assert act(api, job, "decision", action="KEEP").json()["job"]["status"] == "KEPT"
+    assert saved(api, job).decision == "KEEP" and len(audit_rows(api.db, "CNIC_CHANGE_DECIDED")) == 1
+
+
+@pytest.mark.parametrize("bad", ["0001-01-01", "1999-12-31"])
+def test_a_start_date_from_long_ago_is_refused_and_never_reaches_the_worker(api, bad):
+    connector, job, events = found_on_the_terminal(api)
+    for event in events:
+        api.oracle.hold(event, A)
+    answer = refused(act(api, job, "decision", action="UPDATE", from_date=bad), 422, "CNIC_CHANGE_INVALID_DATE")
+    assert answer["message"] == "Choose a start date from the year 2000 up to today."
+    assert saved(api, job).status == "AWAITING_DECISION" and not api.published
+    # The worker has nothing to choke on, and the change can still be decided.
+    assert not step(api.oracle).worked
+    assert act(api, job, "decision", "good-date", action="UPDATE", from_date="2000-01-01").status_code == 200
+    drain(api.oracle)
+    assert saved(api, job).status == "COMPLETED"
+
+
+def test_a_key_the_database_cannot_store_is_refused_not_an_error(api):
+    _connector, job, _events = found_on_the_terminal(api)
+    for bad in ("key-with-\u0000-inside", "key-with-\u2028-inside", "tab\tin-the-key"):
+        response = api.client.post(
+            f"{ROOT}/{job.job_id}/decision", headers=api.headers,
+            json={"action": "KEEP", "idempotency_key": bad},
+        )
+        assert response.status_code == 422, response.text
+    assert saved(api, job).status == "AWAITING_DECISION"
+
+
+def test_a_decision_for_a_cnic_the_person_no_longer_has_is_refused(api):
+    connector, job, events = found_on_the_terminal(api)
+    for event in events:
+        api.oracle.hold(event, A)
+    snapshot(api.db, connector, [person(None)])  # The CNIC was taken off on the machine.
+    api.db.commit()
+    answer = refused(act(api, job, "decision", action="UPDATE"), 409, "CNIC_CHANGED_AGAIN")
+    assert answer["message"] == (
+        "This person's CNIC on the machine is no longer the one this change corrects to."
+    )
+    assert saved(api, job).status == "AWAITING_DECISION" and not api.published
+    assert not step(api.oracle).worked and not api.oracle.calls("changes")
+    # Leaving past attendance as it is needs no CNIC.
+    assert act(api, job, "decision", "leave-it", action="KEEP").json()["job"]["status"] == "KEPT"
+
+
+def test_a_cnic_that_is_also_a_colleagues_cannot_be_decided(api):
+    connector = make_connector(api.db)
+    colleague = person(C, "Sara", "8", "2000")
+    snapshot(api.db, connector, [person(A), colleague])
+    punch(api.db, connector)
+    snapshot(api.db, connector, [person(C), colleague])  # A typo that is a colleague's CNIC.
+    api.db.commit()
+    job = api.db.scalars(select(Job)).one()
+    shown = api.client.get(f"{ROOT}/{job.job_id}").json()["job"]
+    assert shown["status"] == "AWAITING_DECISION" and shown["can"]["decide"] is False
+    assert "also on another person on this machine" in shown["detail_text"]
+    refused(act(api, job, "decision", action="UPDATE"), 409, "CNIC_CHANGE_DUPLICATE_CNIC")
+    assert saved(api, job).status == "AWAITING_DECISION"
+    assert not step(api.oracle).worked and not api.oracle.calls("changes")
+
+
 # --------------------------------------------------------------------------
 # Pause, Resume, Try again now
 # --------------------------------------------------------------------------
@@ -721,7 +791,11 @@ def test_the_list_filters_and_pages_newest_first(api):
     assert api.client.get(ROOT, params={"limit": 100}).status_code == 200
     for bad in ({"limit": 101}, {"limit": 0}, {"state": "finished"}):
         assert api.client.get(ROOT, params=bad).status_code == 422
-    refused(api.client.get(ROOT, params={"cursor": "not-a-page"}), 404, "CNIC_CHANGE_NOT_FOUND")
+    # A cursor that is not a page is refused in plain words, never a server error.
+    for bad in ("not-a-page", "-1", "2147483648", "99999999999999999999"):
+        answer = refused(api.client.get(ROOT, params={"cursor": bad}), 422, "CNIC_CHANGE_INVALID_CURSOR")
+        assert answer["message"] == "This page is not available."
+    assert api.client.get(ROOT, params={"cursor": "2147483647"}).status_code == 200
     text = api.client.get(ROOT).text
     assert all(secret not in text for secret in (A, B, cnic_lookup(A), cnic_lookup(B)))
 
@@ -785,7 +859,11 @@ def test_one_change_with_its_punches_that_need_a_look(api):
     rest = api.client.get(f"{ROOT}/{job.job_id}", params={"limit": 2, "cursor": page["next_cursor"]}).json()
     assert len(rest["items"]) == 1 and rest["next_cursor"] is None
     assert api.client.get(f"{ROOT}/{job.job_id}", params={"limit": 201}).status_code == 422
-    refused(api.client.get(f"{ROOT}/{job.job_id}", params={"cursor": "x"}), 404, "CNIC_CHANGE_NOT_FOUND")
+    for bad in ("x", "2147483648"):
+        refused(
+            api.client.get(f"{ROOT}/{job.job_id}", params={"cursor": bad}), 422,
+            "CNIC_CHANGE_INVALID_CURSOR",
+        )
     refused(api.client.get(f"{ROOT}/no-such-change"), 404, "CNIC_CHANGE_NOT_FOUND")
     # "Try again now" reopens it for the punches that may work now.
     for event in events[1:]:
@@ -904,6 +982,31 @@ def test_a_forged_expired_or_borrowed_token_starts_nothing(api):
     refused(start_by_hand(api, connector, other_user, borrowed, "gone"), 409, "CNIC_CHANGE_USER_NOT_ACTIVE")
 
 
+def test_an_older_cnic_cannot_be_corrected_by_hand_while_a_change_waits_for_a_decision(api):
+    connector, job, _events = found_on_the_terminal(api)  # A -> B, waiting.
+    punch(api.db, connector, cnic=D, when=utc_now() - timedelta(days=60))
+    api.db.commit()
+    user = user_of(api.db, connector)
+    rows = api.client.get(f"{user_url(connector, user)}/past-cnics").json()["rows"]
+    tokens = {row["cnic_masked"]: row["group_token"] for row in rows}
+    answer = refused(
+        start_by_hand(api, connector, user, tokens[mask_cnic(D)], "other-cnic"), 409,
+        "CNIC_CHANGE_DECIDE_FIRST",
+    )
+    assert answer["message"] == (
+        "A CNIC change for this person is waiting for your decision. Decide that one first."
+    )
+    assert job_count(api.db) == 1 and saved(api, job).status == "AWAITING_DECISION"
+    # The CNIC of the waiting change itself is its decision, as before.
+    assert start_by_hand(api, connector, user, tokens[mask_cnic(A)], "same-cnic").status_code == 200
+    assert job_count(api.db) == 1 and saved(api, job).status == "QUEUED"
+    # A start date from long ago is refused in plain words.
+    refused(
+        start_by_hand(api, connector, user, tokens[mask_cnic(D)], "long-ago", from_date="0001-01-01"),
+        422, "CNIC_CHANGE_INVALID_DATE",
+    )
+
+
 def test_past_cnics_of_someone_unknown_is_not_found(api):
     connector = make_connector(api.db)
     api.db.commit()
@@ -911,7 +1014,17 @@ def test_past_cnics_of_someone_unknown_is_not_found(api):
         api.client.get(f"/api/v2/devices/{connector.connector_id}/users/no-such-user/past-cnics"),
         404, "CNIC_CHANGE_USER_NOT_FOUND",
     )
-    assert api.client.get("/api/v2/devices/no-such-device/users/no-such-user/past-cnics").status_code == 404
+    # An unknown device is refused in the same shape, on all three routes of a person.
+    nobody = "/api/v2/devices/no-such-device/users/no-such-user"
+    for response in (
+        api.client.get(f"{nobody}/past-cnics"),
+        api.client.post(f"{nobody}/cnic-change-preview", json={"cnic": B}, headers=api.headers),
+        api.client.post(
+            f"{nobody}/cnic-changes", headers=api.headers,
+            json={"group_token": "0.0", "idempotency_key": key("no-device")},
+        ),
+    ):
+        assert refused(response, 404, "CNIC_CHANGE_DEVICE_NOT_FOUND")["message"] == "This device was not found."
     api.db.delete(connector.zkt_device)
     api.db.commit()
     refused(

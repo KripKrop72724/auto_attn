@@ -2115,6 +2115,18 @@ def _replace_user_snapshot(
                 actor=f"connector:{connector.connector_id}",
                 decision="PENDING",
             )
+    if stable_complete:
+        # A person whose CNIC changed in a list that recorded nothing (not
+        # stable, or removed and added again) while a correction for them is
+        # unfinished: that correction must not go on to the older CNIC.
+        from zk_add.cnic_change import record_changes_seen_late
+
+        record_changes_seen_late(
+            session,
+            connector=connector,
+            actor=f"connector:{connector.connector_id}",
+            skip={row.id for row, _encrypted, _hash, _last4 in cnic_changes},
+        )
     zkt.updated_at = utc_now()
     return len(snapshot.users)
 
