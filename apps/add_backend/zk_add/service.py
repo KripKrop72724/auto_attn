@@ -7385,6 +7385,20 @@ def apply_user_command_terminal_state(
         if command.command_type == "CREATE_USER" and user.lifecycle_state == "PENDING":
             user.lifecycle_state = "CREATE_FAILED"
         return
+    edited_user_id = payload.get("user_id")
+    if (
+        command.command_type in {"UPDATE_USER", "DELETE_USER"}
+        and edited_user_id is not None
+        and str(edited_user_id) != user.user_id
+    ):
+        # The machine's user list gave this place (UID) to another terminal
+        # user ID while the command was on its way: the saved row is another
+        # person's now. Nothing of the command is written onto it, neither
+        # the edit's name, CNIC, role and fingerprints nor "deleted"; only
+        # the finished command lets go of the row. (A row being created stays
+        # PENDING until its result, and a user list hands on ACTIVE rows
+        # only; a result is applied once. So CREATE_USER cannot meet this.)
+        return
     zkt = session.get(ZKTDevice, user.zkt_device_id)
     if command.command_type == "CREATE_USER":
         user.present = True
@@ -7416,7 +7430,7 @@ def apply_user_command_terminal_state(
     if command.command_type == "UPDATE_USER":
         record_user_update_cnic_change(
             session, command=command, user=user, desired=desired, cnic_before=cnic_before,
-            edited_user_id=payload.get("user_id"),
+            edited_user_id=edited_user_id,
         )
 
 

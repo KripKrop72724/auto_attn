@@ -202,7 +202,9 @@ A UID slot of the machine handed to another terminal user ID is another
 person, not a CNIC change: nothing is recorded, and an unfinished change of
 the first user ID goes on hold ("This person is no longer on the machine").
 A change is never carried on into a change of another user ID or another
-terminal serial.
+terminal serial. The result of an edit or a removal that lands after the
+machine's list gave the slot to another user ID is not written onto that
+row either: the row keeps the name, the CNIC and the state the list gave it.
 
 A change is one `add_cnic_change_jobs` row. The old and new CNIC are stored the
 usual three ways (encrypted, lookup hash, last 4). A newer change for the same

@@ -50,7 +50,11 @@ from zk_add.models import (
     DeviceCommand,
     DeviceUser,
 )
-from zk_add.service import update_device_user_command
+from zk_add.service import (
+    apply_command_update,
+    delete_device_user_command,
+    update_device_user_command,
+)
 from zk_add.settings import settings
 from zk_add.time_utils import ensure_utc, utc_now
 
@@ -227,6 +231,97 @@ def test_a_recording_made_up_for_later_is_dropped_when_the_row_holds_another_use
         assert cc.record_missed() == 0 and not cc._UNRECORDED
         assert cc.record_missed_commands() == 0
         assert not jobs_of(db)
+
+
+def test_an_edit_result_that_lands_after_the_slot_went_to_another_user_id_leaves_that_row_alone(
+    store,
+):
+    oracle = FakeOracle()
+    with store() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A, "Ali")])  # Ali: user ID 1034 in UID slot 7.
+        command = edit(db, connector, user_of(db, connector), past_attendance="UPDATE")  # A -> B.
+        db.commit()
+        # Before its result lands, Ali is removed and Sara (user ID 2000, CNIC C) gets slot 7.
+        snapshot(db, connector, [("7", "2000", f"Sara-{C}")])
+        saras = held(db, connector, oracle, D, 2, user_id="2000")  # Her older punches, under D.
+        db.commit()
+        sara = user_of(db, connector, "2000")
+        version, name, role = sara.row_version, sara.machine_name_encrypted, sara.privilege
+        assert sara.current_command_id == command.id
+        succeed(db, connector, db.get(DeviceCommand, command.id))  # The late result.
+        db.commit()
+        # The row is Sara's: the edit's name and CNIC are not written onto it.
+        # Only the finished command lets go of the row.
+        sara = user_of(db, connector, "2000")
+        assert (sara.display_name, sara.cnic_lookup_hash) == ("Sara", cnic_lookup(C))
+        assert (sara.row_version, sara.machine_name_encrypted, sara.privilege) == (
+            version, name, role)
+        assert sara.current_command_id is None
+        assert db.get(DeviceCommand, command.id).status == "SUCCEEDED"
+        assert not jobs_of(db)  # And it is not a CNIC change of anyone.
+        # Past CNICs for Sara goes to her own CNIC, not to the one of Ali's edit.
+        offered = tokens(db, sara)
+        assert list(offered) == [mask_cnic(D)]
+        manual = cc.start_manual(db, sara, offered[mask_cnic(D)], None, ADMIN)
+        db.commit()
+    drain(oracle)
+    assert assert_counters(store, manual).status == "COMPLETED"
+    assert in_oracle(oracle, saras) == [C, C]
+    assert [event_cnic(store, event) for event in saras] == [C, C]
+
+
+def test_a_delete_result_that_lands_after_the_slot_went_to_another_user_id_leaves_that_row_alone(
+    store,
+):
+    with store() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A, "Ali")])
+        ali = user_of(db, connector)
+        command = delete_device_user_command(
+            db, connector=connector, user=ali, expected_version=ali.row_version,
+            typed_confirmation=ali.user_id, idempotency_key="delete-0001", actor=ADMIN,
+        )
+        db.commit()
+        # The machine removes Ali; before the result lands its list shows Sara in his slot.
+        snapshot(db, connector, [("7", "2000", f"Sara-{C}")])
+        db.commit()
+        apply_command_update(
+            db, connector=connector, command_id=command.command_id, status="SUCCEEDED",
+            result={"user_absent": True, "attendance_count_before": 5, "attendance_count_after": 5},
+            error_code=None, error_message=None,
+        )
+        db.commit()
+        assert db.get(DeviceCommand, command.id).status == "SUCCEEDED"
+        # Sara is on the machine: her row is not marked as removed by the operator.
+        sara = user_of(db, connector, "2000")
+        assert sara is not None and sara.id == ali.id and sara.present
+        assert (sara.deleted_at, sara.deleted_by, sara.current_command_id) == (None, None, None)
+        # The machine's next list finds her as she is: one row, no second one.
+        snapshot(db, connector, [("7", "2000", f"Sara-{C}")])
+        db.commit()
+        rows = db.scalars(select(DeviceUser).where(DeviceUser.zkt_device_id == sara.zkt_device_id))
+        assert [(row.user_id, row.lifecycle_state) for row in rows] == [("2000", "ACTIVE")]
+
+
+def test_a_delete_result_for_the_user_the_row_still_holds_removes_the_user(store):
+    with store() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A, "Ali")])
+        ali = user_of(db, connector)
+        command = delete_device_user_command(
+            db, connector=connector, user=ali, expected_version=ali.row_version,
+            typed_confirmation=ali.user_id, idempotency_key="delete-0001", actor=ADMIN,
+        )
+        apply_command_update(
+            db, connector=connector, command_id=command.command_id, status="SUCCEEDED",
+            result={"user_absent": True, "attendance_count_before": 5, "attendance_count_after": 5},
+            error_code=None, error_message=None,
+        )
+        db.commit()
+        gone = db.get(DeviceUser, ali.id)
+        assert (gone.lifecycle_state, gone.present, gone.deleted_by) == ("DELETED", False, ADMIN)
+        assert gone.current_command_id is None
 
 
 # --------------------------------------------------------------------------
