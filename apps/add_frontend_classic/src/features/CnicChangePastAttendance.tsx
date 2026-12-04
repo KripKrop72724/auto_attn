@@ -242,7 +242,10 @@ export function PastAttendanceBlock({
   // "Same person" moves the earlier change's punches too only when the new
   // change takes it over. Otherwise they stay where they are.
   const takesOver = earlierJob ? earlierChangeFate(earlierJob) === 'taken-over' : false
-  const earlierStays = ' The punches of the earlier change stay where they are. To correct them afterwards, open Past CNICs… from this person’s row in the Directory.'
+  // Past CNICs moves the earlier change's punches to this person. Nobody may
+  // have said they are this person's (a change nobody answered, or the ID
+  // went back to someone who had it before): only that case is named.
+  const earlierStays = ' The punches of the earlier change stay where they are. Only if they are this person’s, open Past CNICs… from this person’s row in the Directory afterwards to correct them.'
   // The answer for the CNIC typed now counted no punches under the current CNIC.
   const noneCounted = preview !== null && preview.total === 0
   // "Nothing to correct" is said only by the answer for the CNIC typed now,

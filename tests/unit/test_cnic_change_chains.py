@@ -204,12 +204,14 @@ def test_a_decided_change_is_carried_on_and_the_cards_say_so(store):
             "A newer CNIC change says a different person now uses this ID, so this one stopped. "
             "Its punches stay under the old CNIC. "
             "They belong to the person who had this ID before. "
-            "Do not use Past CNICs for them: it would move them to the person who has the ID now."
+            "Do not use Past CNICs for them: it would move them to the person who has the ID now. "
+            "Leave them as they are. "
+            "If they still have to be corrected for the person who had this ID before, ask IT."
         )
-        # The correction that stopped is listed under "needs a look".
-        assert cc.summary(db)["counts"]["attention"] == 1
-        assert [row["job_id"] for row in cc.list_jobs(db, state="attention")["items"]] == [
-            first.job_id]
+        # The correction had not started: nothing was sent to Oracle for it,
+        # so it is not listed under "needs a look".
+        assert cc.summary(db)["counts"]["attention"] == 0
+        assert cc.list_jobs(db, state="attention")["items"] == []
 
 
 def test_leaving_past_attendance_stops_an_unfinished_correction_and_says_what_was_left(
@@ -233,9 +235,14 @@ def test_leaving_past_attendance_stops_an_unfinished_correction_and_says_what_wa
             "3 punches stay under the old CNIC. "
             "Oracle may already hold the new CNIC for some of them. "
             "They belong to the person who had this ID before. "
-            "Do not use Past CNICs for them: it would move them to the person who has the ID now."
+            "Do not use Past CNICs for them: it would move them to the person who has the ID now. "
+            "Ask IT to correct them for the person who had this ID before, "
+            "in the dashboard and in Oracle."
         )
+        # It had started, so it is listed under "needs a look".
         assert cc.summary(db)["counts"]["attention"] == 1
+        assert [row["job_id"] for row in cc.list_jobs(db, state="attention")["items"]] == [
+            first.job_id]
         assert audits(store, "CNIC_CHANGE_SUPERSEDED")[0].after["carried_on"] is False
     assert not step(oracle).worked and len(oracle.calls("changes")) == 1
     assert sorted(in_oracle(oracle, events)) == [A, A, A, B, B]

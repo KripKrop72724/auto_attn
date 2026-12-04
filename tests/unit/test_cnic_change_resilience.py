@@ -596,8 +596,9 @@ def test_oracle_holding_back_on_purpose_is_asked_again_in_seconds_and_blames_no_
         waiting = reload_job(store, job)
         assert (waiting.status, waiting.wait_code) == ("WAITING_ORACLE", code)
         assert waiting.wait_message == cc.WAIT_TEXT[code]
-        delay = (ensure_utc(waiting.next_attempt_at) - utc_now()).total_seconds()
-        assert 0 < delay <= cc.QUICK_RETRY_SECONDS + 1  # Seconds, never the doubling back-off.
+        # From the moment the failure was saved: the same clock reading sets both.
+        delay = (ensure_utc(waiting.next_attempt_at) - ensure_utc(waiting.updated_at)).total_seconds()
+        assert delay == cc.QUICK_RETRY_SECONDS  # Seconds, never the doubling back-off.
         make_due(store, job, age_items=False)
     # No punch was blamed: none set aside, none marked to be asked on its own.
     rows = items_of(store, job)
@@ -622,7 +623,7 @@ def test_many_quick_tries_in_a_row_fall_back_to_the_usual_back_off(store):
     oracle.script.append(httpx.Response(500, json=answer))
     step(oracle)
     waiting = reload_job(store, job)
-    delay = (ensure_utc(waiting.next_attempt_at) - utc_now()).total_seconds()
+    delay = (ensure_utc(waiting.next_attempt_at) - ensure_utc(waiting.updated_at)).total_seconds()
     assert delay > cc.QUICK_RETRY_SECONDS + 5
 
 

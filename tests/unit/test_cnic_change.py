@@ -985,13 +985,15 @@ def test_a_passing_failure_waits_with_backoff_and_recovers(store, monkeypatch, f
     for _attempt in range(5):
         oracle.script.append(failure)
         make_due(store, job)
-        before = utc_now()
         failed = step(oracle)
         assert not failed.worked and failed.reason == code
         waiting = assert_counters(store, job)
         assert waiting.status == "WAITING_ORACLE" and waiting.wait_code == code
         assert waiting.wait_message and waiting.wait_since is not None and waiting.lease_owner is None
-        delays.append(round((ensure_utc(waiting.next_attempt_at) - before).total_seconds()))
+        # Measured from the moment the failure was saved (the same clock
+        # reading sets both), so a slow step on a busy machine cannot shift it.
+        delays.append(round(
+            (ensure_utc(waiting.next_attempt_at) - ensure_utc(waiting.updated_at)).total_seconds()))
     assert delays == [5, 10, 20, 30, 30]  # 5 s doubling, capped.
     assert reload_job(store, job).attempt_count == 5 and all(event_cnic(store, e) == A for e in events)
     since = reload_job(store, job).wait_since

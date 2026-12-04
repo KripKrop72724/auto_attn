@@ -5,6 +5,7 @@ manual-approval triggers on the punch and outbox tables) exist only in
 PostgreSQL. These tests install the same guard functions production runs.
 """
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 import os
@@ -16,7 +17,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from cryptography.fernet import Fernet
 import pytest
-from sqlalchemy import MetaData, create_engine, func, insert, select, text
+from sqlalchemy import MetaData, create_engine, event as sa_event, func, insert, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -28,6 +29,7 @@ from test_cnic_change import (
     ADMIN,
     B,
     C,
+    D,
     ORDS,
     PASSWORD,
     SERIAL,
@@ -137,6 +139,31 @@ def pg(monkeypatch):
         with admin.begin() as connection:
             connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+@contextmanager
+def lock_waits_given_up(sessions):
+    """The statements inside that waited for a lock and gave up, as a list.
+
+    The tests below hold their lock until the step under test is over, so a
+    statement that waits for it can only end in PostgreSQL's lock timeout
+    (55P03). Counting those says "it did not wait" or "it waited once" by
+    what happened, not by a stopwatch that a busy machine stretches.
+    """
+    engine = sessions.kw["bind"]
+    given_up: list[str] = []
+
+    def note(context) -> None:
+        original = context.original_exception
+        code = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+        if code == "55P03":
+            given_up.append(str(context.statement))
+
+    sa_event.listen(engine, "handle_error", note)
+    try:
+        yield given_up
+    finally:
+        sa_event.remove(engine, "handle_error", note)
 
 
 def test_only_one_unfinished_change_per_terminal_user(pg):
@@ -262,9 +289,9 @@ def test_an_outbox_row_the_delivery_worker_holds_is_skipped_not_waited_for(pg):
         # The delivery worker has claimed the queued punch's outbox row.
         delivery.scalar(select(OrdsOutbox).where(
             OrdsOutbox.attendance_event_id == queued.id).with_for_update())
-        started = time.monotonic()
-        first = step(oracle)
-        assert time.monotonic() - started < 4  # SKIP LOCKED: no waiting for the lock.
+        with lock_waits_given_up(pg) as waits:
+            first = step(oracle)
+        assert waits == []  # SKIP LOCKED: no waiting for the lock.
         delivery.rollback()
     assert first.worked
     # Only the queued punch was asked about; neither was rewritten.
@@ -299,9 +326,9 @@ def test_a_job_another_worker_holds_is_skipped(pg):
         _connector, _user, job, events = start(db, punches=2, in_oracle=oracle)
     with pg() as other:
         other.scalar(select(Job).where(Job.id == job.id).with_for_update())
-        started = time.monotonic()
-        skipped = step(oracle)
-        assert time.monotonic() - started < 4
+        with lock_waits_given_up(pg) as waits:
+            skipped = step(oracle)
+        assert waits == []  # The job row was skipped, not waited for.
         other.rollback()
     assert not skipped.worked and not oracle.calls("changes")
     with pg() as db:
@@ -319,10 +346,10 @@ def test_a_punch_row_another_transaction_holds_is_never_waited_for(pg):
         # The ingest or delivery worker is working on one of the punches.
         other.scalar(select(AttendanceEvent).where(
             AttendanceEvent.id == events[0].id).with_for_update())
-        started = time.monotonic()
-        step(oracle)
+        with lock_waits_given_up(pg) as waits:
+            step(oracle)
         # No waiting, so this worker can never be in a deadlock with that one.
-        assert time.monotonic() - started < 4
+        assert waits == []
         other.rollback()
     waiting = assert_counters(pg, job)
     # Oracle moved both; the free punch is saved, the busy one is left pending.
@@ -439,10 +466,10 @@ def test_a_busy_audit_chain_while_recording_leaves_the_update_around_it_whole(pg
             db.execute(text("SET LOCAL lock_timeout = '400ms'"))
             user = db.get(DeviceUser, user_pk)
             user.display_name = name  # The update the recording is part of.
-            started = time.monotonic()
-            assert record(db, user, A, source="TERMINAL", decision="PENDING") is None
+            with lock_waits_given_up(pg) as given_up:
+                assert record(db, user, A, source="TERMINAL", decision="PENDING") is None
             # It waited for the audit chain once, not a second time for a failure row.
-            assert time.monotonic() - started < 0.4 * (waits + 1)
+            assert len(given_up) == waits
             # The transaction around it is not broken: it reads, writes and commits.
             assert db.scalar(text("SELECT 1")) == 1
             db.commit()
@@ -670,9 +697,10 @@ def test_a_change_whose_row_is_held_answers_busy_and_works_afterwards(pg_api):
     api.db.commit()
     with api.sessions() as holder:
         holder.execute(select(Job).where(Job.id == job.id).with_for_update())
-        started = time.monotonic()
-        refused(act(api, job, "decision", action="KEEP"), 409, "CNIC_CHANGE_BUSY")
-        assert time.monotonic() - started < 4
+        # The request gives up on the held row (after the 400 ms of pg_api) and says so.
+        with lock_waits_given_up(api.sessions) as given_up:
+            refused(act(api, job, "decision", action="KEEP"), 409, "CNIC_CHANGE_BUSY")
+        assert len(given_up) == 1
         holder.rollback()
     assert saved(api, job).status == "AWAITING_DECISION" and not api.published
     with api.sessions() as db:
@@ -793,14 +821,18 @@ def test_a_user_list_with_several_changes_waits_for_a_busy_audit_chain_only_once
         db.execute(text("SET LOCAL lock_timeout = '500ms'"))
         connector = db.get(type(connector), connector_pk)
         started = time.monotonic()
-        snapshot(db, connector, [
-            person(new[user_id], uid=uid, user_id=user_id) for uid, user_id, _cnic in people])
+        with lock_waits_given_up(pg) as given_up:
+            snapshot(db, connector, [
+                person(new[user_id], uid=uid, user_id=user_id) for uid, user_id, _cnic in people])
         waited = time.monotonic() - started
         assert db.scalar(text("SELECT 1")) == 1  # The list's transaction is whole.
         db.commit()
         holder.rollback()
-    # One wait for the lock (0.5 s), not one for each of the three changes (1.5 s).
-    assert 0.45 <= waited < 1.3
+    # The busy lock was tried once in this transaction, by the first change,
+    # not once for each of the three. (No upper limit on the time: a busy
+    # machine stretches it. The wait itself cannot be shorter than the 0.5 s.)
+    assert len(given_up) == 1 and "add_audit_chain_head" in given_up[0]
+    assert waited >= 0.45
     with pg() as db:
         for user_id, cnic in new.items():
             assert user_of(db, connector, user_id).cnic_lookup_hash == cnic_lookup(cnic)
@@ -820,6 +852,13 @@ def test_a_user_list_with_several_changes_waits_for_a_busy_audit_chain_only_once
         assert db.scalar(select(func.count(Job.id))) == 4 and not cc._UNRECORDED
 
 
+def listed(db, **scope) -> list[str]:
+    """The changes under "needs a look"; the summary counts the very same ones."""
+    rows = [row["job_id"] for row in cc.list_jobs(db, state="attention", **scope)["items"]]
+    assert cc.summary(db, **scope)["counts"]["attention"] == len(rows)
+    return rows
+
+
 def test_a_correction_left_behind_is_listed_until_its_punches_are_corrected(pg):
     """The "needs a look" filter for a replaced correction, on PostgreSQL."""
     oracle = FakeOracle()
@@ -828,33 +867,34 @@ def test_a_correction_left_behind_is_listed_until_its_punches_are_corrected(pg):
         other, _user, kept, _events = start(
             db, connector=make_connector(db, mac="e0:72:a1:00:00:61", zone="LF-ZONE-SWAT-02",
                                          serial="PGB1261300061"))
-        user = db.get(DeviceUser, user.id)
-        set_cnic(user, C)
-        record(db, user, B, decision="KEEP")  # A different person now uses this ID.
+        # Two changes on the machine that nobody answers: the queued correction is dropped.
+        snapshot(db, connector, [person(C)])
         db.commit()
-        listed = cc.list_jobs(db, state="attention")["items"]
-        assert [row["job_id"] for row in listed] == [first.job_id]
-        assert cc.summary(db)["counts"]["attention"] == 1
-        assert cc.summary(db, connector_id=other.connector_id)["counts"]["attention"] == 0
+        snapshot(db, connector, [person("3520244444444")])
+        db.commit()
+        assert db.get(Job, first.id).wait_code == cc.LEFT_BEHIND
+        assert listed(db) == [first.job_id]
+        assert listed(db, connector_id=connector.connector_id) == [first.job_id]
+        assert listed(db, connector_id=other.connector_id) == []
         # Its punches get another CNIC (corrected by other means): nothing is left to look at.
         for event in events:
             row = db.get(AttendanceEvent, event.id)
             row.cnic_encrypted, row.cnic_lookup_hash = encrypt_cnic(B), cnic_lookup(B)
         db.commit()
-        assert cc.list_jobs(db, state="attention")["items"] == []
-        assert cc.summary(db)["counts"]["attention"] == 0
+        assert listed(db) == []
     # A correction that never started, and the person has its old CNIC again:
     # those punches are where they belong, so there is nothing to look at.
     with pg() as db:
         connector = make_connector(db, mac="e0:72:a1:00:00:63", zone="LF-ZONE-SWAT-04",
                                    serial="PGB1261300063")
         _c, user, undone, _events = start(db, punches=2, in_oracle=oracle, connector=connector)
-        user = db.get(DeviceUser, user.id)
-        set_cnic(user, A)
-        record(db, user, B, decision="KEEP")  # Changed back, leaving past attendance.
+        snapshot(db, connector, [person(C)])  # B -> C on the machine takes it over, and waits.
+        db.commit()
+        assert listed(db) == []
+        snapshot(db, connector, [person(A)])  # C -> A before anyone answered: back at A.
         db.commit()
         assert db.get(Job, undone.id).wait_code == cc.LEFT_BEHIND
-        assert cc.list_jobs(db, state="attention")["items"] == []
+        assert listed(db) == []
     drain(oracle)  # The other device's change finishes; nothing else is due.
     # A correction that had started: listed while a punch it chose is still under the CNIC it saw.
     with pg() as db:
@@ -868,7 +908,116 @@ def test_a_correction_left_behind_is_listed_until_its_punches_are_corrected(pg):
         set_cnic(user, C)
         record(db, user, B, decision="KEEP")
         db.commit()
-        assert [row["job_id"] for row in cc.list_jobs(db, state="attention")["items"]] == [
-            started.job_id]
+        assert listed(db) == [started.job_id]
         assert "2 punches stay under the old CNIC" in cc.serialize(
             db.get(Job, started.id), db)["detail_text"]
+
+
+def test_a_correction_stopped_by_a_different_person_is_listed_only_when_it_had_started(
+    pg, monkeypatch
+):
+    """After "a different person now uses this ID": the card and the list, on PostgreSQL."""
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 1)
+    oracle = FakeOracle()
+    different_person = "Do not use Past CNICs for them"
+    # One that never started: nothing was sent to Oracle, so it needs no look.
+    with pg() as db:
+        connector, user, queued, untouched = start(db, punches=2, in_oracle=oracle)  # A -> B.
+        user = db.get(DeviceUser, user.id)
+        set_cnic(user, C)
+        record(db, user, B, decision="KEEP")  # A different person now uses this ID.
+        db.commit()
+        assert db.get(Job, queued.id).wait_code == cc.LEFT_BEHIND
+        assert different_person in cc.serialize(db.get(Job, queued.id), db)["detail_text"]
+        assert listed(db) == []
+    # One that had started, was paused and then replaced by changes nobody
+    # answered. The last of them is answered "a different person".
+    with pg() as db:
+        connector = make_connector(db, mac="e0:72:a1:00:00:62", zone="LF-ZONE-SWAT-03",
+                                   serial="PGB1261300062")
+        _c, _user, paused, events = start(db, punches=3, in_oracle=oracle, connector=connector)
+    assert step(oracle).worked  # One of three corrected.
+    with pg() as db:
+        connector = db.get(type(connector), connector.id)
+        cc.pause(db, db.get(Job, paused.id), ADMIN)
+        db.commit()
+        snapshot(db, connector, [person(C)])
+        db.commit()
+        snapshot(db, connector, [person("3520244444444")])
+        db.commit()
+        said = cc.serialize(db.get(Job, paused.id), db)["detail_text"]
+        assert said.endswith("2 punches stay under the old CNIC. Use Past CNICs to correct them.")
+        assert listed(db) == [paused.job_id]
+        last = db.scalars(select(Job).order_by(Job.id.desc())).first()
+        cc.decide(db, last, "KEEP", None, ADMIN)
+        db.commit()
+        said = cc.serialize(db.get(Job, paused.id), db)["detail_text"]
+        assert "Use Past CNICs" not in said and different_person in said
+        assert "Oracle may already hold the new CNIC for some of them." in said
+        assert listed(db) == [paused.job_id]
+        assert listed(db, connector_id=connector.connector_id) == [paused.job_id]
+    drain(oracle)
+    assert sorted(oracle.rows[event.event_uid]["cnic"] for event in events) == [A, A, B]
+    assert [oracle.rows[event.event_uid]["cnic"] for event in untouched] == [A, A]
+
+
+def test_corrections_that_never_started_are_listed_by_whose_punches_and_their_start_date(pg):
+    """The never-started half of "needs a look", on PostgreSQL. It is decided
+    one change at a time and handed to the list's SQL as row IDs; the summary
+    counts the very same ones."""
+    oracle = FakeOracle()
+    e = "3520255555555"
+    # Ali (A) -> Bilal (B): "a different person". Bilal's correction B -> D is
+    # taken over by the machine's D -> A (Ali is back) and dropped by A -> E.
+    with pg() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A, "Ali")])
+        db.commit()
+        for key, cnic, choice in (("edit-0001", B, "KEEP"), ("edit-0002", D, "UPDATE")):
+            if cnic == D:
+                for event in [punch(db, connector, cnic=B) for _ in range(2)]:
+                    oracle.hold(event, B)
+            succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=cnic, key=key,
+                                        past_attendance=choice))
+            db.commit()
+        snapshot(db, connector, [person(A, "Ali")])
+        db.commit()
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=e, key="edit-0003",
+                                    past_attendance="UPDATE"))
+        db.commit()
+        bilal_fix = db.scalars(select(Job).order_by(Job.id)).all()[1]
+        assert (bilal_fix.status, bilal_fix.wait_code) == ("SUPERSEDED", cc.LEFT_BEHIND)
+        said = cc.serialize(bilal_fix, db)["detail_text"]
+        assert said.startswith(
+            "A newer CNIC change replaced this one, and an earlier one says "
+            "the person who has this ID now is a different person.")
+        assert "Use Past CNICs" not in said and "Do not use Past CNICs" in said
+        assert listed(db) == []
+    # A correction from 1 September (the ID was someone else's before),
+    # paused before it started and replaced by the next change.
+    with pg() as db:
+        connector = make_connector(db, mac="e0:72:a1:00:00:62", zone="LF-ZONE-SWAT-03",
+                                   serial="PGB1261300062")
+        snapshot(db, connector, [person(A)])
+        march = punch(db, connector, cnic=A, when=datetime(2026, 3, 10, 4, tzinfo=timezone.utc))
+        september = punch(db, connector, cnic=A, when=datetime(2026, 9, 10, 4, tzinfo=timezone.utc))
+        snapshot(db, connector, [person(B)])
+        db.commit()
+        dated = db.scalars(select(Job).where(Job.connector_id == connector.id)).one()
+        cc.decide(db, dated, "UPDATE", date(2026, 9, 1), ADMIN)
+        db.commit()
+        cc.pause(db, dated, ADMIN)
+        db.commit()
+        succeed(db, connector, edit(db, connector, user_of(db, connector), cnic=C, key="edit-0004",
+                                    past_attendance="UPDATE"))
+        db.commit()
+        assert db.get(Job, dated.id).wait_code == cc.LEFT_BEHIND
+        assert listed(db) == [dated.job_id]
+        assert listed(db, connector_id=connector.connector_id) == [dated.job_id]
+        # Its September punch is corrected (Past CNICs from 1 September does
+        # that). Only the March punch is left under A: never its own.
+        row = db.get(AttendanceEvent, september.id)
+        row.cnic_encrypted, row.cnic_lookup_hash = encrypt_cnic(C), cnic_lookup(C)
+        db.commit()
+        assert listed(db) == []
+        assert db.get(AttendanceEvent, march.id).cnic_lookup_hash == cnic_lookup(A)
