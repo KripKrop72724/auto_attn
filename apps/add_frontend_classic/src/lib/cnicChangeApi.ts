@@ -1,0 +1,344 @@
+import { api, ApiError, queryString, SESSION_CHANGED_CODE } from '../api'
+import type {
+  CnicChangeAttentionItem, CnicChangeDetail, CnicChangeJob, CnicChangeList, CnicChangeListState,
+  CnicChangePreview, CnicChangeSummary, PastAttendanceChoice, PastCnicGroup, PastCnicList,
+} from '../types'
+
+export type {
+  CnicChangeAttentionItem, CnicChangeCounts, CnicChangeDetail, CnicChangeJob, CnicChangeList,
+  CnicChangeListState, CnicChangePreview, CnicChangeSource, CnicChangeStatus, CnicChangeSummary,
+  CnicChangeWaiting, PastAttendanceChoice, PastCnicGroup, PastCnicList,
+} from '../types'
+
+// Every call for "CNIC change" lives here (contract: docs/cnic-change.md), so
+// paths and field names can be adjusted in one place. Answers are read
+// defensively: a missing optional field never breaks a screen.
+
+const root = '/api/v2/cnic-changes'
+const userPath = (connectorId: string, userKey: string) =>
+  `/api/v2/devices/${encodeURIComponent(connectorId)}/users/${encodeURIComponent(userKey)}`
+
+/**
+ * The server only sends masked CNICs. If a full one ever slips into an answer
+ * (a name, a message), hide all but its last four digits before it is shown.
+ */
+export function hideCnic(value: string): string {
+  return value
+    .replace(/\d{5}-\d{7}-\d(?!\d)/g, (match) => `*****-****${match.slice(-5, -2)}-${match.slice(-1)}`)
+    .replace(/\d{13,}/g, (match) => (match.length === 13
+      ? `*****-****${match.slice(9, 12)}-${match.slice(12)}`
+      : `${'*'.repeat(match.length - 4)}${match.slice(-4)}`))
+}
+
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+const text = (value: unknown, fallback = '') =>
+  typeof value === 'string' ? hideCnic(value) : typeof value === 'number' ? String(value) : fallback
+const textOrNull = (value: unknown) => (typeof value === 'string' && value.trim() ? hideCnic(value) : null)
+// Identifiers are sent back to the server, so they are kept exactly as received.
+const id = (value: unknown) => (typeof value === 'string' ? value : '')
+const flag = (value: unknown): boolean | null => (typeof value === 'boolean' ? value : null)
+const count = (value: unknown) => {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0
+}
+const time = (value: unknown) => (typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : null)
+const day = (value: unknown) => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null)
+const cursor = (value: unknown) => (typeof value === 'string' && value ? value : typeof value === 'number' ? value : null)
+const firstDefined = (...values: unknown[]) => values.find((value) => value !== undefined && value !== null)
+
+const unfinished = new Set(['AWAITING_DECISION', 'QUEUED', 'RUNNING', 'WAITING_ORACLE', 'PAUSED'])
+
+/** A change that has not reached its end: it may still need the operator or Oracle. */
+export const isUnfinishedCnicChange = (job: Pick<CnicChangeJob, 'status'>) => unfinished.has(job.status)
+/** A change the worker is busy with right now, so its numbers keep moving. */
+export const isMovingCnicChange = (job: Pick<CnicChangeJob, 'status'>) =>
+  job.status === 'QUEUED' || job.status === 'RUNNING' || job.status === 'WAITING_ORACLE'
+
+export function normalizeCnicChangeJob(value: unknown): CnicChangeJob | null {
+  const row = record(value)
+  if (typeof row.job_id !== 'string' || !row.job_id) return null
+  const status = text(row.status, 'QUEUED').toUpperCase()
+  const user = record(row.user)
+  const counts = record(row.counts)
+  const oracle = record(row.oracle)
+  const total = count(counts.total)
+  const updated = count(counts.updated)
+  const already = count(counts.already)
+  const notSentYet = count(counts.not_sent_yet)
+  const attention = count(counts.attention)
+  const remaining = counts.remaining === undefined || counts.remaining === null
+    ? Math.max(0, total - updated - already - notSentYet - attention)
+    : count(counts.remaining)
+  const reported = typeof row.progress_percent === 'number' && Number.isFinite(row.progress_percent)
+    ? row.progress_percent
+    : total ? ((total - remaining) * 100) / total : unfinished.has(status) ? 0 : 100
+  const waiting = row.waiting && typeof row.waiting === 'object' ? record(row.waiting) : null
+  // `can` says what the server will accept. Without it, go by the status.
+  const can = row.can && typeof row.can === 'object' ? record(row.can) : null
+  return {
+    job_id: row.job_id,
+    connector_id: id(row.connector_id),
+    device_name: text(row.device_name),
+    terminal_serial: textOrNull(row.terminal_serial),
+    user: {
+      user_key: id(user.user_key),
+      user_id: text(user.user_id),
+      display_name: text(user.display_name),
+    },
+    old_cnic_masked: text(row.old_cnic_masked),
+    new_cnic_masked: text(row.new_cnic_masked),
+    source: text(row.source).toUpperCase(),
+    status,
+    status_text: text(row.status_text),
+    detail_text: text(row.detail_text),
+    decision: textOrNull(row.decision),
+    decided_by: textOrNull(row.decided_by),
+    decided_at: time(row.decided_at),
+    from_date: day(row.from_date),
+    counts: { total, updated, already, not_sent_yet: notSentYet, attention, remaining },
+    progress_percent: Math.min(100, Math.max(0, Math.round(reported))),
+    oracle: {
+      new_cnic_in_hr: flag(oracle.new_cnic_in_hr),
+      old_cnic_in_hr: flag(oracle.old_cnic_in_hr),
+      old_employee_days: count(oracle.old_employee_days),
+    },
+    waiting: waiting ? {
+      code: text(waiting.code),
+      text: text(waiting.text),
+      since: time(waiting.since),
+      next_try_at: time(waiting.next_try_at),
+    } : null,
+    created_at: time(row.created_at),
+    created_by: textOrNull(row.created_by),
+    started_at: time(row.started_at),
+    finished_at: time(row.finished_at),
+    updated_at: time(row.updated_at),
+    can: can ? {
+      decide: can.decide === true, pause: can.pause === true, resume: can.resume === true, retry: can.retry === true,
+    } : {
+      decide: status === 'AWAITING_DECISION',
+      pause: status === 'QUEUED' || status === 'RUNNING' || status === 'WAITING_ORACLE',
+      resume: status === 'PAUSED',
+      retry: status === 'WAITING_ORACLE',
+    },
+  }
+}
+
+const jobRows = (value: unknown): CnicChangeJob[] =>
+  (Array.isArray(value) ? value : [])
+    .map(normalizeCnicChangeJob)
+    .filter((job): job is CnicChangeJob => Boolean(job))
+
+function normalizeList(value: unknown): CnicChangeList {
+  if (Array.isArray(value)) return { rows: jobRows(value), next_cursor: null }
+  const body = record(value)
+  return { rows: jobRows(firstDefined(body.rows, body.jobs)), next_cursor: cursor(body.next_cursor) }
+}
+
+function normalizeItem(value: unknown): CnicChangeAttentionItem {
+  const row = record(value)
+  return {
+    event_time: time(row.event_time),
+    punch: textOrNull(row.punch),
+    state: text(row.state, 'NEEDS_REVIEW'),
+    code: textOrNull(row.code),
+    text: text(row.text),
+  }
+}
+
+/** Reads `{job, items}` or a job with its `items` beside the other fields. */
+function normalizeDetail(value: unknown): CnicChangeDetail | null {
+  const body = record(value)
+  const job = normalizeCnicChangeJob(body.job) || normalizeCnicChangeJob(body)
+  if (!job) return null
+  const items = firstDefined(body.items, record(body.job).items)
+  return {
+    job,
+    items: (Array.isArray(items) ? items : []).map(normalizeItem),
+    next_cursor: cursor(body.next_cursor),
+  }
+}
+
+/** Mutations answer with the job, alone or wrapped as `{job}`. */
+const jobFromResponse = (value: unknown) => normalizeCnicChangeJob(record(value).job) || normalizeCnicChangeJob(value)
+
+export function normalizeCnicChangeSummary(value: unknown): CnicChangeSummary {
+  const body = record(value)
+  const oracle = record(body.oracle)
+  const counts = record(body.counts)
+  return {
+    oracle_ready: flag(firstDefined(body.oracle_ready, oracle.ready)),
+    oracle_text: textOrNull(firstDefined(body.oracle_text, oracle.text)),
+    counts: {
+      active: count(firstDefined(counts.active, body.active)),
+      awaiting: count(firstDefined(counts.awaiting, body.awaiting)),
+      attention: count(firstDefined(counts.attention, body.attention)),
+    },
+  }
+}
+
+export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
+  const body = record(value)
+  const punches = record(body.punches)
+  const oracle = record(body.oracle)
+  const others = Array.isArray(body.other_devices) ? body.other_devices : []
+  return {
+    total: count(firstDefined(body.total, punches.total)),
+    in_oracle: count(firstDefined(body.in_oracle, punches.in_oracle)),
+    first_at: time(firstDefined(body.first_at, punches.first_at)),
+    last_at: time(firstDefined(body.last_at, punches.last_at)),
+    new_cnic_in_hr: flag(firstDefined(body.new_cnic_in_hr, oracle.new_cnic_in_hr)),
+    old_cnic_in_hr: flag(firstDefined(body.old_cnic_in_hr, oracle.old_cnic_in_hr)),
+    other_devices: others
+      .map((item) => {
+        if (typeof item === 'string') return { connector_id: null, device_name: hideCnic(item) }
+        const row = record(item)
+        return {
+          connector_id: id(row.connector_id) || null,
+          device_name: text(firstDefined(row.device_name, row.display_name, row.name)),
+        }
+      })
+      .filter((item) => item.device_name),
+    oracle_ready: flag(firstDefined(body.oracle_ready, oracle.ready)),
+  }
+}
+
+function normalizePastCnics(value: unknown): PastCnicList {
+  const body = Array.isArray(value) ? { rows: value } : record(value)
+  const rows = Array.isArray(body.rows) ? body.rows : []
+  return {
+    current_cnic_masked: textOrNull(body.current_cnic_masked),
+    rows: rows
+      .map((item): PastCnicGroup => {
+        const row = record(item)
+        return {
+          group_token: id(row.group_token),
+          cnic_masked: text(row.cnic_masked),
+          count: count(firstDefined(row.count, row.total, row.punches)),
+          first_at: time(firstDefined(row.first_at, row.first_event_at)),
+          last_at: time(firstDefined(row.last_at, row.last_event_at)),
+          display_name: textOrNull(firstDefined(row.display_name, row.name)),
+        }
+      })
+      .filter((row) => row.group_token),
+  }
+}
+
+/** What correcting past attendance would touch. The CNIC travels in the body, never in a URL. */
+export const previewCnicChange = (connectorId: string, userKey: string, cnic: string, signal?: AbortSignal) =>
+  api<unknown>(`${userPath(connectorId, userKey)}/cnic-change-preview`, {
+    method: 'POST', body: JSON.stringify({ cnic }), signal,
+  }).then(normalizeCnicChangePreview)
+
+export const listCnicChanges = (
+  { connectorId, state = 'all', limit, cursor: after, signal }: {
+    connectorId: string
+    state?: CnicChangeListState
+    limit?: number
+    cursor?: string | number | null
+    signal?: AbortSignal
+  },
+) => api<unknown>(`${root}${queryString({ connector_id: connectorId, state, limit, cursor: after })}`, { signal })
+  .then(normalizeList)
+
+export const fetchCnicChangeSummary = (signal?: AbortSignal) =>
+  api<unknown>(`${root}/summary`, { signal }).then(normalizeCnicChangeSummary)
+
+/** One change and the punches of it that need attention. */
+export const fetchCnicChange = async (
+  jobId: string,
+  { cursor: after, signal }: { cursor?: string | number | null; signal?: AbortSignal } = {},
+) => {
+  const detail = normalizeDetail(await api<unknown>(`${root}/${encodeURIComponent(jobId)}${queryString({ cursor: after })}`, { signal }))
+  if (!detail) throw new ApiError(502, 'The dashboard sent an answer that could not be read.')
+  return detail
+}
+
+const post = (path: string, body: Record<string, unknown>) =>
+  api<unknown>(path, { method: 'POST', body: JSON.stringify(body) }).then(jobFromResponse)
+
+export const decideCnicChange = (
+  jobId: string,
+  body: { action: PastAttendanceChoice; from_date: string | null; idempotency_key: string },
+) => post(`${root}/${encodeURIComponent(jobId)}/decision`, body)
+
+export const pauseCnicChange = (jobId: string, idempotencyKey: string) =>
+  post(`${root}/${encodeURIComponent(jobId)}/pause`, { idempotency_key: idempotencyKey })
+
+export const resumeCnicChange = (jobId: string, idempotencyKey: string) =>
+  post(`${root}/${encodeURIComponent(jobId)}/resume`, { idempotency_key: idempotencyKey })
+
+export const retryCnicChange = (jobId: string, idempotencyKey: string) =>
+  post(`${root}/${encodeURIComponent(jobId)}/retry`, { idempotency_key: idempotencyKey })
+
+/** Older CNICs that are still on this user's punches. */
+export const listPastCnics = (connectorId: string, userKey: string, signal?: AbortSignal) =>
+  api<unknown>(`${userPath(connectorId, userKey)}/past-cnics`, { signal }).then(normalizePastCnics)
+
+/** Starts a change by hand for one older CNIC picked from `listPastCnics`. */
+export const startManualCnicChange = (
+  connectorId: string,
+  userKey: string,
+  body: { group_token: string; from_date: string | null; idempotency_key: string },
+) => post(`${userPath(connectorId, userKey)}/cnic-changes`, body)
+
+export const ORACLE_NOT_READY_TEXT = 'Past attendance cannot be corrected in Oracle yet. Changes are saved and will be corrected automatically once it is ready.'
+
+// Plain words for the server's refusal codes.
+const refusals: Record<string, string> = {
+  CNIC_CHANGE_NOT_FOUND: 'This CNIC change is no longer in the dashboard. Refresh the list.',
+  JOB_NOT_FOUND: 'This CNIC change is no longer in the dashboard. Refresh the list.',
+  USER_NOT_FOUND: 'This person is no longer on this machine. Refresh the list.',
+  ALREADY_DECIDED: 'Someone has already decided this change.',
+  NOT_AWAITING_DECISION: 'This change is not waiting for a decision any more.',
+  NOT_PAUSABLE: 'This change is not running, so it cannot be paused.',
+  NOT_RUNNING: 'This change is not running, so it cannot be paused.',
+  NOT_PAUSED: 'This change is not paused, so there is nothing to resume.',
+  NOT_WAITING: 'This change is not waiting for Oracle, so there is nothing to try again.',
+  ALREADY_FINISHED: 'This change has already finished.',
+  JOB_FINISHED: 'This change has already finished.',
+  SUPERSEDED: 'A newer CNIC change for this person replaced this one.',
+  CHANGE_IN_PROGRESS: 'Another CNIC change for this person is still running. Wait for it to finish, then try again.',
+  UNFINISHED_CHANGE_EXISTS: 'Another CNIC change for this person is still running. Wait for it to finish, then try again.',
+  GROUP_TOKEN_INVALID: 'This list is out of date. Close it and open Past CNICs again.',
+  GROUP_TOKEN_EXPIRED: 'This list is out of date. Close it and open Past CNICs again.',
+  GROUP_CHANGED: 'These punches changed while the list was open. Close it and open Past CNICs again.',
+  NO_PUNCHES: 'No punches carry that CNIC any more, so there is nothing to correct.',
+  CNIC_UNCHANGED: 'This is the CNIC already saved for this person, so nothing changes.',
+  SAME_CNIC: 'This is the CNIC already saved for this person, so nothing changes.',
+  CNIC_MISSING: 'This person has no CNIC saved yet, so there is no past attendance to correct.',
+  NO_CURRENT_CNIC: 'This person has no CNIC saved yet, so there is no past attendance to correct.',
+  INVALID_CNIC: 'A CNIC has exactly 13 digits.',
+  INVALID_FROM_DATE: 'Pick a start date that is today or earlier.',
+  FROM_DATE_IN_FUTURE: 'Pick a start date that is today or earlier.',
+  ORACLE_NOT_READY: ORACLE_NOT_READY_TEXT,
+  NOT_READY: ORACLE_NOT_READY_TEXT,
+  ORDS_UNAVAILABLE: 'Oracle is not answering right now. The dashboard keeps trying by itself.',
+  BACKUP_READ_ONLY: 'This is a backup device. Make this change on its main device.',
+  IDEMPOTENCY_KEY_REUSED: 'This request was already used for a different action. Try again.',
+}
+
+const looksLikeCode = (value: string) => /^[A-Z][A-Z0-9_]{2,}$/.test(value)
+
+/** The code of a refusal, whether it came as `{code}` or as the whole detail. */
+export const cnicChangeErrorCode = (error: unknown) =>
+  error instanceof ApiError ? error.code || (looksLikeCode(error.message) ? error.message : null) : null
+
+/** One plain sentence for anything that can go wrong in a CNIC change call. */
+export function explainCnicChangeError(error: unknown, fallback = 'The dashboard could not do that. Try again.'): string {
+  if (!(error instanceof ApiError)) {
+    // fetch() itself failed: no answer reached the browser.
+    return error instanceof TypeError || !(error instanceof Error) || !error.message
+      ? 'The dashboard could not be reached. Check the connection and try again.'
+      : hideCnic(error.message)
+  }
+  const code = cnicChangeErrorCode(error)
+  if (code && refusals[code]) return refusals[code]
+  if (code === SESSION_CHANGED_CODE) return error.message
+  if (error.status === 401) return 'You are signed out. Sign in again, then retry.'
+  if (error.status === 404) return 'This is no longer in the dashboard. Refresh and try again.'
+  if (error.retryable) return 'The dashboard is busy right now. Try again in a moment.'
+  const said = error.message && error.message !== code && !/^Request failed \(\d+\)$/.test(error.message)
+  return said ? hideCnic(error.message) : fallback
+}

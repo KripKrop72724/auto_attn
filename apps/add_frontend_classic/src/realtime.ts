@@ -25,13 +25,15 @@ const serverEvents = [
   'queue_evidence', 'oracle_receipt_batch', 'source_tail_chunk', 'source_probe_result',
   'reconcile_anchor', 'reconcile_chunk', 'reconcile_source_manifest', 'reconcile_assignment_release',
   'hikvision_profile_page', 'hikvision_history_page', 'hikvision_observation',
+  // A CNIC change moved on (decided, progressed, finished): the Users page re-reads it.
+  'cnic_change',
 ] as const
 
 export const normalizeTopic = (name: string): RealtimeTopic => {
   if (name === 'heartbeat') return 'device'
   if (['attendance_batch', 'oracle_receipt_batch', 'hikvision_observation'].includes(name)) return 'attendance'
   if (name === 'command_update') return 'command'
-  if (['user_snapshot', 'hikvision_profile_page'].includes(name)) return 'users'
+  if (['user_snapshot', 'hikvision_profile_page', 'cnic_change'].includes(name)) return 'users'
   if (name.startsWith('reconcile_') || name.startsWith('source_') || ['queue_evidence', 'hikvision_history_page'].includes(name)) return 'reconciliation'
   if (name.startsWith('identity') || name.startsWith('historical')) return 'identity'
   if (name === 'backend_error') return 'backend_error'

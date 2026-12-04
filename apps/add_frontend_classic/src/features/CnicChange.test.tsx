@@ -1,0 +1,817 @@
+import { useState } from 'react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { useToast } from '../App'
+import type { Device, DeviceUser } from '../types'
+import {
+  CNIC_CHANGE_FINISHED_VISIBLE_MS, CNIC_CHANGE_POLL_MS, CnicChangeProgress, CnicChangesSection, PastCnicsDialog,
+  useCnicChanges,
+} from './CnicChange'
+import { UsersView } from './UsersWorkspace'
+
+const ORACLE_NOT_READY = 'Past attendance cannot be corrected in Oracle yet. Changes are saved and will be corrected automatically once it is ready.'
+
+const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+  status, headers: { 'Content-Type': 'application/json' },
+})
+
+const job = (overrides: Record<string, unknown> = {}) => ({
+  job_id: 'job-one', connector_id: 'connector-one', device_name: 'LF-ZONE-SWAT-01', terminal_serial: 'PGB1261300035',
+  user: { user_key: 'user-one', user_id: '1034', display_name: 'Hamid Khan' },
+  old_cnic_masked: '*****-****567-8', new_cnic_masked: '*****-****567-1',
+  source: 'OPERATOR_EDIT', status: 'RUNNING', status_text: 'Correcting past attendance',
+  detail_text: '120 of 212 punches corrected in Oracle.',
+  decision: 'UPDATE', decided_by: 'StateHealthAdmin', decided_at: '2026-12-04T05:00:00Z', from_date: null,
+  counts: { total: 212, updated: 118, already: 2, not_sent_yet: 3, attention: 1, remaining: 88 },
+  progress_percent: 58,
+  oracle: { new_cnic_in_hr: true, old_cnic_in_hr: false, old_employee_days: 0 },
+  waiting: null,
+  created_at: '2026-12-04T05:00:00Z', created_by: 'StateHealthAdmin', started_at: '2026-12-04T05:00:05Z',
+  finished_at: null, updated_at: '2026-12-04T05:01:00Z',
+  can: { decide: false, pause: true, resume: false, retry: false },
+  ...overrides,
+})
+const finishedJob = (overrides: Record<string, unknown> = {}) => job({
+  status: 'COMPLETED', status_text: 'Done', detail_text: '', progress_percent: 100, finished_at: '2026-12-04T05:02:00Z',
+  counts: { total: 212, updated: 207, already: 2, not_sent_yet: 3, attention: 0, remaining: 0 },
+  can: { decide: false, pause: false, resume: false, retry: false }, ...overrides,
+})
+const waitingJob = (overrides: Record<string, unknown> = {}) => job({
+  status: 'WAITING_ORACLE', status_text: 'Waiting for Oracle', detail_text: '120 of 212 punches corrected in Oracle.',
+  waiting: { code: 'ORDS_UNAVAILABLE', text: 'Oracle is not answering.', since: '2026-12-04T05:01:00Z', next_try_at: null },
+  can: { decide: false, pause: true, resume: false, retry: true }, ...overrides,
+})
+const awaitingJob = (overrides: Record<string, unknown> = {}) => job({
+  job_id: 'job-await', source: 'TERMINAL', status: 'AWAITING_DECISION', status_text: 'Waiting for your decision', detail_text: '',
+  decision: 'PENDING', decided_by: null, decided_at: null, created_by: 'terminal', started_at: null, progress_percent: 0,
+  user: { user_key: 'user-two', user_id: '2051', display_name: 'Sana Gul' },
+  old_cnic_masked: '*****-****111-2', new_cnic_masked: '*****-****333-4',
+  counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 },
+  can: { decide: true, pause: false, resume: false, retry: false }, ...overrides,
+})
+
+type ApiState = {
+  active: unknown[]
+  awaiting: unknown[]
+  attention: unknown[]
+  all: unknown[]
+  nextCursor: string | number | null
+  pageTwo: unknown[]
+  summary: unknown
+  details: Record<string, unknown>
+  failActive: boolean
+  failAll: boolean
+  mutate: (path: string, body: Record<string, unknown>) => Response | undefined
+}
+
+/** A small stand-in for the CNIC change API. Tests change `state` to move time on. */
+function stubApi(initial: Partial<ApiState> = {}, extra?: (path: string, init?: RequestInit) => Response | undefined) {
+  const state: ApiState = {
+    active: [], awaiting: [], attention: [], all: [], nextCursor: null, pageTwo: [], summary: { oracle_ready: true },
+    details: {}, failActive: false, failAll: false, mutate: () => undefined, ...initial,
+  }
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input)
+    const url = new URL(path, 'https://add.test')
+    const other = extra?.(path, init)
+    if (other) return other
+    if (url.pathname === '/api/v2/cnic-changes/summary') return response(state.summary)
+    if (url.pathname === '/api/v2/cnic-changes') {
+      const which = url.searchParams.get('state')
+      if (which === 'active') return state.failActive ? response({ detail: 'down' }, 503) : response({ rows: state.active, next_cursor: null })
+      if (which === 'awaiting') return response({ rows: state.awaiting, next_cursor: null })
+      if (which === 'attention') return response({ rows: state.attention, next_cursor: null })
+      if (state.failAll) return response({ detail: 'down' }, 503)
+      return url.searchParams.has('cursor')
+        ? response({ rows: state.pageTwo, next_cursor: null })
+        : response({ rows: state.all, next_cursor: state.nextCursor })
+    }
+    if (url.pathname.startsWith('/api/v2/cnic-changes/')) {
+      const [jobId, action] = url.pathname.slice('/api/v2/cnic-changes/'.length).split('/')
+      if (action && init?.method === 'POST') {
+        return state.mutate(path, JSON.parse(String(init.body))) || response({ job: state.details[jobId] || job({ job_id: jobId }) })
+      }
+      const detail = state.details[jobId]
+      return detail ? response(detail) : response({ detail: 'CNIC_CHANGE_NOT_FOUND' }, 404)
+    }
+    return response({ rows: [] })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return { state, fetchMock }
+}
+
+const listCalls = (fetchMock: ReturnType<typeof stubApi>['fetchMock'], which: string) => fetchMock.mock.calls
+  .map(([input]) => new URL(String(input), 'https://add.test'))
+  .filter((url) => url.pathname === '/api/v2/cnic-changes' && url.searchParams.get('state') === which)
+const posts = (fetchMock: ReturnType<typeof stubApi>['fetchMock'], suffix: string) => fetchMock.mock.calls
+  .filter(([input, init]) => String(input).endsWith(suffix) && init?.method === 'POST')
+  .map(([input, init]) => ({ path: String(input), body: JSON.parse(String(init?.body)) }))
+
+// The real timer, kept from before a test swaps in the fake clock.
+const realTimeout = globalThis.setTimeout
+/** Moves the fake clock, then lets answered requests reach the screen. */
+const settle = async (ms = 0) => {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms)
+    for (let turn = 0; turn < 4; turn += 1) await new Promise((resolve) => realTimeout(resolve, 0))
+  })
+}
+const useFakeClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+
+function CardsHarness({ revision = 0, connector = 'connector-one' }: { revision?: number; connector?: string }) {
+  const changes = useCnicChanges(connector, revision)
+  const [opened, setOpened] = useState('')
+  return <>
+    <CnicChangeProgress changes={changes} onOpenJob={setOpened} />
+    <output data-testid="opened">{opened}</output>
+    <output data-testid="needs-you">{changes.needsYou.count}</output>
+  </>
+}
+
+function SectionHarness({ focus = null }: { focus?: { jobId: string; token: number } | null }) {
+  const changes = useCnicChanges('connector-one', 0)
+  const toast = useToast()
+  return <>
+    <CnicChangesSection connectorId="connector-one" changes={changes} focus={focus} toast={toast} />
+    {toast.toast && <div data-testid="toast">{toast.toast.text}</div>}
+  </>
+}
+
+afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  window.history.replaceState(null, '', '/')
+})
+
+describe('CNIC change progress cards', () => {
+  it('shows a running change, loaded from the API so it is the same after a reload', async () => {
+    useFakeClock()
+    const { fetchMock } = stubApi({ active: [job()] })
+    render(<CardsHarness />)
+    expect(screen.queryByRole('region', { name: 'CNIC changes in progress' })).toBeNull()
+    await settle()
+    expect(listCalls(fetchMock, 'active')[0].searchParams.get('connector_id')).toBe('connector-one')
+
+    const card = screen.getByRole('article', { name: 'Hamid Khan' })
+    expect(card.textContent).toContain('*****-****567-8')
+    expect(card.textContent).toContain('*****-****567-1')
+    const bar = within(card).getByRole('progressbar')
+    expect(bar.getAttribute('aria-valuenow')).toBe('58')
+    expect(bar.getAttribute('aria-valuemin')).toBe('0')
+    expect(bar.getAttribute('aria-valuemax')).toBe('100')
+    expect(within(card).getByText('Correcting past attendance')).toBeTruthy()
+    expect(within(card).getByText('120 of 212 punches corrected in Oracle.')).toBeTruthy()
+    expect(within(card).getByText('118 changed in Oracle')).toBeTruthy()
+    expect(within(card).getByText('2 already correct there')).toBeTruthy()
+    expect(within(card).getByText('3 fixed before sending to Oracle')).toBeTruthy()
+    expect(within(card).getByText('1 needs a look')).toBeTruthy()
+    expect(within(card).getByText('88 left')).toBeTruthy()
+    // One polite live region per card, for status changes only.
+    const live = within(card).getByRole('status')
+    expect(live.getAttribute('aria-live')).toBe('polite')
+    expect(live.textContent).toBe('Hamid Khan: Correcting past attendance')
+    expect(within(card).getByRole('button', { name: /Pause/ })).toBeTruthy()
+    expect(within(card).queryByRole('button', { name: /Resume/ })).toBeNull()
+  })
+
+  it('formats big numbers with thousands separators', async () => {
+    useFakeClock()
+    stubApi({ active: [job({ detail_text: '', counts: { total: 12480, updated: 3200, already: 0, not_sent_yet: 0, attention: 0, remaining: 9280 }, progress_percent: 26 })] })
+    render(<CardsHarness />)
+    await settle()
+    // Without a detail line from the server, the card says how far it is.
+    expect(screen.getByText('3,200 of 12,480 punches checked so far.')).toBeTruthy()
+    expect(screen.getByText('3,200 changed in Oracle')).toBeTruthy()
+    expect(screen.getByText('9,280 left')).toBeTruthy()
+  })
+
+  it('polls every 3 s only while a change is being worked on', async () => {
+    useFakeClock()
+    const { state, fetchMock } = stubApi({ active: [job()] })
+    render(<CardsHarness />)
+    await settle()
+    expect(listCalls(fetchMock, 'active')).toHaveLength(1)
+    await settle(CNIC_CHANGE_POLL_MS - 1)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(1)
+
+    state.active = [job({ progress_percent: 80, detail_text: '170 of 212 punches corrected in Oracle.' })]
+    await settle(1)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(2)
+    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('80')
+    // A poll reads the active list only.
+    expect(listCalls(fetchMock, 'awaiting')).toHaveLength(1)
+    expect(fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/summary'))).toHaveLength(1)
+
+    // Paused: nothing moves, so nothing is polled.
+    state.active = [job({ status: 'PAUSED', status_text: 'Paused', can: { decide: false, pause: false, resume: true, retry: false } })]
+    await settle(CNIC_CHANGE_POLL_MS)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(3)
+    expect(screen.getByRole('button', { name: /Resume/ })).toBeTruthy()
+    await settle(30_000)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(3)
+  })
+
+  it('does not poll when there is nothing unfinished', async () => {
+    useFakeClock()
+    const { fetchMock } = stubApi()
+    render(<CardsHarness />)
+    await settle()
+    await settle(30_000)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(1)
+    expect(screen.queryByRole('region', { name: 'CNIC changes in progress' })).toBeNull()
+  })
+
+  it('keeps the last known state and says Reconnecting when a poll fails', async () => {
+    useFakeClock()
+    const { state, fetchMock } = stubApi({ active: [job()] })
+    render(<CardsHarness />)
+    await settle()
+    state.failActive = true
+    await settle(CNIC_CHANGE_POLL_MS)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(2)
+    expect(screen.getByText(/Reconnecting… showing the last known progress\./)).toBeTruthy()
+    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('58')
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // It keeps trying, a little later, and recovers by itself.
+    state.failActive = false
+    state.active = [job({ progress_percent: 90 })]
+    await settle(CNIC_CHANGE_POLL_MS * 2)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(3)
+    expect(screen.queryByText(/Reconnecting/)).toBeNull()
+    expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('90')
+  })
+
+  it('shows why a change waits and tries again now with an idempotency key', async () => {
+    useFakeClock()
+    const { state, fetchMock } = stubApi({ active: [waitingJob()] })
+    state.mutate = () => response({ job: job() })
+    render(<CardsHarness />)
+    await settle()
+    const card = screen.getByRole('article', { name: 'Hamid Khan' })
+    expect(within(card).getByText('Waiting for Oracle')).toBeTruthy()
+    expect(within(card).getByText('Oracle is not answering.')).toBeTruthy()
+    state.active = [job()]
+    fireEvent.click(within(card).getByRole('button', { name: 'Try again now' }))
+    await settle()
+    const sent = posts(fetchMock, '/api/v2/cnic-changes/job-one/retry')
+    expect(sent).toHaveLength(1)
+    expect(sent[0].body.idempotency_key).toMatch(/^cnic-change-retry:/)
+    expect(within(card).queryByText('Oracle is not answering.')).toBeNull()
+    expect(within(card).getByText('Correcting past attendance')).toBeTruthy()
+  })
+
+  it('pauses and resumes with an idempotency key, and reuses the key when the connection drops', async () => {
+    useFakeClock()
+    const paused = job({ status: 'PAUSED', status_text: 'Paused', detail_text: 'Paused by StateHealthAdmin.', can: { decide: false, pause: false, resume: true, retry: false } })
+    const { state, fetchMock } = stubApi({ active: [job()] })
+    let drop = true
+    state.mutate = (path) => {
+      if (path.endsWith('/pause') && drop) { drop = false; return response({ detail: 'gateway' }, 502) }
+      return response({ job: path.endsWith('/pause') ? paused : job() })
+    }
+    render(<CardsHarness />)
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: /Pause/ }))
+    await settle()
+    expect(screen.getByRole('alert').textContent).toContain('The dashboard is busy right now. Try again in a moment.')
+    state.active = [paused]
+    fireEvent.click(screen.getByRole('button', { name: /Pause/ }))
+    await settle()
+    const pauses = posts(fetchMock, '/api/v2/cnic-changes/job-one/pause')
+    expect(pauses).toHaveLength(2)
+    expect(pauses[0].body.idempotency_key).toMatch(/^cnic-change-pause:/)
+    expect(pauses[1].body.idempotency_key).toBe(pauses[0].body.idempotency_key)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByText('Paused by StateHealthAdmin.')).toBeTruthy()
+
+    state.active = [job()]
+    fireEvent.click(screen.getByRole('button', { name: /Resume/ }))
+    await settle()
+    const resumes = posts(fetchMock, '/api/v2/cnic-changes/job-one/resume')
+    expect(resumes).toHaveLength(1)
+    expect(resumes[0].body.idempotency_key).toMatch(/^cnic-change-resume:/)
+    expect(screen.getByRole('button', { name: /Pause/ })).toBeTruthy()
+  })
+
+  it('says in plain words why an action was refused', async () => {
+    useFakeClock()
+    const { state } = stubApi({ active: [job()] })
+    state.mutate = () => response({ detail: { code: 'NOT_PAUSABLE', message: 'state=COMPLETED' } }, 409)
+    render(<CardsHarness />)
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: /Pause/ }))
+    await settle()
+    expect(screen.getByRole('alert').textContent).toBe('This change is not running, so it cannot be paused.')
+  })
+
+  it('shows the outcome of a change that just finished, for a minute', async () => {
+    useFakeClock()
+    const { state } = stubApi({ active: [job()], details: { 'job-one': { job: finishedJob(), items: [] } } })
+    render(<CardsHarness />)
+    await settle()
+    state.active = []
+    await settle(CNIC_CHANGE_POLL_MS)
+    const card = screen.getByRole('article', { name: 'Hamid Khan' })
+    expect(within(card).getByText('All 212 punches now carry the new CNIC.')).toBeTruthy()
+    expect(within(card).getByRole('progressbar').getAttribute('aria-valuenow')).toBe('100')
+    expect(within(card).getByRole('status').textContent).toBe('Hamid Khan: All 212 punches now carry the new CNIC.')
+    expect(within(card).queryByRole('button', { name: /Pause/ })).toBeNull()
+    await settle(CNIC_CHANGE_FINISHED_VISIBLE_MS - 1_000)
+    expect(screen.getByRole('article', { name: 'Hamid Khan' })).toBeTruthy()
+    await settle(1_000)
+    expect(screen.queryByRole('article', { name: 'Hamid Khan' })).toBeNull()
+  })
+
+  it('links a finished change with punches that need a look into the section, and can be dismissed', async () => {
+    useFakeClock()
+    const done = finishedJob({ status: 'COMPLETED_WITH_ATTENTION', counts: { total: 212, updated: 205, already: 2, not_sent_yet: 3, attention: 2, remaining: 0 } })
+    const { state } = stubApi({ active: [job()], details: { 'job-one': { job: done, items: [] } } })
+    render(<CardsHarness />)
+    await settle()
+    state.active = []
+    await settle(CNIC_CHANGE_POLL_MS)
+    expect(screen.getByText('210 corrected, 2 need a look.')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'See the 2 punches' }))
+    expect(screen.getByTestId('opened').textContent).toBe('job-one')
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss the finished change for Hamid Khan' }))
+    expect(screen.queryByRole('article', { name: 'Hamid Khan' })).toBeNull()
+  })
+
+  it('shows a change found on the machine as waiting for a decision, without a progress bar', async () => {
+    useFakeClock()
+    const { fetchMock } = stubApi({ active: [], awaiting: [awaitingJob()] })
+    render(<CardsHarness />)
+    await settle()
+    const card = screen.getByRole('article', { name: 'Sana Gul' })
+    expect(within(card).getByText('Waiting for your decision')).toBeTruthy()
+    expect(within(card).queryByRole('progressbar')).toBeNull()
+    expect(screen.getByTestId('needs-you').textContent).toBe('1')
+    fireEvent.click(within(card).getByRole('button', { name: 'Review and decide' }))
+    expect(screen.getByTestId('opened').textContent).toBe('job-await')
+    // Waiting for a person is not polled.
+    await settle(30_000)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(1)
+  })
+
+  it('reads again when the users live revision changes', async () => {
+    useFakeClock()
+    const { state, fetchMock } = stubApi()
+    const view = render(<CardsHarness revision={0} />)
+    await settle()
+    expect(listCalls(fetchMock, 'active')).toHaveLength(1)
+    state.active = [job()]
+    state.attention = [finishedJob({ job_id: 'job-old', status: 'COMPLETED_WITH_ATTENTION' })]
+    view.rerender(<CardsHarness revision={1} />)
+    await settle(5_000)
+    expect(listCalls(fetchMock, 'active')).toHaveLength(2)
+    expect(listCalls(fetchMock, 'attention')).toHaveLength(2)
+    expect(screen.getByRole('article', { name: 'Hamid Khan' })).toBeTruthy()
+    expect(screen.getByTestId('needs-you').textContent).toBe('1')
+  })
+
+  it('forgets the other machine\'s changes when the machine changes', async () => {
+    useFakeClock()
+    const { state, fetchMock } = stubApi({ active: [job()] })
+    const view = render(<CardsHarness />)
+    await settle()
+    expect(screen.getByRole('article', { name: 'Hamid Khan' })).toBeTruthy()
+    state.active = []
+    view.rerender(<CardsHarness connector="connector-two" />)
+    expect(screen.queryByRole('article', { name: 'Hamid Khan' })).toBeNull()
+    await settle()
+    expect(listCalls(fetchMock, 'active').at(-1)?.searchParams.get('connector_id')).toBe('connector-two')
+    expect(screen.queryByRole('article')).toBeNull()
+  })
+
+  it('never shows a full CNIC that came back in an answer', async () => {
+    useFakeClock()
+    stubApi({
+      active: [job({
+        old_cnic_masked: '3520212345678', new_cnic_masked: '35202-1234567-1',
+        detail_text: 'Moving 3520212345678 to 3520212345671.',
+        user: { user_key: 'user-one', user_id: '1034', display_name: 'Hamid-3520212345678' },
+        waiting: { code: 'X', text: 'Oracle refused 3520212345678.', since: null, next_try_at: null },
+      })],
+    })
+    render(<CardsHarness />)
+    await settle()
+    const shown = document.body.textContent || ''
+    expect(shown).toContain('*****-****567-8')
+    expect(shown).toContain('*****-****567-1')
+    expect(shown).not.toMatch(/\d{13}/)
+    expect(shown).not.toMatch(/\d{5}-\d{7}-\d/)
+    expect(document.body.innerHTML).not.toMatch(/\d{13}/)
+  })
+})
+
+describe('CNIC changes section', () => {
+  const older = finishedJob({
+    job_id: 'job-old', source: 'MANUAL', created_at: '2026-11-20T06:00:00Z', created_by: 'Asad', finished_at: '2026-11-20T06:05:00Z',
+    user: { user_key: 'user-three', user_id: '3077', display_name: 'Bilal Ahmed' },
+    old_cnic_masked: '*****-****222-3', new_cnic_masked: '*****-****444-5',
+  })
+
+  it('lists the changes newest first with where each came from, its status and counts', async () => {
+    const { fetchMock } = stubApi({ all: [awaitingJob(), job(), older], active: [job()], awaiting: [awaitingJob()] })
+    render(<SectionHarness />)
+    const rows = await screen.findAllByRole('listitem')
+    expect(rows.map((row) => within(row).getByRole('button', { expanded: false }).textContent)).toEqual([
+      expect.stringContaining('Sana Gul'), expect.stringContaining('Hamid Khan'), expect.stringContaining('Bilal Ahmed'),
+    ])
+    const all = listCalls(fetchMock, 'all')[0]
+    expect(all.searchParams.get('connector_id')).toBe('connector-one')
+    expect(all.searchParams.get('limit')).toBe('20')
+
+    expect(rows[0].textContent).toContain('Changed on the machine')
+    expect(rows[0].textContent).toContain('Needs your decision')
+    expect(rows[0].textContent).toContain('*****-****111-2')
+    expect(rows[0].textContent).toContain('*****-****333-4')
+    expect(rows[1].textContent).toContain('Changed in the dashboard')
+    expect(rows[1].textContent).toContain('StateHealthAdmin')
+    expect(rows[1].textContent).toContain('Correcting')
+    expect(rows[1].textContent).toContain('212 punches · 88 left · 1 needs a look')
+    expect(rows[1].textContent).toContain('User 1034')
+    expect(rows[2].textContent).toContain('Started by hand')
+    expect(rows[2].textContent).toContain('20 Nov 2026')
+    expect(rows[2].textContent).toContain('Asad')
+    expect(rows[2].textContent).toContain('Done')
+  })
+
+  it('explains what will appear when there is nothing yet', async () => {
+    stubApi()
+    render(<SectionHarness />)
+    expect(await screen.findByText('No CNIC changes yet')).toBeTruthy()
+    expect(screen.getByText('When a person’s CNIC is changed on this machine, the correction of their past attendance shows here.')).toBeTruthy()
+    expect(screen.queryByText(ORACLE_NOT_READY)).toBeNull()
+  })
+
+  it('loads older changes page by page', async () => {
+    const { fetchMock } = stubApi({ all: [job()], active: [job()], nextCursor: 'next-1', pageTwo: [older] })
+    render(<SectionHarness />)
+    await screen.findByRole('button', { name: /Hamid Khan/ })
+    fireEvent.click(screen.getByRole('button', { name: 'Load older changes' }))
+    expect(await screen.findByRole('button', { name: /Bilal Ahmed/ })).toBeTruthy()
+    expect(listCalls(fetchMock, 'all').some((url) => url.searchParams.get('cursor') === 'next-1')).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Load older changes' })).toBeNull()
+    expect(screen.getAllByRole('listitem')).toHaveLength(2)
+  })
+
+  it('filters by what needs the operator', async () => {
+    const { fetchMock } = stubApi({ all: [job(), older], active: [job()], awaiting: [awaitingJob()] })
+    render(<SectionHarness />)
+    await screen.findByRole('button', { name: /Bilal Ahmed/ })
+    const before = listCalls(fetchMock, 'awaiting').length
+    fireEvent.click(screen.getByRole('button', { name: 'Needs a decision' }))
+    expect(await screen.findByRole('button', { name: /Sana Gul/, expanded: false })).toBeTruthy()
+    expect(listCalls(fetchMock, 'awaiting').length).toBe(before + 1)
+    expect(screen.queryByRole('button', { name: /Bilal Ahmed/ })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Needs a decision' }).getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('decides a change found on the machine: same person, with an optional start date', async () => {
+    const queued = awaitingJob({ status: 'QUEUED', status_text: 'Queued', decision: 'UPDATE', can: { decide: false, pause: true, resume: false, retry: false } })
+    const { state, fetchMock } = stubApi({ all: [awaitingJob()], awaiting: [awaitingJob()] })
+    state.mutate = () => {
+      state.all = [queued]; state.awaiting = []; state.active = [queued]
+      return response({ job: queued })
+    }
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Sana Gul/, expanded: false }))
+    const detail = screen.getByRole('region', { name: 'Details of the CNIC change for Sana Gul' })
+    const same = within(detail).getByRole('button', { name: 'Same person: correct past attendance' })
+    const different = within(detail).getByRole('button', { name: 'Different person: leave as is' })
+    expect(same.className).toContain('primary')
+    expect(different.className).toContain('secondary')
+    fireEvent.change(within(detail).getByLabelText(/Only punches from/), { target: { value: '2026-03-01' } })
+    fireEvent.click(same)
+    await waitFor(() => expect(posts(fetchMock, '/api/v2/cnic-changes/job-await/decision')).toHaveLength(1))
+    const sent = posts(fetchMock, '/api/v2/cnic-changes/job-await/decision')[0].body
+    expect(sent).toMatchObject({ action: 'UPDATE', from_date: '2026-03-01' })
+    expect(sent.idempotency_key).toMatch(/^cnic-change-decision:/)
+    expect((await screen.findByTestId('toast')).textContent).toContain('Past attendance for Sana Gul will be corrected.')
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Same person: correct past attendance' })).toBeNull())
+    expect(screen.getByRole('button', { name: /Sana Gul/, expanded: true }).textContent).toContain('Queued')
+  })
+
+  it('decides a change found on the machine: a different person, past attendance stays', async () => {
+    const kept = awaitingJob({ status: 'KEPT', status_text: 'Left as it is', decision: 'KEEP', finished_at: '2026-12-04T05:03:00Z', can: { decide: false, pause: false, resume: false, retry: false } })
+    const { state, fetchMock } = stubApi({ all: [awaitingJob()], awaiting: [awaitingJob()] })
+    state.mutate = () => {
+      state.all = [kept]; state.awaiting = []
+      return response({ job: kept })
+    }
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Sana Gul/, expanded: false }))
+    fireEvent.change(screen.getByLabelText(/Only punches from/), { target: { value: '2026-03-01' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Different person: leave as is' }))
+    await waitFor(() => expect(posts(fetchMock, '/api/v2/cnic-changes/job-await/decision')).toHaveLength(1))
+    // A start date only matters when punches are corrected.
+    expect(posts(fetchMock, '/api/v2/cnic-changes/job-await/decision')[0].body).toMatchObject({ action: 'KEEP', from_date: null })
+    expect((await screen.findByTestId('toast')).textContent).toBe('Past attendance for Sana Gul is left as it is.')
+    await waitFor(() => expect(screen.getByRole('button', { name: /Sana Gul/, expanded: true }).textContent).toContain('Left as it is'))
+  })
+
+  it('shows the punches that need a look in plain words, and the note for HR', async () => {
+    const attention = finishedJob({
+      status: 'COMPLETED_WITH_ATTENTION', decided_by: 'Asad',
+      counts: { total: 212, updated: 205, already: 2, not_sent_yet: 3, attention: 2, remaining: 0 },
+      oracle: { new_cnic_in_hr: true, old_cnic_in_hr: true, old_employee_days: 3 },
+    })
+    const { fetchMock } = stubApi({
+      all: [attention], attention: [attention],
+      details: { 'job-one': { job: attention, next_cursor: null, items: [
+        { event_time: '2026-03-03T04:14:00Z', punch: '0', state: 'NEEDS_REVIEW', code: 'OTHER_CNIC', text: 'Oracle holds a different CNIC for this punch.' },
+        { event_time: '2026-03-04T12:02:00Z', punch: '1', state: 'NEEDS_REVIEW', code: 'NOT_BIOMETRIC', text: '' },
+      ] } },
+    })
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Hamid Khan/, expanded: false }))
+    const detail = screen.getByRole('region', { name: 'Details of the CNIC change for Hamid Khan' })
+    expect(within(detail).getByText('210 corrected, 2 need a look.')).toBeTruthy()
+    expect(within(detail).getByText('The old CNIC belongs to another employee in HR. 3 of their days used these punches. Ask HR to resync those days.')).toBeTruthy()
+    const table = await within(detail).findByRole('table', { name: /Punches that need a look/ })
+    const cells = within(table).getAllByRole('row').slice(1).map((row) => within(row).getAllByRole('cell').map((cell) => cell.textContent))
+    expect(cells).toEqual([
+      ['3 Mar 2026, 09:14', 'Check in', 'Oracle holds a different CNIC for this punch.'],
+      ['4 Mar 2026, 17:02', 'Check out', 'This punch came from the phone app, so it is left alone.'],
+    ])
+    expect(fetchMock.mock.calls.some(([input]) => String(input) === '/api/v2/cnic-changes/job-one')).toBe(true)
+    expect(within(detail).getByText(/Recorded 4 Dec 2026, 10:00 by StateHealthAdmin · Decided by Asad on 4 Dec 2026 · Finished 4 Dec 2026, 10:02/)).toBeTruthy()
+    const tiles = [...detail.querySelectorAll('.cnic-change-stats > div')].map((tile) => tile.textContent)
+    expect(tiles).toEqual(['Punches212', 'Changed in Oracle205', 'Already correct2', 'Fixed before sending3', 'Need a look2'])
+  })
+
+  it('offers Pause, Resume and Try again inside an open row', async () => {
+    const { state, fetchMock } = stubApi({ all: [waitingJob()], active: [waitingJob()] })
+    state.mutate = () => response({ job: waitingJob() })
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Hamid Khan/, expanded: false }))
+    const detail = screen.getByRole('region', { name: 'Details of the CNIC change for Hamid Khan' })
+    expect(within(detail).getByText('Oracle is not answering.')).toBeTruthy()
+    expect(within(detail).getByRole('progressbar').getAttribute('aria-valuenow')).toBe('58')
+    fireEvent.click(within(detail).getByRole('button', { name: 'Try again now' }))
+    await waitFor(() => expect(posts(fetchMock, '/api/v2/cnic-changes/job-one/retry')).toHaveLength(1))
+    fireEvent.click(within(detail).getByRole('button', { name: /Pause/ }))
+    await waitFor(() => expect(posts(fetchMock, '/api/v2/cnic-changes/job-one/pause')).toHaveLength(1))
+    expect(posts(fetchMock, '/api/v2/cnic-changes/job-one/pause')[0].body.idempotency_key).toMatch(/^cnic-change-pause:/)
+  })
+
+  it('shows one calm banner when Oracle is not ready', async () => {
+    stubApi({ all: [job()], active: [job()], summary: { oracle_ready: false } })
+    render(<SectionHarness />)
+    await screen.findByRole('button', { name: /Hamid Khan/ })
+    const banner = await screen.findByText(ORACLE_NOT_READY)
+    expect(screen.getAllByText(ORACLE_NOT_READY)).toHaveLength(1)
+    expect(banner.closest('[role="note"]')).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('keeps the last list and offers a retry when loading fails', async () => {
+    const { state } = stubApi({ failAll: true })
+    render(<SectionHarness />)
+    expect((await screen.findByRole('alert')).textContent).toContain('The dashboard is busy right now. Try again in a moment.')
+    state.failAll = false
+    state.all = [job()]
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByRole('button', { name: /Hamid Khan/ })).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('opens the change a progress card points to, even when it is older than the first page', async () => {
+    const attention = finishedJob({ job_id: 'job-far', status: 'COMPLETED_WITH_ATTENTION', counts: { total: 9, updated: 8, already: 0, not_sent_yet: 0, attention: 1, remaining: 0 } })
+    stubApi({ all: [job()], active: [job()], details: { 'job-far': { job: attention, items: [{ event_time: '2026-03-03T04:14:00Z', punch: '0', state: 'NEEDS_REVIEW', code: 'SOURCE_MISMATCH', text: '' }] } } })
+    render(<SectionHarness focus={{ jobId: 'job-far', token: 1 }} />)
+    const detail = await screen.findByRole('region', { name: 'Details of the CNIC change for Hamid Khan' })
+    expect(within(detail).getByText('8 corrected, 1 needs a look.')).toBeTruthy()
+    expect(await within(detail).findByText('Oracle has this punch under a different machine or user ID.')).toBeTruthy()
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('#cnic-change-row-job-far .cnic-change-row-head')))
+  })
+
+  it('never shows a full CNIC that came back in an answer', async () => {
+    const leaky = finishedJob({
+      status: 'COMPLETED_WITH_ATTENTION', old_cnic_masked: '3520212345678', created_by: 'op-3520212345678',
+      counts: { total: 2, updated: 1, already: 0, not_sent_yet: 0, attention: 1, remaining: 0 },
+    })
+    stubApi({
+      all: [leaky],
+      details: { 'job-one': { job: leaky, items: [{ event_time: '2026-03-03T04:14:00Z', punch: '3520212345678', state: 'NEEDS_REVIEW', code: 'OTHER_CNIC', text: 'Oracle holds 35202-1234567-9 for this punch.' }] } },
+    })
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Hamid Khan/, expanded: false }))
+    expect(await screen.findByText('Oracle holds *****-****567-9 for this punch.')).toBeTruthy()
+    expect(document.body.innerHTML).not.toMatch(/\d{13}/)
+    expect(document.body.textContent).not.toMatch(/\d{5}-\d{7}-\d/)
+  })
+})
+
+describe('Past CNICs dialog', () => {
+  const person = { user_key: 'user-one', user_id: '1034', display_name: 'Hamid Khan', cnic_masked: '*****-****567-1' }
+  const groups = {
+    current_cnic_masked: '*****-****567-1',
+    rows: [
+      { group_token: 'token-old-a', cnic_masked: '*****-****567-8', count: 1212, first_at: '2026-03-03T04:10:00Z', last_at: '2026-11-28T11:00:00Z', display_name: 'Hamid Khan' },
+      { group_token: 'token-old-b', cnic_masked: '*****-****900-4', count: 1, first_at: '2025-01-09T04:10:00Z', last_at: '2025-01-09T04:10:00Z', display_name: 'Rashid Ali' },
+    ],
+  }
+  const pastApi = (list: unknown = groups, start?: () => Response) => stubApi({}, (path, init) => {
+    if (path.endsWith('/past-cnics')) return typeof list === 'function' ? (list as () => Response)() : response(list)
+    if (path.endsWith('/users/user-one/cnic-changes') && init?.method === 'POST') return (start || (() => response({ job: job({ source: 'MANUAL', status: 'QUEUED', status_text: 'Queued' }) })))()
+    return undefined
+  })
+
+  it('lists older CNICs with their punches, dates and names, and says which to leave alone', async () => {
+    const { fetchMock } = pastApi()
+    render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={() => {}} />)
+    expect(screen.getByRole('dialog', { name: 'Past CNICs of Hamid Khan' })).toBeTruthy()
+    expect(screen.getByText('A CNIC listed here may belong to someone who used this user ID before. Leave those punches as they are.')).toBeTruthy()
+    const items = await screen.findAllByRole('listitem')
+    expect(items).toHaveLength(2)
+    expect(items[0].textContent).toContain('*****-****567-8')
+    expect(items[0].textContent).toContain('1,212 punches')
+    expect(items[0].textContent).toContain('3 Mar 2026 to 28 Nov 2026')
+    expect(items[0].textContent).toContain('Name on these punches: Hamid Khan')
+    expect(items[1].textContent).toContain('1 punch')
+    expect(items[1].textContent).toContain('9 Jan 2025')
+    expect(items[1].textContent).toContain('Name on these punches: Rashid Ali')
+    expect(fetchMock.mock.calls.some(([input]) => String(input) === '/api/v2/devices/connector-one/users/user-one/past-cnics')).toBe(true)
+  })
+
+  it('confirms in plain words, then starts a change by hand', async () => {
+    const { fetchMock } = pastApi()
+    const onStarted = vi.fn()
+    render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={onStarted} />)
+    const first = (await screen.findAllByRole('listitem'))[0]
+    fireEvent.click(within(first).getByRole('button', { name: /Correct these punches/ }))
+    // Nothing is started by the first click.
+    expect(posts(fetchMock, '/users/user-one/cnic-changes')).toHaveLength(0)
+    const dialog = screen.getByRole('dialog', { name: 'Correct 1,212 punches?' })
+    expect(dialog.textContent).toContain('The 1,212 punches saved under *****-****567-8 move to this person’s current CNIC *****-****567-1, in the dashboard and in Oracle.')
+    expect(dialog.textContent).toContain('No punch is deleted, and no punch time is changed.')
+    fireEvent.change(within(dialog).getByLabelText(/Only punches from/), { target: { value: '2026-06-01' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Correct 1,212 punches' }))
+    await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(1))
+    const sent = posts(fetchMock, '/users/user-one/cnic-changes')
+    expect(sent).toHaveLength(1)
+    expect(sent[0].path).toBe('/api/v2/devices/connector-one/users/user-one/cnic-changes')
+    expect(sent[0].body).toMatchObject({ group_token: 'token-old-a', from_date: '2026-06-01' })
+    expect(sent[0].body.idempotency_key).toMatch(/^cnic-change-manual:/)
+    expect(onStarted.mock.calls[0][0]).toMatchObject({ job_id: 'job-one', source: 'MANUAL', status: 'QUEUED' })
+  })
+
+  it('warns when the name on the punches is someone else, and lets the operator go back', async () => {
+    pastApi()
+    render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={() => {}} />)
+    const second = (await screen.findAllByRole('listitem'))[1]
+    fireEvent.click(within(second).getByRole('button', { name: /Correct these punches/ }))
+    const dialog = screen.getByRole('dialog', { name: 'Correct 1 punch?' })
+    expect(dialog.textContent).toContain('The name on these punches is Rashid Ali, not Hamid Khan. Go on only if it is the same person.')
+    expect(dialog.textContent).toContain('The 1 punch saved under *****-****900-4 moves to this person’s current CNIC')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }))
+    expect(screen.getByRole('dialog', { name: 'Past CNICs of Hamid Khan' })).toBeTruthy()
+    expect(screen.getAllByRole('listitem')).toHaveLength(2)
+  })
+
+  it('says why the change could not be started and stays open', async () => {
+    const onStarted = vi.fn()
+    pastApi(groups, () => response({ detail: { code: 'CHANGE_IN_PROGRESS', message: 'unfinished job 12' } }, 409))
+    render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={onStarted} />)
+    fireEvent.click(within((await screen.findAllByRole('listitem'))[0]).getByRole('button', { name: /Correct these punches/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Correct 1,212 punches' }))
+    expect((await screen.findByRole('alert')).textContent).toBe('Another CNIC change for this person is still running. Wait for it to finish, then try again.')
+    expect(onStarted).not.toHaveBeenCalled()
+  })
+
+  it('says so when no older CNIC is left, and retries a failed load', async () => {
+    let fail = true
+    pastApi(() => {
+      if (fail) { fail = false; return response({ detail: 'down' }, 503) }
+      return response({ rows: [] })
+    })
+    render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={() => {}} />)
+    expect((await screen.findByRole('alert')).textContent).toContain('The dashboard is busy right now. Try again in a moment.')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('No older CNICs')).toBeTruthy()
+    expect(screen.getByText('Every punch of this person on this machine carries the current CNIC.')).toBeTruthy()
+  })
+
+  it('never shows a full CNIC that came back in an answer', async () => {
+    pastApi({ rows: [{ group_token: 't', cnic_masked: '3520212345678', count: 4, first_at: '2026-03-03T04:10:00Z', last_at: '2026-03-04T04:10:00Z', display_name: 'Hamid-3520212345678' }] })
+    render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={() => {}} />)
+    const item = (await screen.findAllByRole('listitem'))[0]
+    expect(item.textContent).toContain('*****-****567-8')
+    fireEvent.click(within(item).getByRole('button', { name: /Correct these punches/ }))
+    expect(document.body.innerHTML).not.toMatch(/\d{13}/)
+  })
+})
+
+describe('CNIC changes in the Users workspace', () => {
+  const device = {
+    connector_id: 'connector-one', hardware_id: 'hw-one', zone_id: 'ZONE-ONE', zone_name: 'Swat',
+    device_id: '1', display_name: 'LF-ZONE-SWAT-01', state: 'ONLINE', connected: true,
+    firmware_version: '2.8.2', onboarding_generation: 2, last_onboarded_at: null,
+    last_seen_at: '2026-12-04T05:00:00Z', current_activity: 'Live capture', last_error_code: null,
+    zkt: {
+      id: 1, serial: 'PGB1261300035', expected_serial: 'PGB1261300035', ip_address: '192.168.1.10', model: 'MB460',
+      online: true, connection_state: 'ONLINE', certification_state: 'CERTIFIED',
+      capabilities: { create_user: true, user_write: true, admin_lease: true, delete_user: true },
+      snapshot_complete: true, writes_disabled_reason: null, user_count: 1, attendance_count: 10,
+    },
+  } as unknown as Device
+  const person: DeviceUser = {
+    id: 1, user_key: 'user-one', uid: '7', user_id: '1034', display_name: 'Hamid Khan',
+    cnic_masked: '*****-****567-1', cnic_available: true, identity_complete: true,
+    identity_conflict_code: null, identity_conflict_members: [], identity_conflict_resolved: false,
+    identity_resolution_id: null, shift_worker: false, privilege: 0, present: true, lifecycle_state: 'ACTIVE',
+    row_version: 3, observed_at: '2026-12-04T04:00:00Z', machine_name_preview: 'Hamid Khan-*****-****567-1',
+    current_command_state: null, read_only: false,
+  }
+  const workspaceRoutes = (rows: DeviceUser[] = [person], onStart?: (started: unknown) => void) => (path: string, init?: RequestInit) => {
+    if (path.endsWith('/past-cnics')) {
+      return response({ rows: [{ group_token: 'token-old-a', cnic_masked: '*****-****567-8', count: 212, first_at: '2026-03-03T04:10:00Z', last_at: '2026-11-28T11:00:00Z', display_name: 'Hamid Khan' }] })
+    }
+    if (path.endsWith('/users/user-one/cnic-changes') && init?.method === 'POST') {
+      const started = job({ source: 'MANUAL', status: 'QUEUED', status_text: 'Queued', detail_text: '212 punches are waiting to be corrected.', progress_percent: 0, counts: { total: 212, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 212 } })
+      onStart?.(started)
+      return response({ job: started })
+    }
+    if (path.endsWith('/api/v1/devices/connector-one')) return response(device)
+    if (path.includes('/identity-conflicts')) return response({ unresolved_groups: 0, resolved_groups: 0, raw_duplicate_groups: 0, groups: [] })
+    if (path.includes('/historical-identities')) return response({ totals: { unresolved_events: 0 }, rows: [], unassigned_groups: [] })
+    if (path.includes('/user-deletion-jobs/latest')) return response({ job: null })
+    if (new URL(path, 'https://add.test').pathname === '/api/v2/devices/connector-one/users') {
+      return response({ rows, next_cursor: null, device, identity_integrity: { total_users: 1, with_cnic: 1, missing_cnic: 0, unresolved_duplicate_users: 0 } })
+    }
+    return undefined
+  }
+
+  function Workspace() {
+    const toast = useToast()
+    return <>
+      <UsersView devices={[device]} selectedDeviceId="connector-one" onSelectDevice={() => {}} revision={0} toast={toast} refreshFleet={async () => {}} />
+      {toast.toast && <div data-testid="toast">{toast.toast.text}</div>}
+    </>
+  }
+
+  it('puts the progress card above the directory and a counted CNIC changes tab after History', async () => {
+    const attention = finishedJob({ job_id: 'job-old', status: 'COMPLETED_WITH_ATTENTION', counts: { total: 9, updated: 8, already: 0, not_sent_yet: 0, attention: 1, remaining: 0 } })
+    stubApi({ active: [job({ status: 'PAUSED', status_text: 'Paused', can: { decide: false, pause: false, resume: true, retry: false } })], awaiting: [awaitingJob()], attention: [attention], all: [awaitingJob(), job(), attention] }, workspaceRoutes())
+    render(<Workspace />)
+    const cards = await screen.findByRole('region', { name: 'CNIC changes in progress' })
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs.map((tab) => tab.textContent?.replace(/[\d,+]+$/, ''))).toEqual(['Directory', 'Identity review', 'Historical backlog', 'CNIC changes'])
+    // One waits for a decision, one needs a look.
+    await waitFor(() => expect(tabs[3].textContent).toBe('CNIC changes2'))
+    const directory = await screen.findByRole('article', { name: /Hamid Khan, user 1034/ })
+    expect(cards.compareDocumentPosition(directory) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    fireEvent.click(within(cards).getByRole('button', { name: 'Review and decide' }))
+    expect(tabs[3].getAttribute('aria-selected')).toBe('true')
+    const detail = await screen.findByRole('region', { name: 'Details of the CNIC change for Sana Gul' })
+    expect(within(detail).getByRole('button', { name: 'Same person: correct past attendance' })).toBeTruthy()
+    expect(screen.getByRole('tabpanel').getAttribute('aria-labelledby')).toBe('users-tab-cnic')
+  })
+
+  it('shows no count on the tab when nothing needs the operator', async () => {
+    stubApi({}, workspaceRoutes())
+    render(<Workspace />)
+    await screen.findByRole('article', { name: /Hamid Khan, user 1034/ })
+    expect(screen.getByRole('tab', { name: 'CNIC changes' }).textContent).toBe('CNIC changes')
+    expect(screen.queryByRole('region', { name: 'CNIC changes in progress' })).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: 'CNIC changes' }))
+    expect(await screen.findByText('No CNIC changes yet')).toBeTruthy()
+  })
+
+  it('starts a change by hand from the row menu and jumps to its progress card', async () => {
+    // From then on the server lists the new change as unfinished.
+    const api = stubApi({}, workspaceRoutes([person], (started) => { api.state.active = [started] }))
+    const { fetchMock } = api
+    render(<Workspace />)
+    await screen.findByRole('article', { name: /Hamid Khan, user 1034/ })
+    fireEvent.click(screen.getByLabelText('More actions for Hamid Khan'))
+    const menu = screen.getByRole('group', { name: 'Actions for Hamid Khan' })
+    expect(within(menu).getByText('Past CNICs…')).toBeTruthy()
+    fireEvent.click(within(menu).getByRole('button', { name: 'Past CNICs of Hamid Khan' }))
+    const dialog = screen.getByRole('dialog', { name: 'Past CNICs of Hamid Khan' })
+    fireEvent.click(await within(dialog).findByRole('button', { name: /Correct these punches/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Correct 212 punches' }))
+
+    const cards = await screen.findByRole('region', { name: 'CNIC changes in progress' })
+    expect(within(cards).getByText('212 punches are waiting to be corrected.')).toBeTruthy()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await waitFor(() => expect(document.activeElement).toBe(cards))
+    expect(screen.getByTestId('toast').textContent).toBe('Correcting those punches has started. Progress shows above the directory.')
+    expect(posts(fetchMock, '/users/user-one/cnic-changes')[0].body).toMatchObject({ group_token: 'token-old-a', from_date: null })
+  })
+
+  it('switches Past CNICs off for a person who has no CNIC yet', async () => {
+    stubApi({}, workspaceRoutes([{ ...person, cnic_available: false, cnic_masked: null, identity_complete: false }]))
+    render(<Workspace />)
+    await screen.findByRole('article', { name: /Hamid Khan, user 1034/ })
+    fireEvent.click(screen.getByLabelText('More actions for Hamid Khan'))
+    const entry = screen.getByRole('button', { name: 'Past CNICs of Hamid Khan' }) as HTMLButtonElement
+    expect(entry.disabled).toBe(true)
+    expect(entry.textContent).toContain('Add a CNIC for this person first.')
+  })
+})
