@@ -252,6 +252,45 @@ published to the browser as the `cnic_change` event (topic `users`).
   `{"group_token": ..., "from_date": null, "idempotency_key": ...}`: start a
   `MANUAL` change.
 
+Answers:
+
+- Preview (it changes nothing; like every POST it needs the CSRF token):
+
+  ```json
+  {"current_cnic_masked": "*****-****567-8", "new_cnic_masked": "*****-****567-1",
+   "punches": {"total": 212, "in_oracle": 209, "first_at": "...", "last_at": "..."},
+   "oracle_ready": true, "new_cnic_in_hr": true, "old_cnic_in_hr": false,
+   "other_devices": [{"connector_id": "uuid", "device_name": "LF-ZONE-DIR-05"}],
+   "active_job": null}
+  ```
+
+  `active_job` is the job JSON of this user's unfinished change, if there is
+  one. Oracle is given 5 seconds; when it cannot be asked, `new_cnic_in_hr`
+  and `old_cnic_in_hr` are null and the preview still answers. It refuses
+  with 409 `CNIC_UNCHANGED` when the CNIC is the one the user already has and
+  422 `CNIC_INVALID` when it is not 13 digits.
+- List: `{"rows": [job, ...], "next_cursor": "..." | null}`, `limit` 1 to 100
+  (default 50).
+- Summary: `{"enabled": true, "oracle": {"ready": true, "checked_at": "...",
+  "code": null, "text": null}, "awaiting_decision": 1, "active": 2,
+  "attention": 0, "counts": {"active": 2, "awaiting": 1, "attention": 0,
+  "total": 14}}`. `oracle.ready` is null until Oracle was asked; the summary
+  asks it at most once a minute. `connector_id` narrows the counts to one
+  device.
+- One change: `{"job": job, "items": [attention item, ...], "next_cursor":
+  "..." | null}`, oldest punch first.
+- Decision, pause, resume, retry and the manual start: `{"job": job}`. Sending
+  the same `idempotency_key` again for the same action does nothing a second
+  time and answers the job as it is now; the same key for anything else is
+  refused (`IDEMPOTENCY_KEY_REUSED`).
+- Past CNICs: `{"current_cnic_masked": "...", "rows": [{"cnic_masked": "...",
+  "total": 3, "first_at": "...", "last_at": "...", "display_name": "...",
+  "group_token": "..."}]}`. A token is good for 15 minutes.
+- A refusal: `{"detail": {"code": "CNIC_CHANGE_...", "message": "<plain
+  sentence>"}}` with 409 (the change is not in a state for this action), 404
+  (`CNIC_CHANGE_NOT_FOUND`, `CNIC_CHANGE_USER_NOT_FOUND`) or 422 (a date in
+  the future, a CNIC that is not 13 digits).
+
 Job JSON:
 
 ```json
@@ -303,3 +342,28 @@ Job JSON:
 
 Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
 "Oracle".
+
+## Using it
+
+1. Open the device's Users page and edit the person. Type the new CNIC. The
+   form shows how many punches are saved under the old CNIC and whether HR
+   already has the new one.
+2. Choose "Same person" (the default) to move those punches to the new CNIC,
+   or "A different person now uses this ID" to leave them. Save with your
+   password as usual.
+3. When the machine confirms the edit, a progress card appears. Nothing else
+   is needed: the dashboard corrects the punches in Oracle in the background,
+   and HR's own 5-minute job then builds the attendance.
+4. If the CNIC was changed on the machine itself, the change shows under
+   "CNIC changes" as "Waiting for your decision". Pick one of the two choices.
+5. "Waiting for Oracle" means Oracle did not answer. The dashboard keeps
+   trying by itself; "Try again now" asks at once. "Pause" stops a change
+   and "Resume" continues it. No punch is lost either way.
+6. "Finished, some punches need a look" lists those punches with the reason
+   in plain words. "Try again now" asks Oracle again for the ones that can
+   work now.
+7. If the old CNIC belongs to another employee in HR, the card says how many
+   of that employee's days used the moved punches. Ask HR to resync those days.
+8. To correct punches left under an older CNIC, open the person's row menu,
+   "Past CNICs…", and choose "Correct these punches".
+9. To undo a correction, change the CNIC back the same way.

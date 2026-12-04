@@ -91,8 +91,10 @@ def store(monkeypatch):
     sessions = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False, future=True)
     monkeypatch.setattr("zk_add.db.SessionLocal", sessions)
     cc.reset_oracle_state()
+    cc.recorded_events()  # None kept from another test.
     yield sessions
     cc.reset_oracle_state()
+    cc.recorded_events()
 
 
 def make_connector(db, mac: str = "e0:72:a1:00:00:51", zone: str = "LF-ZONE-SWAT-01",
@@ -1465,7 +1467,10 @@ def test_the_loop_publishes_progress_and_survives_an_error(store, monkeypatch):
         await asyncio.wait_for(cc.cnic_change_loop(stop, publish=publish), timeout=20)
 
     asyncio.run(run())
-    assert published[0][0] == "backend_error" and published[0][1]["code"] == "CNIC_CHANGE_WORKER_ERROR"
+    # First the change recorded before the loop started, then the failed step.
+    assert published[0] == ("cnic_change", {
+        "job_id": job.job_id, "status": "QUEUED", "connector_id": published[0][1]["connector_id"]})
+    assert published[1][0] == "backend_error" and published[1][1]["code"] == "CNIC_CHANGE_WORKER_ERROR"
     assert A not in json.dumps(published)
     assert published[-1] == ("cnic_change", {
         "job_id": job.job_id, "status": "COMPLETED", "connector_id": published[-1][1]["connector_id"]})
@@ -1766,7 +1771,10 @@ def test_the_edit_dialog_preview_counts_from_the_dashboards_own_records(store):
         assert (preview["total"], preview["in_oracle"]) == (2, 1)
         assert preview["first_at"] == ensure_utc(first.device_event_time).isoformat()
         assert preview["last_at"] == ensure_utc(last.device_event_time).isoformat()
-        assert preview["other_devices"] == ["LF-ZONE-DIR-05"]  # Names only; a removed device is left out.
+        # The other machine by name; a removed device is left out.
+        assert preview["other_devices"] == [
+            {"connector_id": other.connector_id, "device_name": "LF-ZONE-DIR-05"}
+        ]
         assert preview["new_cnic_in_hr"] is None and preview["old_cnic_in_hr"] is None
         assert preview["oracle_ready"] is False  # Oracle was not asked yet.
         assert cc.user_preview(db, user, A)["total"] == 0  # The same CNIC: nothing to correct.
@@ -1866,6 +1874,71 @@ def test_the_preview_says_nothing_about_hr_while_the_feature_is_off(store, monke
     assert asyncio.run(cc.preview_oracle(encrypt_cnic(A), B, transport=oracle.transport)) == {
         "new_cnic_in_hr": None, "old_cnic_in_hr": None, "oracle_ready": False}
     assert not oracle.requests
+
+
+# --------------------------------------------------------------------------
+# The operator's idempotency key, and telling the browsers
+# --------------------------------------------------------------------------
+
+
+def test_an_action_with_the_same_key_is_done_once(store):
+    with store() as db:
+        _connector, _user, job, _events = start(db)
+        cc.pause(db, job, ADMIN, request_id="key-pause-1", ip_address="10.0.0.9")
+        db.commit()
+        [row] = audits(store, "CNIC_CHANGE_PAUSED")
+        assert row.request_id == "key-pause-1" and row.ip_address == "10.0.0.9"
+        cc.resume(db, job, ADMIN, request_id="key-resume-1")
+        db.commit()
+        # A late repeat of the first Pause: the change keeps running.
+        assert cc.pause(db, job, ADMIN, request_id="key-pause-1").status == "QUEUED"
+        assert cc.resume(db, job, ADMIN, request_id="key-resume-1").status == "QUEUED"
+        db.commit()
+        assert len(audits(store, "CNIC_CHANGE_PAUSED")) == 1 and len(audits(store, "CNIC_CHANGE_RESUMED")) == 1
+        # The key of one action is refused for another action or another change.
+        for action in (cc.resume, cc.retry):
+            with pytest.raises(cc.CnicChangeError) as reused:
+                action(db, job, ADMIN, request_id="key-pause-1")
+            assert reused.value.code == "IDEMPOTENCY_KEY_REUSED" and reused.value.message
+        with pytest.raises(cc.CnicChangeError) as reused:
+            cc.decide(db, job, "KEEP", None, ADMIN, request_id="key-pause-1")
+        assert reused.value.code == "IDEMPOTENCY_KEY_REUSED"
+        _other, _user2, second, _e = start(db, decision="PENDING", connector=make_connector(
+            db, mac="e0:72:a1:00:00:5a", zone="LF-ZONE-DIR-07", serial=OTHER_SERIAL))
+        with pytest.raises(cc.CnicChangeError) as reused:
+            cc.pause(db, second, ADMIN, request_id="key-pause-1")
+        assert reused.value.code == "IDEMPOTENCY_KEY_REUSED"
+        decided = cc.decide(db, second, "UPDATE", None, ADMIN, request_id="key-decide-1")
+        db.commit()
+        assert decided.status == "QUEUED"
+        # The first answer stands when the same request is sent again, whatever it now says.
+        assert cc.decide(db, second, "KEEP", None, ADMIN, request_id="key-decide-1").decision == "UPDATE"
+        assert [row.request_id for row in audits(store, "CNIC_CHANGE_DECIDED")] == ["key-decide-1"]
+        # Without a key the actions work as before.
+        assert cc.pause(db, second, ADMIN).status == "PAUSED"
+
+
+def test_a_recorded_change_is_kept_for_the_browsers_from_its_commit(store):
+    with store() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A)])
+        db.commit()
+        assert cc.recorded_events() == []
+        snapshot(db, connector, [person(B)])
+        assert cc.recorded_events() == []  # Not saved yet.
+        db.rollback()
+        db.commit()
+        assert cc.recorded_events() == []  # A rolled-back change is never announced.
+        snapshot(db, connector, [person(B)])
+        db.commit()
+        job = db.scalars(select(Job)).one()
+        assert cc.recorded_events() == [
+            {"job_id": job.job_id, "status": "AWAITING_DECISION", "connector_id": connector.connector_id}]
+        assert cc.recorded_events() == []  # Each is given once.
+        # The device's next user list shows the same CNIC: nothing new to tell.
+        snapshot(db, connector, [person(B)])
+        db.commit()
+        assert cc.recorded_events() == []
 
 
 # --------------------------------------------------------------------------

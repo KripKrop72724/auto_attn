@@ -21,6 +21,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
+from test_cnic_change_api import ROOT, act, found_on_the_terminal, refused, saved, signed_in
 from test_cnic_change import (
     A,
     ADMIN,
@@ -367,3 +368,91 @@ def test_a_snapshot_change_and_the_operator_edit_are_recorded_inside_their_trans
         decided = record(db, user_of(db, connector), A, decision="UPDATE", command_id=None)
         db.commit()
         assert decided.id == waiting.id and decided.status == "QUEUED"
+
+
+# --------------------------------------------------------------------------
+# The administrator routes on PostgreSQL
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def pg_api(pg, monkeypatch):
+    def impatient(session):
+        # A request gives up on a row lock quickly, so the busy test is fast.
+        session.execute(text("SET LOCAL lock_timeout = '400ms'"))
+
+    with signed_in(pg, monkeypatch, on_request=impatient) as namespace:
+        yield namespace
+
+
+def test_the_routes_run_a_change_from_the_decision_to_the_end(pg_api):
+    api = pg_api
+    connector, job, events = found_on_the_terminal(api, punches=3)
+    for event in events:
+        api.oracle.hold(event, A)
+    user = user_of(api.db, connector)
+    api.db.commit()
+    counted = api.client.post(
+        f"/api/v2/devices/{connector.connector_id}/users/{user.user_key}/cnic-change-preview",
+        json={"cnic": C}, headers=api.headers,
+    )
+    assert counted.status_code == 200, counted.text
+    assert counted.json()["active_job"]["job_id"] == job.job_id and counted.json()["oracle_ready"] is True
+    decided = act(api, job, "decision", action="UPDATE")
+    assert decided.status_code == 200, decided.text
+    assert decided.json()["job"]["status"] == "QUEUED"
+    assert act(api, job, "decision", action="UPDATE").json()["job"]["status"] == "QUEUED"  # The same request.
+    assert act(api, job, "pause").json()["job"]["status"] == "PAUSED"
+    assert act(api, job, "resume").json()["job"]["status"] == "QUEUED"
+    assert act(api, job, "pause").json()["job"]["status"] == "QUEUED"  # A late repeat pauses nothing.
+    drain(api.oracle)
+    shown = api.client.get(f"{ROOT}/{job.job_id}").json()
+    assert shown["job"]["status"] == "COMPLETED" and shown["job"]["counts"]["updated"] == 3
+    assert shown["items"] == [] and [event_cnic(api.sessions, event) for event in events] == [B, B, B]
+    listed = api.client.get(ROOT, params={"connector_id": connector.connector_id, "state": "all"}).json()
+    assert [row["job_id"] for row in listed["rows"]] == [job.job_id]
+    summary = api.client.get(f"{ROOT}/summary").json()
+    assert summary["active"] == 0 and summary["counts"]["total"] == 1 and summary["oracle"]["ready"] is True
+    refused(act(api, job, "retry", "after-the-end"), 409, "CNIC_CHANGE_CANNOT_RETRY")
+    with api.sessions() as db:
+        actions = [row.action for row in db.scalars(
+            select(AuditEvent).where(AuditEvent.target_id == job.job_id).order_by(AuditEvent.id))]
+    assert actions == [
+        "CNIC_CHANGE_RECORDED", "CNIC_CHANGE_DECIDED", "CNIC_CHANGE_PAUSED", "CNIC_CHANGE_RESUMED",
+        "CNIC_CHANGE_STARTED", "CNIC_CHANGE_COMPLETED",
+    ]
+    # Past CNICs and a change started by hand, on the same person.
+    with api.sessions() as db:
+        leftover = punch(db, db.get(type(connector), connector.id), cnic=A)
+        db.commit()
+    api.oracle.hold(leftover, A)
+    past = api.client.get(f"/api/v2/devices/{connector.connector_id}/users/{user.user_key}/past-cnics").json()
+    assert [row["total"] for row in past["rows"]] == [1]
+    body = {"group_token": past["rows"][0]["group_token"], "from_date": None, "idempotency_key": "pg-manual-0001"}
+    url = f"/api/v2/devices/{connector.connector_id}/users/{user.user_key}/cnic-changes"
+    started = api.client.post(url, json=body, headers=api.headers)
+    assert started.status_code == 200, started.text
+    assert api.client.post(url, json=body, headers=api.headers).json() == started.json() | {
+        "job": api.client.get(f"{ROOT}/{started.json()['job']['job_id']}").json()["job"]}
+    with api.sessions() as db:
+        assert db.scalar(select(func.count(Job.id))) == 2
+    drain(api.oracle)
+    assert event_cnic(api.sessions, leftover) == B
+
+
+def test_a_change_whose_row_is_held_answers_busy_and_works_afterwards(pg_api):
+    api = pg_api
+    _connector, job, _events = found_on_the_terminal(api)
+    api.db.commit()
+    with api.sessions() as holder:
+        holder.execute(select(Job).where(Job.id == job.id).with_for_update())
+        started = time.monotonic()
+        refused(act(api, job, "decision", action="KEEP"), 409, "CNIC_CHANGE_BUSY")
+        assert time.monotonic() - started < 4
+        holder.rollback()
+    assert saved(api, job).status == "AWAITING_DECISION" and not api.published
+    with api.sessions() as db:
+        assert db.scalar(select(func.count(AuditEvent.id)).where(AuditEvent.action == "CNIC_CHANGE_DECIDED")) == 0
+    # The same request, once the row is free.
+    assert act(api, job, "decision", action="KEEP").json()["job"]["status"] == "KEPT"
+
