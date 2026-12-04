@@ -69,6 +69,12 @@ begin
     punch('b3', 3520298765432, '2025-11-06 00:30:00');
     -- Stored under the day before the day its time gives.
     punch('b4', 3520212345678, '2025-11-08 00:20:00', p_stored_day_shift => -1);
+    -- Bystanders on the day b4's time gives (8 Nov), where b4 is not stored:
+    -- one under the new CNIC and one under the old CNIC. That day is not part
+    -- of the change, so neither may be locked or changed in any column.
+    punch('b5', 3520212345671, '2025-11-08 10:00:00', p_serial => 'SYNTH-TERMINAL-02',
+          p_user => '77');
+    punch('b6', 3520212345678, '2025-11-08 11:00:00', p_user => '2000');
     -- Named by the request but never to be changed, each alone on its day.
     punch('c1', 3520212345671, '2025-11-10 18:00:00');
     punch('c2', 3520211111117, '2025-11-10 09:00:00');
@@ -76,6 +82,10 @@ begin
     punch('c4', 3520212345678, '2025-11-12 09:00:00', p_serial => null);
     punch('c5', 3520212345678, '2025-11-13 09:00:00', p_serial => 'SYNTH-TERMINAL-09');
     punch('c6', 3520212345678, '2025-11-14 09:00:00', p_user => '9999');
+    -- Named by the request, not to be changed, and on a day another punch
+    -- (b1) is moved away from. It is the first punch of that day before and
+    -- after, so not one column of it may change, DATASYNC included.
+    punch('c7', 3520212345678, '2025-11-04 06:00:00', p_user => '9999');
     -- SOURCE spelled out as BIOMETRIC: to be moved like a null SOURCE.
     punch('c8', 3520212345678, '2025-11-15 09:00:00', p_source => 'BIOMETRIC');
     -- A bystander nobody names.

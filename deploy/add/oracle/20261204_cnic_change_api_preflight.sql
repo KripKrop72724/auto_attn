@@ -113,7 +113,38 @@ select object_name, procedure_name
    and object_name = 'DBMS_SESSION'
    and procedure_name = 'SLEEP';
 
--- 12. After an install only: how many punches the log records, per change.
+-- 12. HR's sync job. Needed: one row. The new package holds back while
+--     this job is running, so it must be a job of this schema under this
+--     name; otherwise the install stops and nothing is created. A run should
+--     last seconds (LAST_RUN_DURATION): while one is going on, a CNIC change
+--     request answers 500 with oracle_sqlcode -20953 and the dashboard asks
+--     again.
+select job_name, enabled, state, repeat_interval, last_start_date, last_run_duration
+  from user_scheduler_jobs
+ where job_name = 'PR_SYNC_ATTN_FROM_RAW_JOB';
+
+-- 13. Who runs these statements. Needed: both columns say SLIC_HRM. Package
+--     ORDS defines REST routes for the user who runs it, so the install and
+--     the rollback refuse to run for any other user.
+select sys_context('userenv', 'current_user') runs_as,
+       sys_context('userenv', 'current_schema') on_schema
+  from dual;
+
+-- 14. How HR's sync reads punches and marks them as synced (the lines of
+--     its own source that name DATASYNC or lock rows). Nothing is needed
+--     here. It shows whether that sync locks the punches it reads (FOR
+--     UPDATE); if it does not, holding back while the job runs (query 12) is
+--     what keeps a moved punch from being marked as synced by a run that
+--     read it earlier.
+select line, text
+  from user_source
+ where name = 'HR_ATTENDANCE_PKG'
+   and type = 'PACKAGE BODY'
+   and (upper(text) like '%DATASYNC%' or upper(text) like '%FOR UPD%'
+        or upper(text) like '%SYNC_RAW_EVENTS%')
+ order by line;
+
+-- 15. After an install only: how many punches the log records, per change.
 --     Needed before a rollback that should also remove the log: no rows.
 select change_id, requested_by, count(*) punches_moved,
        min(changed_at) first_at, max(changed_at) last_at

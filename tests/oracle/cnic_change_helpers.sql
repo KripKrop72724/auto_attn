@@ -81,6 +81,36 @@
         );
     end http;
 
+    -- The stand-in for the HR sync job: a job of the test schema with that
+    -- name that only sleeps. FRESH makes it new and disabled, RUNNING makes
+    -- it new, starts it and waits until it runs, STOPPED stops it.
+    procedure sync_job(p_state in varchar2) is
+        l_name constant varchar2(200) := c_owner || '.PR_SYNC_ATTN_FROM_RAW_JOB';
+        l_want constant number := case p_state when 'RUNNING' then 1 else 0 end;
+        l_running number;
+    begin
+        if p_state = 'STOPPED' then
+            dbms_scheduler.stop_job(l_name, force => true);
+        else
+            dbms_scheduler.drop_job(l_name, force => true);
+            dbms_scheduler.create_job(
+                job_name => l_name,
+                job_type => 'PLSQL_BLOCK',
+                job_action => 'begin dbms_session.sleep(300); end;',
+                enabled => (p_state = 'RUNNING'),
+                auto_drop => false
+            );
+        end if;
+        for i in 1 .. 600 loop
+            select count(*) into l_running
+              from dba_scheduler_running_jobs r
+             where r.owner = c_owner and r.job_name = 'PR_SYNC_ATTN_FROM_RAW_JOB';
+            exit when l_running = l_want;
+            dbms_session.sleep(0.2);
+        end loop;
+        require(l_running = l_want, 'the test sync job is not ' || lower(p_state));
+    end sync_job;
+
     -- Row count and a hash over every column of every row of one table.
     function table_digest(p_table in varchar2) return varchar2 is
         l_columns varchar2(32767);

@@ -1,7 +1,9 @@
 -- Check blocks for the REST step of the CNIC change install
 -- (run_cnic_change_checks.py). The test schema holds a stand-in for ORDS
 -- (cnic_change_ords_stub.sql) with the existing module in it, and the real
--- install and rollback scripts run unchanged between these steps.
+-- install and rollback scripts run unchanged between these steps: as the
+-- schema's own user with only its own rights, the way APEX runs them. These
+-- check blocks run as the DBA login of the test container.
 
 -- STEP ords_snapshot
 declare
@@ -11,6 +13,20 @@ begin
     :cnic_stamp := other_modules;
     require(:cnic_stamp like '2/%', 'the existing module is not in place: ' || :cnic_stamp);
     dbms_output.put_line('cnic_change_test=snapshot taken');
+end;
+/
+
+-- STEP ords_not_owner
+-- The install and the rollback were just run by the DBA login with the test
+-- schema as its current schema. Package ORDS would work on the DBA's own
+-- schema then, so both must have refused.
+declare
+    -- __CNIC_CHANGE_HELPERS__
+begin
+    require(our_objects = 0, 'an install by another user created something');
+    require(schema_digest(false) = :cnic_before, 'a run by another user changed something');
+    require(other_modules = :cnic_stamp, 'the existing REST module changed');
+    dbms_output.put_line('cnic_change_test=another user was refused');
 end;
 /
 
@@ -124,6 +140,41 @@ begin
     require(schema_digest(false) = :cnic_before,
             'not as before the install: ' || schema_digest(false) || ' / ' || :cnic_before);
     dbms_output.put_line('CNIC_CHANGE_ORDS_PASSED');
+end;
+/
+
+-- STEP ords_break_rest
+-- Make the REST step itself fail: the stand-in refuses the third route,
+-- after the log table, the package and two routes are in place.
+declare
+    -- __CNIC_CHANGE_HELPERS__
+begin
+    execute immediate 'create or replace trigger cnic_test_break_rest'
+        || ' before insert on user_ords_handlers for each row'
+        || ' begin if dbms_lob.instr(:new.source, ''post_change'') > 0 then'
+        || ' raise_application_error(-20999, ''CNIC change test, this route cannot be defined'');'
+        || ' end if; end;';
+    :cnic_before := schema_digest(false);
+    dbms_output.put_line('cnic_change_test=the REST step is set to fail');
+end;
+/
+
+-- STEP ords_rest_undone
+-- The install must have failed at its REST step and removed what it had
+-- created: no module, no package, no log table, everything else as it was.
+declare
+    l_count number;
+    -- __CNIC_CHANGE_HELPERS__
+begin
+    select count(*) into l_count from user_ords_modules m
+     where m.name = 'add_cnic_change' or m.uri_prefix = '/add_cnic_change/';
+    require(l_count = 0, 'the failed REST step left its module behind');
+    require(our_objects = 0, 'the failed REST step left an object behind');
+    require(schema_digest(false) = :cnic_before,
+            'not as before the failed install: ' || schema_digest(false) || ' / ' || :cnic_before);
+    require(other_modules = :cnic_stamp, 'the existing REST module changed');
+    execute immediate 'drop trigger cnic_test_break_rest';
+    dbms_output.put_line('CNIC_CHANGE_ORDS_UNDO_PASSED');
 end;
 /
 
