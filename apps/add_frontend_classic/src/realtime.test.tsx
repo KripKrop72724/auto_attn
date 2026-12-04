@@ -44,6 +44,16 @@ describe('device refresh and stream recovery', () => {
     unmount()
     expect(Stream.latest.close).toHaveBeenCalledOnce()
   })
+  it('treats a CNIC change event as a users update, so the Users page re-reads it', () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', Stream)
+    const topics = vi.fn()
+    renderHook(() => useRealtime(true, topics))
+    act(() => { Stream.latest.onopen?.(); vi.advanceTimersByTime(120) })
+    topics.mockClear()
+    act(() => { Stream.latest.dispatchEvent(new Event('cnic_change')); vi.advanceTimersByTime(120) })
+    expect(topics).toHaveBeenLastCalledWith(new Set(['users']))
+  })
   it('does not resync a healthy stream on every tick or focus, but keeps a once-a-minute safety net', () => {
     vi.useFakeTimers()
     vi.stubGlobal('EventSource', Stream)

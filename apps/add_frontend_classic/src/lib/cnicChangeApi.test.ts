@@ -1,0 +1,170 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../api'
+import {
+  decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, hideCnic, listCnicChanges,
+  listPastCnics, normalizeCnicChangeJob, normalizeCnicChangePreview, ORACLE_NOT_READY_TEXT, pauseCnicChange,
+  previewCnicChange, resumeCnicChange, retryCnicChange, startManualCnicChange,
+} from './cnicChangeApi'
+
+const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+  status, headers: { 'Content-Type': 'application/json' },
+})
+
+function stubFetch(body: unknown = {}) {
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => response(body))
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+const call = (fetchMock: ReturnType<typeof stubFetch>, index = 0) => {
+  const [input, init] = fetchMock.mock.calls[index]
+  return { path: String(input), method: init?.method || 'GET', body: init?.body ? JSON.parse(String(init.body)) : undefined }
+}
+
+describe('CNIC change API', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('hides a full CNIC that slips into an answer, keeping the last four digits', () => {
+    expect(hideCnic('3520212345678')).toBe('*****-****567-8')
+    expect(hideCnic('Hamid-35202-1234567-8 (old)')).toBe('Hamid-*****-****567-8 (old)')
+    expect(hideCnic('id 35202123456789012')).toBe('id *************9012')
+    expect(hideCnic('*****-****567-8')).toBe('*****-****567-8')
+    expect(hideCnic('120 of 212 punches')).toBe('120 of 212 punches')
+  })
+
+  it('reads a job that has only its id, and works out what it can do from the status', () => {
+    const job = normalizeCnicChangeJob({ job_id: 'job-one', status: 'WAITING_ORACLE' })
+    expect(job).toMatchObject({
+      job_id: 'job-one', status: 'WAITING_ORACLE', status_text: '', waiting: null, from_date: null,
+      counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 },
+      oracle: { new_cnic_in_hr: null, old_cnic_in_hr: null, old_employee_days: 0 },
+      can: { decide: false, pause: true, resume: false, retry: true },
+    })
+    expect(normalizeCnicChangeJob({ status: 'RUNNING' })).toBeNull()
+    expect(normalizeCnicChangeJob(null)).toBeNull()
+  })
+
+  it('keeps the server\'s own permissions, bounds the progress and masks every text', () => {
+    const job = normalizeCnicChangeJob({
+      job_id: 'job-one', status: 'RUNNING', progress_percent: 140, old_cnic_masked: '3520212345678',
+      detail_text: 'Moving 3520212345678', user: { user_key: 'user-1', user_id: '1034', display_name: 'Hamid 3520212345678' },
+      counts: { total: 10, updated: 4 }, can: { pause: false },
+    })
+    expect(job?.progress_percent).toBe(100)
+    expect(job?.can).toEqual({ decide: false, pause: false, resume: false, retry: false })
+    expect(job?.counts.remaining).toBe(6)
+    expect(JSON.stringify(job)).not.toMatch(/\d{13}/)
+    expect(job?.old_cnic_masked).toBe('*****-****567-8')
+  })
+
+  it('reads the preview whether its numbers are flat or grouped', () => {
+    const flat = normalizeCnicChangePreview({
+      total: 212, in_oracle: 208, first_at: '2026-03-03T04:00:00Z', last_at: '2026-12-01T04:00:00Z',
+      new_cnic_in_hr: false, old_cnic_in_hr: null, oracle_ready: true,
+      other_devices: [{ connector_id: 'c2', device_name: 'LF-ZONE-SWAT-02' }, 'BLD9-01', { connector_id: 'c3' }],
+    })
+    expect(flat).toMatchObject({ total: 212, in_oracle: 208, new_cnic_in_hr: false, old_cnic_in_hr: null, oracle_ready: true })
+    expect(flat.other_devices.map((item) => item.device_name)).toEqual(['LF-ZONE-SWAT-02', 'BLD9-01'])
+    const grouped = normalizeCnicChangePreview({
+      punches: { total: 3, in_oracle: 1, first_at: '2026-03-03T04:00:00Z' }, oracle: { new_cnic_in_hr: true, ready: false },
+    })
+    expect(grouped).toMatchObject({ total: 3, in_oracle: 1, new_cnic_in_hr: true, oracle_ready: false, other_devices: [] })
+    expect(normalizeCnicChangePreview(undefined)).toMatchObject({ total: 0, new_cnic_in_hr: null, oracle_ready: null })
+  })
+
+  it('sends the typed CNIC in the body of the preview, never in the address', async () => {
+    const fetchMock = stubFetch({ total: 1 })
+    await previewCnicChange('connector-one', 'user-one', '3520212345671')
+    const sent = call(fetchMock)
+    expect(sent.path).toBe('/api/v2/devices/connector-one/users/user-one/cnic-change-preview')
+    expect(sent.method).toBe('POST')
+    expect(sent.body).toEqual({ cnic: '3520212345671' })
+  })
+
+  it('lists, pages and reads changes on the documented routes', async () => {
+    const fetchMock = stubFetch({ rows: [{ job_id: 'job-one', status: 'RUNNING' }, { nope: true }], next_cursor: 41 })
+    const list = await listCnicChanges({ connectorId: 'connector-one', state: 'active', limit: 20, cursor: 60 })
+    expect(call(fetchMock).path).toBe('/api/v2/cnic-changes?connector_id=connector-one&state=active&limit=20&cursor=60')
+    expect(list.rows.map((job) => job.job_id)).toEqual(['job-one'])
+    expect(list.next_cursor).toBe(41)
+
+    await listCnicChanges({ connectorId: 'connector-one' })
+    expect(call(fetchMock, 1).path).toBe('/api/v2/cnic-changes?connector_id=connector-one&state=all')
+
+    await fetchCnicChangeSummary()
+    expect(call(fetchMock, 2).path).toBe('/api/v2/cnic-changes/summary')
+  })
+
+  it('reads one change with its punches, wrapped or flat', async () => {
+    const item = { event_time: '2026-03-03T04:14:00Z', punch: '0', state: 'NEEDS_REVIEW', code: 'OTHER_CNIC', text: 'Oracle holds a different CNIC for this punch.' }
+    const fetchMock = stubFetch({ job: { job_id: 'job-one', status: 'COMPLETED_WITH_ATTENTION' }, items: [item], next_cursor: 'abc' })
+    const wrapped = await fetchCnicChange('job-one', { cursor: 'p2' })
+    expect(call(fetchMock).path).toBe('/api/v2/cnic-changes/job-one?cursor=p2')
+    expect(wrapped.job.status).toBe('COMPLETED_WITH_ATTENTION')
+    expect(wrapped.items).toEqual([item])
+    expect(wrapped.next_cursor).toBe('abc')
+
+    stubFetch({ job_id: 'job-two', status: 'RUNNING', items: [item] })
+    const flat = await fetchCnicChange('job-two')
+    expect(flat.job.job_id).toBe('job-two')
+    expect(flat.items).toHaveLength(1)
+
+    stubFetch({ ok: true })
+    await expect(fetchCnicChange('job-three')).rejects.toBeInstanceOf(ApiError)
+  })
+
+  it('posts decisions and controls with an idempotency key', async () => {
+    const fetchMock = stubFetch({ job: { job_id: 'job-one', status: 'QUEUED' } })
+    const decided = await decideCnicChange('job-one', { action: 'UPDATE', from_date: '2026-03-01', idempotency_key: 'key-1' })
+    expect(decided?.status).toBe('QUEUED')
+    expect(call(fetchMock)).toEqual({
+      path: '/api/v2/cnic-changes/job-one/decision', method: 'POST',
+      body: { action: 'UPDATE', from_date: '2026-03-01', idempotency_key: 'key-1' },
+    })
+    await pauseCnicChange('job-one', 'key-2')
+    await resumeCnicChange('job-one', 'key-3')
+    await retryCnicChange('job-one', 'key-4')
+    expect([1, 2, 3].map((index) => call(fetchMock, index))).toEqual([
+      { path: '/api/v2/cnic-changes/job-one/pause', method: 'POST', body: { idempotency_key: 'key-2' } },
+      { path: '/api/v2/cnic-changes/job-one/resume', method: 'POST', body: { idempotency_key: 'key-3' } },
+      { path: '/api/v2/cnic-changes/job-one/retry', method: 'POST', body: { idempotency_key: 'key-4' } },
+    ])
+  })
+
+  it('lists past CNICs and starts a change by hand for one of them', async () => {
+    const fetchMock = stubFetch({
+      current_cnic_masked: '*****-****567-1',
+      rows: [
+        { group_token: 'signed-token-1764830000000', cnic_masked: '*****-****567-8', count: 212, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan' },
+        { cnic_masked: 'no token' },
+      ],
+    })
+    const past = await listPastCnics('connector-one', 'user-one')
+    expect(call(fetchMock).path).toBe('/api/v2/devices/connector-one/users/user-one/past-cnics')
+    // The signed token goes back exactly as it came.
+    expect(past.rows).toEqual([{
+      group_token: 'signed-token-1764830000000', cnic_masked: '*****-****567-8', count: 212,
+      first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan',
+    }])
+    expect(past.current_cnic_masked).toBe('*****-****567-1')
+
+    await startManualCnicChange('connector-one', 'user-one', { group_token: 'signed-token-1764830000000', from_date: null, idempotency_key: 'key-5' })
+    expect(call(fetchMock, 1)).toEqual({
+      path: '/api/v2/devices/connector-one/users/user-one/cnic-changes', method: 'POST',
+      body: { group_token: 'signed-token-1764830000000', from_date: null, idempotency_key: 'key-5' },
+    })
+  })
+
+  it('turns refusals into plain sentences', () => {
+    const refusal = (status: number, message: string, code: string | null = null) => new ApiError(status, message, {}, null, code)
+    expect(explainCnicChangeError(refusal(409, 'whatever', 'ALREADY_DECIDED'))).toBe('Someone has already decided this change.')
+    // FastAPI may send the code as the whole detail.
+    expect(explainCnicChangeError(refusal(409, 'NOT_PAUSED'))).toBe('This change is not paused, so there is nothing to resume.')
+    expect(explainCnicChangeError(refusal(409, 'x', 'ORACLE_NOT_READY'))).toBe(ORACLE_NOT_READY_TEXT)
+    expect(explainCnicChangeError(refusal(409, 'The start date is before the first punch.', 'SOMETHING_NEW'))).toBe('The start date is before the first punch.')
+    expect(explainCnicChangeError(refusal(409, 'SOMETHING_NEW'), 'Could not save.')).toBe('Could not save.')
+    expect(explainCnicChangeError(refusal(404, 'Not Found'))).toBe('This is no longer in the dashboard. Refresh and try again.')
+    expect(explainCnicChangeError(refusal(503, 'Request failed (503)'))).toBe('The dashboard is busy right now. Try again in a moment.')
+    expect(explainCnicChangeError(new TypeError('Failed to fetch'))).toBe('The dashboard could not be reached. Check the connection and try again.')
+    expect(explainCnicChangeError(refusal(400, 'CNIC 3520212345678 is not valid.'))).toBe('CNIC *****-****567-8 is not valid.')
+  })
+})
