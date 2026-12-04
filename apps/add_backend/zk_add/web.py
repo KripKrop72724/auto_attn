@@ -3787,6 +3787,8 @@ async def update_user_v2(
             idempotency_key=body.idempotency_key,
             actor=context.username,
             reason=body.reason,
+            # Used only when the CNIC is replaced (docs/cnic-change.md).
+            past_attendance=body.past_attendance,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -7985,3 +7987,19 @@ app.router.routes.extend(provisioning_router.routes)
 app.router.routes.extend(attendance_repair_router.routes)
 app.router.routes.extend(installer_router.routes)
 install_error_handlers(app)
+
+# CNIC change (docs/cnic-change.md) is one more additive router. It is built
+# with this module's session, CSRF and device look-up, so its routes sign in
+# exactly like the routes above (and a test that replaces get_db replaces it
+# for them too).
+from zk_add import cnic_change_api  # noqa: E402
+
+app.router.routes.extend(
+    cnic_change_api.build_router(
+        require_admin=require_admin,
+        require_admin_mutation=require_admin_mutation,
+        connector_or_404=connector_or_404,
+        client_ip=client_ip,
+        dependency_overrides_provider=app,
+    ).routes
+)

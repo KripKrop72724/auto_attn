@@ -23,6 +23,10 @@ docs/cnic-change.md is the design contract; this module is the dashboard side.
   delivery. It is left pending and asked again a little later; Oracle then
   answers UPDATED. This keeps this feature from holding back or quarantining
   a punch the existing delivery was about to send.
+* Telling the browsers. The worker loop publishes the ``cnic_change`` event
+  for every step, and also for a change recorded by a device message or a
+  user update, once that transaction has committed (``recorded_events``). The
+  API publishes its own actions itself (zk_add/cnic_change_api.py).
 * Oracle not ready. When the feature is switched off, the Oracle side is not
   installed (404), the sign-in is refused (401/403) or the capability check
   fails, no job is touched. ``oracle_status`` gives the one shared reason, and
@@ -35,6 +39,7 @@ logs carry job IDs and counts, audit rows carry masked CNICs.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as day_time, timedelta, timezone
 import hashlib
@@ -50,6 +55,7 @@ from uuid import uuid4
 
 import httpx
 from sqlalchemy import DateTime, and_, func, literal, or_, select
+from sqlalchemy import event as sa_event
 from sqlalchemy.orm import Session, object_session
 
 from zk_add.audit import append_audit
@@ -58,6 +64,7 @@ from zk_add.db import database_busy, session_scope
 from zk_add.models import (
     AttendanceEvent,
     AuditChainHead,
+    AuditEvent,
     CnicChangeItem as Item,
     CnicChangeJob as Job,
     Connector,
@@ -163,6 +170,11 @@ ERROR_TEXT = {
     "CNIC_CHANGE_USER_NOT_ACTIVE": "This person is no longer on the machine.",
     "CNIC_CHANGE_NO_CNIC": "This person has no CNIC on the machine yet.",
     "CNIC_INVALID": "A CNIC has exactly 13 digits.",
+    "CNIC_UNCHANGED": "This person already has this CNIC.",
+    "CNIC_CHANGE_NO_MACHINE": "This device has no machine yet, so it has no people.",
+    "CNIC_CHANGE_USER_NOT_FOUND": "This person was not found on this machine.",
+    "CNIC_CHANGE_BUSY": "The dashboard is busy with this change right now. Try again in a few seconds.",
+    "IDEMPOTENCY_KEY_REUSED": "This request was already used for something else. Try again.",
     "CNIC_CHANGE_TOKEN_INVALID": "This list is out of date. Open Past CNICs again.",
     "CNIC_CHANGE_TOKEN_EXPIRED": "This list has expired. Open Past CNICs again.",
     "CNIC_CHANGE_NOT_RECORDED": "The dashboard could not start this change. Try again.",
@@ -239,7 +251,7 @@ def record_change(
     try:
         # A savepoint: a failure in here cannot undo the user update around it.
         with session.begin_nested():
-            return _record(
+            job = _record(
                 session,
                 user=user,
                 old=(old_cnic_encrypted, old_cnic_lookup_hash, old_cnic_last4),
@@ -269,6 +281,49 @@ def record_change(
                 "CNIC change failure could not be audited error=%s", type(audit_exc).__name__
             )
         return None
+    if job is not None:
+        _announce_after_commit(session, job)
+    return job
+
+
+# Changes recorded inside another transaction (a user list from the device, the
+# result of a user update) are told to the browser by the worker loop, once
+# that transaction has committed. Nothing extra is sent from the device
+# message path itself.
+_RECORDED: deque[dict] = deque(maxlen=1000)
+
+
+def _announce_after_commit(session: Session, job: Job) -> None:
+    """Keep the job's browser event for the worker loop, from the moment this commits.
+
+    A transaction that is rolled back announces nothing, also not at a later
+    commit of the same session.
+    """
+    try:
+        event = _event(session, job)
+        pending = [event]
+
+        def _keep(_session) -> None:
+            if pending:
+                _RECORDED.append(pending.pop())
+
+        def _drop(_session) -> None:
+            pending.clear()
+
+        sa_event.listen(session, "after_commit", _keep, once=True)
+        sa_event.listen(session, "after_rollback", _drop, once=True)
+    except Exception as exc:  # Telling the browser never fails the update around it.
+        logger.warning("CNIC change event could not be kept error=%s", type(exc).__name__)
+
+
+def recorded_events() -> list[dict]:
+    """Browser events of the changes recorded since the last call, each given once."""
+    events: list[dict] = []
+    while True:
+        try:
+            events.append(_RECORDED.popleft())
+        except IndexError:
+            return events
 
 
 def _record(
@@ -443,7 +498,8 @@ def _adopt(
 
 
 def _decide(
-    session: Session, job: Job, action: str, from_date: date | None, actor: str, now: datetime
+    session: Session, job: Job, action: str, from_date: date | None, actor: str, now: datetime,
+    *, request_id: str | None = None, ip_address: str | None = None,
 ) -> None:
     job.decision = action
     job.decided_by = actor[:120]
@@ -456,7 +512,9 @@ def _decide(
         job.status = "KEPT"
         job.finished_at = now
         job.next_attempt_at = None
-    _audit(session, job, "CNIC_CHANGE_DECIDED", actor)
+    _audit(
+        session, job, "CNIC_CHANGE_DECIDED", actor, request_id=request_id, ip_address=ip_address
+    )
 
 
 def _lock_audit_first(session: Session) -> None:
@@ -493,9 +551,37 @@ def _audit_values(job: Job, action: str, extra: dict | None = None) -> dict:
 
 
 def _audit(
-    session: Session, job: Job, action: str, actor: str, *, extra: dict | None = None
+    session: Session, job: Job, action: str, actor: str, *, extra: dict | None = None,
+    request_id: str | None = None, ip_address: str | None = None,
 ) -> None:
-    append_audit(session, actor=(actor or "system")[:120], **_audit_values(job, action, extra))
+    """One audit row. ``request_id`` is the operator's idempotency key, when there is one."""
+    append_audit(
+        session, actor=(actor or "system")[:120], request_id=request_id, ip_address=ip_address,
+        **_audit_values(job, action, extra),
+    )
+
+
+def _same_request(session: Session, job: Job, action: str, request_id: str | None) -> bool:
+    """True when this very request was already carried out.
+
+    The operator's idempotency key is saved as the request ID of the audit row
+    the action wrote. The same key for the same change and action is a repeat
+    (a double click, a retry after a lost answer): nothing is done again. The
+    same key for anything else is refused. Called with the job row locked.
+    """
+    if not request_id:
+        return False
+    row = session.scalar(
+        select(AuditEvent)
+        .where(AuditEvent.request_id == request_id)
+        .order_by(AuditEvent.id.desc())
+        .limit(1)
+    )
+    if row is None:
+        return False
+    if row.target_type != "cnic_change" or row.target_id != job.job_id or row.action != action:
+        raise CnicChangeError("IDEMPOTENCY_KEY_REUSED")
+    return True
 
 
 def _write_worker_audits(job_id: str, rows: list[dict]) -> None:
@@ -1590,6 +1676,10 @@ async def cnic_change_loop(stop: asyncio.Event, publish=None) -> None:
     while not stop.is_set():
         step = Step()
         try:
+            if publish is not None:
+                # Changes recorded by a device message or a user update since the last step.
+                for event in recorded_events():
+                    await publish("cnic_change", event)
             step = await advance_once()
             errors = 0
             if publish is not None:
@@ -1625,6 +1715,9 @@ async def cnic_change_loop(stop: asyncio.Event, publish=None) -> None:
 
 # --------------------------------------------------------------------------
 # Operator actions (the API layer checks the session and CSRF, and commits)
+#
+# ``request_id`` is the operator's idempotency key: the same key for the same
+# action on the same change does nothing the second time.
 # --------------------------------------------------------------------------
 
 
@@ -1643,12 +1736,15 @@ def find_job(session: Session, job_id: str) -> Job | None:
 
 
 def decide(
-    session: Session, job: Job, action: str, from_date: date | None, actor: str
+    session: Session, job: Job, action: str, from_date: date | None, actor: str,
+    *, request_id: str | None = None, ip_address: str | None = None,
 ) -> Job:
     """The operator's answer for a change found on the terminal."""
     job = _locked(session, job)
     if action not in {"UPDATE", "KEEP"}:
         raise CnicChangeError("CNIC_CHANGE_INVALID_ACTION")
+    if _same_request(session, job, "CNIC_CHANGE_DECIDED", request_id):
+        return job
     if job.status != "AWAITING_DECISION":
         if job.decision == action and job.status != "SUPERSEDED":
             return job  # The same answer again.
@@ -1656,14 +1752,20 @@ def decide(
     now = utc_now()
     if action == "UPDATE" and from_date is not None and from_date > now.astimezone(PKT).date():
         raise CnicChangeError("CNIC_CHANGE_INVALID_DATE")
-    _decide(session, job, action, from_date if action == "UPDATE" else None, actor, now)
+    _decide(
+        session, job, action, from_date if action == "UPDATE" else None, actor, now,
+        request_id=request_id, ip_address=ip_address,
+    )
     session.flush()
     return job
 
 
-def pause(session: Session, job: Job, actor: str) -> Job:
+def pause(
+    session: Session, job: Job, actor: str,
+    *, request_id: str | None = None, ip_address: str | None = None,
+) -> Job:
     job = _locked(session, job)
-    if job.status == "PAUSED":
+    if _same_request(session, job, "CNIC_CHANGE_PAUSED", request_id) or job.status == "PAUSED":
         return job
     if job.status not in WORKABLE:
         raise CnicChangeError("CNIC_CHANGE_CANNOT_PAUSE")
@@ -1672,14 +1774,17 @@ def pause(session: Session, job: Job, actor: str) -> Job:
     job.next_attempt_at = job.lease_owner = job.lease_expires_at = None
     job.wait_code = job.wait_message = job.wait_since = None
     job.updated_at = now
-    _audit(session, job, "CNIC_CHANGE_PAUSED", actor)
+    _audit(session, job, "CNIC_CHANGE_PAUSED", actor, request_id=request_id, ip_address=ip_address)
     session.flush()
     return job
 
 
-def resume(session: Session, job: Job, actor: str) -> Job:
+def resume(
+    session: Session, job: Job, actor: str,
+    *, request_id: str | None = None, ip_address: str | None = None,
+) -> Job:
     job = _locked(session, job)
-    if job.status in WORKABLE:
+    if _same_request(session, job, "CNIC_CHANGE_RESUMED", request_id) or job.status in WORKABLE:
         return job
     if job.status != "PAUSED":
         raise CnicChangeError("CNIC_CHANGE_CANNOT_RESUME")
@@ -1687,7 +1792,7 @@ def resume(session: Session, job: Job, actor: str) -> Job:
     job.status = "RUNNING" if job.frozen_at else "QUEUED"
     job.next_attempt_at = job.updated_at = now
     job.attempt_count = 0
-    _audit(session, job, "CNIC_CHANGE_RESUMED", actor)
+    _audit(session, job, "CNIC_CHANGE_RESUMED", actor, request_id=request_id, ip_address=ip_address)
     session.flush()
     return job
 
@@ -1711,9 +1816,14 @@ def _reopen_refusal(session: Session, job: Job) -> str | None:
     return "CNIC_CHANGE_NEWER_CHANGE" if newer is not None else None
 
 
-def retry(session: Session, job: Job, actor: str) -> Job:
+def retry(
+    session: Session, job: Job, actor: str,
+    *, request_id: str | None = None, ip_address: str | None = None,
+) -> Job:
     """"Try again now": clear the wait and ask again for punches that may now work."""
     job = _locked(session, job)
+    if _same_request(session, job, "CNIC_CHANGE_RETRIED", request_id):
+        return job
     if job.status == "PAUSED":
         raise CnicChangeError("CNIC_CHANGE_PAUSED")
     if job.status == "COMPLETED_WITH_ATTENTION":
@@ -1750,7 +1860,7 @@ def retry(session: Session, job: Job, actor: str) -> Job:
     job.attempt_count = 0
     job.next_attempt_at = job.updated_at = now
     _refresh_counters(session, job)
-    _audit(session, job, "CNIC_CHANGE_RETRIED", actor)
+    _audit(session, job, "CNIC_CHANGE_RETRIED", actor, request_id=request_id, ip_address=ip_address)
     session.flush()
     # A shared "Oracle side not ready" is asked again now, not in a minute.
     _expire_capabilities()
@@ -2072,13 +2182,28 @@ def user_preview(session: Session, user: DeviceUser, new_cnic: str) -> dict:
             Connector.removed_at.is_(None),
         )
     ).all()
-    names = {
-        device_code(connector)
-        for connector, serial in others
-        if not (zkt.serial and serial == zkt.serial)  # A backup board of this same machine.
-    }
-    answer["other_devices"] = sorted(name for name in names if name)
+    named: dict[str, str] = {}
+    for connector, serial in others:
+        if zkt.serial and serial == zkt.serial:
+            continue  # A backup board of this same machine.
+        name = device_code(connector)
+        if name:
+            named.setdefault(connector.connector_id, name)
+    answer["other_devices"] = [
+        {"connector_id": connector_id, "device_name": name}
+        for connector_id, name in sorted(named.items(), key=lambda item: (item[1], item[0]))
+    ]
     return answer
+
+
+def unfinished_job(session: Session, user: DeviceUser) -> Job | None:
+    """The user's change that has not finished yet, if there is one."""
+    return session.scalar(
+        select(Job)
+        .where(Job.device_user_id == user.id, Job.status.in_(UNFINISHED))
+        .order_by(Job.id.desc())
+        .limit(1)
+    )
 
 
 def _sign_group(user_key: str, cnic_hash: str, expires: int) -> str:
@@ -2157,6 +2282,8 @@ def start_manual(
     if idempotency_key:
         replay = session.scalar(select(Job).where(Job.idempotency_key == idempotency_key))
         if replay is not None:
+            if replay.device_user_id != user.id:
+                raise CnicChangeError("IDEMPOTENCY_KEY_REUSED")
             return replay
     if user.lifecycle_state != "ACTIVE":
         raise CnicChangeError("CNIC_CHANGE_USER_NOT_ACTIVE")
