@@ -5,7 +5,7 @@ manual-approval triggers on the punch and outbox tables) exist only in
 PostgreSQL. These tests install the same guard functions production runs.
 """
 
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
 from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from test_cnic_change_api import ROOT, act, found_on_the_terminal, refused, saved, signed_in
+from test_cnic_change_resilience import StubbornOracle, refused_400, run_until_finished
 from test_cnic_change import (
     A,
     ADMIN,
@@ -33,7 +34,9 @@ from test_cnic_change import (
     FakeOracle,
     assert_counters,
     drain,
+    edit,
     event_cnic,
+    forget_other_tests,
     items_of,
     make_connector,
     make_due,
@@ -44,6 +47,7 @@ from test_cnic_change import (
     snapshot,
     start,
     step,
+    succeed,
     user_of,
 )
 from zk_add import cnic_change as cc
@@ -54,6 +58,7 @@ from zk_add.models import (
     AttendanceRecoveryItem,
     AttendanceRecoveryJob,
     AttendanceSafeRepairDecision,
+    AuditChainHead,
     AuditEvent,
     CnicChangeItem as Item,
     CnicChangeJob as Job,
@@ -124,10 +129,10 @@ def pg(monkeypatch):
         install_delivery_guards(engine)
         sessions = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
         monkeypatch.setattr("zk_add.db.SessionLocal", sessions)
-        cc.reset_oracle_state()
+        forget_other_tests()
         yield sessions
     finally:
-        cc.reset_oracle_state()
+        forget_other_tests()
         engine.dispose()
         with admin.begin() as connection:
             connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
@@ -370,6 +375,225 @@ def test_a_snapshot_change_and_the_operator_edit_are_recorded_inside_their_trans
         assert decided.id == waiting.id and decided.status == "QUEUED"
 
 
+def test_a_punch_acknowledged_while_oracle_is_asked_is_corrected_in_oracle_too(pg, monkeypatch):
+    from zk_add import worker
+
+    oracle = FakeOracle()
+    with pg() as db:
+        connector, _user, job, _events = start(db)
+        queued = punch(db, connector, status="PENDING")
+        outbox_pk = db.scalar(select(OrdsOutbox.id).where(OrdsOutbox.attendance_event_id == queued.id))
+        db.commit()
+    real = oracle._move
+
+    def delivered_meanwhile(body, item):
+        answer = real(body, item)  # Oracle does not have the punch yet.
+        with pg() as db:
+            # The delivery worker claims the punch, sends it with the old CNIC
+            # and saves Oracle's 201, all while this request is on its way.
+            row = db.get(OrdsOutbox, outbox_pk)
+            row.status, row.attempt_count, row.last_attempt_at = "IN_FLIGHT", 1, utc_now()
+            db.commit()
+            worker.apply_ords_delivery_result(
+                db, claimed_id=outbox_pk, status=201, body={"success": True},
+                transport_error=None, response_parsed=True, delivered_cnic=A,
+            )
+            db.commit()
+            oracle.hold(db.get(AttendanceEvent, queued.id), A)
+        return answer
+
+    monkeypatch.setattr(oracle, "_move", delivered_meanwhile)
+    step(oracle)
+    waiting = assert_counters(pg, job)
+    # Not finished with "will be sent with the new CNIC": it was sent, with the old one.
+    assert waiting.status == "RUNNING" and (waiting.remaining, waiting.local_updated) == (1, 0)
+    assert event_cnic(pg, queued) == A and oracle.rows[queued.event_uid]["cnic"] == A
+    [left] = items_of(pg, job)
+    assert (left.state, left.result_code) == ("PENDING", "DELIVERED")
+    with pg() as db:
+        assert db.get(AttendanceEvent, queued.id).ords_status == "ACKED"
+    monkeypatch.setattr(oracle, "_move", real)
+    make_due(pg, job)
+    drain(oracle)
+    done = assert_counters(pg, job)
+    assert done.status == "COMPLETED" and (done.oracle_updated, done.local_updated) == (1, 0)
+    assert event_cnic(pg, queued) == B and oracle.rows[queued.event_uid]["cnic"] == B
+
+
+def test_a_busy_audit_chain_while_recording_leaves_the_update_around_it_whole(pg, monkeypatch):
+    with pg() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(B)])
+        user_pk = user_of(db, connector).id
+        db.commit()
+    real = cc._record
+
+    def broken(session, **_kwargs):
+        raise RuntimeError("not the database")
+
+    for name, record_function, waits in (("Hamid Khan", real, 1), ("Hameed Khan", broken, 1)):
+        monkeypatch.setattr(cc, "_record", record_function)
+        with pg() as holder, pg() as db:
+            # Another transaction holds the audit chain longer than this one waits for a lock.
+            holder.scalar(select(AuditChainHead).where(AuditChainHead.id == 1).with_for_update())
+            db.execute(text("SET LOCAL lock_timeout = '400ms'"))
+            user = db.get(DeviceUser, user_pk)
+            user.display_name = name  # The update the recording is part of.
+            started = time.monotonic()
+            assert record(db, user, A, source="TERMINAL", decision="PENDING") is None
+            # It waited for the audit chain once, not a second time for a failure row.
+            assert time.monotonic() - started < 0.4 * (waits + 1)
+            # The transaction around it is not broken: it reads, writes and commits.
+            assert db.scalar(text("SELECT 1")) == 1
+            db.commit()
+            holder.rollback()
+        with pg() as db:
+            assert db.get(DeviceUser, user_pk).display_name == name
+            assert db.scalar(select(func.count(Job.id))) == 0
+    monkeypatch.setattr(cc, "_record", real)
+    # Both were kept, and the worker loop records the change once the chain is free.
+    assert len(cc._UNRECORDED) == 2
+    assert cc.record_missed() == 1 and not cc._UNRECORDED
+    with pg() as db:
+        job = db.scalars(select(Job)).one()
+        assert (job.source, job.status) == ("TERMINAL", "AWAITING_DECISION")
+        assert job.old_cnic_lookup_hash == cnic_lookup(A)
+
+
+def test_a_lost_answer_and_a_third_cnic_end_in_oracle_and_try_again_is_one_statement(pg, monkeypatch):
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 2)
+    oracle = FakeOracle()
+    with pg() as db:
+        connector, user, first, events = start(db, punches=3, in_oracle=oracle)
+        elsewhere = punch(db, connector)
+        oracle.hold(elsewhere, "3520299999999")  # A CNIC no change of the dashboard wrote.
+        user_pk = user.id
+        db.commit()
+    oracle.lose_next_answer = True  # Oracle moved two punches; the answer never arrived.
+    assert step(oracle).reason == "ORDS_UNAVAILABLE"
+    with pg() as db:
+        user = db.get(DeviceUser, user_pk)
+        set_cnic(user, C)
+        second = record(db, user, B)
+        db.commit()
+        assert db.get(Job, first.id).status == "SUPERSEDED"
+        assert second.from_hashes == [cnic_lookup(B), cnic_lookup(A)]
+    drain(oracle)
+    done = assert_counters(pg, second)
+    assert done.status == "COMPLETED_WITH_ATTENTION"
+    assert (done.total_items, done.oracle_updated, done.needs_review) == (4, 3, 1)
+    assert [oracle.rows[event.event_uid]["cnic"] for event in events] == [C, C, C]
+    assert [event_cnic(pg, event) for event in events] == [C, C, C]
+    assert event_cnic(pg, elsewhere) == A
+    with pg() as db:
+        # "Try again now" on the one punch that needs a look: one UPDATE, whatever the number.
+        row = db.get(Job, second.id)
+        cc.retry(db, row, ADMIN)
+        db.commit()
+        [again] = [item for item in db.scalars(select(Item).where(Item.job_id == second.id)) if item.state == "PENDING"]
+        assert (again.result_code, again.attempt_count, again.settled_at) == (None, 0, None)
+    drain(oracle)
+    assert assert_counters(pg, second).status == "COMPLETED_WITH_ATTENTION"
+    assert event_cnic(pg, elsewhere) == A
+
+
+def test_each_cnic_from_its_own_first_day_still_starts_from_the_cnic_index(pg):
+    with pg() as db:
+        connector, _user, job, _events = start(db)
+        zkt_id = connector.zkt_device.id
+        early = datetime(2026, 3, 1, 4, tzinfo=timezone.utc)
+        late = datetime(2026, 9, 1, 4, tzinfo=timezone.utc)
+        db.execute(insert(AttendanceEvent.__table__), [
+            {
+                "event_uid": f"{index:064x}", "connector_id": connector.id, "zkt_device_id": zkt_id,
+                "device_serial": SERIAL, "user_id": "1034", "cnic_encrypted": "x",
+                "cnic_lookup_hash": f"{index % 400:064x}", "device_event_time": early,
+                "captured_at": early, "source": "DUMP_STARTUP", "ords_status": "ACKED",
+                "identity_resolution_status": "RESOLVED", "manual_release_required": False,
+                "raw_event": {}, "raw_punch": False, "clock_quality": "OK",
+            }
+            for index in range(4000)
+        ])
+        covered = [punch(db, connector, cnic=A, when=late), punch(db, connector, cnic=C, when=early)]
+        punch(db, connector, cnic=A, when=early)  # Before the day A is covered from.
+        job.from_date = date(2026, 6, 1)
+        job.from_hashes = [cnic_lookup(A), cnic_lookup(C)]
+        db.commit()
+        db.execute(text("ANALYZE add_attendance_events"))
+        statement = select(AttendanceEvent.id).where(*cc.job_punches(job))
+        sql = str(statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+        plan = "\n".join(row[0] for row in db.execute(text("EXPLAIN " + sql)))
+        assert "ix_add_attendance_events_cnic_lookup_hash" in plan and "Seq Scan" not in plan, plan
+        assert cc.freeze(db, job) == 2
+        db.commit()
+        assert set(db.scalars(select(Item.attendance_event_id))) == {event.id for event in covered}
+        # Oldest punch first.
+        assert db.scalars(select(Item.attendance_event_id).order_by(Item.id)).all() == [
+            covered[1].id, covered[0].id]
+
+
+def test_a_cnic_changed_again_in_a_list_that_recorded_nothing_is_recorded_at_the_next_stable_list(pg):
+    oracle = FakeOracle()
+    with pg() as db:
+        connector, _user, first, events = start(db, punches=1, in_oracle=oracle)
+        snapshot(db, connector, [person(C)], stable=False)
+        db.commit()
+    assert not step(oracle).worked and not oracle.calls("changes")
+    with pg() as db:
+        held = db.get(Job, first.id)
+        assert (held.status, held.wait_code) == ("WAITING_ORACLE", "CNIC_CHANGED_AGAIN")
+        snapshot(db, db.get(type(connector), connector.id), [person(C)])
+        db.commit()
+        first, second = db.scalars(select(Job).order_by(Job.id)).all()
+        assert (first.status, second.status, second.source) == (
+            "SUPERSEDED", "AWAITING_DECISION", "TERMINAL")
+        assert second.from_hashes == [cnic_lookup(B), cnic_lookup(A)]
+    assert oracle.rows[events[0].event_uid]["cnic"] == A
+
+
+def test_a_refused_punch_is_set_aside_and_the_rest_is_corrected(pg, monkeypatch):
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 3)
+    oracle = StubbornOracle(refused_400)
+    with pg() as db:
+        _connector, _user, job, events = start(db, punches=4, in_oracle=oracle)
+    oracle.poison = events[1].event_uid
+    assert step(oracle).reason == "ORACLE_REJECTED"
+    done = run_until_finished(pg, oracle, job)
+    assert_counters(pg, job)
+    assert done.status == "COMPLETED_WITH_ATTENTION" and (done.oracle_updated, done.needs_review) == (3, 1)
+    assert [event_cnic(pg, event) for event in events] == [B, A, B, B]
+    assert [row.result_code for row in items_of(pg, job) if row.state == "NEEDS_REVIEW"] == ["ORACLE_FAILED"]
+
+
+def test_a_user_update_whose_recording_was_lost_is_found_again(pg, monkeypatch):
+    real = cc._record
+
+    def lost(session, **_kwargs):
+        raise RuntimeError("the recording was lost")
+
+    with pg() as db:
+        connector = make_connector(db)
+        snapshot(db, connector, [person(A)])
+        user = user_of(db, connector)
+        command = edit(db, connector, user, past_attendance="KEEP")
+        monkeypatch.setattr(cc, "_record", lost)
+        succeed(db, connector, command)
+        db.commit()  # The user update itself is saved.
+        command_pk, user_pk = command.id, user.id
+    monkeypatch.setattr(cc, "_record", real)
+    with pg() as db:
+        assert db.get(DeviceUser, user_pk).cnic_lookup_hash == cnic_lookup(B)
+        assert db.scalar(select(func.count(Job.id))) == 0
+    forget_other_tests()  # As after a restart: nothing is kept in memory.
+    assert cc.record_missed_commands() == 1
+    assert cc.record_missed_commands() == 0
+    with pg() as db:
+        job = db.scalars(select(Job)).one()
+        assert (job.source, job.status, job.decision, job.command_id) == (
+            "OPERATOR_EDIT", "KEPT", "KEEP", command_pk)
+        assert job.old_cnic_lookup_hash == cnic_lookup(A)
+
+
 # --------------------------------------------------------------------------
 # The administrator routes on PostgreSQL
 # --------------------------------------------------------------------------
@@ -456,3 +680,38 @@ def test_a_change_whose_row_is_held_answers_busy_and_works_afterwards(pg_api):
     # The same request, once the row is free.
     assert act(api, job, "decision", action="KEEP").json()["job"]["status"] == "KEPT"
 
+
+
+def test_what_postgresql_cannot_store_or_compare_is_refused_not_a_server_error(pg_api):
+    api = pg_api
+    connector, job, _events = found_on_the_terminal(api)
+    user = user_of(api.db, connector)
+    api.db.commit()
+    # A page cursor beyond the largest row ID, on the list and on one change.
+    for url in (ROOT, f"{ROOT}/{job.job_id}"):
+        for cursor in ("2147483648", "99999999999999999999"):
+            refused(api.client.get(url, params={"cursor": cursor}), 422, "CNIC_CHANGE_INVALID_CURSOR")
+        assert api.client.get(url, params={"cursor": "2147483647"}).status_code == 200
+    # A NUL in an ID or a key.
+    refused(api.client.get(f"{ROOT}/no%00such"), 404, "CNIC_CHANGE_NOT_FOUND")
+    assert api.client.get(ROOT, params={"connector_id": "no\x00such"}).json() == {
+        "rows": [], "next_cursor": None}
+    assert api.client.get(f"{ROOT}/summary", params={"connector_id": "no\x00such"}).status_code == 200
+    refused(
+        api.client.get("/api/v2/devices/no%00such/users/x/past-cnics"), 404,
+        "CNIC_CHANGE_DEVICE_NOT_FOUND",
+    )
+    refused(
+        api.client.get(f"/api/v2/devices/{connector.connector_id}/users/no%00such/past-cnics"), 404,
+        "CNIC_CHANGE_USER_NOT_FOUND",
+    )
+    bad_key = api.client.post(
+        f"{ROOT}/{job.job_id}/decision", headers=api.headers,
+        json={"action": "KEEP", "idempotency_key": "pg-key-\x00-0001"},
+    )
+    assert bad_key.status_code == 422
+    assert saved(api, job).status == "AWAITING_DECISION"
+    # And the person's own routes still work.
+    assert api.client.get(
+        f"/api/v2/devices/{connector.connector_id}/users/{user.user_key}/past-cnics"
+    ).status_code == 200

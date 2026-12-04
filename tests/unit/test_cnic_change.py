@@ -90,11 +90,15 @@ def store(monkeypatch):
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False, future=True)
     monkeypatch.setattr("zk_add.db.SessionLocal", sessions)
-    cc.reset_oracle_state()
-    cc.recorded_events()  # None kept from another test.
+    forget_other_tests()
     yield sessions
+    forget_other_tests()
+
+
+def forget_other_tests() -> None:
+    """What the engine keeps in memory between steps belongs to one test only."""
     cc.reset_oracle_state()
-    cc.recorded_events()
+    cc.forget_kept()
 
 
 def make_connector(db, mac: str = "e0:72:a1:00:00:51", zone: str = "LF-ZONE-SWAT-01",
@@ -534,12 +538,13 @@ def test_a_backup_board_does_not_record_the_same_terminal_change_twice(store):
         assert waiting.connector_id == backup.id and waiting.status == "AWAITING_DECISION"
         snapshot(db, main, [person(B)])  # The main board sees the same change: not a second one.
         assert db.scalar(select(func.count(Job.id))) == 1
-        # An operator edit on the main board takes the backup's waiting change over.
+        # An operator edit on the main board replaces the backup's waiting change.
+        # Nobody decided that one, so its CNIC is not moved along.
         set_cnic(user_of(db, main), C)
         edit = record(db, user_of(db, main), B)
         db.commit()
         assert waiting.status == "SUPERSEDED" and waiting.superseded_by_id == edit.id
-        assert edit.from_hashes == [cnic_lookup(B), cnic_lookup(A)]
+        assert edit.from_hashes == [cnic_lookup(B)]
         snapshot(db, backup, [person(C)])  # The backup board now reads the edit: nothing new.
         assert db.scalar(select(func.count(Job.id))) == 2
 
@@ -1314,10 +1319,10 @@ def test_one_punch_the_database_refuses_does_not_stop_the_others(store, monkeypa
         _connector, _user, job, events = start(db, punches=3, in_oracle=oracle)
     real = cc._apply_item
 
-    def refuse_one(session, job_row, item, state, code, now):
+    def refuse_one(session, job_row, item, state, code, now, **more):
         if item.attendance_event_id == events[1].id:
             raise RuntimeError("the database refused this row")
-        return real(session, job_row, item, state, code, now)
+        return real(session, job_row, item, state, code, now, **more)
 
     monkeypatch.setattr(cc, "_apply_item", refuse_one)
     drain(oracle)
@@ -1832,7 +1837,15 @@ def test_past_cnics_and_a_manual_change(store):
         assert job.source == "MANUAL" and job.status == "QUEUED" and job.decision == "UPDATE"
         assert job.from_date == date(2026, 9, 2) and job.from_hashes == [cnic_lookup(A)]
         assert decrypt_cnic(job.old_cnic_encrypted) == A and job.new_cnic_lookup_hash == cnic_lookup(C)
-        assert cc.start_manual(db, user, token, None, ADMIN, idempotency_key="manual-0001").id == job.id
+        # The same request again starts nothing new; the same key for another request is refused.
+        again = cc.start_manual(db, user, token, date(2026, 9, 2), ADMIN, idempotency_key="manual-0001")
+        assert again.id == job.id
+        with pytest.raises(cc.CnicChangeError) as reused:
+            cc.start_manual(db, user, token, None, ADMIN, idempotency_key="manual-0001")
+        assert reused.value.code == "IDEMPOTENCY_KEY_REUSED"
+        with pytest.raises(cc.CnicChangeError) as reused:
+            cc.pause(db, job, ADMIN, request_id="manual-0001")
+        assert reused.value.code == "IDEMPOTENCY_KEY_REUSED"
         assert cc.start_manual(db, user, token, None, ADMIN).id == job.id  # Already under way.
     drain(oracle)
     done = assert_counters(store, job)
@@ -1911,9 +1924,18 @@ def test_an_action_with_the_same_key_is_done_once(store):
         decided = cc.decide(db, second, "UPDATE", None, ADMIN, request_id="key-decide-1")
         db.commit()
         assert decided.status == "QUEUED"
-        # The first answer stands when the same request is sent again, whatever it now says.
-        assert cc.decide(db, second, "KEEP", None, ADMIN, request_id="key-decide-1").decision == "UPDATE"
+        # The same request again changes nothing. The same key with another answer is refused.
+        assert cc.decide(db, second, "UPDATE", None, ADMIN, request_id="key-decide-1").decision == "UPDATE"
+        for action, since in (("KEEP", None), ("UPDATE", date(2026, 1, 1))):
+            with pytest.raises(cc.CnicChangeError) as reused:
+                cc.decide(db, second, action, since, ADMIN, request_id="key-decide-1")
+            assert reused.value.code == "IDEMPOTENCY_KEY_REUSED"
+        assert db.get(Job, second.id).decision == "UPDATE" and db.get(Job, second.id).from_date is None
         assert [row.request_id for row in audits(store, "CNIC_CHANGE_DECIDED")] == ["key-decide-1"]
+        # The key of a decision cannot start a change by hand either.
+        with pytest.raises(cc.CnicChangeError) as reused:
+            cc.start_manual(db, _user2, "0.0", None, ADMIN, idempotency_key="key-decide-1")
+        assert reused.value.code == "IDEMPOTENCY_KEY_REUSED"
         # Without a key the actions work as before.
         assert cc.pause(db, second, ADMIN).status == "PAUSED"
 

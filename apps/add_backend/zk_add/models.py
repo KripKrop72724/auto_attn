@@ -2480,8 +2480,10 @@ class CnicChangeJob(Base):
     new_cnic_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
     new_cnic_lookup_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     new_cnic_last4: Mapped[str] = mapped_column(String(4), nullable=False)
-    # Lookup hashes of every CNIC this job moves away from: the old CNIC plus
-    # those a superseded job had not finished moving.
+    # Every CNIC this job moves away from: the lookup hash of its own old CNIC,
+    # plus those of an older, decided change it carries on. A carried-on CNIC
+    # with its own first day is {"hash": ..., "from_date": "YYYY-MM-DD"}
+    # (zk_add.cnic_change._coverage reads the list).
     from_hashes: Mapped[list] = mapped_column(
         JSON, nullable=False, default=list, server_default=text("'[]'")
     )

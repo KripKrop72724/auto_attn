@@ -145,6 +145,13 @@ def deliver_observation(
                 return
             existing.captured_cnic_lookup_hash = captured_cnic_hash
         if lookup and existing.cnic_lookup_hash and lookup != existing.cnic_lookup_hash:
+            from zk_add.cnic_change import explains_older_cnic
+            if explains_older_cnic(session, existing, lookup):
+                # The terminal's record still names the CNIC the person had
+                # when punching; a CNIC change has corrected this punch since
+                # (docs/cnic-change.md). Seen again, not a conflict.
+                evidence.disposition = "DUPLICATE_OBSERVATION"
+                return
             evidence.disposition = "IDENTITY_FACT_CONFLICT"
             _hold_existing(session, existing, "QUARANTINED_IDENTITY_CONFLICT")
             return
