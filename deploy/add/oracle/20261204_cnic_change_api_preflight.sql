@@ -4,8 +4,8 @@
   attendance row is read.
 
   How to use, as SLIC_HRM, in APEX > SQL Workshop > SQL Commands: paste ONE
-  statement at a time (without the semicolon that ends it) and Run. The
-  comment above each statement says what the install script needs to see.
+  statement at a time and Run. The comment above each statement says what
+  the install script needs to see.
 */
 
 -- 1. The objects the new package uses. Needed: SLIC_ZKT_RECOMPUTE_DAILY_FLAGS
@@ -93,7 +93,9 @@ select t.uri_template, h.method, dbms_lob.substr(h.source, 200, 1) source_start
 
 -- 10. Rights to create the new objects. Needed: CREATE TABLE, CREATE
 --     PROCEDURE and CREATE SEQUENCE (the log table numbers its own rows), or
---     the matching ANY right.
+--     the matching ANY right. A right held only through a role is not
+--     listed here. If one is missing, the install stops at its log table
+--     step with ORA-01031 and nothing is created.
 select privilege
   from user_sys_privs
  where privilege in (
@@ -103,9 +105,18 @@ select privilege
        )
  order by privilege;
 
--- 11. After an install only: how many punches the log records, per change.
+-- 11. The short pause the package takes between two tries to lock rows.
+--     Needed: one row (DBMS_SESSION.SLEEP exists from Oracle 18c on).
+select object_name, procedure_name
+  from all_procedures
+ where owner = 'SYS'
+   and object_name = 'DBMS_SESSION'
+   and procedure_name = 'SLEEP';
+
+-- 12. After an install only: how many punches the log records, per change.
 --     Needed before a rollback that should also remove the log: no rows.
-select change_id, requested_by, count(*) punches_moved, min(changed_at) first_at, max(changed_at) last_at
+select change_id, requested_by, count(*) punches_moved,
+       min(changed_at) first_at, max(changed_at) last_at
   from slic_zkt_cnic_change_log
  group by change_id, requested_by
  order by min(changed_at);

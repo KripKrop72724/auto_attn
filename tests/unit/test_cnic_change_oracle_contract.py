@@ -122,7 +122,7 @@ def test_scripts_create_alter_and_drop_only_their_own_objects() -> None:
 def test_preflight_only_reads() -> None:
     text = PREFLIGHT.read_text(encoding="utf-8")
     statements = [part.strip() for part in _code(text).split(";") if part.strip()]
-    assert len(statements) == 11
+    assert len(statements) == 12
     for statement in statements:
         assert statement.startswith("select "), statement[:60]
         assert not re.search(r"\b(insert|update|delete|merge|alter|drop|truncate|grant|begin|"
@@ -131,7 +131,8 @@ def test_preflight_only_reads() -> None:
         tables = re.findall(r"\b(?:from|join)\s+(\w+)", statement)
         assert tables, statement[:60]
         for table in tables:
-            assert table.startswith("user_") or table == "slic_zkt_cnic_change_log", table
+            assert (table.startswith("user_")
+                    or table in ("all_procedures", "slic_zkt_cnic_change_log")), table
     assert runner.apex_syntax(text) == []
 
 
