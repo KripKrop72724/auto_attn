@@ -995,7 +995,9 @@ def test_after_the_quick_tries_the_back_off_starts_from_its_beginning(store):
         oracle.script.append(httpx.Response(500, json=answer))
         assert step(oracle).reason == "ORACLE_HR_SYNC_RUNNING"
         waiting = reload_job(store, job)
-        delays.append(round((ensure_utc(waiting.next_attempt_at) - utc_now()).total_seconds()))
+        # From the moment the failure was saved: the same clock reading sets both.
+        delays.append(round(
+            (ensure_utc(waiting.next_attempt_at) - ensure_utc(waiting.updated_at)).total_seconds()))
         make_due(store, job, age_items=False)
     quick, slow = delays[:cc.QUICK_RETRY_LIMIT], delays[cc.QUICK_RETRY_LIMIT:]
     assert set(quick) == {cc.QUICK_RETRY_SECONDS}
