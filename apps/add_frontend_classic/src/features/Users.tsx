@@ -8,8 +8,9 @@ import {
 } from '../App'
 import { Icon } from '../Icon'
 import type {
-  Command, Device, DeviceUser, IdentityConflictReport, UserCommandResponse, UserDeletionJob,
+  Command, Device, DeviceUser, IdentityConflictReport, PastAttendanceChoice, UserCommandResponse, UserDeletionJob,
 } from '../types'
+import { PastAttendanceBlock } from './CnicChangePastAttendance'
 
 // "*****-****567-1" -> "*********5671": 13 ASCII characters like a real CNIC.
 function storedCnicPlaceholder(masked: string | null | undefined) {
@@ -37,6 +38,10 @@ export function UserOperationDialog({
     (suspectName && user?.suggested_display_name) || user?.display_name || '',
   )
   const [cnic, setCnic] = useState('')
+  // What happens to the punches saved under the old CNIC when it is replaced.
+  const [pastAttendance, setPastAttendance] = useState<PastAttendanceChoice>('UPDATE')
+  // A typed CNIC the dashboard said is the one already saved: no CNIC change, so no choice is sent for it.
+  const [unchangedCnic, setUnchangedCnic] = useState('')
   // The unparsed name's "-S" marker never set the flag; keep it rather than drop it with the suffix.
   const [shiftWorker, setShiftWorker] = useState(user?.shift_worker || Boolean(suspectName && user?.suggested_shift_worker))
   const [privilege, setPrivilege] = useState<0 | 14>(user?.privilege || 0)
@@ -54,6 +59,8 @@ export function UserOperationDialog({
     state.mode === 'edit' && user && !user.cnic_available,
   )
   const editRequiresCnic = conflictRequiresCnic || missingCnicRequiresCnic
+  // Only a person who already has a CNIC has past attendance under an old one.
+  const replacesStoredCnic = Boolean(state.mode === 'edit' && user?.cnic_available)
   const permanentElevation = state.mode === 'edit' && user?.privilege !== 14 && privilege === 14
   const elevationConfirmation = user ? `ELEVATE ${user.user_id} ON ${device.device_id}` : ''
   const nameByteLimit = Number(device.zkt?.capabilities.name_bytes || 24)
@@ -134,6 +141,9 @@ export function UserOperationDialog({
             body: JSON.stringify({
               display_name: displayName.trim(),
               ...(cnic ? { cnic } : {}),
+              // Only when the CNIC is really being replaced: not for a first CNIC, and
+              // not when the CNIC typed is the one already saved.
+              ...(replacesStoredCnic && /^\d{13}$/.test(cnic) && cnic !== unchangedCnic ? { past_attendance: pastAttendance } : {}),
               shift_worker: shiftWorker,
               privilege,
               ...(permanentElevation ? {
@@ -208,6 +218,7 @@ export function UserOperationDialog({
             </div>
             <label className="check-field"><input type="checkbox" checked={shiftWorker} onChange={(event) => setShiftWorker(event.target.checked)} /><span><strong>Shift worker</strong><small>Adds the -S- identity marker used for raw-punch handling.</small></span></label>
             <div className="preview-box"><span>Exact terminal name preview ({nameByteLimit} bytes)</span><code>{preview}</code><small>{previewBuilt ? `${utf8Length(preview)} / ${nameByteLimit} UTF-8 bytes${cnic ? '' : ' · stored CNIC kept (shown masked)'}${nameShortened ? ' · the name is shortened to fit the terminal' : ''}` : editRequiresCnic ? 'Verified CNIC is required before this update can be queued.' : 'Stored CNIC remains write-only.'}</small></div>
+            {replacesStoredCnic && user && <PastAttendanceBlock connectorId={device.connector_id} userKey={user.user_key} cnic={cnic} savedCnicMasked={user.cnic_masked} value={pastAttendance} onChange={setPastAttendance} onUnchanged={setUnchangedCnic} />}
           </>
         )}
         {state.mode === 'delete' && (

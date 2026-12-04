@@ -1813,6 +1813,8 @@ def _replace_user_snapshot(
     session.flush()
     seen: set[str] = set()
     identity_changed: list[DeviceUser] = []
+    # Users whose valid CNIC became a different valid CNIC (docs/cnic-change.md).
+    cnic_changes: list[tuple[DeviceUser, str | None, str, str | None]] = []
     observed_at = ensure_utc(snapshot.observed_at)
     updated_at = utc_now()
     for incoming in snapshot.users:
@@ -1820,6 +1822,12 @@ def _replace_user_snapshot(
         parsed = parse_machine_name(incoming.name)
         row = rows_by_uid.get(incoming.uid)
         previous_cnic_hash = row.cnic_lookup_hash if row is not None else None
+        # Only for the same terminal user ID: a UID given to another ID is another person.
+        previous_cnic = (
+            (row.cnic_encrypted, row.cnic_last4)
+            if row is not None and row.user_id == incoming.user_id
+            else None
+        )
         previous_state_fingerprint = row.terminal_state_fingerprint if row is not None else None
         terminal_state_changed = bool(
             row is not None
@@ -1904,6 +1912,14 @@ def _replace_user_snapshot(
             or previous_state_fingerprint != incoming.terminal_state_fingerprint
         ):
             identity_changed.append(row)
+        if (
+            stable_complete
+            and previous_cnic is not None
+            and previous_cnic_hash
+            and row.cnic_lookup_hash
+            and previous_cnic_hash != row.cnic_lookup_hash
+        ):
+            cnic_changes.append((row, previous_cnic[0], previous_cnic_hash, previous_cnic[1]))
         row.privilege = incoming.privilege
         row.card = incoming.card
         row.present = True
@@ -2083,6 +2099,34 @@ def _replace_user_snapshot(
                         ),
                     },
                 )
+    if cnic_changes:
+        # Last, when every user row of this snapshot is settled. The operator
+        # decides what happens to past attendance (docs/cnic-change.md).
+        from zk_add.cnic_change import record_change
+
+        for row, old_encrypted, old_hash, old_last4 in cnic_changes:
+            record_change(
+                session,
+                user=row,
+                old_cnic_encrypted=old_encrypted,
+                old_cnic_lookup_hash=old_hash,
+                old_cnic_last4=old_last4,
+                source="TERMINAL",
+                actor=f"connector:{connector.connector_id}",
+                decision="PENDING",
+            )
+    if stable_complete:
+        # A person whose CNIC changed in a list that recorded nothing (not
+        # stable, or removed and added again) while a correction for them is
+        # unfinished: that correction must not go on to the older CNIC.
+        from zk_add.cnic_change import record_changes_seen_late
+
+        record_changes_seen_late(
+            session,
+            connector=connector,
+            actor=f"connector:{connector.connector_id}",
+            skip={row.id for row, _encrypted, _hash, _last4 in cnic_changes},
+        )
     zkt.updated_at = utc_now()
     return len(snapshot.users)
 
@@ -5494,6 +5538,11 @@ def create_command(
     return command
 
 
+# Kept on the dashboard with a user update, never sent to the device: the CNIC
+# being replaced and what to do with its past attendance (docs/cnic-change.md).
+DASHBOARD_ONLY_DESIRED_KEYS = frozenset({"previous_cnic", "past_attendance"})
+
+
 def serialize_command(command: DeviceCommand) -> dict:
     if command.status == "CANCEL_REQUESTED":
         return {
@@ -5508,7 +5557,11 @@ def serialize_command(command: DeviceCommand) -> dict:
         "command_type": command.command_type,
         "payload": decrypt_json(command.payload_encrypted),
         "expected_state": decrypt_json(command.expected_state_encrypted),
-        "desired_state": decrypt_json(command.desired_state_encrypted),
+        "desired_state": {
+            key: value
+            for key, value in decrypt_json(command.desired_state_encrypted).items()
+            if key not in DASHBOARD_ONLY_DESIRED_KEYS
+        },
         "created_at": ensure_utc(command.created_at).isoformat(),
         "expires_at": ensure_utc(command.expires_at).isoformat() if command.expires_at else None,
         "expires_epoch": int(ensure_utc(command.expires_at).timestamp()) if command.expires_at else 0,
@@ -5869,6 +5922,7 @@ def update_device_user_command(
     idempotency_key: str,
     actor: str,
     reason: str | None = None,
+    past_attendance: str | None = None,
 ) -> DeviceCommand:
     replay = find_idempotent_user_command(
         session,
@@ -5951,6 +6005,12 @@ def update_device_user_command(
         "privilege": next_privilege,
         "machine_name": machine_name,
     }
+    if current_cnic and next_cnic != current_cnic:
+        # A replacement CNIC: remember the one being replaced and the operator's
+        # choice for past attendance (when none was made, the operator is asked).
+        desired["previous_cnic"] = current_cnic
+        if past_attendance in {"UPDATE", "KEEP"}:
+            desired["past_attendance"] = past_attendance
     current_machine_name = decrypt_text(user.machine_name_encrypted) or ""
     audit = append_audit(
         session,
@@ -7332,6 +7392,7 @@ def apply_user_command_terminal_state(
         user.observed_at = utc_now()
         user.row_version += 1
     elif command.command_type == "UPDATE_USER":
+        cnic_before = (user.cnic_encrypted, user.cnic_lookup_hash, user.cnic_last4)
         user.display_name = desired["display_name"]
         user.cnic_encrypted = encrypt_cnic(desired["cnic"])
         user.cnic_lookup_hash = cnic_lookup(desired["cnic"])
@@ -7352,6 +7413,61 @@ def apply_user_command_terminal_state(
         reconcile_device_user_identity_conflicts(
             session, connector=zkt.connector, zkt=zkt
         )
+    if command.command_type == "UPDATE_USER":
+        record_user_update_cnic_change(
+            session, command=command, user=user, desired=desired, cnic_before=cnic_before,
+            edited_user_id=payload.get("user_id"),
+        )
+
+
+def record_user_update_cnic_change(
+    session: Session,
+    *,
+    command: DeviceCommand,
+    user: DeviceUser,
+    desired: dict,
+    cnic_before: tuple[str | None, str | None, str | None],
+    edited_user_id: object = None,
+) -> None:
+    """Record the CNIC change of a successful user update (docs/cnic-change.md).
+
+    The device sends its fresh user list before the result of the edit, so the
+    user row may already hold the new CNIC here. The CNIC being replaced was
+    saved with the request for that case.
+
+    ``edited_user_id`` is the terminal user ID the edit was made for. When the
+    row holds another user ID by now (its place on the machine was handed on),
+    that is another person and no change is recorded.
+    """
+    from zk_add.cnic_change import record_change
+
+    if edited_user_id is not None and str(edited_user_id) != user.user_id:
+        return
+    old_encrypted, old_hash, old_last4 = cnic_before
+    try:
+        if old_hash == user.cnic_lookup_hash:
+            previous = normalize_cnic(desired.get("previous_cnic"))
+            if previous is None:
+                return
+            old_encrypted, old_hash, old_last4 = (
+                encrypt_cnic(previous), cnic_lookup(previous), previous[-4:]
+            )
+        decision = desired.get("past_attendance")
+    except Exception:
+        return  # Recording a CNIC change never fails the user update.
+    record_change(
+        session,
+        user=user,
+        old_cnic_encrypted=old_encrypted,
+        old_cnic_lookup_hash=old_hash,
+        old_cnic_last4=old_last4,
+        source="OPERATOR_EDIT",
+        actor=command.actor,
+        # No choice came with the edit (a screen that does not ask for one):
+        # nothing is moved, the operator is asked on the change's card.
+        decision=decision if decision in {"UPDATE", "KEEP"} else "PENDING",
+        command_id=command.id,
+    )
 
 
 def create_admin_lease(

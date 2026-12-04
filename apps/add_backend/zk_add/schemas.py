@@ -1388,6 +1388,10 @@ class UserUpdateRequest(BaseModel):
     password: str = Field(min_length=1, max_length=512)
     reason: str | None = Field(default=None, min_length=10, max_length=500)
     typed_confirmation: str | None = Field(default=None, max_length=300)
+    # When the CNIC is replaced: also correct the punches already saved under
+    # the old CNIC (UPDATE) or leave them (KEEP). Left out, nothing is moved
+    # and the operator is asked on the change's card. Ignored otherwise.
+    past_attendance: Literal["UPDATE", "KEEP"] | None = None
 
     @field_validator("cnic")
     @classmethod

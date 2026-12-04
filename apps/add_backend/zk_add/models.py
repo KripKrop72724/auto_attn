@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -8,6 +8,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -2433,6 +2434,119 @@ class UnknownIdentityAutoRelease(Base):
     last_error_code: Mapped[str | None] = mapped_column(String(80))
     last_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = utc_column()
+
+
+CNIC_CHANGE_UNFINISHED = (
+    "status IN ('AWAITING_DECISION','QUEUED','RUNNING','WAITING_ORACLE','PAUSED')"
+)
+
+
+class CnicChangeJob(Base):
+    """One CNIC change of a terminal user, and the correction of its past punches.
+
+    See zk_add/cnic_change.py and docs/cnic-change.md; migration 20261204_0065.
+    Connectors, terminals, users and commands are referenced by plain integer
+    columns (no foreign key), so creating the table never locked those tables.
+    """
+
+    __tablename__ = "add_cnic_change_jobs"
+    __table_args__ = (
+        Index("ix_add_cnic_change_connector", "connector_id", "id"),
+        Index("ix_add_cnic_change_status", "status", "next_attempt_at"),
+        Index("ix_add_cnic_change_user", "device_user_id", "id"),
+        Index(
+            "uq_add_cnic_change_unfinished_user",
+            "device_user_id",
+            unique=True,
+            postgresql_where=text(CNIC_CHANGE_UNFINISHED),
+            sqlite_where=text(CNIC_CHANGE_UNFINISHED),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[str] = mapped_column(
+        String(36), unique=True, default=lambda: str(uuid4()), nullable=False
+    )
+    connector_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    zkt_device_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    device_user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    # The terminal's own user ID and serial: they select the punches.
+    user_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    terminal_serial: Mapped[str | None] = mapped_column(String(120))
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False, default="", server_default="")
+    old_cnic_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    old_cnic_lookup_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    old_cnic_last4: Mapped[str] = mapped_column(String(4), nullable=False)
+    new_cnic_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    new_cnic_lookup_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    new_cnic_last4: Mapped[str] = mapped_column(String(4), nullable=False)
+    # Every CNIC this job moves away from: the lookup hash of its own old CNIC,
+    # plus those of an older, decided change it carries on. A carried-on CNIC
+    # with its own first day is {"hash": ..., "from_date": "YYYY-MM-DD"}
+    # (zk_add.cnic_change._coverage reads the list).
+    from_hashes: Mapped[list] = mapped_column(
+        JSON, nullable=False, default=list, server_default=text("'[]'")
+    )
+    source: Mapped[str] = mapped_column(String(20), nullable=False)  # OPERATOR_EDIT / TERMINAL / MANUAL
+    decision: Mapped[str] = mapped_column(String(12), nullable=False, default="PENDING", server_default="PENDING")
+    decided_by: Mapped[str | None] = mapped_column(String(120))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    # Pakistan date: punches before it stay as they are.
+    from_date: Mapped[date | None] = mapped_column(Date)
+    total_items: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    oracle_updated: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    oracle_already: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    local_updated: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    needs_review: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    remaining: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # What Oracle said about the two CNICs; None until it was asked.
+    new_cnic_in_hr: Mapped[bool | None] = mapped_column(Boolean)
+    old_cnic_in_hr: Mapped[bool | None] = mapped_column(Boolean)
+    old_employee_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    wait_code: Mapped[str | None] = mapped_column(String(60))
+    wait_message: Mapped[str | None] = mapped_column(Text)
+    wait_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    command_id: Mapped[int | None] = mapped_column(Integer)
+    superseded_by_id: Mapped[int | None] = mapped_column(Integer)
+    idempotency_key: Mapped[str | None] = mapped_column(String(160), unique=True)
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = utc_column()
+    frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = utc_column()
+
+
+class CnicChangeItem(Base):
+    """One punch covered by a CNIC change."""
+
+    __tablename__ = "add_cnic_change_items"
+    __table_args__ = (
+        UniqueConstraint("job_id", "attendance_event_id", name="uq_add_cnic_change_item_event"),
+        Index("ix_add_cnic_change_item_state", "job_id", "state", "id"),
+        Index("ix_add_cnic_change_item_event", "attendance_event_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("add_cnic_change_jobs.id"), nullable=False)
+    attendance_event_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    event_uid: Mapped[str] = mapped_column(String(128), nullable=False)
+    device_event_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The CNIC the punch carried when the job froze it (what Oracle should hold).
+    before_cnic_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    before_cnic_lookup_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # PENDING / ORACLE_UPDATED / ORACLE_ALREADY / LOCAL_UPDATED / NEEDS_REVIEW
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING", server_default="PENDING")
+    result_code: Mapped[str | None] = mapped_column(String(60))
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_at: Mapped[datetime] = utc_column()
+    updated_at: Mapped[datetime] = utc_column()
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 from zk_add import attendance_manual_guard as _attendance_manual_guard  # noqa: E402,F401

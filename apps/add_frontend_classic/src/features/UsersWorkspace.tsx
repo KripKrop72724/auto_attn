@@ -22,8 +22,11 @@ import {
   BulkDeletionDialog, BulkDeletionProgress, HistoricalIdentityResolutionDialog,
   IdentityResolutionDialog, UserOperationDialog,
 } from './Users'
+import {
+  CnicChangeProgress, CnicChangesSection, PastCnicsDialog, useCnicChanges, type CnicChangeFocus,
+} from './CnicChange'
 
-type UsersSection = 'directory' | 'identity' | 'history'
+type UsersSection = 'directory' | 'identity' | 'history' | 'cnic'
 type UsersDirectoryResponse = {
   rows: DeviceUser[]
   next_cursor: number | null
@@ -36,10 +39,11 @@ type UserSelectionValidationResponse = {
 }
 type DiagnosticKey = 'device' | 'identity' | 'history' | 'deletion'
 
-const userSections: Array<{ id: UsersSection; label: string; icon: 'users' | 'alert' | 'shield' }> = [
+const userSections: Array<{ id: UsersSection; label: string; icon: 'users' | 'alert' | 'shield' | 'edit' }> = [
   { id: 'directory', label: 'Directory', icon: 'users' },
   { id: 'identity', label: 'Identity review', icon: 'alert' },
   { id: 'history', label: 'Historical backlog', icon: 'shield' },
+  { id: 'cnic', label: 'CNIC changes', icon: 'edit' },
 ]
 
 const isBulkSelectionEligible = (user: DeviceUser) =>
@@ -207,6 +211,7 @@ function UserActionMenu({
   deleteReason,
   onEdit,
   onLease,
+  onPastCnics,
   onDelete,
 }: {
   user: DeviceUser
@@ -218,6 +223,7 @@ function UserActionMenu({
   deleteReason: string
   onEdit: () => void
   onLease: () => void
+  onPastCnics: () => void
   onDelete: () => void
 }) {
   const [open, setOpen] = useState(false)
@@ -234,6 +240,7 @@ function UserActionMenu({
       {open && <AnchoredLayer anchorRef={triggerRef} className="user-action-layer" mobileSheet preferredWidth={290} onDismiss={(reason) => { setOpen(false); if (reason === 'escape') triggerRef.current?.focus() }}>
         <div className="user-action-menu-panel" role="group" aria-label={`Actions for ${user.display_name}`}>
           <button type="button" aria-label={`Enrollment access for ${user.display_name}`} disabled={!canLease} onClick={() => runAction(onLease)}><Icon name="shield" /><span><strong>Enrollment access</strong><small>{canLease ? 'Grant a 10-minute administrator lease' : leaseReason}</small></span></button>
+          <button type="button" aria-label={`Past CNICs of ${user.display_name}`} disabled={!user.cnic_available} onClick={() => runAction(onPastCnics)}><Icon name="clock" /><span><strong>Past CNICs…</strong><small>{user.cnic_available ? 'Correct punches saved under an older CNIC' : 'Add a CNIC for this person first.'}</small></span></button>
           <button type="button" className="danger-action" aria-label={`Delete ${user.display_name}`} disabled={!canDelete} onClick={() => runAction(onDelete)}><Icon name="trash" /><span><strong>Delete user</strong><small>{canDelete ? 'Preserves attendance and identity history' : deleteReason}</small></span></button>
         </div>
       </AnchoredLayer>}
@@ -410,6 +417,15 @@ export function UsersView({
   const [revokeLeaseOpen, setRevokeLeaseOpen] = useState(false)
   const [serialConfirmationOpen, setSerialConfirmationOpen] = useState(false)
   const [command, setCommand] = useState<Command | null>(null)
+  // CNIC changes: past attendance being corrected after a person's CNIC changed.
+  const cnicChanges = useCnicChanges(selectedDeviceId, revision)
+  const refreshCnicChanges = cnicChanges.refresh
+  const [pastCnicsUser, setPastCnicsUser] = useState<DeviceUser | null>(null)
+  // What a progress card asked the CNIC changes section to show. The section
+  // takes it over and it is forgotten here, so it is not applied again later.
+  const [cnicChangeFocus, setCnicChangeFocus] = useState<CnicChangeFocus | null>(null)
+  const cnicChangeFocusToken = useRef(0)
+  const forgetCnicChangeFocus = useCallback(() => setCnicChangeFocus(null), [])
   const [selectedUserKeys, setSelectedUserKeys] = useState<Set<string>>(new Set())
   const [, setLeaseClock] = useState(0)
   const directoryRequest = useRef<AbortController | null>(null)
@@ -678,8 +694,10 @@ export function UsersView({
   }, [selectedDeviceId])
 
   const refreshWorkspace = useCallback(async () => {
+    // A finished edit may have recorded a CNIC change: read those too, without waiting on them.
+    void refreshCnicChanges()
     await Promise.all([refreshDirectoryInPlace('full'), loadDiagnostics()])
-  }, [loadDiagnostics, refreshDirectoryInPlace])
+  }, [loadDiagnostics, refreshCnicChanges, refreshDirectoryInPlace])
   const liveRefreshWorkspace = useCallback(async () => {
     await Promise.all([refreshDirectoryInPlace('light'), loadDiagnostics()])
   }, [loadDiagnostics, refreshDirectoryInPlace])
@@ -723,6 +741,8 @@ export function UsersView({
     setValidatingSelection(false)
     setRevokeLeaseOpen(false)
     setSerialConfirmationOpen(false)
+    setPastCnicsUser(null)
+    setCnicChangeFocus(null)
     setCommand(null)
     setEnrichingKey('')
     openedRequestedUser.current = ''
@@ -1096,8 +1116,24 @@ export function UsersView({
   const selectSection = (nextSection: UsersSection) => {
     setSection(nextSection)
     window.requestAnimationFrame(() => {
-      if (typeof tabsRef.current?.scrollIntoView === 'function') tabsRef.current.scrollIntoView({ block: 'start' })
+      const strip = tabsRef.current
+      if (!strip) return
+      if (typeof strip.scrollIntoView === 'function') strip.scrollIntoView({ block: 'start' })
+      // On a narrow screen the strip scrolls sideways and the chosen tab can be
+      // off screen (for example when a card opens CNIC changes): bring it to the middle.
+      const tab = document.getElementById(`users-tab-${nextSection}`)
+      if (!tab) return
+      const stripBox = strip.getBoundingClientRect()
+      const tabBox = tab.getBoundingClientRect()
+      strip.scrollLeft += tabBox.left - stripBox.left - (stripBox.width - tabBox.width) / 2
     })
+  }
+
+  // From a progress card: open the CNIC changes section on one change, or on one of its filters.
+  const openCnicChanges = (wanted: Omit<CnicChangeFocus, 'token'>) => {
+    cnicChangeFocusToken.current += 1
+    setCnicChangeFocus({ ...wanted, token: cnicChangeFocusToken.current })
+    selectSection('cnic')
   }
 
   const renderUserRow = (user: DeviceUser, style?: CSSProperties, virtualIndex?: number) => {
@@ -1118,7 +1154,7 @@ export function UsersView({
         <div className="user-directory-cell" data-label="Terminal record"><strong>User {user.user_id}</strong><small>UID {user.uid} · version {user.row_version}</small><code>{user.machine_name_preview || 'No machine preview'}</code></div>
         <div className="user-directory-cell user-state-stack" data-label="Role and state">{user.privilege === 14 ? <StatusBadge state="ADMINISTRATOR" /> : <strong>Regular user</strong>}{user.current_command_state ? <StatusBadge state={user.current_command_state} /> : <small>{user.shift_worker ? 'Shift worker' : 'Standard worker'}</small>}</div>
         <div className="user-directory-cell" data-label="Last synchronized"><strong>{relativeTime(user.observed_at)}</strong><small>{dateTime(user.observed_at)}</small></div>
-        <UserActionMenu user={user} canEdit={rowCanEdit} canLease={rowCanLease} canDelete={rowCanDelete} editReason={editReason} leaseReason={leaseReason} deleteReason={deleteReason} onEdit={() => setDialog({ mode: 'edit', user })} onLease={() => setDialog({ mode: 'lease', user })} onDelete={() => setDialog({ mode: 'delete', user })} />
+        <UserActionMenu user={user} canEdit={rowCanEdit} canLease={rowCanLease} canDelete={rowCanDelete} editReason={editReason} leaseReason={leaseReason} deleteReason={deleteReason} onEdit={() => setDialog({ mode: 'edit', user })} onLease={() => setDialog({ mode: 'lease', user })} onPastCnics={() => setPastCnicsUser(user)} onDelete={() => setDialog({ mode: 'delete', user })} />
       </article>
     )
   }
@@ -1186,11 +1222,16 @@ export function UsersView({
         {selected.active_lease && <div className={`active-lease-banner pattern-${statusPattern(selected.active_lease.state)}`}><span className="command-symbol"><Icon name="shield" /></span><div><p className="eyebrow">TEMPORARY ENROLLMENT ACCESS</p><h3>{humanizeStatus(selected.active_lease.state)}</h3><p>{selected.active_lease.expires_at ? `Expires ${relativeTime(selected.active_lease.expires_at)} · ${dateTime(selected.active_lease.expires_at)}` : 'Waiting for a verified terminal expiry.'}{selected.active_lease.last_error ? ` · ${selected.active_lease.last_error}` : ''}</p></div><button className="button destructive" type="button" disabled={selected.active_lease.state === 'REVOKING'} onClick={() => setRevokeLeaseOpen(true)}>Revoke access</button></div>}
         {trackedCommand && <CommandProgress command={trackedCommand} onCancel={cancelCommand} />}
         {deletionJob && <BulkDeletionProgress job={deletionJob} onCancel={cancelDeletionJob} />}
+        <CnicChangeProgress changes={cnicChanges} onOpenJob={(jobId) => openCnicChanges({ jobId })} onOpenList={(filter) => openCnicChanges({ filter })} />
 
         <section className="metric-grid users-metrics" aria-label="Selected terminal user indicators"><Metric label="Terminal users" value={identityTotal.toLocaleString()} detail={`${rows.length.toLocaleString()} loaded in this view`} icon="users" /><Metric label="CNIC complete" value={`${completeness}%`} detail={`${identityComplete.toLocaleString()} of ${identityTotal.toLocaleString()} identities`} icon="check" tone={completeness === 100 ? 'positive' : 'warning'} /><Metric label="Identity attention" value={identitiesNeedingAttention.toLocaleString()} detail="Missing CNIC or unresolved duplicate" icon="alert" tone={identitiesNeedingAttention ? 'warning' : 'positive'} /><Metric label="Preserved backlog" value={historyCount.toLocaleString()} detail="Events awaiting identity evidence" icon="shield" tone={historyCount ? 'warning' : 'positive'} /></section>
 
-        <div ref={tabsRef} className="section-tabs users-section-tabs" role="tablist" aria-label="User workspace sections">{userSections.map((item) => { const count = item.id === 'directory' ? identityTotal : item.id === 'identity' ? identityCount : historyCount; return <button key={item.id} id={`users-tab-${item.id}`} role="tab" type="button" aria-selected={section === item.id} aria-controls={`users-panel-${item.id}`} tabIndex={section === item.id ? 0 : -1} className={section === item.id ? 'active' : ''} onClick={() => selectSection(item.id)} onKeyDown={handleTabKey}><Icon name={item.icon} /><span>{item.label}</span><strong>{count.toLocaleString()}</strong></button> })}</div>
-        <div id={`users-panel-${section}`} role="tabpanel" aria-labelledby={`users-tab-${section}`}>{section === 'directory' ? directoryPanel : section === 'identity' ? identityPanel : historicalPanel}</div>
+        <div ref={tabsRef} className="section-tabs users-section-tabs" role="tablist" aria-label="User workspace sections">{userSections.map((item) => {
+          // CNIC changes shows a count only when something waits for the operator.
+          const count = item.id === 'directory' ? identityTotal.toLocaleString() : item.id === 'identity' ? identityCount.toLocaleString() : item.id === 'history' ? historyCount.toLocaleString() : cnicChanges.needsYou.count ? `${cnicChanges.needsYou.count.toLocaleString()}${cnicChanges.needsYou.more ? '+' : ''}` : ''
+          return <button key={item.id} id={`users-tab-${item.id}`} role="tab" type="button" aria-selected={section === item.id} aria-controls={`users-panel-${item.id}`} tabIndex={section === item.id ? 0 : -1} className={section === item.id ? 'active' : ''} onClick={() => selectSection(item.id)} onKeyDown={handleTabKey}><Icon name={item.icon} /><span>{item.label}</span>{count && <strong title={item.id === 'cnic' ? 'Waiting for a decision or needing a look' : undefined}>{count}</strong>}</button>
+        })}</div>
+        <div id={`users-panel-${section}`} role="tabpanel" aria-labelledby={`users-tab-${section}`}>{section === 'directory' ? directoryPanel : section === 'identity' ? identityPanel : section === 'history' ? historicalPanel : <CnicChangesSection connectorId={selectedDeviceId} changes={cnicChanges} focus={cnicChangeFocus} onFocusApplied={forgetCnicChangeFocus} toast={toast} />}</div>
 
         {selectedUsers.length > 0 && <aside className="bulk-selection-bar" aria-live="polite"><div><span className="bulk-selection-count">{selectedUsers.length}</span><span><strong>{selectedUsers.length} user{selectedUsers.length === 1 ? '' : 's'} selected</strong>{overBulkLimit ? <small id="bulk-delete-limit" role="alert">Too many users selected. {bulkLimitText}</small> : <small>Only eligible loaded regular users · up to {MAX_BULK_DELETE} per deletion job · attendance remains immutable</small>}</span></div><div><button className="button secondary" type="button" disabled={validatingSelection} onClick={() => setSelectedUserKeys(new Set())}>Clear selection</button><button className="button destructive" type="button" disabled={!canDeleteProfile || activeDeletionJob || validatingSelection || overBulkLimit} aria-describedby={overBulkLimit ? 'bulk-delete-limit' : undefined} onClick={() => void openBulkDeletionDialog()}><Icon name="trash" /> {validatingSelection ? 'Validating…' : 'Delete selected'}</button></div></aside>}
       </>}
@@ -1206,6 +1247,15 @@ export function UsersView({
       }} onClose={() => setBulkDialogOpen(false)} onCreated={(job) => { setDeletionJob(job); toast.notice('Durable bulk deletion job created. ADD will verify one user at a time.') }} />}
       {resolutionDialog && selected && <IdentityResolutionDialog state={resolutionDialog} device={selected} onClose={() => setResolutionDialog(null)} onComplete={(report) => { setConflictReport(report); void refreshWorkspace() }} toast={toast} />}
       {historicalDialog && selected && <HistoricalIdentityResolutionDialog state={historicalDialog} device={selected} onClose={() => setHistoricalDialog(null)} onComplete={async () => { await Promise.all([refreshWorkspace(), refreshFleet()]) }} toast={toast} />}
+      {pastCnicsUser && selected && <PastCnicsDialog connectorId={selected.connector_id} deviceName={selected.display_name} user={pastCnicsUser} onClose={() => setPastCnicsUser(null)} onStarted={(job, warning) => {
+        setPastCnicsUser(null)
+        if (job) cnicChanges.adopt(job)
+        void cnicChanges.refresh()
+        cnicChanges.jumpToCards()
+        // The change may already have been running with another start date: never call that a success.
+        if (warning) toast.error(warning)
+        else toast.notice('Correcting those punches has started. Progress shows at the top of this page.')
+      }} />}
       {revokeLeaseOpen && selected && <LeaseRevokeDialog device={selected} onClose={() => setRevokeLeaseOpen(false)} onCommand={setCommand} toast={toast} />}
       {serialConfirmationOpen && selected && <TerminalSerialConfirmationDialog device={selected} onClose={() => setSerialConfirmationOpen(false)} onAccepted={(updatedDevice, nextCommand) => { setDeviceDetail(updatedDevice); setCommand(nextCommand) }} toast={toast} />}
     </div>

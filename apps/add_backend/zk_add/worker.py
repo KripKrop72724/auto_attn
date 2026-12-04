@@ -429,6 +429,7 @@ async def _safe_attendance_repair_loop(stop: asyncio.Event) -> None:
 
 async def maintenance_loop(stop: asyncio.Event) -> None:
     from zk_add.checkin_notify import notify_loop
+    from zk_add.cnic_change import cnic_change_loop
     from zk_add.zkt_custody_runtime import run_custody_processor
 
     tasks = [
@@ -439,6 +440,7 @@ async def maintenance_loop(stop: asyncio.Event) -> None:
         asyncio.create_task(_attendance_repair_loop(stop)),
         asyncio.create_task(_safe_attendance_repair_loop(stop)),
         asyncio.create_task(notify_loop(stop, publish=browser_events.publish)),
+        asyncio.create_task(cnic_change_loop(stop, publish=browser_events.publish)),
     ]
     try:
         await stop.wait()

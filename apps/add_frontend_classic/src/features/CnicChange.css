@@ -1,0 +1,247 @@
+/* CNIC change: the "Past attendance" block of the edit form, the progress
+   cards, the "CNIC changes" section and the Past CNICs dialog.
+   Built on the shared tokens and the tone variables of the .pattern-* classes. */
+
+/* A change that is being worked on uses the brand tone. */
+.cnic-change-tone-active { --tone-fg: var(--accent); --tone-bg: var(--accent-subtle); --tone-border: var(--accent-border); --tone-solid: var(--brand); }
+
+/* Shared pieces --------------------------------------------------------- */
+.cnic-change-symbol { width: 36px; height: 36px; display: grid; flex: 0 0 36px; place-items: center; border-radius: var(--radius-sm); color: var(--accent); background: var(--accent-muted); }
+.cnic-change-symbol svg { width: 18px; height: 18px; }
+
+.cnic-change-pair { max-width: 100%; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; color: var(--text-secondary); font-size: 13px; }
+.cnic-change-pair code { padding: 2px 7px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--text); background: var(--surface); font-size: 12px; font-weight: 500; letter-spacing: .02em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cnic-change-pair code:first-of-type { color: var(--text-tertiary); background: var(--surface-sunken); }
+.cnic-change-arrow { color: var(--text-tertiary); font-size: 14px; line-height: 1; }
+
+.cnic-change-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+.cnic-change-bar [role="progressbar"] { height: 8px; overflow: hidden; border-radius: var(--radius-full); background: var(--surface-sunken); }
+.cnic-change-bar [role="progressbar"] > span { display: block; height: 100%; border-radius: inherit; background: var(--tone-solid, var(--brand)); transition: width var(--motion-surface) var(--ease-corporate); }
+.cnic-change-bar-value { min-width: 4ch; color: var(--text); font-size: 13px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+
+.cnic-change-status { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+/* The gap between the headline and its detail is a real space in the text. */
+.cnic-change-status strong { margin-right: 2px; }
+.cnic-change-status span { color: var(--text-secondary); }
+
+.cnic-change-counts { display: flex; flex-wrap: wrap; margin: 0; padding: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.6; list-style: none; font-variant-numeric: tabular-nums; }
+/* The dot follows its item, so a wrapped line never starts with one. */
+.cnic-change-counts li:not(:last-child)::after { content: "·"; margin: 0 8px; color: var(--text-disabled); }
+
+.cnic-change-waiting { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 8px 10px; padding: 10px 12px; border: 1px solid var(--warning-border); border-radius: var(--radius-md); background: var(--warning-subtle); font-size: 13px; line-height: 1.5; }
+.cnic-change-waiting > svg { width: 16px; height: 16px; color: var(--warning); }
+.cnic-change-waiting > span { min-width: 0; overflow-wrap: anywhere; }
+.cnic-change-waiting small { color: var(--text-secondary); font-size: 13px; }
+
+.cnic-change-failure, .cnic-change-note, .cnic-change-oracle-note, .cnic-change-warning { margin: 0; font-size: 13px; }
+.cnic-change-failure > svg, .cnic-change-note > svg, .cnic-change-oracle-note > svg, .cnic-change-warning > svg { width: 16px; height: 16px; margin-top: 2px; }
+.cnic-change-oracle-note > svg { color: var(--text-tertiary); }
+
+.cnic-change-from-date { max-width: 420px; display: grid; gap: 6px; }
+.cnic-change-from-date label { color: var(--text); font-size: 13px; font-weight: 500; }
+.cnic-change-from-date label span { color: var(--text-tertiary); font-weight: 400; }
+.cnic-change-from-date input { max-width: 220px; }
+.cnic-change-from-date small { color: var(--text-secondary); line-height: 1.45; }
+
+.cnic-change-loading { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text-secondary); font-size: 13px; }
+.cnic-change-loading svg { width: 14px; height: 14px; color: var(--text-tertiary); }
+
+/* Edit form: Past attendance -------------------------------------------- */
+/* The block opens by growing a grid row, so the form below it slides down
+   instead of jumping. */
+.cnic-change-block { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--motion-surface) var(--ease-corporate), margin-bottom var(--motion-surface) var(--ease-corporate); }
+.cnic-change-block.is-open { grid-template-rows: 1fr; margin-bottom: 16px; }
+.cnic-change-block-inner { min-height: 0; overflow: hidden; }
+
+.cnic-change-past { display: grid; gap: 14px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-subtle); }
+.cnic-change-past-head { display: flex; align-items: center; gap: 12px; }
+.cnic-change-past-head h3 { margin: 0; font-size: 15px; }
+.cnic-change-past-head p { margin: 1px 0 0; color: var(--text-secondary); font-size: 13px; }
+/* Above the choice: what is known about the current CNIC. It is the same
+   whatever new CNIC is typed, so the choice below it does not move. */
+.cnic-change-past-facts { display: grid; align-content: start; gap: 8px; }
+.cnic-change-past-facts:empty { display: none; }
+/* Below the choice: what is known about the CNIC typed now. One line is
+   always kept, so the form below does not jump while a CNIC is checked. */
+.cnic-change-new-facts { min-height: 20px; display: grid; align-content: start; gap: 8px; }
+.cnic-change-past-count { margin: 0; color: var(--text); font-size: 14px; line-height: 1.55; }
+.cnic-change-past-count strong { font-variant-numeric: tabular-nums; }
+.cnic-change-fact { display: flex; align-items: flex-start; gap: 8px; margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.cnic-change-fact > svg { width: 15px; height: 15px; margin-top: 2px; color: var(--text-tertiary); }
+.cnic-change-fact > span { min-width: 0; overflow-wrap: anywhere; }
+.cnic-change-fact.is-good > svg { color: var(--positive); }
+.cnic-change-fact.is-pending > svg { animation: spin 1s linear infinite; }
+/* A fixed height while the punches are counted. */
+.cnic-change-skeleton { height: 72px; box-sizing: border-box; display: grid; align-content: center; gap: 10px; margin: 0; padding: 5px 0; }
+.cnic-change-skeleton i { height: 12px; border-radius: var(--radius-full); background: linear-gradient(90deg, var(--surface-sunken) 25%, #f7f8fa 50%, var(--surface-sunken) 75%); background-size: 200% 100%; animation: cnic-change-shimmer 1.4s linear infinite; }
+.cnic-change-skeleton i:nth-child(3) { width: 78%; }
+.cnic-change-skeleton i:last-child { width: 46%; }
+@keyframes cnic-change-shimmer { to { background-position: -200% 0; } }
+.cnic-change-quiet { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 10px 12px; border-radius: var(--radius-md); color: var(--text-secondary); background: var(--surface-subtle); font-size: 13px; line-height: 1.5; }
+.cnic-change-quiet > svg { width: 15px; height: 15px; flex: none; margin-top: 2px; color: var(--text-tertiary); }
+.cnic-change-quiet > span { min-width: 0; overflow-wrap: anywhere; }
+.cnic-change-nothing { display: grid; gap: 8px; }
+
+.cnic-change-choices { min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; padding: 0; border: 0; }
+.cnic-change-choices legend { margin-bottom: 8px; padding: 0; color: var(--text); font-size: 13px; font-weight: 600; }
+.cnic-change-choice { min-height: 104px; display: flex; align-items: flex-start; gap: 12px; padding: 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--shadow-xs); cursor: pointer; transition: border-color var(--motion-control) var(--ease-corporate), background-color var(--motion-control) var(--ease-corporate), box-shadow var(--motion-control) var(--ease-corporate); }
+.cnic-change-choice:hover { border-color: #a9b2bf; }
+.cnic-change-choice.is-selected { border-color: var(--accent); background: var(--accent-subtle); box-shadow: inset 0 0 0 1px var(--accent); }
+.cnic-change-choice input { flex: none; margin-top: 3px; }
+.cnic-change-choice input:focus-visible { outline: none; }
+.cnic-change-choice:has(input:focus-visible) { outline: 2px solid var(--brand); outline-offset: 2px; }
+@supports not selector(:has(*)) {
+  .cnic-change-choice:focus-within { outline: 2px solid var(--brand); outline-offset: 2px; }
+}
+.cnic-change-choice > span { min-width: 0; display: grid; gap: 2px; }
+.cnic-change-choice strong { font-size: 14px; line-height: 1.35; }
+.cnic-change-choice > span > span { color: var(--text); font-size: 14px; line-height: 1.4; }
+.cnic-change-choice small { margin-top: 4px; color: var(--text-secondary); font-size: 12px; font-weight: 400; line-height: 1.45; }
+
+/* Progress cards --------------------------------------------------------- */
+.cnic-change-cards { position: relative; display: grid; gap: 12px; margin-bottom: 16px; border-radius: var(--radius-lg); }
+.cnic-change-cards:focus { outline: none; }
+.cnic-change-cards:focus-visible { outline: 2px solid var(--brand); outline-offset: 4px; }
+/* Sits on the top edge of the first card, so nothing moves when it comes and goes. */
+.cnic-change-reconnecting { position: absolute; top: -10px; right: 16px; z-index: 1; max-width: calc(100% - 32px); height: 20px; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-full); color: var(--text-secondary); background: var(--surface); font-size: 11px; white-space: nowrap; }
+.cnic-change-reconnecting svg { width: 12px; height: 12px; flex: none; animation: spin 1.2s linear infinite; }
+/* The words are in their own box, so they end in "…" when the pill is too narrow. */
+.cnic-change-reconnecting > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cnic-change-card { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: start; gap: 12px 16px; padding: 18px 20px; border: 1px solid var(--tone-border, var(--border)); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-xs); }
+/* A card takes the keyboard focus when its pressed button goes away. */
+.cnic-change-card:focus { outline: none; }
+.cnic-change-card:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.cnic-change-card-main { min-width: 0; display: grid; gap: 10px; }
+.cnic-change-card-head { min-width: 0; display: grid; justify-items: start; gap: 4px; }
+.cnic-change-card-head .eyebrow { margin: 0; }
+.cnic-change-card-head h3 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.cnic-change-card-from { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.cnic-change-card-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.cnic-change-card-actions .icon-button { width: var(--control-height-sm); min-height: var(--control-height-sm); border: 0; color: var(--text-tertiary); background: transparent; }
+.cnic-change-card-actions .icon-button:hover { color: var(--text); background: var(--surface-hover); }
+.cnic-change-card-actions .icon-button svg { width: 16px; height: 16px; }
+/* The changes that got no card of their own. */
+.cnic-change-more { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin: 0; padding: 10px 20px; border: 1px dashed var(--border-strong); border-radius: var(--radius-lg); color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.cnic-change-more > span { min-width: 0; flex: 1 1 200px; }
+
+/* Section ---------------------------------------------------------------- */
+.cnic-change-section > .cnic-change-oracle-note { margin: 16px 20px; }
+.cnic-change-section-tools { min-height: 56px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
+.cnic-change-section-tools .segmented-control { max-width: 100%; flex: 0 1 auto; overflow-x: auto; scrollbar-width: none; }
+.cnic-change-section-tools .segmented-control::-webkit-scrollbar { display: none; }
+.cnic-change-section-tools .segmented-control button { flex: 0 0 auto; }
+.cnic-change-section-tools small { color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+
+.cnic-change-list { margin: 0; padding: 0; list-style: none; }
+.cnic-change-row + .cnic-change-row { border-top: 1px solid var(--border); }
+.cnic-change-row.is-open { background: var(--surface-subtle); }
+.cnic-change-row-head { width: 100%; min-height: 72px; display: grid; grid-template-columns: 16px minmax(150px, 1.1fr) minmax(250px, 1.3fr) minmax(170px, 1fr) minmax(190px, .9fr); align-items: center; gap: 16px; padding: 12px 20px; border: 0; color: var(--text); background: transparent; font: inherit; text-align: left; cursor: pointer; transition: background-color var(--motion-control) var(--ease-corporate); }
+.cnic-change-row-head:hover { background: var(--surface-hover); }
+.cnic-change-row-head:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.cnic-change-row-head > svg { width: 16px; height: 16px; color: var(--text-tertiary); transition: transform var(--motion-content) var(--ease-corporate); }
+.cnic-change-row-head[aria-expanded="true"] > svg { color: var(--accent); transform: rotate(90deg); }
+.cnic-change-row-head > span { min-width: 0; }
+/* Names, the source and who made the change wrap onto a second line. They are
+   never cut: two people can share their first names. */
+.cnic-change-row-person strong, .cnic-change-row-person small, .cnic-change-row-origin > span, .cnic-change-row-origin small { display: block; overflow-wrap: anywhere; }
+.cnic-change-row-person strong { font-size: 14px; }
+.cnic-change-row-origin > span { font-size: 13px; }
+.cnic-change-row-head small { color: var(--text-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.cnic-change-row-state { display: grid; justify-items: start; gap: 4px; }
+
+.cnic-change-row-detail { display: grid; gap: 16px; padding: 4px 20px 20px 52px; }
+.cnic-change-row-progress { display: grid; gap: 8px; }
+.cnic-change-decision { display: grid; gap: 14px; padding: 16px; border: 1px solid var(--warning-border); border-radius: var(--radius-md); background: var(--warning-subtle); }
+.cnic-change-decision h4 { margin: 0 0 2px; font-size: 15px; }
+.cnic-change-decision p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.cnic-change-decision-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.cnic-change-decision-actions .button { white-space: normal; text-align: center; }
+
+.cnic-change-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 8px; margin: 0; }
+.cnic-change-stats > div { min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); }
+.cnic-change-stats dt { color: var(--text-secondary); font-size: 12px; }
+.cnic-change-stats dd { margin: 2px 0 0; color: var(--text); font-size: 20px; font-weight: 600; line-height: 1.25; font-variant-numeric: tabular-nums; }
+
+.cnic-change-attention { display: grid; justify-items: start; gap: 10px; }
+.cnic-change-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+.cnic-change-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.cnic-change-table caption { padding: 10px 12px; border-bottom: 1px solid var(--border); color: var(--text); font-weight: 600; text-align: left; }
+.cnic-change-table th, .cnic-change-table td { padding: 8px 12px; text-align: left; vertical-align: top; }
+.cnic-change-table th { color: var(--text-tertiary); background: var(--surface-subtle); font-size: 12px; font-weight: 500; }
+.cnic-change-table tbody tr + tr td { border-top: 1px solid var(--border); }
+.cnic-change-table td:first-child, .cnic-change-table td:nth-child(2) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+.cnic-change-row-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.cnic-change-row-foot p { min-width: 0; flex: 1 1 260px; margin: 0; color: var(--text-tertiary); font-size: 12px; line-height: 1.5; }
+.cnic-change-row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Past CNICs dialog ------------------------------------------------------ */
+.cnic-change-past-list { display: grid; gap: 10px; margin: 0 0 4px; padding: 0; list-style: none; }
+.cnic-change-past-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+.cnic-change-past-item > div { min-width: 0; display: grid; justify-items: start; gap: 2px; }
+.cnic-change-past-item code, .cnic-change-plain-list code, .cnic-change-earlier code { padding: 2px 7px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--text); background: var(--surface-sunken); font-size: 12px; font-weight: 500; letter-spacing: .02em; white-space: nowrap; }
+.cnic-change-past-item strong { margin-top: 6px; font-size: 15px; font-variant-numeric: tabular-nums; }
+.cnic-change-past-item small { color: var(--text-secondary); overflow-wrap: anywhere; }
+.cnic-change-plain-list { display: grid; gap: 6px; margin: 6px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.cnic-change-dialog .cnic-change-from-date { margin-bottom: 16px; }
+
+/* Narrow screens --------------------------------------------------------- */
+@media (max-width: 1100px) {
+  .cnic-change-row-head { grid-template-columns: 16px minmax(0, 1fr) minmax(0, 1fr); gap: 8px 16px; }
+  .cnic-change-row-head > svg { grid-row: 1 / span 2; align-self: start; margin-top: 4px; }
+  .cnic-change-row-person { grid-column: 2; }
+  .cnic-change-row-state { grid-column: 3; justify-items: end; text-align: right; }
+  .cnic-change-row-cnics { grid-column: 2; grid-row: 2; }
+  .cnic-change-row-origin { grid-column: 3; grid-row: 2; text-align: right; }
+}
+@media (max-width: 760px) {
+  .cnic-change-card { grid-template-columns: 36px minmax(0, 1fr); padding: 16px; }
+  .cnic-change-card-actions { grid-column: 1 / -1; justify-content: flex-start; }
+  .cnic-change-card-actions .button { flex: 1 1 auto; }
+  .cnic-change-section > .cnic-change-oracle-note { margin: 12px 16px; }
+  .cnic-change-section-tools { padding: 10px 16px; }
+  .cnic-change-row-head { grid-template-columns: 16px minmax(0, 1fr); gap: 6px 12px; padding: 14px 16px; }
+  .cnic-change-row-head > svg { grid-row: 1; margin-top: 2px; }
+  .cnic-change-row-head > span { grid-column: 2; grid-row: auto; text-align: left; }
+  .cnic-change-row-state { justify-items: start; }
+  .cnic-change-row-detail { padding: 4px 16px 16px; }
+  .cnic-change-decision-actions .button, .cnic-change-row-actions .button { flex: 1 1 100%; }
+  .cnic-change-past-item { grid-template-columns: minmax(0, 1fr); }
+  .cnic-change-past-item .button { width: 100%; }
+}
+@media (max-width: 560px) {
+  .cnic-change-pair { gap: 4px; }
+  .cnic-change-counts { display: grid; gap: 1px; }
+  .cnic-change-counts li:not(:last-child)::after { content: none; }
+  .cnic-change-pair code { padding: 2px 5px; font-size: 11px; letter-spacing: 0; }
+  .cnic-change-waiting { grid-template-columns: 16px minmax(0, 1fr); align-items: start; }
+  .cnic-change-waiting > svg { margin-top: 2px; }
+  .cnic-change-waiting .button { grid-column: 1 / -1; width: 100%; }
+  .cnic-change-more { padding: 10px 16px; }
+  .cnic-change-more .button { width: 100%; }
+  /* The punches that need a look: time and punch on one line, the reason in
+     full under them. The column titles stay for screen readers only. */
+  .cnic-change-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .cnic-change-table, .cnic-change-table caption, .cnic-change-table tbody { display: block; }
+  .cnic-change-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .cnic-change-table td:nth-child(3) { grid-column: 1 / -1; padding-top: 0; overflow-wrap: anywhere; }
+  .cnic-change-table td:first-child, .cnic-change-table td:nth-child(2) { white-space: normal; }
+  .cnic-change-table tbody tr + tr td { border-top: 0; }
+  .cnic-change-table tbody tr + tr { border-top: 1px solid var(--border); }
+  .cnic-change-card { grid-template-columns: minmax(0, 1fr); }
+  .cnic-change-card > .command-symbol { display: none; }
+  .cnic-change-choices { grid-template-columns: minmax(0, 1fr); }
+  .cnic-change-choice { min-height: 0; }
+  .cnic-change-past { padding: 14px; }
+  .cnic-change-from-date input { max-width: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cnic-change-block, .cnic-change-bar [role="progressbar"] > span, .cnic-change-row-head > svg { transition: none; }
+  .cnic-change-skeleton i, .cnic-change-fact.is-pending > svg, .cnic-change-reconnecting svg { animation: none; }
+}
+@media (forced-colors: active) {
+  .cnic-change-card, .cnic-change-past, .cnic-change-choice, .cnic-change-decision { border: 2px solid CanvasText; }
+  .cnic-change-choice.is-selected { border-color: Highlight; }
+  .cnic-change-bar [role="progressbar"] > span { background: Highlight; }
+}

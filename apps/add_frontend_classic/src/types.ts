@@ -2270,3 +2270,133 @@ export interface UserCommandResponse {
   user: DeviceUser
   command: Command
 }
+
+// CNIC change: correcting past attendance after a person's CNIC is changed.
+// The contract is docs/cnic-change.md. Every CNIC here is masked by the server.
+export type CnicChangeStatus =
+  | 'AWAITING_DECISION' | 'QUEUED' | 'RUNNING' | 'WAITING_ORACLE' | 'PAUSED'
+  | 'COMPLETED' | 'COMPLETED_WITH_ATTENTION' | 'KEPT' | 'SUPERSEDED'
+export type CnicChangeSource = 'OPERATOR_EDIT' | 'TERMINAL' | 'MANUAL'
+/** What to do with the punches saved under the old CNIC. */
+export type PastAttendanceChoice = 'UPDATE' | 'KEEP'
+export type CnicChangeListState = 'all' | 'active' | 'awaiting' | 'attention'
+
+export interface CnicChangeCounts {
+  total: number
+  /** Corrected in Oracle by this change. */
+  updated: number
+  /** Oracle already held the new CNIC. */
+  already: number
+  /** Not delivered yet: they are sent with the new CNIC. */
+  not_sent_yet: number
+  attention: number
+  remaining: number
+}
+
+export interface CnicChangeWaiting {
+  code: string
+  text: string
+  since: string | null
+  next_try_at: string | null
+}
+
+export interface CnicChangeJob {
+  job_id: string
+  connector_id: string
+  device_name: string
+  terminal_serial: string | null
+  user: { user_key: string; user_id: string; display_name: string }
+  old_cnic_masked: string
+  new_cnic_masked: string
+  source: CnicChangeSource | string
+  status: CnicChangeStatus | string
+  status_text: string
+  detail_text: string
+  decision: PastAttendanceChoice | string | null
+  decided_by: string | null
+  decided_at: string | null
+  /** Pakistan date (YYYY-MM-DD): older punches stay as they are. */
+  from_date: string | null
+  counts: CnicChangeCounts
+  progress_percent: number
+  oracle: { new_cnic_in_hr: boolean | null; old_cnic_in_hr: boolean | null; old_employee_days: number }
+  waiting: CnicChangeWaiting | null
+  created_at: string | null
+  created_by: string | null
+  started_at: string | null
+  finished_at: string | null
+  updated_at: string | null
+  can: { decide: boolean; pause: boolean; resume: boolean; retry: boolean }
+}
+
+/** One punch of a change that Oracle could not correct. */
+export interface CnicChangeAttentionItem {
+  event_time: string | null
+  punch: string | null
+  state: string
+  code: string | null
+  text: string
+}
+
+export interface CnicChangeList {
+  rows: CnicChangeJob[]
+  next_cursor: string | number | null
+}
+
+export interface CnicChangeDetail {
+  job: CnicChangeJob
+  items: CnicChangeAttentionItem[]
+  next_cursor: string | number | null
+}
+
+export interface CnicChangeSummary {
+  /** false when correcting past attendance is switched off on the dashboard; null when the answer did not say. */
+  enabled: boolean | null
+  /** null when the answer did not say, or Oracle was not asked yet. */
+  oracle_ready: boolean | null
+  /** Why Oracle is not ready, as a code and in the dashboard's own plain words. */
+  oracle_code: string | null
+  oracle_text: string | null
+  counts: { active: number; awaiting: number; attention: number }
+}
+
+export interface CnicChangePreview {
+  /** Punches saved under the current CNIC for this terminal user. */
+  total: number
+  in_oracle: number
+  first_at: string | null
+  last_at: string | null
+  /** null when Oracle could not be asked. */
+  new_cnic_in_hr: boolean | null
+  old_cnic_in_hr: boolean | null
+  /** Other machines where a user still has the old CNIC. */
+  other_devices: Array<{ connector_id: string | null; device_name: string }>
+  oracle_ready: boolean | null
+  /**
+   * True when the typed CNIC is the one already saved; null when the answer did
+   * not say. The preview call always says: the dashboard refuses the saved CNIC
+   * (true) and answers only for another one (false).
+   */
+  same_cnic: boolean | null
+  /**
+   * This person's earlier change that is not finished yet, if there is one.
+   * A new change takes it over, together with the punches it has not moved.
+   */
+  active_job: CnicChangeJob | null
+}
+
+/** An older CNIC that is still on some of a user's punches. */
+export interface PastCnicGroup {
+  group_token: string
+  cnic_masked: string
+  count: number
+  first_at: string | null
+  last_at: string | null
+  /** The name on those punches. */
+  display_name: string | null
+}
+
+export interface PastCnicList {
+  rows: PastCnicGroup[]
+  current_cnic_masked: string | null
+}
