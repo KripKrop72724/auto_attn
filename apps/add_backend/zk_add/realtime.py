@@ -32,6 +32,8 @@ BROWSER_TOPICS = {
     "hikvision_profile_page": "users",
     "hikvision_history_page": "reconciliation",
     "hikvision_observation": "attendance",
+    # Progress of a CNIC change (zk_add.cnic_change): the Users workspace reloads it.
+    "cnic_change": "users",
 }
 
 
