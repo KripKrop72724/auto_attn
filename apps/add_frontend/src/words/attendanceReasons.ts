@@ -65,7 +65,8 @@ export const DIRECT_REASONS: Record<string, string> = {
   CHECKING_COPY: 'Checking the copy already in the HR system.',
 }
 
-// Unknown-identity skip reasons (UnknownSyncedRelease). Read as "… skipped: {reason}".
+// Skip reasons for "Held · CNIC on synced user" punches. Read as "… skipped: {reason}".
+// No screen reads this list: the one on screen is SKIP_WORDS in features/attendance/attendanceWords.ts.
 export const SKIP_REASONS: Record<string, string> = {
   CNIC_CHOICE_REQUIRED: 'need a CNIC decision',
   CNIC_CONFLICT: 'another CNIC or person on record',
