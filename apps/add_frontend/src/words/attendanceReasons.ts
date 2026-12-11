@@ -62,6 +62,8 @@ export const DIRECT_REASONS: Record<string, string> = {
   APPROVAL_UNREADABLE: "The saved approval can't be read. Nothing was sent.",
   // Saved by the automatic sending when its check of one check-in stopped on an error (not a refusal code of the route).
   CHECK_FAILED: "The dashboard couldn't finish checking this one. It stays saved and is tried again; tell IT if it stays here.",
+  // Saved by the automatic sending when a cause that normally clears by itself had not cleared after several checks.
+  STILL_WAITING: 'The dashboard checked this one several times and each time it was still waiting for something else. It stays saved and is tried again later; tell IT if it stays here.',
   CHANGED_BEFORE_SENDING: 'The check-in or the person changed before sending.',
   WAITING_ORACLE: 'Waiting for the HR system to confirm it.',
   CHECKING_COPY: 'Checking the copy already in the HR system.',

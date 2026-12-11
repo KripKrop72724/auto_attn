@@ -73,7 +73,7 @@ describe('attendance words', () => {
     WAIT: ['SOURCE_CHANGED', 'CNIC_CHOICE_STALE', 'AUTO_RELEASE_PENDING', 'ALREADY_DELIVERING', 'TERMINAL_NEWEST_RECORD_UNCONFIRMED', 'PUNCH_TIME_CNIC_DIFFERS'],
     NEVER: ['CLOCK_INVALID', 'TIME_IMPOSSIBLE', 'INVALID_EVENT_UID'],
     DONE: ['SUPERSEDED', 'AUTO_RELEASED', 'ALREADY_CONFIRMED'],
-    TECH: ['PREVIOUS_POST_UNCERTAIN', 'PUNCH_TIME_RECORDS_TOO_MANY', 'PUNCH_TIME_CNIC_UNREADABLE', 'PUNCH_TIME_NAME_MISSING', 'SOURCE_MISSING', 'CHECK_FAILED'],
+    TECH: ['PREVIOUS_POST_UNCERTAIN', 'PUNCH_TIME_RECORDS_TOO_MANY', 'PUNCH_TIME_CNIC_UNREADABLE', 'PUNCH_TIME_NAME_MISSING', 'SOURCE_MISSING', 'CHECK_FAILED', 'STILL_WAITING'],
   }
 
   it('gives every code its own plain words and the same group as the server', () => {
@@ -100,6 +100,12 @@ describe('attendance words', () => {
     expect(failed.unknown).toBe(false)
     expect(failed.sentence).toMatch(/couldn't finish checking this one\. It stays saved and is tried again/)
     plain(failed.sentence)
+    // A cause that normally clears by itself and did not, after several checks: a check by IT, said honestly.
+    expect(skipWords('STILL_WAITING')).toBe('still waiting after several checks')
+    const waiting = plainReason('direct', 'STILL_WAITING')
+    expect(waiting.unknown).toBe(false)
+    expect(waiting.sentence).toMatch(/several times .* still waiting .* tell IT if it stays here\.$/)
+    plain(waiting.sentence)
   })
 
   it('never says a check-in with someone else on the Employee ID is never sent by hand', () => {

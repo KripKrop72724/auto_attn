@@ -415,6 +415,7 @@ export const SKIP_WORDS: Record<string, string> = {
   PUNCH_TIME_NAME_MISSING: 'no name for the saved CNIC',
   SOURCE_MISSING: "the machine's record is missing",
   CHECK_FAILED: "the check couldn't be finished",
+  STILL_WAITING: 'still waiting after several checks',
   UNKNOWN: 'no cause was recorded',
 }
 export const skipWords = (code: string) => SKIP_WORDS[code] || 'not sent for safety'
