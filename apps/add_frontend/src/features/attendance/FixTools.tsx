@@ -13,6 +13,7 @@ import { UnknownSyncedPlaces } from '../UnknownSyncedRelease'
 import { remainingOf, useUnknownAutoReleaseStatus } from '../unknownAutoRelease'
 import { AttendanceHistory, type HistoryKind } from './AttendanceHistory'
 import type { FixTool } from './useAttendanceFilters'
+import type { WhyFilter } from './attendanceWords'
 import type { AttendanceAllTime } from './types'
 
 type Toast = { notice: (text: string) => void; error: (text: string) => void }
@@ -29,7 +30,7 @@ function AutoSendCard({ onOpen, onShow }: { onOpen: () => void; onShow: () => vo
       : `${!status.allowed ? 'Switched off for now' : status.enabled ? 'On' : status.drain_active ? 'Off · sending all now' : 'Off'} · ${remainingOf(status) === null ? 'counting' : `${fmt(remainingOf(status) ?? 0)} still to send`} · ${fmt(status.progress.confirmed_last_hour)} sent in the last hour${status.rate_per_min ? ` · ${fmt(status.rate_per_min)}/min` : ''}`
   return <article className="fix-tool-card" aria-labelledby="fix-auto-send">
     <h3 id="fix-auto-send">Send not-matched check-ins automatically</h3>
-    <p>Check-ins that arrived without a name are matched to the one person on the machine with that Employee ID and a CNIC, then sent to the HR system (Oracle). This runs by itself.</p>
+    <p>Check-ins that were not matched when they arrived are matched to the one person on the machine with that Employee ID and a CNIC, then sent to the HR system (Oracle). This runs by itself{status?.progress.retry_supported ? ', whether or not a name was saved with the check-in' : ''}.</p>
     <p className="fix-tool-status">{line}</p>
     <div className="fix-tool-actions">
       <button type="button" className="button secondary" onClick={onShow}>Show these check-ins</button>
@@ -48,10 +49,12 @@ function AllTimeCard({ totals, loading }: { totals: AttendanceAllTime | null | u
   </article>
 }
 
-export function FixTools({ tool, onTool, onShowMachineMatch, onChooseByHand, devices, toast, allTime, overviewLoading, deviceId, revision, historyKind, onHistoryKind, releaseJobId }: {
+export function FixTools({ tool, onTool, onShowMachineMatch, onShowSkipped, onChooseByHand, devices, toast, allTime, overviewLoading, deviceId, revision, historyKind, onHistoryKind, releaseJobId }: {
   tool: FixTool
   onTool: (tool: FixTool) => void
   onShowMachineMatch: () => void
+  /** Opens the list on the check-ins the automatic sending left for one cause. */
+  onShowSkipped?: (why: Exclude<WhyFilter, ''>) => void
   onChooseByHand: () => void
   devices: Device[]
   toast: Toast
@@ -77,7 +80,7 @@ export function FixTools({ tool, onTool, onShowMachineMatch, onChooseByHand, dev
     return <div className="fix-tool-open">
       <button type="button" className="text-button fix-tool-back" onClick={() => onTool('')}><Icon name="chevronLeft" size="sm" /> Fix tools</button>
       {tool === 'auto-send' && <>
-        <UnknownIdentityAutoRelease toast={toast} />
+        <UnknownIdentityAutoRelease toast={toast} onShowSkipped={onShowSkipped} />
         <section className="panel fix-tool-places" aria-label="Where these check-ins are">
           <UnknownSyncedPlaces devices={devices} active />
           <button type="button" className="button secondary" onClick={onShowMachineMatch}>Show these check-ins</button>

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError } from '../api'
 import { idempotency } from '../App'
 import { DivisionTag } from '../ui'
+import { BUSY_DELAY_MS, BUSY_RETRIES, pause, retryable } from '../lib/busyRetry'
 import { deviceName } from '../lib/deviceNames'
 import type { Device } from '../types'
 import { checkins, skipWords } from './attendance/attendanceWords'
@@ -18,14 +19,8 @@ export type QuickOutcome = { sent: number; skipped: number; notMatching: number;
 
 const root = '/api/v2/attendance-direct-ords'
 // Each request is one audited run; ADD checks every punch before it is queued.
+// A busy answer is sent again with the same key (lib/busyRetry).
 const CHUNK = 200
-// While ADD's worker queues earlier runs it can answer ADD_BUSY (or a proxy a
-// 502-504); the same key is sent again, and ADD returns a run it already saved.
-const BUSY_RETRIES = 5
-const BUSY_DELAY_MS = 3000
-const retryable = (failure: unknown) => failure instanceof ApiError &&
-  (failure.code === 'ADD_BUSY' || [502, 503, 504].includes(failure.status))
-const pause = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds))
 // A stop message from the server is not shown: these are the plain reasons.
 const stopText = (failure: unknown) => {
   if (failure instanceof ApiError && [502, 503, 504].includes(failure.status)) return "the server didn't answer"
@@ -35,7 +30,7 @@ const stopText = (failure: unknown) => {
 
 /**
  * One click sends a chosen set of "not matched · CNIC found on the machine"
- * check-ins (the owner's one-click rule, 23 Oct): no reason, no password. The
+ * check-ins, named or not (the owner's one-click rule, 23 Oct): no reason, no password. The
  * server's own checks still run per check-in; anything that needs a person is
  * not sent and stays for "Send by hand". The request body is exactly
  * `{event_ids, idempotency_key}`, and a busy retry reuses the same key.
@@ -84,7 +79,7 @@ export function useQuickRelease({ clearSelection, refresh }: { clearSelection: (
 /** "968 on the way to the HR system · 64 not sent" and why. */
 export function QuickReleaseOutcome({ outcome }: { outcome: QuickOutcome }) {
   return <div className="attendance-direct-progress" role="status" aria-live="polite">
-    <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> on the way to the HR system</span><span><strong>{outcome.skipped.toLocaleString()}</strong> not sent</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> already sent</span>}</div>
+    <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> on the way to the HR system</span><span><strong>{outcome.skipped.toLocaleString()}</strong> not sent</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> already sent or changed</span>}</div>
     {outcome.skipped > 0 && <p>Not sent (still not matched): {Object.entries(outcome.reasons).map(([code, value]) => `${checkins(value)} ${skipWords(code)}`).join('; ')}. Open a check-in to choose what to do.</p>}
     {outcome.failed && <p className="attention-copy">Stopped: {outcome.failed}. Check-ins already on the way will still arrive.</p>}
   </div>

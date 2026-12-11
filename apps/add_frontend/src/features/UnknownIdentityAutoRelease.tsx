@@ -3,7 +3,7 @@ import { api, ApiError } from '../api'
 import { Dialog, idempotency } from '../App'
 import { Icon } from '../Icon'
 import { TechnicalDetails } from '../ui'
-import { checkins, longTime, rowTime, skipWords } from './attendance/attendanceWords'
+import { checkins, HR_TODO_NO_TICK, longTime, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS, skipGroup, skipWords, type SkipGroup, type WhyFilter } from './attendance/attendanceWords'
 import { explainOperatorError, OperatorFailureMessage, type OperatorFailure } from './AlertResolveDialog'
 import {
   AUTO_RELEASE_PATH,
@@ -15,6 +15,7 @@ import {
   secondsSince,
   storeAutoReleaseStatus,
   useUnknownAutoReleaseStatus,
+  type AutoReleaseSkip,
   type AutoReleaseStatus,
 } from './unknownAutoRelease'
 import './UnknownIdentityAutoRelease.css'
@@ -52,16 +53,47 @@ function stateSentence(status: AutoReleaseStatus) {
   return `Off${when}${by}. New check-ins like these wait until it is turned on again, or someone presses Send all now.`
 }
 
+export type SkipGroupSummary = { group: SkipGroup; count: number; items: AutoReleaseSkip[] }
+
 /**
- * The owner's switch for "Unknown identity · CNIC on synced user" punches and
- * the progress of their release. ON (the default) the worker releases them in
+ * Why punches were not released, grouped by what a person can do about them,
+ * in the order to act on. The server's own group totals win; an older server
+ * sends only the codes, so they are added up here (its already-sent codes come last).
+ */
+export function skipGroups(progress: AutoReleaseStatus['progress']): SkipGroupSummary[] {
+  const items = new Map<SkipGroup, AutoReleaseSkip[]>()
+  for (const item of progress.skipped_by_reason) {
+    const group = skipGroup(item.code, item.group)
+    items.set(group, [...(items.get(group) || []), item])
+  }
+  const totals = new Map<SkipGroup, number>()
+  if (progress.skipped_groups) {
+    for (const item of progress.skipped_groups) {
+      const group = skipGroup(null, item.group)
+      totals.set(group, (totals.get(group) || 0) + item.count)
+    }
+  } else {
+    for (const [group, list] of items) totals.set(group, list.reduce((sum, item) => sum + item.count, 0))
+  }
+  return [...SKIP_GROUP_ORDER, 'DONE' as const]
+    .map((group) => ({ group, count: totals.get(group) || 0, items: items.get(group) || [] }))
+    .filter((entry) => entry.count > 0)
+}
+
+/**
+ * The owner's switch for "Held · CNIC on synced user" punches (named or not)
+ * and the progress of their release. ON (the default) the worker releases them in
  * small paced batches through the same Direct ORDS checks as a quick release;
  * OFF stops new batches only. Changing the switch needs the administrator's
  * password and a reason; "Release all now" (while OFF) is one click.
+ * `onShowSkipped` opens the list on the punches of one skip group.
  */
-export function UnknownIdentityAutoRelease({ toast, onChanged }: { toast?: Toast; onChanged?: () => void }) {
+export function UnknownIdentityAutoRelease({ toast, onChanged, onShowSkipped }: {
+  toast?: Toast; onChanged?: () => void; onShowSkipped?: (why: Exclude<WhyFilter, ''>) => void
+}) {
   const query = useUnknownAutoReleaseStatus(true)
   const status = query.data
+  const [retrying, setRetrying] = useState(false)
   // What the dialog changes: the switch (ON/OFF) or stopping a running Release all while OFF.
   const [target, setTarget] = useState<boolean | null>(null)
   const [stopDrain, setStopDrain] = useState(false)
@@ -103,8 +135,35 @@ export function UnknownIdentityAutoRelease({ toast, onChanged }: { toast?: Toast
     void query.refetch()
   }
 
+  // Asks the server to look at everything not sent again now, instead of after the wait.
+  const retrySkipped = async () => {
+    if (retrying) return
+    setRetrying(true)
+    setFailure(null)
+    try {
+      const value = normalizeAutoReleaseStatus(await api<unknown>(`${AUTO_RELEASE_PATH}/retry-skipped`, {
+        method: 'POST', body: JSON.stringify({ idempotency_key: idempotency('unknown-retry-skipped') }),
+      }))
+      storeAutoReleaseStatus(value)
+      // The request is saved either way; nothing is checked while sending is off.
+      const now = value ?? status
+      toast?.notice(now.allowed && (now.enabled || now.drain_active)
+        ? 'Checking these again now. The figures update within a minute.'
+        : 'Saved. These are checked again as soon as automatic sending is turned on or Send all now is pressed.')
+      onChanged?.()
+    } catch (error) {
+      setFailure(explainOperatorError(error, "Couldn't start the check."))
+    } finally {
+      setRetrying(false)
+    }
+    void query.refetch()
+  }
+
   const badge = stateBadge(status)
   const { progress, backlog } = status
+  const groups = skipGroups(progress)
+  // Only a server that sends the groups can also list the check-ins of one group.
+  const show = progress.retry_supported ? onShowSkipped : undefined
   const remaining = remainingOf(status)
   const elsewhere = elsewhereText(status)
   const countedAgo = secondsSince(backlog.counted_at, status.server_time)
@@ -200,14 +259,29 @@ export function UnknownIdentityAutoRelease({ toast, onChanged }: { toast?: Toast
         </div>
       </dl>
 
-      {progress.skipped_by_reason.length > 0 && (
-        <details className="unknown-auto-release-skips">
-          <summary>Why {checkins(progress.skipped_total)} were not sent</summary>
-          <ul>{progress.skipped_by_reason.map((item) => <li key={item.code}><strong>{item.count.toLocaleString()}</strong> {skipWords(item.code)}</li>)}</ul>
-          <p>Open a check-in to send it by hand. These are tried again after {progress.skipped_window_hours} hours, in case a CNIC was fixed.</p>
-        </details>
+      {groups.length > 0 && (
+        <section className="unknown-auto-release-skips" aria-labelledby="unknown-auto-release-why">
+          <h4 id="unknown-auto-release-why">Why {checkins(progress.skipped_total)} {progress.skipped_total === 1 ? 'was' : 'were'} not sent, and what to do</h4>
+          <ul>{groups.map((entry) => {
+            const words = SKIP_GROUP_WORDS[entry.group]
+            const why = entry.group.toLowerCase() as Exclude<WhyFilter, ''>
+            return <li key={entry.group}>
+              <p><strong>{entry.count.toLocaleString()}</strong> · <strong>{words.title}</strong></p>
+              <p>{words.why} {entry.group === 'HR' && !progress.retry_supported ? HR_TODO_NO_TICK : words.todo}</p>
+              {entry.items.length > 0 && <small>{entry.items.map((item) => `${item.count.toLocaleString()} ${skipWords(item.code)}`).join(' · ')}</small>}
+              {show && entry.group !== 'WAIT' && entry.group !== 'DONE' && <button type="button" className="text-button" aria-label={`Show these check-ins: ${words.title}`} onClick={() => show(why)}>Show these check-ins</button>}
+            </li>
+          })}</ul>
+          <p>These are tried again by themselves after {progress.skipped_window_hours} hours, in case something was fixed.</p>
+          {progress.retry_supported && <button className="button secondary" type="button" disabled={retrying} onClick={() => void retrySkipped()}><Icon name="refresh" /> {retrying ? 'Starting…' : 'Check these again now'}</button>}
+        </section>
       )}
-      {progress.needs_review > 0 && <p className="unknown-auto-release-note attention-copy">{checkins(progress.needs_review)} are waiting for you to choose. Use Send by hand.</p>}
+      {progress.needs_review > 0 && (
+        <p className="unknown-auto-release-note attention-copy">
+          <span>{checkins(progress.needs_review)} {progress.needs_review === 1 ? 'was' : 'were'} approved by automatic sending, then stopped before the HR system confirmed {progress.needs_review === 1 ? 'it' : 'them'}. Open {progress.needs_review === 1 ? 'it' : 'them'} and use Send by hand.
+            {show && <> <button type="button" className="text-button" aria-label="Show these check-ins: automatic sending stopped" onClick={() => show('review')}>Show these check-ins</button></>}</span>
+        </p>
+      )}
 
       <p className="unknown-auto-release-foot">
         {status.last_batch_at
@@ -220,6 +294,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged }: { toast?: Toast
           <div><dt>Groups so far</dt><dd>{status.batches_created.toLocaleString()} · {status.punches_submitted.toLocaleString()} checked</dd></div>
           <div><dt>Pace</dt><dd>up to {status.batch_size.toLocaleString()} every {status.min_interval_seconds.toLocaleString()} s, at most {status.in_flight_limit.toLocaleString()} on the way</dd></div>
           {status.last_error_code && <div><dt>Last error code</dt><dd>{status.last_error_code}</dd></div>}
+          {progress.retry_from && <div><dt>Checked again from</dt><dd>{progress.retry_from}</dd></div>}
           {status.progress.skipped_by_reason.map((item) => <div key={item.code}><dt>{item.code}</dt><dd>{item.reason}</dd></div>)}
         </dl>
       </TechnicalDetails>

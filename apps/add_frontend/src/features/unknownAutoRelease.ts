@@ -2,14 +2,15 @@ import { useQuery } from '@tanstack/react-query'
 import { api, ApiError } from '../api'
 import { queryClient } from '../data'
 
-// Automatic release of "Unknown identity · CNIC on synced user" punches. The
-// server keeps the switch, the saved backlog count and the progress totals; a
-// poll reads only those (no backlog scan), so every 10 s is cheap.
+// Automatic release of "Held · CNIC on synced user" punches (named or not).
+// The server keeps the switch, the saved backlog count and the progress totals;
+// a poll reads only those (no backlog scan), so every 10 s is cheap.
 export const AUTO_RELEASE_PATH = '/api/v2/unknown-identity-auto-release'
 export const autoReleaseQueryKey = ['unknown-identity-auto-release'] as const
 export const AUTO_RELEASE_POLL_MS = 10_000
 
-export type AutoReleaseSkip = { code: string; reason: string; count: number }
+/** `group` is the server's group for the code (DECIDE, HR, FIX, TECH, NEVER, WAIT); null from an older server. */
+export type AutoReleaseSkip = { code: string; reason: string; count: number; group: string | null }
 export type AutoReleaseOutcome = 'STARTED' | 'ALREADY_RUNNING' | 'ALREADY_AUTOMATIC'
 
 export type AutoReleaseStatus = {
@@ -42,6 +43,12 @@ export type AutoReleaseStatus = {
     skipped_total: number
     skipped_window_hours: number
     skipped_by_reason: AutoReleaseSkip[]
+    /** The server's own totals per group, in its order; null from an older server (the page then adds them up). */
+    skipped_groups: Array<{ group: string; count: number }> | null
+    /** Skipped punches are checked again from this time; null when no early check was asked for. */
+    retry_from: string | null
+    /** The server can check skipped punches again on request, and list them by group. False for an older server. */
+    retry_supported: boolean
     needs_review: number
     checked_total: number
     counted_at: string | null
@@ -108,7 +115,12 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
       skipped_by_reason: (Array.isArray(progress.skipped_by_reason) ? progress.skipped_by_reason : [])
         .map(record)
         .filter((item) => typeof item.code === 'string')
-        .map((item) => ({ code: String(item.code), reason: text(item.reason) || String(item.code), count: count(item.count) })),
+        .map((item) => ({ code: String(item.code), reason: text(item.reason) || String(item.code), count: count(item.count), group: text(item.group) })),
+      skipped_groups: Array.isArray(progress.skipped_groups)
+        ? progress.skipped_groups.map(record).filter((item) => typeof item.group === 'string').map((item) => ({ group: String(item.group), count: count(item.count) }))
+        : null,
+      retry_from: text(progress.retry_from),
+      retry_supported: 'retry_from' in progress,
       needs_review: count(progress.needs_review),
       checked_total: count(progress.checked_total),
       counted_at: text(progress.counted_at),

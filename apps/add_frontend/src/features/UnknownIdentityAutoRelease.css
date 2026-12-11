@@ -1,4 +1,4 @@
-/* Automatic release of "Unknown identity · CNIC on synced user" punches. */
+/* Automatic release of "Held · CNIC on synced user" punches. */
 .unknown-auto-release { display: grid; gap: 12px; margin: 0 16px 14px 18px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .unknown-auto-release-loading { margin: 0 16px 12px 18px; color: var(--text-secondary); font-size: 13px; }
 .unknown-auto-release-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
@@ -35,11 +35,13 @@
 .unknown-auto-release-stats strong { display: block; margin-top: 2px; color: var(--text); font-size: 22px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
 .unknown-auto-release-stats small { display: block; color: var(--text-tertiary); font-size: 12px; line-height: 1.4; }
 
-.unknown-auto-release-skips summary { color: var(--accent); font-size: 13px; font-weight: 500; cursor: pointer; }
-.unknown-auto-release-skips ul { max-height: 220px; overflow: auto; margin: 8px 0; padding-left: 18px; font-size: 13px; }
-.unknown-auto-release-skips li { padding: 2px 0; }
-.unknown-auto-release-skips li strong { font-variant-numeric: tabular-nums; }
-.unknown-auto-release-skips p { margin: 0; color: var(--text-secondary); font-size: 13px; }
+.unknown-auto-release-skips { display: grid; gap: 8px; justify-items: start; }
+.unknown-auto-release-skips h4 { margin: 0; color: var(--text); font-size: 14px; font-weight: 600; }
+.unknown-auto-release-skips ul { display: grid; gap: 8px; width: 100%; margin: 0; padding: 0; list-style: none; }
+.unknown-auto-release-skips li { display: grid; gap: 2px; justify-items: start; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--surface-subtle); }
+.unknown-auto-release-skips li strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.unknown-auto-release-skips li small { color: var(--text-secondary); font-size: 12px; line-height: 1.4; }
+.unknown-auto-release-skips p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
 .unknown-auto-release-foot { margin: 0; color: var(--text-tertiary); font-size: 12px; line-height: 1.5; }
 
 .unknown-auto-release-dialog .message, .unknown-auto-release-dialog .info-copy { margin-bottom: 16px; }

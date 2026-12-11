@@ -9,7 +9,7 @@ import { AdminSendFacts } from './AdminSendFacts'
 import { CheckinNotifyRow } from '../CheckinNotification'
 import {
   arrivalWords, checkinKind, clockWords, cnicLabel, explainReleaseLock, GROUP_CHIP, journeyTime, longTime, neverSentSentence,
-  NOTES, personName, placeDivision, placeLine, rowCnic, rowGroup, rowTime, statusNote,
+  NAME_FROM_MACHINE, nameFromMachine, NOTES, personName, placeDivision, placeLine, rowCnic, rowGroup, rowTime, statusNote,
 } from './attendanceWords'
 import { canSelect } from './AttendanceList'
 import type { AttendanceJourney, AttendanceRow } from './types'
@@ -110,7 +110,7 @@ export function AttendanceSheet({ row, missing, onClose, onSend, onChanged, toas
   const never = neverSentSentence(row)
   const cnic = rowCnic(row)
   const action = canSelect(row)
-    ? <div className="attendance-sheet-action"><button type="button" className="button primary" onClick={() => onSend(row)}>Send to HR system</button><p>You'll confirm with your password.</p></div>
+    ? <div className="attendance-sheet-action"><button type="button" className="button primary" onClick={() => onSend(row)}>Send to HR system</button><p>{row.direct_ords_identity?.hr_confirmation_required ? "Ask HR who checked in first. You'll tick that HR confirmed it, then confirm with your password." : "You'll confirm with your password."}</p></div>
     : exclusion === 'IDENTITY_CONFLICT_UNRESOLVED' && row.source_connector
       ? <div className="attendance-sheet-action"><a className="button secondary" href={appHref(peopleLink)}>Open on People page</a><p>Two people share this CNIC. Fix it on the People page first.</p></div>
       : note === NOTES.noCnic && row.source_connector
@@ -126,6 +126,7 @@ export function AttendanceSheet({ row, missing, onClose, onSend, onChanged, toas
       returnFocusRef={returnFocusRef}
       className="attendance-sheet"
       headerExtra={<div className="attendance-sheet-facts">
+        {nameFromMachine(row) && <p>{NAME_FROM_MACHINE} (no name was saved with this check-in)</p>}
         <p>{checkinKind(row.punch)} · {longTime(row.device_event_time, now)}</p>
         <p>Employee ID {row.user_id}{cnic && <> · {cnicLabel(cnic.saved)} <span className="attendance-cnic">{cnic.cnic}</span>{!cnic.saved && ' (not saved with this check-in)'}</>}</p>
         <p className="attendance-sheet-place"><span data-user-text>{placeLine(row)}</span>{division && <DivisionTag division={division} />}</p>

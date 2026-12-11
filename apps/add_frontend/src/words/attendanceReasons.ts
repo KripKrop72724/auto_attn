@@ -45,7 +45,7 @@ export const DIRECT_REASONS: Record<string, string> = {
   CLOCK_INVALID: "The machine's clock was wrong for this check-in. It is never sent.",
   TIME_IMPOSSIBLE: 'The check-in time is impossible (before 2010 or later than it was received). It is never sent.',
   CNIC_CHOICE_REQUIRED: "The records don't show this person's CNIC at the time of the check-in. Choose which CNIC to send.",
-  CNIC_CONFLICT: 'Another CNIC or person used this Employee ID around that time. It is never sent by hand; ask HR who checked in. It stays saved.',
+  CNIC_CONFLICT: 'Another CNIC or person used this Employee ID around that time. It is not sent by itself; ask HR who checked in. It stays saved.',
   IDENTITY_CONFLICT_UNRESOLVED: 'Two people on the machine have this CNIC. Sort it out in People first; the check-in stays saved.',
   PUNCH_TIME_RECORDS_TOO_MANY: 'There are too many records for this Employee ID at that time to check them all. Nothing was sent; it stays saved.',
   PUNCH_TIME_CNIC_UNREADABLE: "The CNIC saved for that time can't be read. Nothing was sent.",
@@ -60,12 +60,15 @@ export const DIRECT_REASONS: Record<string, string> = {
   TAKEOVER_UNCERTAIN: 'An earlier approval may already have reached the HR system under another person. Check the HR system record first.',
   INVALID_EVENT_UID: "The HR system can't accept this older record number. The check-in stays saved for repair.",
   APPROVAL_UNREADABLE: "The saved approval can't be read. Nothing was sent.",
+  // Saved by the automatic sending when its check of one check-in stopped on an error (not a refusal code of the route).
+  CHECK_FAILED: "The dashboard couldn't finish checking this one. It stays saved and is tried again; tell IT if it stays here.",
   CHANGED_BEFORE_SENDING: 'The check-in or the person changed before sending.',
   WAITING_ORACLE: 'Waiting for the HR system to confirm it.',
   CHECKING_COPY: 'Checking the copy already in the HR system.',
 }
 
-// Unknown-identity skip reasons (UnknownSyncedRelease). Read as "… skipped: {reason}".
+// Skip reasons for "Held · CNIC on synced user" punches. Read as "… skipped: {reason}".
+// No screen reads this list: the one on screen is SKIP_WORDS in features/attendance/attendanceWords.ts.
 export const SKIP_REASONS: Record<string, string> = {
   CNIC_CHOICE_REQUIRED: 'need a CNIC decision',
   CNIC_CONFLICT: 'another CNIC or person on record',
