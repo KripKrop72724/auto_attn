@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { queryClient } from '../data'
 import { expectPlainText } from '../words/testing'
+import { findPlainWordProblems } from '../words/glossary'
 import { skipGroups, UnknownIdentityAutoRelease } from './UnknownIdentityAutoRelease'
 import {
   autoReleaseHeadline,
@@ -72,7 +73,9 @@ describe('automatic release of held punches with a CNIC on the synced user', () 
     const skips = screen.getByRole('region', { name: 'Why 12,000 check-ins were not sent, and what to do' })
     const groups = within(skips).getAllByRole('listitem')
     expect(groups.map((item) => item.querySelector('p')?.textContent)).toEqual(['9,000 · Ask HR who checked in', "3,000 · Can't be sent"])
-    expect(groups[0].textContent).toContain('Ask HR who checked in. Then open them, tick that HR confirmed it and send them by hand.')
+    // An older server has no "HR confirmed" tick: nothing here tells the admin to tick or to send these.
+    expect(groups[0].textContent).toContain("Ask HR who checked in and give HR's answer to IT. These check-ins can't be sent from here.")
+    expect(groups[0].textContent).not.toMatch(/tick that HR confirmed/)
     expect(within(groups[0]).getByText('9,000 someone else had this Employee ID')).toBeTruthy()
     expect(within(groups[1]).getByText('3,000 wrong time on the machine')).toBeTruthy()
     // It cannot list them by cause or check them again on request, so neither is offered.
@@ -107,6 +110,8 @@ describe('automatic release of held punches with a CNIC on the synced user', () 
       '140 · Waiting for your choice', '120 · Ask HR who checked in', '52 · Fix the person on the People page first', '5 · Needs a check by IT', '20 · Nothing to do',
     ])
     expect(groups[0].textContent).toContain("The dashboard didn't choose a CNIC by itself for these check-ins. Open them, check the names, select all and send them by hand.")
+    // True whether this server offers the "HR confirmed" tick or has it switched off.
+    expect(groups[1].textContent).toContain("Ask HR who checked in. Then open them: where a check-in can be chosen, tick that HR confirmed it and send it by hand; where it can't, give HR's answer to IT.")
     expect(groups[2].textContent).toContain('Correct the person on the People page. Their check-ins are then sent by themselves.')
     expect(within(groups[2]).getByText('52 two people share the CNIC')).toBeTruthy()
     // A code with no words of its own still reads as a sentence, never as the code.
@@ -140,6 +145,37 @@ describe('automatic release of held punches with a CNIC on the synced user', () 
     expect(Object.keys(body)).toEqual(['idempotency_key'])
     expect(body.idempotency_key).toMatch(/^unknown-retry-skipped:/)
     expect(screen.queryByLabelText('Your password')).toBeNull()
+  })
+
+  it.each([
+    ['off', { enabled: false, active: false, drain_active: false }, 'Saved. These are checked again as soon as automatic sending is turned on or Send all now is pressed.'],
+    ['off while Send all now runs', { enabled: false, active: true, drain_active: true }, 'Checking these again now. The figures update within a minute.'],
+  ])('confirms only what really happens when the check is asked for while automatic sending is %s', async (_state, switches, said) => {
+    // The server saves the request in every state; it checks nothing until sending runs.
+    const current = status({
+      ...switches,
+      progress: {
+        ...grouped().progress, skipped_total: 6, needs_review: 0,
+        skipped_by_reason: [{ code: 'CHECK_FAILED', reason: 'ADD could not finish checking this punch because of an unexpected error.', count: 6, group: 'TECH' }],
+        skipped_groups: [{ group: 'TECH', count: 6 }],
+      },
+    })
+    const fetchMock = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => (
+      String(path) === `${PATH}/retry-skipped` && init?.method === 'POST' ? response({ ...current, outcome: 'STARTED' }, 202) : response(current)
+    ))
+    vi.stubGlobal('fetch', fetchMock)
+    const notices = toast()
+    const { container } = render(<UnknownIdentityAutoRelease toast={notices} />)
+    const skips = await screen.findByRole('region', { name: 'Why 6 check-ins were not sent, and what to do' })
+    // The new code has its own words: the check stopped, nothing was "not sent for safety".
+    expect(within(skips).getByText("6 the check couldn't be finished")).toBeTruthy()
+    expect(skips.textContent).not.toMatch(/not sent for safety/)
+    fireEvent.click(within(skips).getByRole('button', { name: 'Check these again now' }))
+    await waitFor(() => expect(notices.notice).toHaveBeenCalledTimes(1))
+    expect(notices.notice).toHaveBeenCalledWith(said)
+    expect(fetchMock.mock.calls.filter(([path, init]) => String(path) === `${PATH}/retry-skipped` && init?.method === 'POST')).toHaveLength(1)
+    expectPlainText(container)
+    expect(findPlainWordProblems(said)).toEqual([])
   })
 
   it('says plainly when the check could not be started', async () => {

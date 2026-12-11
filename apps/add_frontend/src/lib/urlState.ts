@@ -7,7 +7,9 @@
 //   schema that declares one throws (tests fail), so a secret never reaches
 //   browser history or server logs. Use `why` for an "offline reason" filter.
 // - A search that looks like a CNIC (6 or more digits or dashes) is never
-//   written to the URL; Employee IDs are shorter.
+//   written to the URL; Employee IDs are shorter. A search for a person also
+//   keeps out any text that carries 6 or more digits (`carriesDigitRun`): a
+//   name saved on a machine can have a CNIC typed onto it.
 // - Chip and select changes push history (Back undoes a filter); typing
 //   replaces it, 250 ms after the last key.
 // - Values the schema does not accept are ignored and read as the default.
@@ -18,6 +20,14 @@ export const RESERVED_URL_KEYS = ['q', 'status', 'division', 'sort', 'tab', 'whe
 export const FORBIDDEN_URL_KEY = /cnic|password|reason|confirmation/i
 /** A value that could be part of a CNIC or phone number: never put it in the URL. */
 export const SENSITIVE_DIGITS = /^[\d\s-]{6,}$/
+/**
+ * Six or more digits anywhere in the text, with anything but letters between
+ * them ("Zain Qadir-611017654321", "Zain 61101-7654321-9", "61101.7654321.9"):
+ * part of a CNIC or phone number typed next to a name. For searches for a
+ * person only: a device serial or address has such runs and may be in the URL.
+ */
+const DIGIT_RUN = /\p{Nd}(?:[^\p{L}\p{Nd}]*\p{Nd}){5,}/u
+export const carriesDigitRun = (value: string) => DIGIT_RUN.test(value)
 export const TYPING_DEBOUNCE_MS = 250
 
 export interface UrlField<T> {

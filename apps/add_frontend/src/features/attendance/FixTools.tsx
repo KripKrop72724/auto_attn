@@ -30,7 +30,7 @@ function AutoSendCard({ onOpen, onShow }: { onOpen: () => void; onShow: () => vo
       : `${!status.allowed ? 'Switched off for now' : status.enabled ? 'On' : status.drain_active ? 'Off · sending all now' : 'Off'} · ${remainingOf(status) === null ? 'counting' : `${fmt(remainingOf(status) ?? 0)} still to send`} · ${fmt(status.progress.confirmed_last_hour)} sent in the last hour${status.rate_per_min ? ` · ${fmt(status.rate_per_min)}/min` : ''}`
   return <article className="fix-tool-card" aria-labelledby="fix-auto-send">
     <h3 id="fix-auto-send">Send not-matched check-ins automatically</h3>
-    <p>Check-ins that were not matched when they arrived are matched to the one person on the machine with that Employee ID and a CNIC, then sent to the HR system (Oracle). This runs by itself, whether or not a name was saved with the check-in.</p>
+    <p>Check-ins that were not matched when they arrived are matched to the one person on the machine with that Employee ID and a CNIC, then sent to the HR system (Oracle). This runs by itself{status?.progress.retry_supported ? ', whether or not a name was saved with the check-in' : ''}.</p>
     <p className="fix-tool-status">{line}</p>
     <div className="fix-tool-actions">
       <button type="button" className="button secondary" onClick={onShow}>Show these check-ins</button>

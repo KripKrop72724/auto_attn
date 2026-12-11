@@ -154,10 +154,13 @@ export const noCnic = (row: AttendanceRow) => row.cnic_not_linked ?? (row.identi
  * True when no CNIC was saved with the check-in but the one person with this
  * Employee ID on the machine has one: the set the "CNIC found on the machine"
  * filter and the automatic sending work on. A name saved with the check-in
- * does not matter (the server's rule since 11 Dec 2026).
+ * does not matter (the server's rule since 11 Dec 2026, told by `identity_link`).
+ * An older server sends no `identity_link` and never sends a named check-in by
+ * itself, so there the old rule stays: only a check-in saved without a name.
  */
-export const cnicOnMachine = (row: AttendanceRow) =>
-  row.identity_link ? row.identity_link === 'SYNCED' : row.direct_ords_identity?.cnic_source === 'SYNCED_USER'
+export const cnicOnMachine = (row: AttendanceRow) => row.identity_link
+  ? row.identity_link === 'SYNCED'
+  : !displayIdentity(row).display_name && row.direct_ords_identity?.cnic_source === 'SYNCED_USER'
 
 /**
  * The one short note under the status chip (first match wins). `autoSending`
@@ -318,7 +321,7 @@ export const SKIP_GROUP_WORDS: Record<SkipGroup, { title: string; why: string; t
   HR: {
     title: 'Ask HR who checked in',
     why: 'The records show another person or another CNIC on this Employee ID around the check-in time.',
-    todo: 'Ask HR who checked in. Then open them, tick that HR confirmed it and send them by hand.',
+    todo: "Ask HR who checked in. Then open them: where a check-in can be chosen, tick that HR confirmed it and send it by hand; where it can't, give HR's answer to IT.",
     note: NOTES.askHr,
   },
   FIX: {
@@ -352,6 +355,9 @@ export const SKIP_GROUP_WORDS: Record<SkipGroup, { title: string; why: string; t
     note: 'Already sent or on its way',
   },
 }
+
+/** An older server has no HR tick at all: its check-ins of the HR group can't be sent from the dashboard. */
+export const HR_TODO_NO_TICK = "Ask HR who checked in and give HR's answer to IT. These check-ins can't be sent from here."
 
 const SKIP_GROUP_OF: Record<string, SkipGroup> = {
   CNIC_CHOICE_REQUIRED: 'DECIDE',
@@ -408,6 +414,7 @@ export const SKIP_WORDS: Record<string, string> = {
   PUNCH_TIME_CNIC_UNREADABLE: "a saved CNIC can't be read",
   PUNCH_TIME_NAME_MISSING: 'no name for the saved CNIC',
   SOURCE_MISSING: "the machine's record is missing",
+  CHECK_FAILED: "the check couldn't be finished",
   UNKNOWN: 'no cause was recorded',
 }
 export const skipWords = (code: string) => SKIP_WORDS[code] || 'not sent for safety'

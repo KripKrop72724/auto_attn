@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError } from '../api'
 import { idempotency } from '../App'
 import { DivisionTag } from '../ui'
+import { BUSY_DELAY_MS, BUSY_RETRIES, pause, retryable } from '../lib/busyRetry'
 import { deviceName } from '../lib/deviceNames'
 import type { Device } from '../types'
 import { checkins, skipWords } from './attendance/attendanceWords'
@@ -18,14 +19,8 @@ export type QuickOutcome = { sent: number; skipped: number; notMatching: number;
 
 const root = '/api/v2/attendance-direct-ords'
 // Each request is one audited run; ADD checks every punch before it is queued.
+// A busy answer is sent again with the same key (lib/busyRetry).
 const CHUNK = 200
-// While ADD's worker queues earlier runs it can answer ADD_BUSY (or a proxy a
-// 502-504); the same key is sent again, and ADD returns a run it already saved.
-const BUSY_RETRIES = 5
-const BUSY_DELAY_MS = 3000
-const retryable = (failure: unknown) => failure instanceof ApiError &&
-  (failure.code === 'ADD_BUSY' || [502, 503, 504].includes(failure.status))
-const pause = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds))
 // A stop message from the server is not shown: these are the plain reasons.
 const stopText = (failure: unknown) => {
   if (failure instanceof ApiError && [502, 503, 504].includes(failure.status)) return "the server didn't answer"

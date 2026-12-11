@@ -1,7 +1,10 @@
+import { act, cleanup, renderHook } from '@testing-library/react'
+import { createElement, type ReactNode } from 'react'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, describe, expect, it } from 'vitest'
-import { readUrlValues, writeUrlValues } from '../../lib/urlState'
+import { carriesDigitRun, readUrlValues, TYPING_DEBOUNCE_MS, writeUrlValues } from '../../lib/urlState'
 import { msUntilNextPktMidnight, pktPresetRange } from '../../lib/pktDates'
-import { CLEARED, FILTER_SCHEMA, listParams, moreFiltersCount, narrowed, readView, rewriteLegacySearch, summaryParams, type FilterValues } from './useAttendanceFilters'
+import { CLEARED, FILTER_SCHEMA, listParams, moreFiltersCount, narrowed, readView, rewriteLegacySearch, summaryParams, urlSearchText, useAttendanceFilters, type FilterValues } from './useAttendanceFilters'
 
 const base = readUrlValues(FILTER_SCHEMA, '') as FilterValues
 // Node's TZ (no @types/node in this project): changing it changes the zone for new Dates.
@@ -125,5 +128,67 @@ describe('attendance filters in the address', () => {
     const after = beforeMidnight + 60_000
     expect(pktPresetRange('today', after).from_time).toBe('2026-11-06T19:00:00.000Z')
     expect(pktPresetRange('today', after).label).toMatch(/^Today · Sat 7 Nov$/)
+  })
+})
+
+describe('the search box and the page address', () => {
+  afterEach(cleanup)
+  const now = Date.parse('2026-11-06T05:00:00Z')
+  const typing = () => renderHook(() => ({ page: useAttendanceFilters(), location: useLocation() }), {
+    wrapper: ({ children }: { children: ReactNode }) => createElement(MemoryRouter, { initialEntries: ['/attendance?when=all&machine_match=1'] }, children),
+  })
+  const type = async (hook: ReturnType<typeof typing>, value: string) => {
+    act(() => hook.result.current.page.setSearch(value))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, TYPING_DEBOUNCE_MS + 60)) })
+  }
+
+  // A name as it is saved on a machine, with a CNIC (whole or cut off) typed onto it.
+  it.each([
+    'Zain Qadir-611017654321',
+    'Zain Qadir 61101-7654321-9',
+    'zain 6110176543219',
+    '61101.7654321.9',
+    '61101  7654321  9',
+    'Zain Qadir S61101/76543',
+    '611017654321',
+  ])('searches "%s" on the server but keeps it out of the page address', async (typed) => {
+    const hook = typing()
+    await type(hook, typed)
+    const address = hook.result.current.location.search
+    expect(address).toBe('?when=all&machine_match=1')
+    expect(address).not.toMatch(/\d{3}|cnic/i)
+    // The box keeps the text and the list request still carries it.
+    expect(hook.result.current.page.search).toBe(typed)
+    const sent = listParams(hook.result.current.page.filters, 'all', hook.result.current.page.search, now)
+    expect(sent.get('q')).toBe(typed.trim())
+    expect(sent.get('unknown_synced_cnic')).toBe('true')
+  })
+
+  it('still keeps a name, an Employee ID or a place in the address', async () => {
+    const hook = typing()
+    for (const [typed, written] of [['Zain Qadir', 'q=Zain+Qadir'], ['Zain 10072', 'q=Zain+10072'], ['1007', 'q=1007'], ['Building 9 Device 3', 'q=Building+9+Device+3']]) {
+      await type(hook, typed)
+      expect(hook.result.current.location.search).toContain(written)
+    }
+    // Typing digits onto a name that is already in the address takes the name out again.
+    await type(hook, 'Zain Qadir')
+    expect(hook.result.current.location.search).toContain('q=Zain+Qadir')
+    await type(hook, 'Zain Qadir-611017654321')
+    expect(hook.result.current.location.search).toBe('?when=all&machine_match=1')
+    expect(hook.result.current.page.search).toBe('Zain Qadir-611017654321')
+  })
+
+  it('knows which search text may be kept', () => {
+    expect(urlSearchText('  Zain Qadir ')).toBe('Zain Qadir')
+    expect(urlSearchText('Zain 10072')).toBe('Zain 10072')
+    expect(urlSearchText('Zain Qadir-611017654321')).toBe('')
+    expect(urlSearchText('35202-1234567-1')).toBe('')
+    expect(urlSearchText('35202 1234567 1')).toBe('')
+    expect(urlSearchText('')).toBe('')
+    // Six digits or more, with anything but letters between them.
+    expect(carriesDigitRun('Zain 61101-76')).toBe(true)
+    expect(carriesDigitRun('61101.7654321.9')).toBe(true)
+    expect(carriesDigitRun('Zain 10072')).toBe(false)
+    expect(carriesDigitRun('Building 9 Device 3, floor 12, room 4')).toBe(false)
   })
 })

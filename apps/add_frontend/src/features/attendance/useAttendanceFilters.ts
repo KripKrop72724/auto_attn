@@ -2,11 +2,13 @@
 // the same list. Rules: the date is `when` (+ `from` / `to` for picked dates),
 // places are `device`, statuses `status`, `why` is the cause automatic sending
 // left a check-in for (a group name only); a CNIC typed in the search box goes
-// to the server as `cnic=` but never into the page URL; old links
+// to the server as `cnic=` but never into the page URL, and neither does any
+// search text that carries 6 or more digits (a name with a CNIC typed onto it:
+// it is still searched, from the box); old links
 // (`view=all-events | needs-review | release-history`) are rewritten once.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { flag, integer, oneOf, pktDate, SENSITIVE_DIGITS, TYPING_DEBOUNCE_MS, useUrlState, type UrlField } from '../../lib/urlState'
+import { carriesDigitRun, flag, integer, oneOf, pktDate, SENSITIVE_DIGITS, TYPING_DEBOUNCE_MS, useUrlState, type UrlField } from '../../lib/urlState'
 import type { DivisionChoice } from '../../lib/prefs'
 import type { DeliveryGroup } from '../../words/attendance'
 import { GROUP_ORDER, PHONE_FILTERS, WHY_FILTERS, type PhoneFilter, type WhyFilter } from './attendanceWords'
@@ -77,6 +79,16 @@ export type FilterValues = {
 /** A 13-digit CNIC, dashes or spaces allowed ("35202-1234567-1", "35202 1234567 1"). */
 export const CNIC_PATTERN = /^\d{5}[-\s]?\d{7}[-\s]?\d$/
 export const cnicDigits = (value: string) => (CNIC_PATTERN.test(value.trim()) ? value.replace(/\D/g, '') : null)
+
+/**
+ * The search text that may be kept in the page URL, or '' when it may not: a
+ * CNIC, digits that could be part of one, or a name with such digits on it
+ * ("Zain Qadir-611017654321"). The search itself still runs from the box.
+ */
+export function urlSearchText(value: string): string {
+  const trimmed = value.trim()
+  return trimmed && !SENSITIVE_DIGITS.test(trimmed) && !CNIC_PATTERN.test(trimmed) && !carriesDigitRun(trimmed) ? trimmed.slice(0, 120) : ''
+}
 
 /** Rewrites old Attendance links once; returns null when nothing changes. */
 export function rewriteLegacySearch(search: string): string | null {
@@ -202,8 +214,7 @@ export function useAttendanceFilters() {
     if (timer.current) window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => {
       timer.current = null
-      const trimmed = value.trim()
-      const safe = trimmed && !SENSITIVE_DIGITS.test(trimmed) && !CNIC_PATTERN.test(trimmed) ? trimmed.slice(0, 120) : ''
+      const safe = urlSearchText(value)
       const current = searchRef.current
       const params = new URLSearchParams(current.search)
       if ((params.get('q') || '') === safe) return

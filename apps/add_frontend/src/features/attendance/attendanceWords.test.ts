@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest'
 import groupsFixture from './deliveryGroups.fixture.json'
 import { findPlainWordProblems } from '../../words/glossary'
 import {
-  arrivalWords, checkinKind, clockWords, cnicLabel, cnicOnMachine, explainReleaseLock, GROUP_CHIP, GROUP_ORDER, knownDeliveryCodes, nameFromMachine,
-  NAME_FROM_MACHINE, neverSentSentence, NOTES, personName, PHONE_STATUS_WORDS, plainError, rowCnic, rowGroup, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS,
+  arrivalWords, checkinKind, clockWords, cnicLabel, cnicOnMachine, explainReleaseLock, GROUP_CHIP, GROUP_ORDER, HR_TODO_NO_TICK, knownDeliveryCodes, nameFromMachine,
+  NAME_FROM_MACHINE, neverSentSentence, NOTES, personName, PHONE_STATUS_WORDS, plainError, plainReason, rowCnic, rowGroup, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS,
   SKIP_WORDS, skipGroup, skipWords, statusNote, WHY_FILTERS, whyFilterLabel,
 } from './attendanceWords'
 import type { AttendanceRow } from './types'
@@ -73,7 +73,7 @@ describe('attendance words', () => {
     WAIT: ['SOURCE_CHANGED', 'CNIC_CHOICE_STALE', 'AUTO_RELEASE_PENDING', 'ALREADY_DELIVERING', 'TERMINAL_NEWEST_RECORD_UNCONFIRMED', 'PUNCH_TIME_CNIC_DIFFERS'],
     NEVER: ['CLOCK_INVALID', 'TIME_IMPOSSIBLE', 'INVALID_EVENT_UID'],
     DONE: ['SUPERSEDED', 'AUTO_RELEASED', 'ALREADY_CONFIRMED'],
-    TECH: ['PREVIOUS_POST_UNCERTAIN', 'PUNCH_TIME_RECORDS_TOO_MANY', 'PUNCH_TIME_CNIC_UNREADABLE', 'PUNCH_TIME_NAME_MISSING', 'SOURCE_MISSING'],
+    TECH: ['PREVIOUS_POST_UNCERTAIN', 'PUNCH_TIME_RECORDS_TOO_MANY', 'PUNCH_TIME_CNIC_UNREADABLE', 'PUNCH_TIME_NAME_MISSING', 'SOURCE_MISSING', 'CHECK_FAILED'],
   }
 
   it('gives every code its own plain words and the same group as the server', () => {
@@ -94,6 +94,20 @@ describe('attendance words', () => {
     expect(skipGroup(null)).toBe('TECH')
     expect(skipWords('SOMETHING_NEW')).toBe('not sent for safety')
     plain(`1 check-in ${skipWords('UNKNOWN')}`)
+    // The check itself stopped on an error: nothing was "not sent for safety", and the task's own list says the same.
+    expect(skipWords('CHECK_FAILED')).toBe("the check couldn't be finished")
+    const failed = plainReason('direct', 'CHECK_FAILED')
+    expect(failed.unknown).toBe(false)
+    expect(failed.sentence).toMatch(/couldn't finish checking this one\. It stays saved and is tried again/)
+    plain(failed.sentence)
+  })
+
+  it('never says a check-in with someone else on the Employee ID is never sent by hand', () => {
+    // Left unticked in the HR section it is saved under this code: ticking "HR confirmed" is how it is sent.
+    const conflict = plainReason('direct', 'CNIC_CONFLICT').sentence
+    expect(conflict).toBe('Another CNIC or person used this Employee ID around that time. It is not sent by itself; ask HR who checked in. It stays saved.')
+    expect(conflict).not.toMatch(/never sent/)
+    plain(conflict)
   })
 
   it('says for every group why it was not sent and what to do, in plain words', () => {
@@ -108,6 +122,12 @@ describe('attendance words', () => {
     }
     expect(SKIP_GROUP_WORDS.DECIDE.todo).toMatch(/select all and send/)
     expect(SKIP_GROUP_WORDS.HR.todo).toMatch(/^Ask HR who checked in\./)
+    // True whether the server offers the HR tick or not: tick where a check-in can be chosen, else IT gets the answer.
+    expect(SKIP_GROUP_WORDS.HR.todo).toMatch(/where a check-in can be chosen, tick that HR confirmed it and send it by hand; where it can't, give HR's answer to IT\./)
+    // An older server has no tick at all, so nothing tells the admin to tick or send.
+    expect(HR_TODO_NO_TICK).toMatch(/^Ask HR who checked in and give HR's answer to IT\./)
+    expect(HR_TODO_NO_TICK).not.toMatch(/tick|send them|send it/)
+    plain(HR_TODO_NO_TICK)
     expect(SKIP_GROUP_WORDS.FIX.todo).toMatch(/People page/)
     // The list filter offers every group a person can look at, and the stopped ones.
     expect(WHY_FILTERS).toEqual(['decide', 'hr', 'fix', 'tech', 'never', 'wait', 'review'])
@@ -118,14 +138,24 @@ describe('attendance words', () => {
 
   it('writes the same note for a named and an unnamed check-in whose CNIC is on the machine', () => {
     const hint = { eligible: true, cnic_source: 'SYNCED_USER' as const, exclusion: null }
-    const named = row({ display_name: 'Zain Qadir-611017654321', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', direct_ords_identity: hint })
-    const unnamed = row({ display_name: null, cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', direct_ords_identity: hint })
+    // The server says the CNIC is on the machine (`identity_link`): the saved name does not matter.
+    const named = row({ display_name: 'Zain Qadir-611017654321', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', identity_link: 'SYNCED', direct_ords_identity: hint })
+    const unnamed = row({ display_name: null, cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', identity_link: 'SYNCED', direct_ords_identity: hint })
     for (const value of [named, unnamed]) {
       expect(cnicOnMachine(value)).toBe(true)
       expect(statusNote(value, true)).toBe(NOTES.machineMatchAuto)
       expect(statusNote(value, false)).toBe(NOTES.machineMatchPress)
       expect(statusNote(value, null)).toBe(NOTES.machineMatchAuto)
     }
+    // An older server sends no link answer and never sends a named check-in by itself: no such promise there.
+    const oldNamed = { ...named, identity_link: undefined }
+    const oldUnnamed = { ...unnamed, identity_link: undefined }
+    expect(cnicOnMachine(oldNamed)).toBe(false)
+    expect(statusNote(oldNamed, true)).toBe("Waiting for the person's details")
+    expect(statusNote(oldNamed, false)).toBe("Waiting for the person's details")
+    expect(cnicOnMachine(oldUnnamed)).toBe(true)
+    expect(statusNote(oldUnnamed, true)).toBe(NOTES.machineMatchAuto)
+    expect(statusNote(oldUnnamed, false)).toBe(NOTES.machineMatchPress)
     // The server's link answer wins over the older hint, both ways.
     expect(statusNote({ ...named, identity_link: 'SYNCED', direct_ords_identity: { ...hint, cnic_source: null } })).toBe(NOTES.machineMatchAuto)
     expect(statusNote({ ...named, identity_link: 'SAVED' })).toBe("Waiting for the person's details")

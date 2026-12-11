@@ -3,7 +3,7 @@ import { api, ApiError } from '../api'
 import { Dialog, idempotency } from '../App'
 import { Icon } from '../Icon'
 import { TechnicalDetails } from '../ui'
-import { checkins, longTime, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS, skipGroup, skipWords, type SkipGroup, type WhyFilter } from './attendance/attendanceWords'
+import { checkins, HR_TODO_NO_TICK, longTime, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS, skipGroup, skipWords, type SkipGroup, type WhyFilter } from './attendance/attendanceWords'
 import { explainOperatorError, OperatorFailureMessage, type OperatorFailure } from './AlertResolveDialog'
 import {
   AUTO_RELEASE_PATH,
@@ -141,10 +141,15 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowSkipped }: 
     setRetrying(true)
     setFailure(null)
     try {
-      storeAutoReleaseStatus(normalizeAutoReleaseStatus(await api<unknown>(`${AUTO_RELEASE_PATH}/retry-skipped`, {
+      const value = normalizeAutoReleaseStatus(await api<unknown>(`${AUTO_RELEASE_PATH}/retry-skipped`, {
         method: 'POST', body: JSON.stringify({ idempotency_key: idempotency('unknown-retry-skipped') }),
-      })))
-      toast?.notice('Checking these again now. The figures update within a minute.')
+      }))
+      storeAutoReleaseStatus(value)
+      // The request is saved either way; nothing is checked while sending is off.
+      const now = value ?? status
+      toast?.notice(now.allowed && (now.enabled || now.drain_active)
+        ? 'Checking these again now. The figures update within a minute.'
+        : 'Saved. These are checked again as soon as automatic sending is turned on or Send all now is pressed.')
       onChanged?.()
     } catch (error) {
       setFailure(explainOperatorError(error, "Couldn't start the check."))
@@ -262,7 +267,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowSkipped }: 
             const why = entry.group.toLowerCase() as Exclude<WhyFilter, ''>
             return <li key={entry.group}>
               <p><strong>{entry.count.toLocaleString()}</strong> · <strong>{words.title}</strong></p>
-              <p>{words.why} {words.todo}</p>
+              <p>{words.why} {entry.group === 'HR' && !progress.retry_supported ? HR_TODO_NO_TICK : words.todo}</p>
               {entry.items.length > 0 && <small>{entry.items.map((item) => `${item.count.toLocaleString()} ${skipWords(item.code)}`).join(' · ')}</small>}
               {show && entry.group !== 'WAIT' && entry.group !== 'DONE' && <button type="button" className="text-button" aria-label={`Show these check-ins: ${words.title}`} onClick={() => show(why)}>Show these check-ins</button>}
             </li>

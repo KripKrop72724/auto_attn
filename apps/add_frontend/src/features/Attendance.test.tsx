@@ -611,7 +611,7 @@ describe('Attendance check-ins', () => {
       const url = new URL(String(path), 'https://add.test')
       if (url.pathname === '/api/v2/attendance-direct-ords/unknown-synced') return response({ count: 1, devices: [] })
       if (url.pathname !== '/api/v1/attendance') return response({ rows: [], next_cursor: null })
-      const match = url.searchParams.get('unknown_synced_cnic') === 'true' && (url.searchParams.get('q') || 'Zain') === 'Zain'
+      const match = url.searchParams.get('unknown_synced_cnic') === 'true' && ['Zain', 'Zain Qadir-611017654321'].includes(url.searchParams.get('q') || 'Zain')
       return response({ rows: match ? [named] : [event()], next_cursor: null })
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -646,6 +646,18 @@ describe('Attendance check-ins', () => {
     expect(listCalls(fetchMock).at(-1)!.searchParams.get('unknown_synced_cnic')).toBe('true')
     expect(window.location.search).toContain('when=all')
     expect(screen.getByText('Totals are shown for up to 31 days. Pick a shorter range to see them.')).toBeTruthy()
+
+    // The whole saved name, digits and all (as the row shows it): searched, but never kept in the address.
+    expect(window.location.search).toContain('q=Zain')
+    fireEvent.change(screen.getByLabelText('Search check-ins'), { target: { value: 'Zain Qadir-611017654321' } })
+    await waitFor(() => expect(listCalls(fetchMock).at(-1)!.searchParams.get('q')).toBe('Zain Qadir-611017654321'))
+    expect(listCalls(fetchMock).at(-1)!.searchParams.get('unknown_synced_cnic')).toBe('true')
+    await waitFor(() => expect(window.location.search).not.toContain('q='))
+    await new Promise((resolve) => window.setTimeout(resolve, 300))
+    expect(window.location.search).not.toMatch(/\d{4}|Zain|cnic/i)
+    expect(window.location.search).toContain('machine_match=1')
+    expect((screen.getByLabelText('Search check-ins') as HTMLInputElement).value).toBe('Zain Qadir-611017654321')
+    expect(await screen.findByRole('article', { name: /Zain Qadir/i })).toBeTruthy()
   })
 
   it('offers every date when nothing waiting is found in the chosen dates, and does not search all history again for each new check-in', async () => {

@@ -45,15 +45,35 @@ describe('Fix tools', () => {
     expect(within(recheck).queryByRole('button', { name: /Open/ })).toBeNull()
     expect(within(screen.getByRole('article', { name: 'All-time totals' })).getByText(/Couldn't load this/)).toBeTruthy()
     const auto = screen.getByRole('article', { name: 'Send not-matched check-ins automatically' })
-    // A name saved with the check-in no longer keeps it out of automatic sending, and the card says so.
-    expect(auto.textContent).toMatch(/whether or not a name was saved with the check-in/)
-    expect(auto.textContent).not.toMatch(/arrived without a name/)
+    // Nothing is promised about named check-ins before the server has said which rule it runs.
+    expect(auto.textContent).toMatch(/This runs by itself\./)
+    expect(auto.textContent).not.toMatch(/whether or not a name was saved|arrived without a name/)
     expect(await within(auto).findByText(/Couldn't load this\. Trying again every 10 seconds\./, undefined, { timeout: 5000 })).toBeTruthy()
     fail = false
     fireEvent.click(within(screen.getByRole('article', { name: 'Send by hand' })).getByRole('button', { name: 'Choose check-ins' }))
     expect(props.onChooseByHand).toHaveBeenCalled()
     fireEvent.click(within(screen.getByRole('article', { name: 'History' })).getByRole('button', { name: /Open/ }))
     expect(props.onTool).toHaveBeenCalledWith('history')
+    expectPlainText(container)
+  })
+
+  it('says a saved name does not matter only when the server really sends named check-ins by itself', async () => {
+    const answer = { current: status() as ReturnType<typeof status> }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (
+      String(input) === '/api/v2/unknown-identity-auto-release' ? response(answer.current) : response({ enabled: true, rows: [], next_cursor: null })
+    )))
+    // An older server (no `retry_from` in its answer) skips every named check-in.
+    const old = renderTools()
+    const card = () => screen.getByRole('article', { name: 'Send not-matched check-ins automatically' })
+    expect(await within(card()).findByText(/1,204 still to send/)).toBeTruthy()
+    expect(card().textContent).toMatch(/This runs by itself\./)
+    expect(card().textContent).not.toMatch(/whether or not a name was saved/)
+    old.unmount()
+    queryClient.clear()
+    // The new server sends them whether or not a name was saved, and the card says so.
+    answer.current = status({ progress: { ...status().progress, retry_from: null, skipped_groups: [] } })
+    const { container } = renderTools()
+    expect(await within(card()).findByText(/This runs by itself, whether or not a name was saved with the check-in\./)).toBeTruthy()
     expectPlainText(container)
   })
 
