@@ -139,7 +139,7 @@ function FilterPanel({ id, filters, statusOptions, onChange, onClear, onClose }:
         <Choices compact legend="Phone notification" options={NOTIFY_OPTIONS.map((value) => ({ value, label: notifyStatusLabels[value] }))} chosen={filters.notify_statuses} onToggle={list('notify_statuses')} />
         <fieldset className="attendance-status-filter is-compact">
           <legend>Manual sends</legend>
-          <div>{MANUAL_OPTIONS.filter((option) => option.value).map((option) => (
+          <div>{MANUAL_OPTIONS.map((option) => (
             <label key={option.value}>
               {/* One or the other: ticking one unticks the other, unticking it shows both again. */}
               <input type="checkbox" checked={filters.manual === option.value} onChange={(event) => onChange((current) => ({ ...current, manual: event.target.checked ? option.value : '' }))} />{option.label}

@@ -11,6 +11,7 @@
 
 /* Filter bar: stays under the app header while the list scrolls. The panel clips (not scrolls), so sticky still works. */
 .attendance-sticky { position: sticky; z-index: 9; top: var(--app-header-height); border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
+.attendance-filter-top { height: 0; }
 .attendance-filter-bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; padding: 12px 16px; }
 .attendance-search { flex: 1 1 200px; min-width: 0; }
 .attendance-search-field input { padding-right: 40px; }

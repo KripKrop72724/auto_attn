@@ -79,6 +79,9 @@ describe('attendance row rules', () => {
     const changed = heldRow({ direct_ords_identity: hint({ cnic_choice_required: true, punch_time_cnic: 'CHANGED_NEAR_PUNCH' }) })
     expect(rowHold(changed)?.code).toBe('CNIC_CHOICE_REQUIRED')
     expect(rowHold(changed)?.why).toMatch(/changed near the time of this punch/)
+    // Only an HR-confirmed send is open: the line says to ask HR, not to check the name.
+    const askHr = heldRow({ direct_ords_identity: { ...hint({ cnic_choice_required: true }), hr_confirmation_required: true } as AttendanceEvent['direct_ords_identity'] })
+    expect(rowHold(askHr)).toMatchObject({ code: 'CNIC_CONFLICT', why: holdWords('CNIC_CONFLICT').why })
     // A reason no dictionary knows still gets words.
     expect(rowHold(heldRow({ auto_release: { status: 'NEEDS_REVIEW', code: 'SOMETHING_NEW' } }))?.words.group).toBe('TECH')
   })

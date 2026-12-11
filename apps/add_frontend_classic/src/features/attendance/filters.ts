@@ -115,8 +115,7 @@ export const CLOCK_OPTIONS: Array<Option<string>> = [
 
 export const NOTIFY_OPTIONS: CheckinNotificationStatus[] = ['NOTIFIED', 'PENDING', 'RETRYING', 'FAILED', 'NOT_SENT']
 
-export const MANUAL_OPTIONS: Array<Option<ManualChoice>> = [
-  { value: '', label: 'Any' },
+export const MANUAL_OPTIONS: Array<Option<Exclude<ManualChoice, ''>>> = [
   { value: 'only', label: 'Only manual sends' },
   { value: 'exclude', label: 'Without manual sends' },
 ]

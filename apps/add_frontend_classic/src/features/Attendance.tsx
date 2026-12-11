@@ -177,9 +177,15 @@ function AllAttendanceEvents({
   const revealNext = useRef(false)
   const summaryNext = useRef(false)
   const topSentinel = useRef<HTMLDivElement>(null)
+  const filterTop = useRef<HTMLDivElement>(null)
   const initialRevision = useRef(revision)
   const rowCap = Math.max(LIVE_ROW_CAP, pageSize * 2)
 
+  // Every answer repeats the same status list. Keeping the one already held
+  // spares the filter bar a re-render with each live refresh.
+  const keepStatusOptions = (next: string[]) => setStatusOptions((current) => (
+    current.length === next.length && current.every((status, index) => status === next[index]) ? current : next
+  ))
   // State and its ref change together, so back-to-back refreshes never read a stale list.
   const commitRows = (next: AttendanceEvent[]) => { rowsRef.current = next; setRows(next) }
   const commitPending = (next: AttendanceEvent[], cursor: number | null) => {
@@ -285,7 +291,7 @@ function AllAttendanceEvents({
       commitRows(response.rows)
       commitNextCursor(response.next_cursor ?? null)
       commitPending([], null)
-      if (response.status_options) setStatusOptions(response.status_options)
+      if (response.status_options) keepStatusOptions(response.status_options)
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
       setLastUpdatedAt(new Date())
       setAnnouncement(`${response.rows.length} attendance events loaded.`)
@@ -347,7 +353,7 @@ function AllAttendanceEvents({
       if (owner !== generation.current || controller.signal.aborted) return
       setError('')
       if (summary) lastSummaryAt.current = Date.now()
-      if (response.status_options) setStatusOptions(response.status_options)
+      if (response.status_options) keepStatusOptions(response.status_options)
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
       const added = mergeRefresh(response, reveal || topVisibleRef.current)
       setLastUpdatedAt(new Date())
@@ -435,7 +441,7 @@ function AllAttendanceEvents({
       setLoadingMore(false)
       commitRows(mergeByEventUid(rowsRef.current, response.rows))
       commitNextCursor(response.next_cursor ?? null)
-      if (response.status_options) setStatusOptions(response.status_options)
+      if (response.status_options) keepStatusOptions(response.status_options)
       setAnnouncement(`${response.rows.length} older attendance events loaded.`)
     } catch (reason) {
       if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
@@ -533,7 +539,8 @@ function AllAttendanceEvents({
     setResetKey((value) => value + 1)
   }, [])
   const removeChip = useCallback((chip: FilterChip) => setFilters((current) => chip.remove(current)), [])
-  const scrollToList = () => topSentinel.current?.scrollIntoView?.({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' })
+  // To the filter bar, not the first row: the chip that says what is listed must be in view too.
+  const scrollToList = () => filterTop.current?.scrollIntoView?.({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' })
 
   /** A button in the release panel: list exactly those punches, with nothing else narrowing the list. */
   const showPunches = useCallback((target: HoldListTarget) => {
@@ -731,15 +738,19 @@ function AllAttendanceEvents({
           </div>
         </header>
 
+        {/* What ADD is doing by itself comes first; then the filters, the chips, the selection and the
+            list follow each other with nothing in between, and the bar stays in reach while the list scrolls. */}
+        {notifySummary && <CheckinNotifySummary summary={notifySummary} toast={toast} onChanged={refreshNotifications} />}
+        <UnknownSyncedRelease active={heldSynced} onToggle={toggleHeldSynced} selectedIds={selectedIds} clearSelection={clearSelection} refresh={refreshDirectProgress} toast={toast} onShowPunches={showPunches} />
+        {/* A sticky bar has no fixed place to scroll to; this marks where it starts. */}
+        <div ref={filterTop} className="attendance-filter-top" aria-hidden="true" />
         <div className="attendance-sticky">
           <FilterBar filters={filters} devices={devices} machines={machines} statusOptions={statusOptions} resetKey={resetKey} onChange={updateFilters} onClear={clearFilters} />
           {pendingRows.length > 0 && <button className="attendance-new-events" type="button" onClick={revealPending}><Icon name="pulse" /> {pendingCursor != null ? `More than ${pendingRows.length.toLocaleString()} new events` : `${pendingRows.length.toLocaleString()} new event${pendingRows.length === 1 ? '' : 's'}`} · Show newest</button>}
         </div>
         <FilterChips chips={chips} notes={notes} match={match} onRemove={removeChip} onClear={clearFilters} />
 
-        {notifySummary && <CheckinNotifySummary summary={notifySummary} toast={toast} onChanged={refreshNotifications} />}
         {error && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" type="button" onClick={replaceFeed}>Retry</button></div>}
-        <UnknownSyncedRelease active={heldSynced} onToggle={toggleHeldSynced} selectedIds={selectedIds} clearSelection={clearSelection} refresh={refreshDirectProgress} toast={toast} onShowPunches={showPunches} />
         <DirectOrdsSend selected={selectedRows} selectedIds={selectedIds} single={singleSend} clearSelection={clearSelection} refresh={refreshDirectProgress} openRequest={singleSendRequest} selectControl={selectControl} />
         {(selectAll.status === 'done' || selectAll.status === 'failed' || offScreen > 0) && (
           <p className={`attendance-selection-note ${selectAll.status === 'failed' ? 'attention-copy' : ''}`} role="status">

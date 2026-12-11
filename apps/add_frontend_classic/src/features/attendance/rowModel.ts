@@ -81,14 +81,19 @@ export interface RowHold {
 
 /**
  * Why a held punch is held and what to do, in the shared plain words. The
- * reason is the automatic release's own, else the send check's, else "needs
- * your OK" when the send would ask which CNIC to use. Null for a punch that
- * is not held, or that is already on its way.
+ * reason is the automatic release's own, else the send check's, else "ask
+ * HR" when only an HR-confirmed send is open, else "needs your OK" when the
+ * send would ask which CNIC to use. Null for a punch that is not held, or
+ * that is already on its way.
  */
 export function rowHold(row: AttendanceEvent): RowHold | null {
   if (!isHeld(row)) return null
   const hint = row.direct_ords_identity
-  const known = row.auto_release?.code || hint?.exclusion
+  // Sent by a newer server for a punch whose records show another person or
+  // CNIC: it can be ticked, but only with HR's word. The send hints are typed
+  // with the send dialog; this one field is read here without widening them.
+  const askHr = Boolean((hint as { hr_confirmation_required?: boolean } | null | undefined)?.hr_confirmation_required)
+  const known = row.auto_release?.code || hint?.exclusion || (askHr ? 'CNIC_CONFLICT' : null)
   const code = known || (hint?.cnic_choice_required ? 'CNIC_CHOICE_REQUIRED' : null)
   if (!code) return null
   const words = holdWords(code)
