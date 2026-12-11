@@ -231,7 +231,8 @@ def test_held_punch_without_saved_cnic_uses_synced_user_and_keeps_source_unchang
         assert hint == {
             "eligible": True, "cnic_source": "SYNCED_USER", "exclusion": None,
             "punch_time_cnic": "NONE", "cnic_choice_required": True,
-            "current_cnic": "35202-1234567-1",
+            "current_cnic": "35202-1234567-1", "current_name": "Correct Name",
+            "hr_confirmation_required": False,
         }
         assert hint["current_cnic"] == format_cnic(CORRECT_CNIC)
         direct.create(db, actor="operator", request=request(event_id, choice="CURRENT", db=db))
@@ -486,7 +487,8 @@ def test_invalid_uid_is_excluded_before_new_approval(store):
         assert direct.identity_hints_for_page(db, [event])[event_id] == {
             "eligible": False, "cnic_source": "SAVED_PUNCH", "exclusion": "INVALID_EVENT_UID",
             "punch_time_cnic": None, "cnic_choice_required": False,
-            "current_cnic": format_cnic(CORRECT_CNIC),
+            "current_cnic": format_cnic(CORRECT_CNIC), "current_name": "Correct Name",
+            "hr_confirmation_required": False,
         }
         direct.create(db, actor="operator", request=request(event_id))
         db.commit()

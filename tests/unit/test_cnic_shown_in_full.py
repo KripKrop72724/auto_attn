@@ -180,7 +180,7 @@ def test_the_synced_user_hint_is_null_without_one_readable_cnic(db):
     # Every branch answers with the same keys, so a screen can rely on the field.
     assert set(confirmed) == set(missing) == set(unknown) == {
         "eligible", "cnic_source", "exclusion", "punch_time_cnic", "cnic_choice_required",
-        "current_cnic",
+        "current_cnic", "current_name", "hr_confirmation_required",
     }
 
 

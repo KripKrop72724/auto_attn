@@ -1,4 +1,8 @@
-"""One click lists and releases held unknown-identity punches with a synced CNIC."""
+"""One click lists and releases held punches whose CNIC is known only from the synced user.
+
+Named or not: the name saved with a punch does not keep it out of the list;
+it decides, per punch, whether one click may send today's CNIC.
+"""
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -128,6 +132,33 @@ def test_quick_release_needs_no_reason_or_password_and_queues_the_synced_cnic(st
     app.dependency_overrides.clear()
 
 
+def test_quick_release_takes_named_punches_and_checks_the_name(store):
+    """A saved name that is today's user's is released; another person's name is left for a person."""
+    sessions, _connector_id, _uid = store
+    event_id = unknown(sessions, name="Correct Name")
+    with sessions() as db:
+        first = db.get(AttendanceEvent, event_id)
+        columns = [c.key for c in AttendanceEvent.__table__.columns if c.key not in {"id", "event_uid"}]
+        other = AttendanceEvent(**{key: getattr(first, key) for key in columns})
+        other.event_uid, other.display_name = "c" * 64, "Someone Else"
+        db.add(other)
+        db.commit()
+        other_id = other.id
+        client, headers = client_for(db)
+        response = client.post("/api/v2/attendance-direct-ords/quick-release", headers=headers, json={
+            "event_ids": [event_id, other_id], "idempotency_key": "quick-release-named-1",  # gitleaks:allow -- test idempotency key, not a secret
+        })
+        assert response.status_code == 202, response.text
+        run = response.json()
+        assert (run["selected"], run["ready"], run["skipped"], run["not_matching"]) == (2, 1, 1, 0)
+        assert run["skipped_by_reason"] == {"CNIC_CHOICE_REQUIRED": 1}
+        db.commit()
+        items = {item.attendance_event_id: item for item in db.scalars(select(Item)).all()}
+        assert items[event_id].status == "READY" and items[event_id].result["cnic_choice"] == "CURRENT"
+        assert items[other_id].status == "SKIPPED" and items[other_id].error_code == "CNIC_CHOICE_REQUIRED"
+    app.dependency_overrides.clear()
+
+
 def test_quick_release_refuses_punches_that_no_longer_match(store):
     sessions, _connector_id, _uid = store
     # A quarantine is not a hold: the user ID changed hands.
@@ -163,6 +194,10 @@ def test_quick_decisions_never_choose_between_people():
         row(6, exclusion="CNIC_CONFLICT", auto_release_at_next_snapshot=True),
         row(7, cnic_choice_required=False, punch_time_cnic="MATCHES_CURRENT", awaiting_next_snapshot=True),
         row(8, evidence_signals=["NAME_DIFFERS"]),
+        # Only HR's word releases a conflict; one click never gives it.
+        row(9, punch_time_cnic="CONFLICT", cnic_choices=["HR_CONFIRMED_CURRENT"],
+            hr_confirmation_required=True, auto_release_at_next_snapshot=True),
+        row(10, punch_time_cnic="CONFLICT", cnic_choices=["HR_CONFIRMED_CURRENT"]),
     ])
     assert [(choice.event_id, choice.choice) for choice in choices] == [(1, "CURRENT"), (2, "PUNCH_TIME")]
     assert all(choice.held_by_other_confirmed is False for choice in choices)

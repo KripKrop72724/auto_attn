@@ -128,6 +128,21 @@ def add_punch_time_interval(db, event, *, cnic=PUNCH_CNIC, uid=None, revoked=Fal
     db.flush()
 
 
+def refused_on_records(row) -> bool:
+    """ADD's records refuse the punch: no CNIC is offered for it.
+
+    Only an administrator stating HR's answer for this one punch could send
+    it (tests/unit/test_attendance_direct_ords_hr_confirmed.py); nothing is
+    preselected and the punch is never part of a group.
+    """
+    return (
+        row["punch_time_cnic"] == "CONFLICT" and row["exclusion"] is None
+        and row["hr_confirmation_required"] is True
+        and row["cnic_choices"] == ["HR_CONFIRMED_CURRENT"] and row["default_cnic_choice"] is None
+        and row["decision_kind"] == "CONFIRM_HR" and row["decision_group"] == f"row|{row['event_id']}"
+    )
+
+
 def punch_time_record(db):
     return db.scalar(select(AttendanceIdentityHistory).where(
         AttendanceIdentityHistory.cnic_lookup_hash == cnic_lookup(PUNCH_CNIC),
@@ -345,12 +360,11 @@ def test_another_cnic_at_punch_time_is_refused_never_sent_as_today(store, interv
     with sessions() as db:
         event = db.get(AttendanceEvent, event_id)
         hint = direct.identity_hints_for_page(db, [event])[event_id]
-        assert hint["eligible"] is False and hint["exclusion"] == "CNIC_CONFLICT"
+        # The row can be ticked, but only to state HR's answer in the send dialog.
+        assert hint["eligible"] is True and hint["exclusion"] is None
+        assert hint["hr_confirmation_required"] is True and hint["cnic_choice_required"] is True
         row = direct.preview(db, [event_id])["rows"][0]
-        assert row["punch_time_cnic"] == "CONFLICT"
-        assert row["exclusion"] == "CNIC_CONFLICT" and "another CNIC" in row["exclusion_reason"]
-        assert row["cnic_choices"] == [] and row["default_cnic_choice"] is None
-        assert row["decision_kind"] is None
+        assert refused_on_records(row) and row["exclusion_reason"] is None
         assert format_cnic(PUNCH_CNIC) in row["other_cnics_masked"]
         assert "*****" not in str(row)  # the other CNIC is shown in full
         if interval == "other_uid":
@@ -435,7 +449,7 @@ def test_terminal_captured_cnic_that_differs_from_today_refuses_the_send(store, 
         db.commit()
     with sessions() as db:
         row = direct.preview(db, [event_id])["rows"][0]
-        assert row["punch_time_cnic"] == "CONFLICT" and row["exclusion"] == "CNIC_CONFLICT"
+        assert refused_on_records(row)
         assert "CAPTURED_CNIC_DIFFERS" in row["evidence_signals"]
         direct.create(db, actor="operator", request=start(db, event_id, key="captured", choice="CURRENT", send_now=True))
         db.commit()
@@ -482,7 +496,7 @@ def test_another_holder_of_the_user_id_at_punch_time_refuses_the_send(store, evi
         db.commit()
     with sessions() as db:
         row = direct.preview(db, [event_id])["rows"][0]
-        assert row["punch_time_cnic"] == "CONFLICT" and row["exclusion"] == "CNIC_CONFLICT"
+        assert refused_on_records(row)
         assert ("PUNCH_LINKED_TO_OTHER_USER" if evidence == "linked_user" else "PREVIOUS_HOLDER_DELETED") in (
             row["evidence_signals"]
         )
@@ -597,8 +611,7 @@ def test_another_terminal_users_record_just_before_the_punch_refuses_the_send(st
         db.commit()
     with sessions() as db:
         row = direct.preview(db, [event_id])["rows"][0]
-        assert row["punch_time_cnic"] == "CONFLICT" and row["exclusion"] == "CNIC_CONFLICT"
-        assert row["cnic_choices"] == []
+        assert refused_on_records(row)
         assert row["other_cnics_masked"] == [format_cnic(PUNCH_CNIC)]
 
 
@@ -680,8 +693,8 @@ def test_another_cnic_on_one_side_of_an_uncovered_punch_is_refused(store, shape)
         db.commit()
     with sessions() as db:
         row = direct.preview(db, [event_id])["rows"][0]
-        assert row["punch_time_cnic"] == "CONFLICT" and row["exclusion"] == "CNIC_CONFLICT"
-        assert row["cnic_choices"] == [] and row["punch_time_cnic_masked"] is None
+        assert refused_on_records(row)
+        assert row["punch_time_cnic_masked"] is None
         assert row["record_position"] == {
             "after_last_record": "AFTER_LAST_RECORD", "before_first_record_typo": "BEFORE_FIRST_RECORD",
             "today_then_other": "BETWEEN_RECORDS",
@@ -914,8 +927,8 @@ def test_break_between_records_of_different_terminal_users_is_refused(store):
         db.commit()
     with sessions() as db:
         row = direct.preview(db, [event_id])["rows"][0]
-        assert row["punch_time_cnic"] == "CONFLICT" and row["exclusion"] == "CNIC_CONFLICT"
-        assert row["cnic_choices"] == [] and row["punch_time_cnic_masked"] is None
+        assert refused_on_records(row)
+        assert row["punch_time_cnic_masked"] is None
         direct.create(db, actor="operator", request=start(
             db, event_id, key="not-bridged", choice="PUNCH_TIME", digest=row["evidence_digest"],
         ))
@@ -933,8 +946,7 @@ def test_two_other_cnics_around_the_punch_refuse_the_send(store):
         db.commit()
     with sessions() as db:
         row = direct.preview(db, [event_id])["rows"][0]
-        assert row["punch_time_cnic"] == "CONFLICT" and row["exclusion"] == "CNIC_CONFLICT"
-        assert row["cnic_choices"] == []
+        assert refused_on_records(row)
 
 
 def test_punch_before_the_first_record_is_flagged_and_grouped_apart(store):
