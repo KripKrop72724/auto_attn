@@ -121,7 +121,7 @@ class AddSettings(BaseSettings):
     # still wait for Oracle.
     attendance_identity_backlog_batch_size: int = Field(default=25, ge=1, le=200)
     attendance_identity_backlog_in_flight_limit: int = Field(default=100, ge=1, le=1000)
-    # Unknown identity · CNIC on synced user (attendance_unknown_auto_release):
+    # Held · CNIC on synced user, named or not (attendance_unknown_auto_release):
     # the owner's switch keeps the one-click release running from the worker.
     # ``allowed`` is the deployment's hard kill switch over the owner's switch.
     # One batch of ``batch_size`` at most every ``min_interval_seconds``, none

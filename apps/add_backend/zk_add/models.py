@@ -2392,7 +2392,7 @@ class PublicDeviceStatus(Base):
 
 
 class UnknownIdentityAutoRelease(Base):
-    """The owner's switch for releasing unknown-identity punches automatically.
+    """The owner's switch for releasing "Held · CNIC on synced user" punches automatically.
 
     A singleton (id 1). A missing row means ON. See
     zk_add/attendance_unknown_auto_release.py; migrations 20261105_0062 and
