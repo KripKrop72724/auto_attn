@@ -92,6 +92,29 @@ False (same person) when any of these holds, else True:
   "Akmal", "Ijaz Khan" / "Ejaz". Spelling variants are deliberately left to a person.
 * Empty or missing saved name: never differs (unchanged).
 
+Amended after the review of 11 Dec 2026 (track B2 fix, agreed by the owner the
+same day; details in `docs/attendance-release-rules.md` section 1):
+
+* R3: when deciding whether a cut-off or a piece is long enough (4 letters),
+  count only letters inside words of the longer name that are NOT common name
+  words (`attendance_release_safety.NAME_COMMON_WORDS`: muhammad, mohammad,
+  muhammed, mohammed, mohd, md, m, abdul, syed, hafiz, malik, sheikh, shaikh,
+  ghulam, chaudhry, chaudhary, choudhry, chaudary, rana, raja, mian, haji,
+  khan, shah, ali, ahmed, ahmad, hussain). The "Muhammad" at the start of a
+  word typed run together ("MuhammadAsif") does not count either. Reason: on
+  24-byte terminals ADD itself cuts today's name to 10 bytes (8 for a shift
+  worker) when it writes the CNIC, so the roster says "Muhammad A" or
+  "Muhammad", which is "written shorter" than every Muhammad's name. Every
+  example above keeps its answer. Now different: "Muhammad Asif" /
+  "Muhammad A", "Muhammad Tariq" / "Muhammad", "Hafiz Muhammad Tariq" /
+  "Hafiz Muha", "Chaudhry Mushtaq" / "Chaudhry M", "Imran Khan" / "Khan",
+  "Mehmood Khan" / "M Khan", and the three pairs the builder had accepted:
+  "Muhammad Usman" / "Muhammad", "Muhammad Imran Khan" / "Muhammad Khan" and
+  "M.I.Khan". Measured on production on 11 Dec 2026: 8 people (44 punches)
+  move from automatic to "needs your decision" (group `DECIDE`).
+* A name saved with the punch while today's user has no name at all: differs
+  (nothing to compare is not "the same").
+
 `NAME_DIFFERS` keeps its meaning and every consumer keeps using it: `quick_decisions`
 (the automation decides `CURRENT` for `NONE` only without it), the dialog grouping, the
 evidence tokens. The live snapshot proof in `service.py` (exact name equality) is NOT
@@ -116,6 +139,15 @@ back-pressure are unchanged (batch 50, 5 s, 1,500 in flight).
   do not wait 24 h: they are eligible again on the next pass.
 * One bad punch must not stall the releaser: on an unexpected exception from a batch, retry
   it one punch at a time and record the failing punch as tried.
+
+Amended after the review of 11 Dec 2026 (track B2 fix):
+
+* A skip that fixes itself is checked again on the next pass, but a punch is skipped that
+  way at most 3 times in a retry window. Some such skips never clear (a stopped force
+  release is the punch's latest approval); the punch is then saved with the releaser's own
+  code `STILL_WAITING` (group `TECH`) and waits the retry window like any other skip.
+* When every punch of a batch of 5 or more fails, nothing is recorded as tried and the
+  error is raised (a fault in the checks, not in one punch).
 
 ### 3.4 Skip groups and plain words (track B2 backend, track F2 classic words)
 
@@ -148,6 +180,9 @@ the code lists and adds the words.
 * `needs_review`: only punches whose automatic approval ended `NEEDS_REVIEW` AND that are
   still not confirmed by Oracle.
 * `retry_from`: ISO time or null.
+* Top level (added after the review of 11 Dec 2026): `hr_confirmed_release_allowed`,
+  false when the deployment turned the "HR confirmed" release (3.6) off; the screens then
+  must not send the operator to the HR tick for the `HR` group.
 * Stored item text and `_reason`'s fallback for stored text stay as they are (pinned by
   `tests/unit/test_attendance_words.py`).
 
