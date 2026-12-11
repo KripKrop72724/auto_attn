@@ -133,6 +133,8 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   /** One punch to send from its own row. It never replaces or clears the bulk selection. */
   single?: AttendanceEvent | null;
   clearSelection: () => void; refresh: () => void; openRequest: number; selectControl?: ReactNode;
+  /** Every selected punch by id, including punches beyond the rows loaded in the ledger. */
+  selectedIds?: number[];
 }) {
   const [open, setOpen] = useState(false)
   // The punches the open dialog sends: one row's own punch, or (null) the selection.

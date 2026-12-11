@@ -36,7 +36,7 @@ def client_for(db):
     return client, {"X-CSRF-Token": admin.csrf_token}
 
 
-def test_filter_and_summary_count_only_held_unnamed_punches_with_one_synced_cnic(store):
+def test_filter_and_summary_count_held_punches_with_one_synced_cnic(store):
     sessions, connector_id, _uid = store
     event_id = unknown(sessions)
     with sessions() as db:
@@ -56,10 +56,21 @@ def test_filter_and_summary_count_only_held_unnamed_punches_with_one_synced_cnic
         assert CORRECT_CNIC not in str(summary)
     app.dependency_overrides.clear()
 
+    # A name saved with the punch does not matter: a terminal user whose CNIC
+    # was added only later leaves named punches held, and they belong here too.
+    named_id = unknown(sessions, name="Captured employee")
+    with sessions() as db:
+        client, _headers = client_for(db)
+        page = client.get("/api/v1/attendance", params={"unknown_synced_cnic": "true"}).json()
+        assert [row["id"] for row in page["rows"]] == [named_id]
+        assert client.get("/api/v2/attendance-direct-ords/unknown-synced").json()["count"] == 1
+    app.dependency_overrides.clear()
+
     for status, name, user_cnic in (
-        ("BLOCKED_IDENTITY", "Captured employee", True),  # a name was saved: not unknown
         ("QUARANTINED_IDENTITY_REUSE", None, True),  # a quarantine, not a hold
+        ("QUARANTINED_IDENTITY_REUSE", "Captured employee", True),
         ("BLOCKED_IDENTITY", None, False),  # no CNIC on the synced user
+        ("BLOCKED_IDENTITY", "Captured employee", False),
     ):
         unknown(sessions, status=status, name=name)
         with sessions() as db:
@@ -119,7 +130,8 @@ def test_quick_release_needs_no_reason_or_password_and_queues_the_synced_cnic(st
 
 def test_quick_release_refuses_punches_that_no_longer_match(store):
     sessions, _connector_id, _uid = store
-    event_id = unknown(sessions, name="Captured employee")
+    # A quarantine is not a hold: the user ID changed hands.
+    event_id = unknown(sessions, status="QUARANTINED_IDENTITY_REUSE")
     with sessions() as db:
         client, headers = client_for(db)
         response = client.post("/api/v2/attendance-direct-ords/quick-release", json={
