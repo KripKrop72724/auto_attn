@@ -4478,50 +4478,6 @@ def attendance(
     }
 
 
-@app.get("/api/v1/attendance/count")
-def attendance_count(
-    filters: attendance_list.Filters = Depends(attendance_filters),
-    auth: tuple[Session, AdminContext] = Depends(require_admin),
-):
-    """How many punches the list filters match, up to 10,000 (``capped`` means more).
-
-    ``count`` is null when the database could not answer in time.
-    """
-    db, _context = auth
-    count, capped = attendance_list.count(db, _attendance_plan(db, filters))
-    return {"count": count, "capped": capped}
-
-
-@app.get("/api/v1/attendance/ids")
-def attendance_ids(
-    filters: attendance_list.Filters = Depends(attendance_filters),
-    auth: tuple[Session, AdminContext] = Depends(require_admin),
-):
-    """IDs of the matching punches Oracle has not confirmed, newest first, for "select all"."""
-    db, _context = auth
-    event_ids, truncated = attendance_list.event_ids(db, _attendance_plan(db, filters))
-    return {"event_ids": event_ids, "truncated": truncated}
-
-
-class AttendanceSuggestRequest(BaseModel):
-    """What was typed in the attendance search box. Kept out of the URL: it may be a CNIC."""
-
-    q: str = Field(min_length=2, max_length=100)
-
-
-@app.post("/api/v1/attendance/suggest")
-def attendance_suggest(
-    body: AttendanceSuggestRequest,
-    auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
-):
-    """People (from the machine user lists) and devices matching the typed text, best first."""
-    db, _context = auth
-    try:
-        return attendance_list.suggest(db, body.q)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
 def _place_connector_ids(db: Session, device_ids, *, skip_unknown: bool = False) -> list[int]:
     """Connector pks for chosen devices, each main device with every board of its terminal.
 
@@ -4611,6 +4567,50 @@ def attendance_summary_totals(
             detail="Attendance totals are being refreshed. Try again shortly.",
             headers={"Retry-After": "5"},
         ) from error
+
+
+@app.get("/api/v1/attendance/count")
+def attendance_count(
+    filters: attendance_list.Filters = Depends(attendance_filters),
+    auth: tuple[Session, AdminContext] = Depends(require_admin),
+):
+    """How many punches the list filters match, up to 10,000 (``capped`` means more).
+
+    ``count`` is null when the database could not answer in time.
+    """
+    db, _context = auth
+    count, capped = attendance_list.count(db, _attendance_plan(db, filters))
+    return {"count": count, "capped": capped}
+
+
+@app.get("/api/v1/attendance/ids")
+def attendance_ids(
+    filters: attendance_list.Filters = Depends(attendance_filters),
+    auth: tuple[Session, AdminContext] = Depends(require_admin),
+):
+    """IDs of the matching punches Oracle has not confirmed, newest first, for "select all"."""
+    db, _context = auth
+    event_ids, truncated = attendance_list.event_ids(db, _attendance_plan(db, filters))
+    return {"event_ids": event_ids, "truncated": truncated}
+
+
+class AttendanceSuggestRequest(BaseModel):
+    """What was typed in the attendance search box. Kept out of the URL: it may be a CNIC."""
+
+    q: str = Field(min_length=2, max_length=100)
+
+
+@app.post("/api/v1/attendance/suggest")
+def attendance_suggest(
+    body: AttendanceSuggestRequest,
+    auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
+):
+    """People (from the machine user lists) and devices matching the typed text, best first."""
+    db, _context = auth
+    try:
+        return attendance_list.suggest(db, body.q)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/attendance/{event_id}/journey")
