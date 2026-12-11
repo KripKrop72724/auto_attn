@@ -615,7 +615,7 @@ describe('held punches with a CNIC on the synced user', () => {
     // "Not matching" covers both a punch released meanwhile and one that is no longer of this kind.
     expect(outcome.textContent).toMatch(/1 left out: already released, or no longer held this way/)
     expect(outcome.textContent).not.toMatch(/1 already released/)
-    expect(outcome.textContent).toMatch(/Skipped punches are safe in ADD and stay held\. Why, and what to do now:/)
+    expect(outcome.textContent).toMatch(/Skipped punches are safe in ADD and nothing is lost\. Why, and what to do now:/)
     const lines = within(outcome).getAllByRole('listitem').map((item) => item.textContent)
     expect(lines).toEqual([
       '1 punch · Another person or CNIC shows on this user ID. Ask HR who punched; if it was today\'s person, open the punches, tick "HR confirmed" and send them.',

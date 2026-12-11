@@ -117,7 +117,7 @@ export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelec
     {outcome && <div className="attendance-direct-progress" role="status" aria-live="polite">
       <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> queued for Oracle</span><span><strong>{outcome.skipped.toLocaleString()}</strong> skipped</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> left out: already released, or no longer held this way</span>}</div>
       {outcome.skipped > 0 && <>
-        <p>Skipped punches are safe in ADD and stay held. Why, and what to do now:</p>
+        <p>Skipped punches are safe in ADD and nothing is lost. Why, and what to do now:</p>
         <ul>{skippedLines(outcome.reasons).map((line) => <li key={line.title}><strong>{punches(line.count)} · {line.title}.</strong> {line.todo}</li>)}</ul>
       </>}
       {outcome.failed && <p className="attention-copy">Stopped: {outcome.failed} Punches sent before this stay queued.</p>}
