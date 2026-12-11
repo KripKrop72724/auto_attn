@@ -200,6 +200,7 @@ def test_missing_row_means_on_and_status_has_the_panel_shape(backend):
         client, _headers = client_for(db)
         body = client.get("/api/v2/unknown-identity-auto-release").json()
     assert body["allowed"] is True and body["enabled"] is True and body["active"] is True
+    assert body["hr_confirmed_release_allowed"] is True
     assert body["drain_active"] is False and body["changed_by"] is None and body["reason"] is None
     assert body["backlog"] == {
         "count": None, "counted_at": None, "remaining_estimate": None, "held_by_other_approval": None,

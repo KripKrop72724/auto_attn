@@ -23,16 +23,22 @@ module only decides when and which punches to hand it:
   Two things shorten that wait. A skip that fixes itself (the WAIT group of
   ``attendance_hold_reasons``: the punch changed while it was checked, it is
   already on its way, the terminal has not confirmed its newest record) is
-  tried again on the next pass. And ``retry_from``, set by "Check skipped
+  tried again on the next pass, at most ``NEXT_PASS_CHECK_LIMIT`` times in a
+  retry window: the next time it comes up the punch is saved as
+  ``STILL_WAITING`` instead of being checked, and waits like any other skip
+  (some such skips never clear). And ``retry_from``, set by "Check skipped
   punches again now" and by a deploy that changes the rules, makes every
   earlier check stop counting, so the next pass checks every held punch
   again. A punch another approval holds READY is left to that approval while
   the approval can still send it; a READY item of a run that ended, or of a
   check whose preview expired before anyone approved it, no longer holds the
   punch (``held_by_live_approval``).
-* One bad punch does not stall it. A batch that fails unexpectedly is tried
-  again one punch at a time, each in a savepoint; a punch that fails again is
-  saved as tried (``CHECK_FAILED``) and the others are released as usual.
+* One bad punch does not stall it. When a batch fails unexpectedly its
+  punches are checked one at a time, each in a savepoint that is rolled back,
+  to find the ones that fail; those are saved as tried (``CHECK_FAILED``) and
+  the others are released together as one ordinary batch. A fault that makes
+  every punch of a batch fail is not about one punch: nothing is saved and
+  the error is raised, so the worker reports it.
 * Bounded reads. Each batch reads the next newest punches below a saved
   cursor, plus any punch that arrived since the pass started, so a pass over
   the whole backlog reads it once. Reads are paced like batches (at most one
@@ -67,7 +73,6 @@ from datetime import datetime, timedelta
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import aliased
 
 from zk_add import attendance_direct_ords as direct
 from zk_add import attendance_force_release as force_release
@@ -119,6 +124,15 @@ PREVIEW_CHECK_ACTIONS = (force_release.ACTION, safe_repair.ACTION)
 # A check that ended without sending: the punch is still held and counts as
 # tried. (READY, WAITING_ORACLE and CONFIRMED are on their way or done.)
 NOT_SENT_STATUSES = ("SKIPPED", "NEEDS_REVIEW")
+# How often one punch may be skipped for a reason that "fixes itself" within
+# one retry window before it stops being checked on every pass. Some of those
+# reasons never clear (a stopped force release is the punch's latest approval;
+# the newest record of a terminal that is never read again): without a limit
+# such a punch gets a new run and item on every pass, for ever.
+NEXT_PASS_CHECK_LIMIT = 3
+# A batch of at least this many punches in which every check raised: the fault
+# is not in one punch. Nothing is saved as tried; the error is raised.
+WHOLE_BATCH_FAULT_SIZE = 5
 
 
 class AutoReleaseControlRequest(BaseModel):
@@ -277,6 +291,15 @@ def _tried_recently(cutoff, now, pass_started=None):
 def _recent_not_sent(cutoff):
     """This releaser's checks since ``cutoff`` that ended without sending (skipped or stopped)."""
     return and_(_auto_jobs(), Job.created_at >= cutoff, Item.status.in_(NOT_SENT_STATUSES))
+
+
+def _recent_skips(cutoff):
+    """This releaser's SKIPPED items from runs since ``cutoff``.
+
+    Kept under this name with this meaning: the attendance list's "why held"
+    filter (``attendance_list._skipped_event_ids``) builds on it.
+    """
+    return and_(_auto_jobs(), Job.created_at >= cutoff, Item.status == "SKIPPED")
 
 
 def _own_ready():
@@ -475,80 +498,159 @@ def _still_releasing(session) -> bool:
     return bool(row.enabled) or row.drain_requested_at is not None
 
 
-def _record_failed_checks(session, event_ids, *, batch_number: int, now) -> Job:
-    """Save punches whose own check failed as tried: one small run of skipped items.
+def _record_own_skips(session, codes: dict, *, kind: str, reason: str, batch_number: int, now, results=None) -> Job:
+    """Save skips this releaser decides itself: one small run of skipped items.
 
-    The run has the shape of every Direct ORDS run (the run list and the item
-    list read it), sends nothing and is complete at once.
+    ``codes`` maps each punch to its skip code. The run has the shape of every
+    Direct ORDS run (the run list and the item list read it), sends nothing
+    and is complete at once.
     """
+    event_ids = sorted(codes)
     connectors = dict(session.execute(
         select(AttendanceEvent.id, AttendanceEvent.connector_id).where(AttendanceEvent.id.in_(event_ids))
     ).all())
     job = Job(
-        action=direct.ACTION, status="COMPLETED_WITH_REVIEW", actor=AUTO_ACTOR,
-        reason="Automatic release: these punches could not be checked",
-        idempotency_key=f"auto-unknown-release-{batch_number}-failed-{_digest(sorted(event_ids))[:16]}",
+        action=direct.ACTION, status="COMPLETED_WITH_REVIEW", actor=AUTO_ACTOR, reason=reason,
+        idempotency_key=f"auto-unknown-release-{batch_number}-{kind}-{_digest(event_ids)[:16]}",
         scope={
-            "policy": direct.POLICY, "selected_event_ids": sorted(event_ids),
+            "policy": direct.POLICY, "selected_event_ids": event_ids,
             "approval": {"at": now.isoformat(), "reason_encrypted": encrypt_text(direct.QUICK_REASON)},
-            "cnic_choices": {}, "send_now_event_ids": [], "check_failed": True,
+            "cnic_choices": {}, "send_now_event_ids": [], f"check_{kind}": True,
         },
-        candidate_digest=_digest([direct.ACTION, AUTO_ACTOR, sorted(event_ids), hold_reasons.CHECK_FAILED]),
+        candidate_digest=_digest([direct.ACTION, AUTO_ACTOR, event_ids, kind]),
         requested_count=len(event_ids), eligible_count=0, excluded_count=len(event_ids),
         skipped_count=len(event_ids), started_at=now, completed_at=now, updated_at=now,
     )
     session.add(job)
     session.flush()
-    for event_id in sorted(event_ids):
+    for event_id in event_ids:
         session.add(Item(
             job_id=job.id, source_kind="ATTENDANCE_EVENT", source_ref=str(event_id),
             connector_id=connectors.get(event_id), attendance_event_id=event_id,
             expected_state_digest=_digest(event_id), lane="DIRECT_ORDS",
-            status="SKIPPED", error_code=hold_reasons.CHECK_FAILED,
-            result={"reason": hold_reasons.sentence(hold_reasons.CHECK_FAILED)}, completed_at=now,
+            status="SKIPPED", error_code=codes[event_id],
+            result={"reason": hold_reasons.sentence(codes[event_id]), **((results or {}).get(event_id) or {})},
+            completed_at=now,
         ))
     session.flush()
     return job
 
 
-def _release_one_at_a_time(session, event_ids, *, batch_number: int, now):
-    """The punches of a batch that failed unexpectedly, each released on its own.
+def _record_failed_checks(session, event_ids, *, batch_number: int, now) -> Job:
+    """Save punches whose own check failed as tried (``CHECK_FAILED``)."""
+    return _record_own_skips(
+        session, {event_id: hold_reasons.CHECK_FAILED for event_id in event_ids}, kind="failed",
+        reason="Automatic release: these punches could not be checked", batch_number=batch_number, now=now,
+    )
 
-    Each punch gets its own savepoint and its own small run. A punch whose
-    check fails again is saved as tried, so it is skipped until the retry
-    window passes instead of failing every batch it lands in. Returns the
-    runs saved, the punches that failed, and a refusal code if one was met.
+
+def _still_waiting(session, event_ids, cutoff) -> dict[int, str]:
+    """Of these punches, the ones whose self-fixing skips have not cleared often enough.
+
+    {punch: the reason it was last skipped for}, for every punch this releaser
+    already skipped ``NEXT_PASS_CHECK_LIMIT`` times since ``cutoff`` for a
+    reason of ``RETRY_NEXT_PASS_CODES``, whether the skip was made when the
+    batch was checked or later, when its approval was queued. Reads this
+    releaser's items of the given punches only (by punch ID).
     """
-    jobs, failed, refused = [], [], None
+    skips: dict[int, list[str]] = {}
+    for event_id, code in session.execute(
+        select(Item.attendance_event_id, Item.error_code)
+        .join(Job, Job.id == Item.job_id)
+        .where(
+            _auto_jobs(), Job.created_at >= cutoff, Item.status == "SKIPPED",
+            Item.error_code.in_(hold_reasons.RETRY_NEXT_PASS_CODES),
+            Item.attendance_event_id.in_(sorted(event_ids)),
+        ).order_by(Item.id)
+    ).all():
+        skips.setdefault(event_id, []).append(code)
+    return {
+        event_id: codes[-1] for event_id, codes in skips.items()
+        if len(codes) >= NEXT_PASS_CHECK_LIMIT
+    }
+
+
+def _record_still_waiting(session, waiting: dict, *, batch_number: int, now) -> Job:
+    """Save punches whose self-fixing skip has not cleared as ``STILL_WAITING``, unchecked.
+
+    The item becomes the punch's latest check, so the punch counts as tried
+    until the retry window passes (it is no longer checked on every pass) and
+    the panel and the list show it as needing a technical check. The reason
+    it kept being skipped for stays on the item for whoever looks into it.
+    """
+    return _record_own_skips(
+        session, {event_id: hold_reasons.STILL_WAITING for event_id in waiting}, kind="waiting",
+        reason="Automatic release: these punches kept waiting and did not clear",
+        batch_number=batch_number, now=now,
+        results={event_id: {"waited_for": code} for event_id, code in waiting.items()},
+    )
+
+
+class _Discard(Exception):
+    """Leaves a savepoint by rolling it back."""
+
+
+def _release_one_at_a_time(session, event_ids, *, batch_number: int, now):
+    """The punches of a batch that failed unexpectedly: find the bad ones, release the rest.
+
+    Each punch is first checked on its own in a savepoint that is always
+    rolled back: nothing of the search is saved, and what it locked (the
+    delivery scheduler, the audit chain, the punch) is given back punch by
+    punch instead of being held for the whole batch. A punch whose own check
+    raises is saved as tried (``CHECK_FAILED``), so it is skipped until the
+    retry window passes instead of failing every batch it lands in. The other
+    punches then go into one ordinary run, as from any batch.
+
+    When every punch of a batch of ``WHOLE_BATCH_FAULT_SIZE`` or more fails,
+    the fault is not in one punch: nothing is saved and the error is raised,
+    so the worker reports it and no punch uses up its retry window.
+
+    Returns the runs saved, the punches that failed, and a refusal code if
+    one was met.
+    """
+    jobs, failed, refused, error = [], [], None, None
     if session.get_bind().dialect.name == "sqlite":
         # SQLite's driver begins a transaction at the first write, not at
-        # SAVEPOINT: a savepoint opened first would be the whole transaction,
-        # and releasing it would commit what a switch-OFF must still discard.
+        # SAVEPOINT: a savepoint opened first would be the whole transaction.
         # A write that changes nothing begins it. (SQLite has no row locks;
         # on PostgreSQL the switch row is deliberately not touched here.)
         session.execute(update(State).where(State.id == 1).values(updated_at=State.updated_at))
     for event_id in event_ids:
         try:
             with session.begin_nested():
-                job, _not_matching = direct.quick_release(
+                direct.quick_release(
                     session, actor=AUTO_ACTOR, event_ids=[event_id],
-                    idempotency_key=f"auto-unknown-release-{batch_number}-one-{event_id}",
+                    idempotency_key=f"auto-unknown-release-{batch_number}-probe-{event_id}",
                 )
                 session.flush()
-            jobs.append(job)
-        except RecoveryError as exc:
-            # NOTHING_TO_RELEASE: it left the filter meanwhile; like a batch, not tried.
-            if exc.code != "NOTHING_TO_RELEASE":
-                refused = exc.code
+                raise _Discard
+        except (_Discard, RecoveryError):
+            # It can be checked. (A refusal is an answer too; the batch below meets it again.)
+            pass
         except Exception as exc:  # noqa: BLE001 - the punch is recorded and the releaser moves on.
             if database_busy(exc):
                 raise
             # No name or CNIC in the log: the punch number and the kind of error only.
             log.error(
-                "Automatic release could not check punch %s (%s); saved as tried",
-                event_id, type(exc).__name__,
+                "Automatic release could not check punch %s (%s)", event_id, type(exc).__name__,
             )
             failed.append(event_id)
+            error = exc
+    if error is not None and len(failed) == len(event_ids) >= WHOLE_BATCH_FAULT_SIZE:
+        raise error
+    bad = set(failed)
+    rest = [event_id for event_id in event_ids if event_id not in bad]
+    if rest:
+        try:
+            job, _not_matching = direct.quick_release(
+                session, actor=AUTO_ACTOR, event_ids=rest,
+                idempotency_key=f"auto-unknown-release-{batch_number}-rest-{_digest(sorted(rest))[:16]}",
+            )
+            jobs.append(job)
+        except RecoveryError as exc:
+            # NOTHING_TO_RELEASE: they left the filter meanwhile; like a batch, not tried.
+            if exc.code != "NOTHING_TO_RELEASE":
+                refused = exc.code
     if failed:
         jobs.append(_record_failed_checks(session, failed, batch_number=batch_number, now=now))
     return jobs, failed, refused
@@ -558,7 +660,7 @@ def run_once(session, *, now=None, one_at_a_time: bool = False) -> str:
     """One paced step: at most one batch. Returns what it did (for logs and tests).
 
     ``one_at_a_time`` is the second try of a batch that failed unexpectedly
-    (see ``tick``): the same punches, each in a savepoint of its own.
+    (see ``tick``): the same punches, each checked on its own first.
     """
     now = now or utc_now()
     if not settings.unknown_identity_auto_release_allowed:
@@ -599,22 +701,26 @@ def run_once(session, *, now=None, one_at_a_time: bool = False) -> str:
     if ids:
         outcome = "BATCH"
         jobs: list[Job] = []
-        if one_at_a_time:
+        # Punches that kept being skipped for a reason that should have cleared
+        # are not checked yet again: they are saved as still waiting below.
+        waiting = _still_waiting(session, ids, cutoff)
+        handed_over = [event_id for event_id in ids if event_id not in waiting]
+        if handed_over and one_at_a_time:
             # The switch row is not written (or locked) before the batch is
             # built, here either: an administrator's OFF must never wait for it.
             jobs, failed, refused = _release_one_at_a_time(
-                session, ids, batch_number=batch_number, now=now,
+                session, handed_over, batch_number=batch_number, now=now,
             )
             if failed:
                 # Stays on record until the next clean step.
                 values.update(last_error_code="BATCH_FAILED", last_error_at=now)
             elif refused:
                 values.update(last_error_code=refused[:80], last_error_at=now)
-        else:
-            key = f"auto-unknown-release-{batch_number}-{_digest(sorted(ids))[:16]}"
+        elif handed_over:
+            key = f"auto-unknown-release-{batch_number}-{_digest(sorted(handed_over))[:16]}"
             try:
                 job, _not_matching = direct.quick_release(
-                    session, actor=AUTO_ACTOR, event_ids=ids, idempotency_key=key,
+                    session, actor=AUTO_ACTOR, event_ids=handed_over, idempotency_key=key,
                 )
                 jobs = [job]
             except RecoveryError as exc:
@@ -628,10 +734,12 @@ def run_once(session, *, now=None, one_at_a_time: bool = False) -> str:
             # built: discard it; nothing of it is saved or sent.
             session.rollback()
             return "OFF"
-        for job in jobs:
-            job.scope = {**(job.scope or {}), SCOPE_FLAG: True, "batch_number": batch_number}
         if jobs:
             values.update(last_batch_job_id=jobs[-1].job_id)
+        if waiting:
+            jobs.append(_record_still_waiting(session, waiting, batch_number=batch_number, now=now))
+        for job in jobs:
+            job.scope = {**(job.scope or {}), SCOPE_FLAG: True, "batch_number": batch_number}
         values.update(
             last_batch_at=max(now, utc_now()), last_batch_size=len(ids),
             batches_created=State.batches_created + 1,
@@ -753,19 +861,16 @@ def not_sent_checks(cutoff, *columns):
 
 
 def needs_review_checks(*columns):
-    """SELECT over this releaser's checks that stopped for review and still wait for a person.
+    """SELECT over this releaser's approvals that stopped for review, for punches Oracle has not confirmed.
 
-    The punch's latest check here ended NEEDS_REVIEW and Oracle has not
-    confirmed the punch. Any age: a stopped approval waits until someone
-    handles it. The rows behind the panel's ``needs_review``.
+    The contract's meaning (docs/attendance-clarity.md, 3.4), and the one the
+    attendance list's ``auto_release_review`` filter uses, so the number on
+    the panel is the number of punches that filter shows. Any age: a stopped
+    approval waits until someone handles it. A punch checked again later
+    stays here until Oracle confirms it (it may also be counted as skipped
+    then); a punch with two stopped approvals has two rows, so count punches,
+    not rows.
     """
-    later, later_job = aliased(Item), aliased(Job)
-    checked_again = (
-        select(later.id).join(later_job, later_job.id == later.job_id).where(
-            later.attendance_event_id == Item.attendance_event_id, later.id > Item.id,
-            later_job.action == direct.ACTION, later_job.actor == AUTO_ACTOR,
-        ).exists()
-    )
     return (
         select(*columns)
         .select_from(Item)
@@ -773,7 +878,7 @@ def needs_review_checks(*columns):
         .join(AttendanceEvent, AttendanceEvent.id == Item.attendance_event_id)
         .where(
             _auto_jobs(), Item.status == "NEEDS_REVIEW",
-            AttendanceEvent.oracle_confirmed_at.is_(None), ~checked_again,
+            AttendanceEvent.oracle_confirmed_at.is_(None),
         )
     )
 
@@ -868,9 +973,10 @@ def tick() -> str:
             outcome = "ADD_BUSY"
         else:
             # Nothing of the batch was saved. The same batch would fail on
-            # every tick, so its punches are tried one at a time: the bad one
-            # is saved as tried and the rest go on. If that fails as well the
-            # error is raised, as before, and the worker reports it.
+            # every tick, so its punches are checked one at a time: the bad one
+            # is saved as tried and the rest go on. If every punch fails, or
+            # the rest fail together again, the error is raised, as before,
+            # and the worker reports it.
             _record_error("BATCH_FAILED")
             log.error(
                 "Automatic release batch failed (%s); trying its punches one at a time",
@@ -1067,6 +1173,10 @@ def status(session, *, now=None) -> dict:
         "allowed": allowed,
         "enabled": enabled,
         "active": allowed and (enabled or drain_active),
+        # Whether this ADD offers the "HR confirmed" release for the HR group
+        # (CNIC_CONFLICT). When it does not, those punches cannot be sent from
+        # ADD at all and the screens must not point the operator to that tick.
+        "hr_confirmed_release_allowed": direct.hr_confirmed_release_allowed(),
         "changed_by": state.changed_by if state is not None else None,
         "changed_at": _iso(state.changed_at) if state is not None else None,
         "reason": _reason_text(state) if state is not None else None,

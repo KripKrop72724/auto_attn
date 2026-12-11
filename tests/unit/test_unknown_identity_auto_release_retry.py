@@ -358,6 +358,162 @@ def test_checks_older_than_the_window_or_the_reset_do_not_count(backend):
         assert auto.retry_cutoff_now(db, now=now) == now - timedelta(minutes=5)
 
 
+# A skip that never clears -----------------------------------------------------------------
+
+
+def passes(sessions, count, now=None):
+    """``count`` full passes, each started just after the rest of the one before. Returns the outcomes and the time."""
+    now = now or utc_now()
+    outcomes = []
+    for _ in range(count):
+        outcomes.append(step(sessions, now))
+        now = ensure_utc(state(sessions).scan_idle_until) + timedelta(seconds=1)
+    return outcomes, now
+
+
+@pytest.mark.parametrize("code", ["ALREADY_DELIVERING", "TERMINAL_NEWEST_RECORD_UNCONFIRMED"])
+def test_a_self_fixing_skip_that_never_clears_is_not_checked_on_every_pass_for_ever(backend, monkeypatch, code):
+    """11 Dec 2026 review: such a punch got a new run and item on every pass, about 96 a day."""
+    sessions = backend
+    stuck, clears = unknown_punches(sessions, 2)
+    release = Release(monkeypatch, plan={stuck: skipped(code), clears: skipped("SOURCE_CHANGED")})
+    start = utc_now()
+    outcomes, now = passes(sessions, 2, start)
+    release.plan = {stuck: skipped(code)}  # the other punch clears on the third pass and is sent
+    more, now = passes(sessions, 6, now)
+    # Three early checks; the fourth time it comes up it is saved as still
+    # waiting instead of being checked, and is then left alone like any other skip.
+    assert outcomes + more == ["BATCH"] * 4 + ["NOTHING_LEFT"] * 4
+    assert auto.NEXT_PASS_CHECK_LIMIT == 3
+    assert [sorted(call) for call in release.calls] == [[stuck, clears]] * 3
+    assert items_of(sessions, stuck) == [("SKIPPED", code)] * 3 + [("SKIPPED", "STILL_WAITING")]
+    assert items_of(sessions, clears) == [("SKIPPED", "SOURCE_CHANGED")] * 2 + [("READY", None)]
+    with sessions() as db:
+        item = db.scalars(select(Item).where(Item.attendance_event_id == stuck).order_by(Item.id.desc())).first()
+        assert item.result == {"reason": hold_reasons.SENTENCES["STILL_WAITING"], "waited_for": code}
+        run = db.get(Job, item.job_id)
+        assert run.actor == auto.AUTO_ACTOR and run.status == "COMPLETED_WITH_REVIEW"
+        assert run.scope[auto.SCOPE_FLAG] is True and run.scope["check_waiting"] is True
+        assert run.scope["selected_event_ids"] == [stuck] and run.completed_at is not None
+        assert db.scalar(select(func.count(Job.id))) == 4  # three batches and this record, not eight
+        row = db.get(State, 1)
+        assert row.batches_created == 4 and row.punches_submitted == 7
+        # The panel points at the last batch, not at the record of the punch that kept waiting.
+        assert row.last_batch_job_id != run.job_id
+    # The panel no longer says "nothing to do" for it: it needs a technical check.
+    progress = count(sessions, now)["progress"]
+    assert progress["skipped_by_reason"] == [{
+        "code": "STILL_WAITING", "reason": hold_reasons.SENTENCES["STILL_WAITING"], "count": 1, "group": "TECH"}]
+    assert progress["skipped_groups"] == [{"group": "TECH", "count": 1}]
+    # "Check skipped punches again now" gives it its early checks again.
+    with sessions() as db:
+        row = db.get(State, 1)
+        row.retry_from = now
+        row.scan_head_id = row.scan_cursor_id = row.scan_idle_until = row.idle_head_id = None
+        db.commit()
+    calls = len(release.calls)
+    assert step(sessions, now + timedelta(seconds=1)) == "BATCH"
+    assert release.calls[calls:] == [[stuck]]
+
+
+def test_a_self_fixing_skip_that_clears_in_time_leaves_no_record_of_waiting(backend, monkeypatch):
+    sessions = backend
+    (event_id,) = unknown_punches(sessions, 1)
+    release = Release(monkeypatch, plan={event_id: skipped("CNIC_CHOICE_STALE")})
+    _outcomes, now = passes(sessions, 2)
+    release.plan = {}
+    assert step(sessions, now) == "BATCH"
+    assert items_of(sessions, event_id) == [("SKIPPED", "CNIC_CHOICE_STALE")] * 2 + [("READY", None)]
+    with sessions() as db:
+        assert db.scalar(select(func.count(Item.id)).where(Item.error_code == "STILL_WAITING")) == 0
+
+
+def test_a_skip_made_when_the_approval_was_queued_counts_towards_the_limit_too(backend, monkeypatch):
+    """The punch is approved in every batch and skipped later, when its approval is queued:
+    the batch itself never sees the skip, the limit still does."""
+    sessions = backend
+    (event_id,) = unknown_punches(sessions, 1)
+    release = Release(monkeypatch)
+    now = utc_now()
+    for _ in range(3):
+        assert step(sessions, now) == "BATCH"
+        with sessions() as db:
+            item = db.scalars(select(Item).order_by(Item.id.desc())).first()
+            assert item.status == "READY"
+            # What attendance_direct_ords._queue does when its checks differ from the approval's.
+            item.status, item.error_code = "SKIPPED", "PUNCH_TIME_CNIC_DIFFERS"
+            db.get(Job, item.job_id).status = "COMPLETED_WITH_REVIEW"
+            db.commit()
+        now = ensure_utc(state(sessions).scan_idle_until) + timedelta(seconds=1)
+    assert step(sessions, now) == "BATCH"
+    assert len(release.calls) == 3  # not handed over a fourth time
+    assert items_of(sessions, event_id) == [("SKIPPED", "PUNCH_TIME_CNIC_DIFFERS")] * 3 + [
+        ("SKIPPED", "STILL_WAITING")]
+    with sessions() as db:
+        item = db.scalars(select(Item).order_by(Item.id.desc())).first()
+        assert item.result["waited_for"] == "PUNCH_TIME_CNIC_DIFFERS"
+    now = ensure_utc(state(sessions).scan_idle_until) + timedelta(seconds=1)
+    assert step(sessions, now) == "NOTHING_LEFT"
+
+
+def test_a_punch_behind_a_stopped_force_release_is_not_rechecked_for_ever(backend):
+    """The real release: the punch's latest approval is a stopped force release, which a
+    direct send never replaces, so every check answers ALREADY_DELIVERING."""
+    sessions = backend
+    (event_id,) = unknown_punches(sessions, 1)
+    with sessions() as db:
+        job = Job(action=force_release.ACTION, actor="StateHealthAdmin", reason="test", status="COMPLETED_WITH_REVIEW",
+                  idempotency_key=f"force-{uuid4().hex}", scope={}, candidate_digest="c" * 64)
+        db.add(job)
+        db.flush()
+        item = Item(job_id=job.id, source_kind="ATTENDANCE_EVENT", source_ref=str(event_id),
+                    attendance_event_id=event_id, expected_state_digest="e" * 64, lane="FORCE",
+                    status="NEEDS_REVIEW", error_code="BLOCKED_IDENTITY", result={})
+        db.add(item)
+        db.flush()
+        db.add(Decision(item_id=item.id, attendance_event_id=event_id, job_id=job.id, actor="StateHealthAdmin",
+                        reason_encrypted="x", proof={"policy": "manual-current-terminal-v1"},
+                        prior_state_encrypted="x", payload_encrypted="x", payload_digest="p" * 64,
+                        operation_id=str(uuid4())))
+        db.commit()
+    outcomes, now = passes(sessions, 8)
+    assert outcomes == ["BATCH"] * 4 + ["NOTHING_LEFT"] * 4
+    with sessions() as db:
+        own = select(Item.status, Item.error_code).join(Job, Job.id == Item.job_id).where(
+            Job.actor == auto.AUTO_ACTOR).order_by(Item.id)
+        assert db.execute(own).all() == [("SKIPPED", "ALREADY_DELIVERING")] * 3 + [("SKIPPED", "STILL_WAITING")]
+        assert db.scalar(select(func.count(Job.id)).where(Job.actor == auto.AUTO_ACTOR)) == 4
+        assert db.get(AttendanceEvent, event_id).ords_status == "BLOCKED_IDENTITY"
+    row = count(sessions, now)["progress"]["skipped_by_reason"][0]
+    assert (row["code"], row["group"]) == ("STILL_WAITING", "TECH")
+    assert "on its way" not in row["reason"] and "has not cleared by itself" in row["reason"]
+
+
+def test_the_attendance_list_still_finds_this_releasers_skips_by_the_old_helper(backend, monkeypatch):
+    """The list's "why held" filter (attendance_list._skipped_event_ids) calls ``_recent_skips``."""
+    sessions = backend
+    ids = unknown_punches(sessions, 4)
+    skip, review, sent, by_hand = ids
+    Release(monkeypatch, plan={skip: skipped("CNIC_CONFLICT"), review: ("NEEDS_REVIEW", "BLOCKED_IDENTITY")})
+    now = utc_now()
+    with sessions() as db:
+        direct.quick_release(db, actor=auto.AUTO_ACTOR, event_ids=[skip, review, sent], idempotency_key="list-helper-1")  # gitleaks:allow -- test idempotency key, not a secret
+        # An administrator's own skipped item is not this releaser's.
+        direct.quick_release(db, actor="StateHealthAdmin", event_ids=[by_hand], idempotency_key="list-helper-2")  # gitleaks:allow -- test idempotency key, not a secret
+        mine = db.scalars(select(Item).order_by(Item.id.desc())).first()
+        mine.status, mine.error_code = "SKIPPED", "CNIC_CONFLICT"
+        db.commit()
+
+        def found(cutoff):
+            return db.scalars(
+                select(Item.attendance_event_id).join(Job, Job.id == Item.job_id)
+                .where(auto._recent_skips(cutoff)).order_by(Item.attendance_event_id)
+            ).all()
+
+        assert found(now - timedelta(hours=24)) == [skip]
+        assert found(now + timedelta(hours=1)) == []
+
+
 # One bad punch ---------------------------------------------------------------------------
 
 
@@ -367,15 +523,20 @@ def test_one_bad_punch_does_not_stall_the_releaser(backend, monkeypatch):
     bad = ids[1]
     release = Release(monkeypatch, broken={bad})
     assert auto.tick() == "BATCH"
-    # The batch failed as a whole, then each punch was handed over on its own.
+    # The batch failed as a whole; each punch was then checked on its own to
+    # find the bad one, and the others were handed over together again.
     assert release.calls[0] == sorted(ids, reverse=True)
-    assert sorted(call[0] for call in release.calls[1:]) == sorted(ids)
-    assert all(len(call) == 1 for call in release.calls[1:])
+    assert sorted(call[0] for call in release.calls[1:4]) == sorted(ids)
+    assert all(len(call) == 1 for call in release.calls[1:4])
+    assert release.calls[4:] == [[ids[2], ids[0]]]
     assert items_of(sessions, ids[0]) == [("READY", None)] and items_of(sessions, ids[2]) == [("READY", None)]
     assert items_of(sessions, bad) == [("SKIPPED", "CHECK_FAILED")]
     with sessions() as db:
         jobs = db.scalars(select(Job).order_by(Job.id)).all()
-        assert len(jobs) == 3 and {job.actor for job in jobs} == {auto.AUTO_ACTOR}
+        # One ordinary run for the good punches and the record of the failed check:
+        # nothing of the one-by-one search was saved.
+        assert len(jobs) == 2 and {job.actor for job in jobs} == {auto.AUTO_ACTOR}
+        assert [job.requested_count for job in jobs] == [2, 1]
         assert all(job.scope[auto.SCOPE_FLAG] is True and job.scope["batch_number"] == 1 for job in jobs)
         failed = jobs[-1]
         assert failed.status == "COMPLETED_WITH_REVIEW" and failed.scope["check_failed"] is True
@@ -389,7 +550,7 @@ def test_one_bad_punch_does_not_stall_the_releaser(backend, monkeypatch):
         db.commit()
     # It moves on: the bad punch is tried, not handed over again.
     assert auto.tick() == "IDLE"
-    assert len(release.calls) == 4
+    assert len(release.calls) == 5
     assert state(sessions).last_error_code is None
     body = count(sessions)
     assert body["progress"]["skipped_by_reason"] == [{
@@ -413,23 +574,75 @@ def test_a_check_that_breaks_halfway_leaves_nothing_of_its_own_behind(backend, m
     assert auto.tick() == "BATCH"
     with sessions() as db:
         jobs = db.scalars(select(Job).order_by(Job.id)).all()
-        # Two real one-punch runs and the record of the failed check: no half-saved run.
-        assert len(jobs) == 3
+        # One real run for the two good punches and the record of the failed
+        # check: no half-saved run, and nothing left of the one-by-one search.
+        assert [(job.status, job.requested_count) for job in jobs] == [
+            ("RUNNING", 2), ("COMPLETED_WITH_REVIEW", 1)]
         for job in jobs:
-            assert db.scalar(select(func.count(Item.id)).where(Item.job_id == job.id)) == job.requested_count == 1
-        assert [job.status for job in jobs] == ["RUNNING", "RUNNING", "COMPLETED_WITH_REVIEW"]
+            assert db.scalar(select(func.count(Item.id)).where(Item.job_id == job.id)) == job.requested_count
+        approvals = db.scalars(select(AuditEvent).where(
+            AuditEvent.action == "ATTENDANCE_DIRECT_ORDS_APPROVED")).all()
+        assert [(row.after["selected"], row.after["ready"]) for row in approvals] == [(2, 2)]
     assert items_of(sessions, bad) == [("SKIPPED", "CHECK_FAILED")]
     for event_id in (ids[0], ids[2]):
         assert items_of(sessions, event_id) == [("READY", None)]
-    # The good punches go on to Oracle as from any batch; the bad one stays held.
-    for _ in range(2):
-        with sessions() as db:
-            direct.advance_once(db)
-            db.commit()
+    # The good punches go on to Oracle as from any batch, in one step; the bad one stays held.
+    with sessions() as db:
+        direct.advance_once(db)
+        db.commit()
     with sessions() as db:
         assert {db.get(AttendanceEvent, event_id).ords_status for event_id in (ids[0], ids[2])} == {"PENDING"}
         assert db.get(AttendanceEvent, bad).ords_status == "BLOCKED_IDENTITY"
         assert db.scalar(select(func.count(Decision.id))) == 2
+
+
+def test_the_search_for_the_bad_punch_gives_its_locks_back_after_each_punch(backend, monkeypatch):
+    """11 Dec 2026 review: the second try kept the delivery lock and every punch it had
+    checked locked until the whole batch was through, with other writers waiting at most 5 s."""
+    sessions = backend
+    with sessions() as db:
+        if db.get_bind().dialect.name != "postgresql":
+            pytest.skip("SQLite has no row locks to hold or give back")
+        force_release._lock_scheduler(db)  # the delivery scheduler row exists, as in production
+        db.commit()
+    ids = unknown_punches(sessions, 4)
+    bad = ids[0]
+    real_payload, real_release = direct._payload, direct.quick_release
+
+    def payload(connector, terminal, event, resolution):
+        if event.id == bad:
+            raise ValueError("this saved punch cannot be turned into an Oracle row")
+        return real_payload(connector, terminal, event, resolution)
+
+    checked: list[int] = []
+    free: list[bool] = []
+
+    def release(session, *, actor, event_ids, idempotency_key):
+        if len(event_ids) == 1:
+            if checked:
+                # Another writer (a snapshot release, an audited admin action) right now:
+                # the scheduler and the punch checked just before must not be locked.
+                with sessions() as other:
+                    other.execute(select(force_release.Scheduler).where(
+                        force_release.Scheduler.id == 1).with_for_update(nowait=True))
+                    other.execute(select(AttendanceEvent.id).where(
+                        AttendanceEvent.id == checked[-1]).with_for_update(nowait=True))
+                    other.rollback()
+                    free.append(True)
+            checked.append(event_ids[0])
+        return real_release(session, actor=actor, event_ids=event_ids, idempotency_key=idempotency_key)
+
+    monkeypatch.setattr(direct, "_payload", payload)
+    monkeypatch.setattr(direct, "quick_release", release)
+    assert auto.tick() == "BATCH"
+    assert checked == sorted(ids, reverse=True) and free == [True] * 3
+    assert items_of(sessions, bad) == [("SKIPPED", "CHECK_FAILED")]
+    with sessions() as db:
+        # One run for the three good punches: one Direct ORDS step queues them all.
+        assert db.scalar(select(func.count(Job.id)).where(Job.status.in_(direct.ACTIVE))) == 1
+        direct.advance_once(db)
+        db.commit()
+        assert db.scalar(select(func.count(Item.id)).where(Item.status == "WAITING_ORACLE")) == 3
 
 
 def test_the_run_saved_for_a_bad_punch_reads_like_any_other_run(backend, monkeypatch):
@@ -457,6 +670,46 @@ def test_the_run_saved_for_a_bad_punch_reads_like_any_other_run(backend, monkeyp
         direct.advance_once(db)
         db.commit()
         assert db.scalar(select(Job)).status == "COMPLETED_WITH_REVIEW"
+
+
+def test_a_fault_that_fails_every_check_of_a_batch_is_raised_and_marks_no_punch(backend, monkeypatch):
+    """11 Dec 2026 review: a fault that is not about one punch used up every punch's retry window."""
+    sessions = backend
+    ids = unknown_punches(sessions, 12)
+    monkeypatch.setattr(settings, "unknown_identity_auto_release_batch_size", auto.WHOLE_BATCH_FAULT_SIZE)
+    real_preview = direct.preview
+
+    def broken(*_args, **_kwargs):
+        raise KeyError("a fault in the checks themselves, the same for every punch")
+
+    monkeypatch.setattr(direct, "preview", broken)
+    for _ in range(3):
+        with pytest.raises(KeyError):
+            auto.tick()  # the worker loop reports it, as it did before the second try existed
+        with sessions() as db:
+            assert db.scalar(select(func.count(Job.id))) == 0 and db.scalar(select(func.count(Item.id))) == 0
+            row = db.get(State, 1)
+            assert row.last_error_code == "BATCH_FAILED" and row.batches_created == 0
+            # Nothing was saved, the pause included: the next step meets the same batch.
+            assert row.last_scan_at is None and row.scan_cursor_id is None
+    body = count(sessions)
+    assert body["backlog"]["remaining_estimate"] == len(ids) and body["progress"]["skipped_total"] == 0
+    # Once the fault is fixed the same punches are released; none had been marked as tried.
+    monkeypatch.setattr(direct, "preview", real_preview)
+    assert auto.tick() == "BATCH"
+    with sessions() as db:
+        assert db.scalar(select(func.count(Item.id)).where(Item.status == "READY")) == auto.WHOLE_BATCH_FAULT_SIZE
+        assert db.get(State, 1).last_error_code is None
+
+
+def test_a_few_bad_punches_at_the_end_of_the_backlog_are_still_only_skipped(backend, monkeypatch):
+    """Below the size of a whole-batch fault every failing punch is its own case."""
+    sessions = backend
+    ids = unknown_punches(sessions, auto.WHOLE_BATCH_FAULT_SIZE - 1)
+    Release(monkeypatch, broken=set(ids))
+    assert auto.tick() == "BATCH"
+    for event_id in ids:
+        assert items_of(sessions, event_id) == [("SKIPPED", "CHECK_FAILED")]
 
 
 def test_a_punch_that_left_the_filter_during_the_second_try_is_not_marked_tried(backend, monkeypatch):
@@ -511,7 +764,8 @@ def test_switching_off_during_the_second_try_discards_it(backend, monkeypatch):
 
     class SwitchedOff(Release):
         def __call__(self, session, *, actor, event_ids, idempotency_key):
-            if event_ids == [min(ids)]:  # the last punch of the second try
+            if len(self.calls) == 4:  # after the search: the good punches are handed over together
+                assert sorted(event_ids) == sorted(ids)[:2]
                 if postgres:
                     with sessions() as other:
                         auto.control(other, actor="owner", request=auto.AutoReleaseControlRequest(
@@ -571,6 +825,27 @@ def test_named_punches_are_released_when_the_name_is_the_same_person(backend):
         ("CNIC_CHOICE_REQUIRED", "DECIDE", 1)]
     assert body["progress"]["skipped_groups"] == [{"group": "DECIDE", "count": 1}]
     assert body["backlog"]["remaining_estimate"] == 3  # the three on their way; the fourth waits for a person
+
+
+def test_the_automatic_release_leaves_a_cut_common_name_to_a_person(backend):
+    """Today's roster name is ADD's own cut of a common name: it matches every such name."""
+    from zk_add.models import DeviceUser
+
+    sessions = backend
+    other_holder, own, distinct = unknown_punches(sessions, 3)
+    with sessions() as db:
+        db.scalar(select(DeviceUser)).display_name = "Muhammad A"  # "Muhammad Aslam" cut to 10 bytes
+        db.get(AttendanceEvent, other_holder).display_name = "Muhammad Asif"
+        db.get(AttendanceEvent, own).display_name = "Muhammad Aslam"
+        db.get(AttendanceEvent, distinct).display_name = "MUHAMMAD A"
+        db.commit()
+    assert auto.tick() == "BATCH"
+    assert items_of(sessions, other_holder) == [("SKIPPED", "CNIC_CHOICE_REQUIRED")]
+    assert items_of(sessions, own) == [("SKIPPED", "CNIC_CHOICE_REQUIRED")]
+    assert items_of(sessions, distinct) == [("READY", None)]  # the very same name is still released
+    body = count(sessions)
+    # They are in the group a person can release at once: open them, check the name, send.
+    assert body["progress"]["skipped_groups"] == [{"group": "DECIDE", "count": 2}]
 
 
 # Status ------------------------------------------------------------------------------------
@@ -710,12 +985,19 @@ def test_needs_review_counts_open_punches_only(backend, monkeypatch):
         later = db.scalars(select(Item).order_by(Item.id.desc())).first()
         later.status, later.error_code = "SKIPPED", "PREVIOUS_POST_UNCERTAIN"
         db.commit()
+        # And one approval stopped twice for the same punch: one punch, not two.
+        release(db, actor=auto.AUTO_ACTOR, event_ids=[held_again], idempotency_key="later-check-0002")  # gitleaks:allow -- test idempotency key, not a secret
+        again = db.scalars(select(Item).order_by(Item.id.desc())).first()
+        again.status, again.error_code = "NEEDS_REVIEW", "BLOCKED_IDENTITY"
+        db.commit()
     body = count(sessions, now)
     progress = body["progress"]
-    assert progress["needs_review"] == 2  # stopped and held_again
+    # Every punch with a stopped automatic approval that Oracle has not
+    # confirmed: the contract's meaning, and what the list's filter shows.
+    assert progress["needs_review"] == 3  # stopped, rechecked and held_again
     with sessions() as db:
         listed = db.scalars(auto.needs_review_checks(AttendanceEvent.id).order_by(AttendanceEvent.id)).all()
-    assert listed == sorted([stopped, held_again])
+    assert sorted(set(listed)) == sorted([stopped, rechecked, held_again])
     assert [(row["code"], row["count"]) for row in progress["skipped_by_reason"]] == [("PREVIOUS_POST_UNCERTAIN", 1)]
     # Of the four still in the backlog: two were checked and not sent, one is queued.
     assert body["backlog"]["count"] == 3
@@ -731,7 +1013,7 @@ def test_needs_review_counts_open_punches_only(backend, monkeypatch):
                     attendance_event_id=fine, expected_state_digest="e" * 64, lane="DIRECT_ORDS",
                     status="NEEDS_REVIEW", error_code="ORACLE_REJECTED", result={}))
         db.commit()
-    assert count(sessions, now)["progress"]["needs_review"] == 2
+    assert count(sessions, now)["progress"]["needs_review"] == 3
 
 
 def test_a_punch_another_approval_holds_is_subtracted_once_when_stopped_here(backend, monkeypatch):
@@ -783,11 +1065,16 @@ def test_the_conflict_sentence_follows_the_hr_setting(backend, monkeypatch):
     assert step(sessions, now) == "BATCH"
     row = count(sessions, now)["progress"]["skipped_by_reason"][0]
     assert row["group"] == "HR" and "tick that HR confirmed" in row["reason"]
+    with sessions() as db:
+        assert auto.status(db, now=now)["hr_confirmed_release_allowed"] is True
     monkeypatch.setattr(settings, "direct_ords_hr_confirmed_release_allowed", False)
     with sessions() as db:
-        row = auto.status(db, now=now)["progress"]["skipped_by_reason"][0]
+        body = auto.status(db, now=now)
+        row = body["progress"]["skipped_by_reason"][0]
     assert row["group"] == "HR" and row["reason"] == hold_reasons.CNIC_CONFLICT_NOT_SENDABLE
     assert "cannot be sent from ADD" in row["reason"]
+    # The screens are told, so they do not send the operator to a tick that is not offered.
+    assert body["hr_confirmed_release_allowed"] is False
 
 
 # Groups and sentences ----------------------------------------------------------------------
@@ -814,7 +1101,7 @@ def test_every_code_belongs_to_the_group_the_contract_gives_it():
     # Everything else needs a technical check, known to this module or not.
     assert {hold_reasons.GROUP_OF[code] for code in set(hold_reasons.GROUP_OF) - named} == {"TECH"}
     for code in ("PREVIOUS_POST_UNCERTAIN", "PUNCH_TIME_RECORDS_TOO_MANY", "PUNCH_TIME_CNIC_UNREADABLE",
-                 "PUNCH_TIME_NAME_MISSING", "SOURCE_MISSING", "CHECK_FAILED", "ORACLE_REJECTED",
+                 "PUNCH_TIME_NAME_MISSING", "SOURCE_MISSING", "CHECK_FAILED", "STILL_WAITING", "ORACLE_REJECTED",
                  "A_CODE_FROM_NEXT_YEAR", "", None):
         assert hold_reasons.group_of(code) == "TECH"
     assert hold_reasons.GROUP_ORDER == ("DECIDE", "HR", "FIX", "TECH", "NEVER", "WAIT")

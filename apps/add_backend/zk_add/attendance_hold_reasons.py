@@ -34,6 +34,13 @@ GROUP_ORDER = (DECIDE, HR, FIX, TECH, NEVER, WAIT)
 # error on that punch alone). Saved as a skip so the punch counts as tried and
 # the releaser moves on to the next one.
 CHECK_FAILED = "CHECK_FAILED"
+# The automatic release checked a punch several times in a row and each time
+# it was skipped for a reason that normally clears by itself (the WAIT group).
+# Some never clear: a punch whose latest approval is a stopped force release
+# answers "already delivering" for ever. Saved as a skip of its own so the
+# punch waits the retry window like any other, and is shown as needing a
+# technical check instead of "nothing to do".
+STILL_WAITING = "STILL_WAITING"
 
 GROUP_OF: dict[str, str] = {
     "CNIC_CHOICE_REQUIRED": DECIDE,
@@ -60,6 +67,7 @@ GROUP_OF: dict[str, str] = {
     "PUNCH_TIME_NAME_MISSING": TECH,
     "SOURCE_MISSING": TECH,
     CHECK_FAILED: TECH,
+    STILL_WAITING: TECH,
 }
 
 # Skips that fix themselves: the automatic release checks these punches again
@@ -105,7 +113,10 @@ SENTENCES: dict[str, str] = {
         "ADD's normal release is about to send this punch, after the next user list from the "
         "machine. Nothing to do."
     ),
-    "ALREADY_DELIVERING": "This punch is already on its way to Oracle. Nothing to do.",
+    "ALREADY_DELIVERING": (
+        "Another approval already has this punch: it is on its way to Oracle, or that approval "
+        "has not finished yet. Nothing to do: ADD checks the punch again by itself."
+    ),
     "TERMINAL_NEWEST_RECORD_UNCONFIRMED": (
         "This is the newest record on the machine and the machine has not confirmed it yet. "
         "Nothing to do: ADD sends the punch once a later read of the machine confirms it."
@@ -152,6 +163,12 @@ SENTENCES: dict[str, str] = {
     CHECK_FAILED: (
         "ADD could not finish checking this punch because of an unexpected error. The punch "
         "stays saved; ADD tries it again later, and IT should look at it if it stays here."
+    ),
+    STILL_WAITING: (
+        "ADD checked this punch several times and each time it was still waiting for something "
+        "else: an earlier approval for the same punch, the machine confirming its newest record, "
+        "or a change being saved. It has not cleared by itself. The punch stays saved; ADD tries "
+        "it again later, and IT should look at it if it stays here."
     ),
 }
 # A punch refused as CNIC_CONFLICT while this ADD does not offer the "HR confirmed" release.
