@@ -42,6 +42,7 @@ from test_attendance_list import (  # noqa: F401 - fixtures and the cases to run
     test_count_and_ids_refuse_the_same_bad_filters_as_the_list,
     test_count_and_ids_stop_at_their_caps,
     test_devices_are_suggested_without_spares_removed_boards_and_backups,
+    test_few_candidates_far_apart_are_reached_span_by_span,
     test_forced_sends_can_be_shown_alone_or_left_out,
     test_held_synced_is_only_for_punches_still_held,
     test_identity_filters_and_the_row_label_come_from_one_rule,

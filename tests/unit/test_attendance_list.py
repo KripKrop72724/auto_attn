@@ -8,6 +8,7 @@ The same ``Ledger`` helper builds the PostgreSQL cases in
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -716,6 +717,38 @@ def test_windows_page_without_gaps_or_repeats(ledger, monkeypatch):
         assert partial == 0
     ids, _pages, _partial = read_all_pages(client, [("identity", "synced"), ("after", synced[20])], limit=4)
     assert ids == sorted(synced[21:], reverse=True)
+
+
+def test_few_candidates_far_apart_are_reached_span_by_span(ledger, monkeypatch):
+    """No single statement may read the whole table looking for candidates that are not there."""
+    machine = ledger.machine()
+    ledger.user(machine, "1203", "Rafay Junaid", cnic=JUNAID_CNIC)
+    oldest = [ledger.punch(machine, "1203") for _ in range(3)]
+    # Delivered punches with a saved CNIC are never candidates for "CNIC on synced user".
+    for _ in range(40):
+        ledger.punch(machine, "1203", name="Rafay Junaid", cnic=JUNAID_CNIC, status="ACKED")
+    middle = [ledger.punch(machine, "1203") for _ in range(2)]
+    for _ in range(25):
+        ledger.punch(machine, "1203", name="Rafay Junaid", cnic=JUNAID_CNIC, status="ACKED")
+    client, _headers = ledger.client()
+    monkeypatch.setattr(attendance_list, "SCAN_SPAN", 7)
+    expected = sorted(oldest + middle, reverse=True)
+    assert listed(client, ("identity", "synced")) == expected
+    assert listed(client, ("identity", "synced"), after=oldest[1]) == expected[:3]
+    assert listed(client, ("identity", "synced"), cursor=middle[0]) == expected[2:]
+    assert read_all_pages(client, [("identity", "synced")], limit=2) == (expected, 3, 0)
+    assert client.get("/api/v1/attendance/ids", params={"identity": "synced"}).json() == {
+        "event_ids": expected, "truncated": False}
+
+    # When time runs out between spans the page says so and the cursor goes on from there.
+    ticks = iter(range(10_000))
+    monkeypatch.setattr(attendance_list, "time", SimpleNamespace(monotonic=lambda: float(next(ticks))))
+    monkeypatch.setattr(attendance_list, "PAGE_SCAN_SECONDS", 2.5)
+    first = client.get("/api/v1/attendance", params={"identity": "synced"}).json()
+    assert first["rows"] == [] and first["partial"] is True
+    assert oldest[-1] < first["next_cursor"] < middle[0] + 60
+    ids, pages, partial = read_all_pages(client, [("identity", "synced")], limit=100)
+    assert ids == expected and partial == pages - 1 > 1
 
 
 # Suggestions --------------------------------------------------------------------

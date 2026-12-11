@@ -86,6 +86,8 @@ IDS_CAP = 5_000
 # and how many one request examines before it answers with what it has.
 SCAN_WINDOW_MIN = 500
 SCAN_WINDOW_MAX = 20_000
+# IDs one window statement may cross: bounds its time when candidates are few.
+SCAN_SPAN = 250_000
 PAGE_SCAN_BUDGET = 120_000
 PAGE_SCAN_SECONDS = 1.5
 IDS_SCAN_BUDGET = 600_000
@@ -151,7 +153,7 @@ class Plan:
     exact: list = field(default_factory=list)
     notify: bool = False
     # Every statement recomputes a whole set of IDs (the held, synced punches):
-    # read candidates in the largest windows from the start.
+    # read all the candidates the budget allows in one window.
     wide: bool = False
 
     @property
@@ -701,9 +703,10 @@ def read_ids(db: Session, plan: Plan, *, need: int, below=None, above=None,
     """Up to ``need`` matching IDs, newest first.
 
     Returns (ids, lowest ID examined, whether the whole range was read). With
-    ``exact`` conditions candidates are read in growing windows; the scan
-    stops at the last ID taken, at the end of the range, or when ``budget``
-    candidates or ``seconds`` are used up.
+    ``exact`` conditions candidates are read in growing windows, each within a
+    span of ``SCAN_SPAN`` IDs so that no single statement can read the whole
+    table when candidates are few. The scan stops at the last ID taken, at the
+    end of the range, or when ``budget`` candidates or ``seconds`` are used up.
     """
     if plan.empty:
         return [], below, True
@@ -711,24 +714,36 @@ def read_ids(db: Session, plan: Plan, *, need: int, below=None, above=None,
         ids = [row[0] for row in _candidates(db, plan, below=below, above=above, size=need)]
         return ids, (ids[-1] if ids else below), len(ids) < need
     found: list[int] = []
-    examined = below
     budget = PAGE_SCAN_BUDGET if budget is None else budget
-    size = SCAN_WINDOW_MAX if plan.wide else max(SCAN_WINDOW_MIN, need * 2)
+    largest = budget if plan.wide else SCAN_WINDOW_MAX
+    size = largest if plan.wide else max(SCAN_WINDOW_MIN, need * 2)
     deadline = time.monotonic() + (PAGE_SCAN_SECONDS if seconds is None else seconds)
+    lowest = above or 0
+    examined = below
+    if examined is None and not plan.wide:
+        # Spans are counted down from the newest punch.
+        examined = (db.scalar(select(func.max(AttendanceEvent.id))) or 0) + 1
     while True:
-        size = max(1, min(size, SCAN_WINDOW_MAX, budget))
-        window = _candidates(db, plan, below=examined, above=above, size=size)
+        size = max(1, min(size, largest, budget))
+        # A wide plan computes its whole set of IDs whatever the range: no span.
+        floor = lowest if plan.wide else max(lowest, examined - SCAN_SPAN - 1)
+        window = _candidates(
+            db, plan, below=examined, above=floor if floor > 0 or above is not None else None, size=size,
+        )
         for event_id, passes in window:
             if passes:
                 found.append(event_id)
                 if len(found) == need:
                     # Stop at the last punch taken; the rest is read by the next page.
                     return found, event_id, False
-        if window:
+        if len(window) == size:
             examined = window[-1][0]
-        if len(window) < size:
-            return found, examined, True
-        budget -= size
+        elif floor > lowest:
+            # Every candidate of this span was read: go on below it.
+            examined = floor + 1
+        else:
+            return found, (window[-1][0] if window else examined), True
+        budget -= len(window)
         if budget <= 0 or time.monotonic() >= deadline:
             return found, examined, False
         size *= 4
