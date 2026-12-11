@@ -127,6 +127,25 @@ def main() -> None:
     )
     attendance_parameters = {row["name"] for row in paths["/api/v1/attendance"]["get"]["parameters"]}
     assert "notify_status" in attendance_parameters
+    # The attendance list keeps every filter the older screens send and takes
+    # the ones the classic page was rebuilt on. Its count and its "select all"
+    # IDs take exactly the same filters, so the three can never disagree.
+    attendance_filters = {
+        "device_id", "q", "cnic", "punch", "source", "clock_quality", "forced", "ords_status", "notify_status",
+        "cnic_present", "unknown_synced_cnic", "from_time", "to_time", "division", "delivery_group",
+        "source_group", "to_exclusive",
+        "person", "identity", "manual", "auto_release_skip", "auto_release_review",
+    }
+    assert attendance_parameters == attendance_filters | {"cursor", "after", "limit", "notify_summary"}
+    list_schemas = {row["name"]: row["schema"] for row in paths["/api/v1/attendance"]["get"]["parameters"]}
+    for repeated in ("device_id", "punch", "source", "clock_quality", "ords_status", "notify_status",
+                     "delivery_group", "person", "identity", "auto_release_skip"):
+        assert list_schemas[repeated].get("type") == "array", repeated
+    for path in ("/api/v1/attendance/count", "/api/v1/attendance/ids"):
+        assert {row["name"] for row in paths[path]["get"]["parameters"]} == attendance_filters, path
+    # Search suggestions take the typed text in the body: it may be a CNIC.
+    assert request_properties(spec, "/api/v1/attendance/suggest", "post") == {"q"}
+    assert set(paths["/api/v1/attendance/suggest"]) == {"post"}
     # Reconcile is one click: the dashboard sends no reason, confirmation or password.
     start = request_schema(spec, "/api/v1/devices/{connector_id}/reconciliations/full-history", "post")
     assert {"scope", "idempotency_key"}.issubset(start["properties"])

@@ -1521,7 +1521,7 @@ export interface DeviceUser {
   uid: string
   user_id: string
   display_name: string
-  /** The saved CNIC in full, as written (36602-2369253-9). The field keeps its old name. */
+  /** The saved CNIC in full, as written (90000-1234567-1). The field keeps its old name. */
   cnic_masked: string | null
   /** The same CNIC as 13 plain digits, the way a terminal name ends. Absent from an older server. */
   cnic?: string | null
@@ -1557,7 +1557,7 @@ export interface PeopleSearchRow {
   division?: string | null
   is_spare?: boolean
   display_name?: string | null
-  /** The person's CNIC in full (36602-2369253-9); null when none is saved. Absent from an older server. */
+  /** The person's CNIC in full (90000-1234567-1); null when none is saved. Absent from an older server. */
   cnic?: string | null
   needs?: string[]
 }
@@ -2025,7 +2025,11 @@ export interface HistoricalIdentityReport {
 }
 
 export type PunchTimeCnicState = 'MATCHES_CURRENT' | 'DIFFERS' | 'CONFLICT' | 'CHANGED_NEAR_PUNCH' | 'AMBIGUOUS' | 'NONE'
-export type DirectOrdsCnicChoice = 'PUNCH_TIME' | 'CURRENT'
+/**
+ * HR_CONFIRMED_CURRENT: an administrator states that HR confirmed today's terminal user made the punch.
+ * Only offered for a punch whose records show another person or CNIC, and only by hand.
+ */
+export type DirectOrdsCnicChoice = 'PUNCH_TIME' | 'CURRENT' | 'HR_CONFIRMED_CURRENT'
 /** One administrator CNIC decision, bound to the evidence the dialog showed. */
 export interface DirectOrdsCnicDecision {
   event_id: number
@@ -2074,6 +2078,8 @@ export interface DirectOrdsPreviewRow {
   punch_display_name?: string | null
   /** Full CNICs of anyone else ADD's records show at or near the punch time; "unreadable" for a damaged record. */
   other_cnics_masked?: string[]
+  /** Names ADD kept of other people on record for this user ID whose CNIC it never had. Absent from an older server. */
+  unknown_holder_names?: string[]
   evidence_signals?: PunchTimeEvidenceSignal[]
   current_cnic_masked: string | null
   uid_matches_current: boolean
@@ -2082,8 +2088,12 @@ export interface DirectOrdsPreviewRow {
   cnic_choice_required: boolean
   cnic_choices: DirectOrdsCnicChoice[]
   default_cnic_choice: DirectOrdsCnicChoice | null
-  /** CHOOSE_CNIC: radio per group; CONFIRM_TODAY: an explicit tick per group. */
-  decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | null
+  /** CHOOSE_CNIC: radio per group; CONFIRM_TODAY: an explicit tick per group; CONFIRM_HR: an explicit tick per punch. */
+  decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_HR' | null
+  /** The punch can only be sent with HR_CONFIRMED_CURRENT. Absent from an older server. */
+  hr_confirmation_required?: boolean
+  /** How the name saved with the punch compares with today's name. Absent from an older server. */
+  name_check?: 'SAME' | 'SHORTER' | 'DIFFERENT' | null
   /** Rows with identical evidence share one decision; mixed evidence is one row per group. */
   decision_group?: string | null
   auto_release_at_next_snapshot: boolean
@@ -2172,7 +2182,7 @@ export interface AttendanceEvent {
     cnic_source: 'SAVED_PUNCH' | 'SYNCED_USER' | null
     /**
      * Today's CNIC of the one active synced terminal user, in full
-     * (36602-2369253-9), so a punch with no CNIC of its own can show it.
+     * (90000-1234567-1), so a punch with no CNIC of its own can show it.
      * Null when there is no such user or CNIC; absent from an older server.
      */
     current_cnic?: string | null
@@ -2183,6 +2193,14 @@ export interface AttendanceEvent {
     punch_time_cnic?: PunchTimeCnicState | null
     /** The send dialog must ask which CNIC to use; ADD never picks today's by user ID alone. */
     cnic_choice_required?: boolean
+    /**
+     * Another person or CNIC is on record, and this ADD offers the "HR confirmed"
+     * release: the punch can be ticked, and is sent only with HR's word. Absent
+     * from an older server, and false when that release is switched off.
+     */
+    hr_confirmation_required?: boolean
+    /** Today's name of the one active synced machine user. Absent from an older server. */
+    current_name?: string | null
   } | null
   id: number
   event_uid: string
@@ -2202,7 +2220,7 @@ export interface AttendanceEvent {
   uid: string | null
   user_id: string
   display_name: string | null
-  /** The CNIC saved with the punch, in full, as written (36602-2369253-9). The field keeps its old name. */
+  /** The CNIC saved with the punch, in full, as written (90000-1234567-1). The field keeps its old name. */
   cnic_masked: string | null
   /** The same CNIC as 13 plain digits. Absent from an older server. */
   cnic?: string | null
@@ -2233,6 +2251,16 @@ export interface AttendanceEvent {
   release_target_user_key?: string | null
   release_connector_id?: string | null
   release_lock_reason?: string | null
+  // Attendance list additions. An older server sends none of them.
+  /** Where this punch's CNIC is known from, by the same rule as the identity filter. */
+  identity_link?: 'SAVED' | 'SYNCED' | 'NOT_LINKED' | null
+  /** The name to show: saved with the punch, else the approved one, else the machine user's. */
+  person_name?: string | null
+  person_name_source?: 'PUNCH' | 'APPROVAL' | 'MACHINE_USER' | null
+  /** The latest automatic release attempt on a punch that is still held. */
+  auto_release?: { status: 'SKIPPED' | 'NEEDS_REVIEW'; code: string | null; group?: string | null; at?: string | null } | null
+  /** The punch's Status group as the server sorts it: sent, waiting, not_matched, set_aside or problem. */
+  delivery_group?: string | null
 }
 
 export interface DeviceLog {

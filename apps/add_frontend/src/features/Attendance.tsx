@@ -121,7 +121,7 @@ function CheckinsTab({
 
   const query = useMemo(() => listParams(filters, division, search).toString(),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [filters.when, filters.from, filters.to, filters.device.join(), filters.status.join(), filters.type, filters.by_admin, filters.phone.join(), filters.time, filters.arrived, filters.no_id, filters.machine_match, division, search, dayKey])
+    [filters.when, filters.from, filters.to, filters.device.join(), filters.status.join(), filters.type, filters.by_admin, filters.phone.join(), filters.time, filters.arrived, filters.no_id, filters.machine_match, filters.why, division, search, dayKey])
   const queryRef = useRef(query)
   queryRef.current = query
 
@@ -274,11 +274,14 @@ function CheckinsTab({
 
   // Live check-ins arrive in bursts: re-read the list at most every 3 s (ATT-1).
   const liveRefresh = useThrottledRunner(() => (frozenRef.current ? undefined : refreshFeed(false)), LIVE_REFRESH_MS)
+  // Old check-ins still waiting, over every date: a search through the whole
+  // history is not repeated for each new check-in. Refresh re-reads it.
+  const quietLive = filters.when === 'all' && (filters.machine_match || Boolean(filters.why))
   useEffect(() => {
     if (revision === initialRevision.current) return
     initialRevision.current = revision
-    if (!frozen) liveRefresh.schedule()
-  }, [frozen, liveRefresh, revision])
+    if (!frozen && !quietLive) liveRefresh.schedule()
+  }, [frozen, liveRefresh, quietLive, revision])
 
   useEffect(() => {
     if (!topSentinel.current || typeof IntersectionObserver === 'undefined') return
@@ -336,8 +339,10 @@ function CheckinsTab({
   const rangeToday = filters.when === 'today'
   const atCap = selected.size >= MAX_ROWS
   const banner = checkinNotifyBanner(notifyState)
-  const connection = frozen ? 'List frozen' : CONNECTION_WORDS[realtimeState]
+  const connection = frozen ? 'List frozen' : quietLive ? 'Press Refresh to see new ones' : CONNECTION_WORDS[realtimeState]
   const showSearchWider = isNarrowed && Boolean(search.trim()) && rangeToday
+  // Check-ins still waiting to be sent are often old: offer every date, not only the chosen ones.
+  const showAllDates = (filters.machine_match || Boolean(filters.why)) && filters.when !== 'all'
   const busyList = loading && loaded
 
   return (
@@ -404,7 +409,7 @@ function CheckinsTab({
             ))}
           </ul>}
           {!loading && loaded && !rows.length && !error && (isNarrowed
-            ? <div className="empty-state"><Icon name="search" /><h3>No check-ins match</h3><p>Try fewer filters or a longer date range.</p><div className="attendance-empty-actions"><button className="button secondary" type="button" onClick={clearFilters}>Clear filters</button>{showSearchWider && <button className="text-button" type="button" onClick={() => setFilters({ when: '7d' })}>Search the last 7 days instead</button>}</div></div>
+            ? <div className="empty-state"><Icon name="search" /><h3>No check-ins match</h3><p>Try fewer filters or a longer date range.</p><div className="attendance-empty-actions"><button className="button secondary" type="button" onClick={clearFilters}>Clear filters</button>{showSearchWider && <button className="text-button" type="button" onClick={() => setFilters({ when: '7d' })}>Search the last 7 days instead</button>}{showAllDates && <button className="text-button" type="button" onClick={() => setFilters({ when: 'all', from: '', to: '' })}>Look in all dates</button>}</div></div>
             : <div className="empty-state"><Icon name="clock" /><h3>{rangeToday ? 'No check-ins yet today' : 'No check-ins on these dates'}</h3><p>{rangeToday ? 'New check-ins appear here as people check in.' : 'Try a longer date range.'}</p></div>)}
         </div>
         <div className="load-more attendance-pagination">
@@ -460,6 +465,8 @@ export function AttendanceView({
   const safeToast = useMemo(() => toast || { notice: () => undefined, error: () => undefined }, [toast])
   const [frozen, setFrozen] = useState(false)
   const [selectMode, setSelectMode] = useState(false)
+  // The same saved answer the list and Fix tools read: no extra request.
+  const autoRelease = useUnknownAutoReleaseStatus(true)
   const [dayKey, setDayKey] = useState(() => todayKey())
   useEffect(() => {
     const timer = window.setTimeout(() => setDayKey(todayKey()), msUntilNextPktMidnight())
@@ -522,6 +529,7 @@ export function AttendanceView({
             devices={devices}
             division={division}
             counts={totals || null}
+            whyFilter={Boolean(autoRelease.data?.progress.retry_supported)}
           />
           <CheckinsTab
             devices={devices}
@@ -548,7 +556,9 @@ export function AttendanceView({
           <Suspense fallback={<p className="attendance-history-note" role="status">Loading…</p>}><FixTools
             tool={tool}
             onTool={(next) => go({ tool: next })}
-            onShowMachineMatch={() => go({ view: 'checkins', extra: { machine_match: '1' } })}
+            // The count beside these buttons is for every date, so the list opens on every date too.
+            onShowMachineMatch={() => go({ view: 'checkins', extra: { machine_match: '1', why: null, when: 'all', from: null, to: null } })}
+            onShowSkipped={(why) => { setSelectMode(why === 'decide' || why === 'hr' || why === 'review'); go({ view: 'checkins', extra: { why, machine_match: null, status: null, no_id: null, when: 'all', from: null, to: null } }) }}
             onChooseByHand={() => { setSelectMode(true); go({ view: 'checkins', extra: { status: 'not_matched' } }) }}
             devices={devices}
             toast={safeToast}

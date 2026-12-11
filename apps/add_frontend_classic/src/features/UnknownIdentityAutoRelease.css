@@ -1,4 +1,4 @@
-/* Automatic release of "Unknown identity · CNIC on synced user" punches. */
+/* Automatic release of "Held · CNIC on synced user" punches. */
 .unknown-auto-release { display: grid; gap: 12px; margin: 0 16px 14px 18px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .unknown-auto-release-loading { margin: 0 16px 12px 18px; color: var(--text-secondary); font-size: 13px; }
 .unknown-auto-release-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
@@ -35,11 +35,34 @@
 .unknown-auto-release-stats strong { display: block; margin-top: 2px; color: var(--text); font-size: 22px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
 .unknown-auto-release-stats small { display: block; color: var(--text-tertiary); font-size: 12px; line-height: 1.4; }
 
-.unknown-auto-release-skips summary { color: var(--accent); font-size: 13px; font-weight: 500; cursor: pointer; }
-.unknown-auto-release-skips ul { max-height: 220px; overflow: auto; margin: 8px 0; padding-left: 18px; font-size: 13px; }
-.unknown-auto-release-skips li { padding: 2px 0; }
-.unknown-auto-release-skips li strong { font-variant-numeric: tabular-nums; }
-.unknown-auto-release-skips p { margin: 0; color: var(--text-secondary); font-size: 13px; }
+/* "Punches ADD could not release by itself": one section per group, one card per reason. */
+.held-guide { display: grid; gap: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.held-guide-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
+.held-guide-head > div:first-child { min-width: 0; flex: 1 1 320px; }
+.held-guide-head h4 { margin: 0 0 4px; color: var(--text); font-size: 15px; font-weight: 600; }
+.held-guide-head p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.held-guide-retry { display: grid; justify-items: end; gap: 4px; }
+.held-guide-retry small { color: var(--text-tertiary); font-size: 12px; }
+.held-group { display: grid; gap: 8px; padding-left: 12px; border-left: 3px solid var(--tone-solid, var(--border-strong)); }
+.held-group-decide { --tone-solid: var(--positive-solid); }
+.held-group-hr, .held-group-fix, .held-group-stopped { --tone-solid: var(--warning-solid); }
+.held-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.held-group-head h5 { margin: 0; color: var(--text); font-size: 14px; font-weight: 600; }
+.held-group-head h5 span { margin-left: 6px; color: var(--text-secondary); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.held-group-head .text-button { min-height: 0; font-size: 13px; }
+.held-cards { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.held-card { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--surface-subtle); }
+.held-card-count { min-width: 56px; color: var(--text); font-size: 22px; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; text-align: right; }
+.held-card-text { min-width: 0; flex: 1 1 280px; display: grid; gap: 2px; }
+.held-card-title { color: var(--text); font-size: 14px; font-weight: 600; }
+.held-card-text p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.held-card-text p span { color: var(--text); font-weight: 500; }
+.held-card-note { color: var(--text-tertiary) !important; }
+.held-card > .text-button { min-height: var(--control-height-sm, 32px); font-size: 13px; }
+/* Nothing to do for these: small and muted, so the eye stays on what needs a person. */
+.held-group-wait { border-left-color: transparent; }
+.held-group-wait p { margin: 0; color: var(--text-tertiary); font-size: 12px; line-height: 1.5; }
+.held-group-wait p strong { font-weight: 500; }
 .unknown-auto-release-foot { margin: 0; color: var(--text-tertiary); font-size: 12px; line-height: 1.5; }
 
 .unknown-auto-release-dialog .message, .unknown-auto-release-dialog .info-copy { margin-bottom: 16px; }
@@ -50,4 +73,7 @@
   .unknown-auto-release { margin: 0 12px 12px; padding: 12px; }
   .unknown-auto-release-controls { width: 100%; }
   .unknown-auto-release-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .held-guide-retry { width: 100%; justify-items: start; }
+  .held-card-count { min-width: 0; text-align: left; }
+  .held-card > .button { width: 100%; }
 }

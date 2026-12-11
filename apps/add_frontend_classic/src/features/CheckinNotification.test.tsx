@@ -171,8 +171,8 @@ describe('Phone notification pills on the Attendance page', () => {
       // A pilot employee is listed by the full CNIC. One added before CNICs were
       // shown in full was saved with stars only, and keeps them until re-added.
       pilot_cnics: [
-        { id: 'abcd1234abcd1234', masked: '36602-2369253-9' },
-        { id: 'eeee5678eeee5678', masked: '3660223692540' },
+        { id: 'abcd1234abcd1234', masked: '90000-1234567-1' },
+        { id: 'eeee5678eeee5678', masked: '9000012345682' },
         { id: 'ffff9012ffff9012', masked: '*****-****890-2' },
         { id: '0000345600003456', masked: null },
       ],
@@ -197,10 +197,10 @@ describe('Phone notification pills on the Attendance page', () => {
     expect((within(dialog).getByRole('radio', { name: /^Pilot/ }) as HTMLInputElement).checked).toBe(true)
     expect((within(dialog).getByLabelText('Pilot zone IDs') as HTMLInputElement).value).toBe('ZONE-ONE')
     fireEvent.click(within(dialog).getByRole('radio', { name: /^All zones/ }))
-    expect(within(dialog).getByLabelText('Remove 36602-2369254-0')).toBeTruthy()
+    expect(within(dialog).getByLabelText('Remove 90000-1234568-2')).toBeTruthy()
     expect(within(dialog).getByLabelText('Remove *****-****890-2')).toBeTruthy()
     expect(within(dialog).getByLabelText('Remove employee')).toBeTruthy()
-    fireEvent.click(within(dialog).getByLabelText('Remove 36602-2369253-9'))
+    fireEvent.click(within(dialog).getByLabelText('Remove 90000-1234567-1'))
     fireEvent.change(within(dialog).getByLabelText('Add employee CNIC'), { target: { value: '35202-1234567-1' } })
     fireEvent.change(within(dialog).getByLabelText('Audited reason'), { target: { value: 'Owner approved rollout to every zone' } })
     fireEvent.change(within(dialog).getByLabelText('Administrator password'), { target: { value: 'secret-password' } })

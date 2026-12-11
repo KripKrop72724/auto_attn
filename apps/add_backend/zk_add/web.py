@@ -48,7 +48,7 @@ from zk_add import device_removal
 from zk_add import people_read
 from zk_add import public_status
 from zk_add import source_newest_slot as newest_slot
-from zk_add.attendance_cnic_link import cnic_not_linked_expression, unknown_synced_cnic_expression
+from zk_add.attendance_cnic_link import unknown_synced_cnic_expression
 from zk_add.attendance_release_safety import safe_cnic
 # Read-side page helpers (UI/UX revamp): status groups, totals, plain words, names.
 from zk_add import attendance_groups
@@ -91,7 +91,6 @@ from zk_add.db import SessionLocal, database_busy, init_db, session_scope
 from zk_add.device_session import DeviceStreamSession
 from zk_add.models import (
     AdminSession,
-    AttendanceCheckinNotification,
     AttendanceEvent,
     AttendanceRecoveryJob,
     Connector,
@@ -789,13 +788,16 @@ def list_force_releases(
 @app.get("/api/v2/attendance-direct-ords")
 def list_direct_ords_runs(
     limit: int = Query(default=10, ge=1, le=30),
+    exclude_automatic: bool = Query(default=False),
     auth: tuple[Session, AdminContext] = Depends(require_admin),
 ):
     db, _context = auth
-    rows = db.scalars(
-        select(AttendanceRecoveryJob).where(AttendanceRecoveryJob.action == direct_ords.ACTION)
-        .order_by(AttendanceRecoveryJob.id.desc()).limit(limit)
-    ).all()
+    query = select(AttendanceRecoveryJob).where(AttendanceRecoveryJob.action == direct_ords.ACTION)
+    if exclude_automatic:
+        # The automatic release saves a run every few seconds; a person's own
+        # sends would otherwise never be among the newest runs.
+        query = query.where(AttendanceRecoveryJob.actor != unknown_auto_release.AUTO_ACTOR)
+    rows = db.scalars(query.order_by(AttendanceRecoveryJob.id.desc()).limit(limit)).all()
     return {"rows": [direct_ords.serialize(db, row) for row in rows]}
 
 
@@ -808,7 +810,7 @@ def unknown_synced_summary(
     ids: bool = Query(default=False),
     auth: tuple[Session, AdminContext] = Depends(require_admin),
 ):
-    """Count per device of held "Unknown identity · CNIC on synced user" punches.
+    """Count per device of "Held · CNIC on synced user" punches (named or not).
 
     Releasing all of them is server-side (attendance_unknown_auto_release), so
     the sorted ID list is read only on request: it is a second full pass of
@@ -841,7 +843,7 @@ def quick_release_direct_ords(
     body: DirectOrdsQuickReleaseRequest,
     auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
 ):
-    """One click, no reason or password: send selected unknown-identity punches now."""
+    """One click, no reason or password: send selected "Held · CNIC on synced user" punches now."""
     db, context = auth
     invalidate_dashboard_metrics_after_commit(db)
     try:
@@ -910,6 +912,24 @@ def release_all_unknown_identity(
     return {**unknown_auto_release.status(db), "outcome": outcome}
 
 
+@app.post("/api/v2/unknown-identity-auto-release/retry-skipped", status_code=202)
+def retry_skipped_unknown_identity(
+    request: Request,
+    body: unknown_auto_release.AutoReleaseRetryRequest,
+    auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
+):
+    """One click: the worker checks every skipped punch again now, with the same checks."""
+    db, context = auth
+    try:
+        outcome = unknown_auto_release.request_retry(
+            db, actor=context.username, request=body, ip_address=client_ip(request),
+        )
+        db.flush()
+    except unknown_auto_release.AutoReleaseError as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
+    return {**unknown_auto_release.status(db), "outcome": outcome}
+
+
 @app.post("/api/v2/attendance-direct-ords/preview")
 def preview_direct_ords_run(
     body: DirectOrdsPreviewRequest,
@@ -934,6 +954,19 @@ def start_direct_ords_run(
         return direct_ords.serialize(db, job)
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
+    except OperationalError as exc:
+        if not database_busy(exc):
+            raise
+        # The worker held the delivery lock longer than this request may wait.
+        # Nothing was saved; the same request key may be sent again.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ADD_BUSY",
+                "message": "ADD is busy delivering earlier punches. Nothing was sent; try again in a few seconds.",
+            },
+            headers={"Retry-After": "5"},
+        ) from exc
 
 
 def _direct_ords_job(db, job_id):
@@ -4228,7 +4261,9 @@ IDENTITY_RELEASE_HINTS = {
         "ADD's records show another CNIC or another person for this user ID at or near the "
         "punch time, and nothing close enough to the punch says which (see "
         "other_cnics_masked, evidence_signals, record_before_ended_at and "
-        "record_after_started_at). A manual send refuses this punch."
+        "record_after_started_at). A manual send refuses this punch, unless the HR-confirmed "
+        "release is switched on and an administrator states that HR confirmed today's "
+        "terminal user made it."
     ),
     "IDENTITY_CONFLICT_UNRESOLVED": (
         "Two active terminal users have today's CNIC and the duplicate is not resolved. A "
@@ -4365,135 +4400,79 @@ def _identity_release_safety(
     }
 
 
-@app.get("/api/v1/attendance")
-def attendance(
+from zk_add import attendance_list  # noqa: E402
+
+
+def attendance_filters(
     device_id: list[str] = Query(default=[]),
-    q: str | None = None,
+    q: str | None = Query(default=None, max_length=200),
     cnic: str | None = None,
-    punch: str | None = None,
-    source: str | None = None,
+    punch: list[str] = Query(default=[]),
+    source: list[str] = Query(default=[]),
     clock_quality: list[str] = Query(default=[]),
     forced: bool = False,
+    manual: Literal["only", "exclude"] | None = None,
     ords_status: list[str] = Query(default=[]),
     notify_status: list[str] = Query(default=[]),
     cnic_present: bool | None = None,
     unknown_synced_cnic: bool = False,
+    identity: list[str] = Query(default=[]),
+    person: list[str] = Query(default=[]),
+    auto_release_skip: list[str] = Query(default=[]),
+    auto_release_review: bool = False,
     from_time: str | None = None,
     to_time: str | None = None,
-    cursor: int | None = None,
-    limit: int = Query(default=100, ge=1, le=500),
     division: str | None = None,
     delivery_group: list[str] = Query(default=[]),
     source_group: Literal["live", "later"] | None = None,
     to_exclusive: bool = False,
+) -> attendance_list.Filters:
+    """The filter parameters of the attendance list, its count and its IDs.
+
+    One declaration for the three routes, so they accept exactly the same
+    filters. Repeated values of one parameter are OR-ed; different parameters
+    are AND-ed. ``forced=true`` is the older spelling of ``manual=only``.
+    """
+    return attendance_list.Filters(
+        device_id=tuple(device_id), q=q, cnic=cnic, punch=tuple(punch), source=tuple(source),
+        clock_quality=tuple(clock_quality), forced=forced, manual=manual, ords_status=tuple(ords_status),
+        notify_status=tuple(notify_status), cnic_present=cnic_present, unknown_synced_cnic=unknown_synced_cnic,
+        identity=tuple(identity), person=tuple(person), auto_release_skip=tuple(auto_release_skip),
+        auto_release_review=auto_release_review, from_time=from_time, to_time=to_time,
+        to_exclusive=to_exclusive, division=division, delivery_group=tuple(delivery_group),
+        source_group=source_group,
+    )
+
+
+def _attendance_plan(db: Session, filters: attendance_list.Filters) -> attendance_list.Plan:
+    """What the filters match: built once here for the list, its count and its IDs."""
+    try:
+        return attendance_list.build(db, filters, place_connector_ids=_place_connector_ids)
+    except attendance_list.FilterError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/v1/attendance")
+def attendance(
+    filters: attendance_list.Filters = Depends(attendance_filters),
+    cursor: int | None = None,
+    after: int | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
     notify_summary: bool = True,
     auth: tuple[Session, AdminContext] = Depends(require_admin),
 ):
+    """The attendance ledger, newest first.
+
+    ``cursor`` gives rows with a lower ID (older pages); ``after`` gives rows
+    with a higher ID (a live refresh reads only what is new). ``partial`` is
+    true when a filter that needs a lookup per punch used up its scan budget
+    before the page was full: ``next_cursor`` then continues the search.
+    """
     db, _context = auth
     # The immutable ledger also shows invalid-UID quarantine rows. They remain
     # visibly locked and can never enter the identity-release candidate set.
-    cnic_not_linked = cnic_not_linked_expression()
-    statement = select(AttendanceEvent, cnic_not_linked.label("cnic_not_linked"))
-    if len(ords_status) > 30 or any(not value or len(value) > 40 for value in ords_status):
-        raise HTTPException(status_code=422, detail="Select at most 30 valid Oracle delivery statuses.")
-    try:
-        groups = attendance_groups.parse_groups(delivery_group)
-        chosen_division = connector_naming.parse_division(division)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    if forced:
-        from zk_add.models import AttendanceForceReleaseDecision
-        statement = statement.where(AttendanceEvent.id.in_(select(AttendanceForceReleaseDecision.attendance_event_id)))
-    device_ids = [value for value in device_id if value]
-    if len(device_ids) > 50:
-        raise HTTPException(status_code=422, detail="Choose 50 places or fewer.")
-    if device_ids:
-        # Repeated device_id values are OR-ed; one value keeps its old meaning.
-        # A main device also brings its backups' punches: each punch belongs
-        # to whichever board of the place delivered it first.
-        statement = statement.where(AttendanceEvent.connector_id.in_(
-            _place_connector_ids(db, dict.fromkeys(device_ids))
-        ))
-    if chosen_division is not None:
-        statement = statement.where(AttendanceEvent.connector_id.in_(
-            connector_naming.connector_ids_for_division(db, chosen_division)
-        ))
-    if source_group == "live":
-        statement = statement.where(AttendanceEvent.source.in_(attendance_summary.LIVE_SOURCES))
-    elif source_group == "later":
-        statement = statement.where(AttendanceEvent.source.not_in(attendance_summary.LIVE_SOURCES))
-    if cursor:
-        statement = statement.where(AttendanceEvent.id < cursor)
-    if q:
-        like = f"%{q.strip()}%"
-        statement = statement.where(
-            or_(
-                AttendanceEvent.display_name.ilike(like),
-                AttendanceEvent.user_id.ilike(like),
-                AttendanceEvent.uid.ilike(like),
-            )
-        )
-    if cnic:
-        normalized = normalize_cnic(cnic)
-        if normalized is None:
-            raise HTTPException(status_code=422, detail="CNIC must contain exactly 13 digits.")
-        statement = statement.where(AttendanceEvent.cnic_lookup_hash == cnic_lookup(normalized))
-    if cnic_present is True:
-        statement = statement.where(
-            AttendanceEvent.cnic_lookup_hash.is_not(None),
-            AttendanceEvent.cnic_encrypted.is_not(None),
-            AttendanceEvent.cnic_encrypted != "",
-        )
-    elif cnic_present is False:
-        statement = statement.where(
-            or_(
-                AttendanceEvent.cnic_lookup_hash.is_(None),
-                AttendanceEvent.cnic_encrypted.is_(None),
-                AttendanceEvent.cnic_encrypted == "",
-            )
-        )
-    if unknown_synced_cnic:
-        statement = statement.where(unknown_synced_cnic_expression())
-    if notify_status:
-        if not set(notify_status) <= set(checkin_notify.PILL_FILTERS):
-            raise HTTPException(status_code=422, detail="Select valid phone notification statuses.")
-        statement = statement.outerjoin(
-            AttendanceCheckinNotification,
-            AttendanceCheckinNotification.attendance_event_id == AttendanceEvent.id,
-        ).where(checkin_notify.filter_condition(sorted(set(notify_status))))
-    if ords_status:
-        stored_statuses = set(ords_status) - {"CNIC_NOT_LINKED"}
-        selected_states = [AttendanceEvent.ords_status.in_(stored_statuses)]
-        if "CNIC_NOT_LINKED" in ords_status:
-            selected_states.append(cnic_not_linked)
-        statement = statement.where(or_(*selected_states))
-    if groups:
-        # The plain status groups narrow the list further (AND), so "Waiting"
-        # plus "No CNIC" means waiting check-ins that have no CNIC.
-        statement = statement.where(attendance_groups.group_condition(groups))
-    if punch:
-        statement = statement.where(AttendanceEvent.punch == punch)
-    if source:
-        statement = statement.where(AttendanceEvent.source == source)
-    clock_qualities = [value for value in clock_quality if value]
-    if len(clock_qualities) > 10:
-        raise HTTPException(status_code=422, detail="Select at most 10 clock states.")
-    if clock_qualities:
-        statement = statement.where(AttendanceEvent.clock_quality.in_(clock_qualities))
-    if from_time:
-        statement = statement.where(AttendanceEvent.device_event_time >= parse_datetime(from_time))
-    if to_time:
-        upper = parse_datetime(to_time)
-        # to_exclusive=true is for whole-day windows ending at the next
-        # midnight; older callers keep the inclusive bound.
-        statement = statement.where(
-            AttendanceEvent.device_event_time < upper if to_exclusive
-            else AttendanceEvent.device_event_time <= upper
-        )
-    results = db.execute(statement.order_by(AttendanceEvent.id.desc()).limit(limit + 1)).all()
-    rows = [event for event, _cnic_not_linked in results]
-    next_cursor = rows[limit - 1].id if len(rows) > limit else None
-    page_rows = rows[:limit]
+    page = attendance_list.page(db, _attendance_plan(db, filters), limit=limit, cursor=cursor, after=after)
+    page_rows = page.rows
     source_connectors = {
         connector.id: connector
         for connector in db.scalars(
@@ -4506,6 +4485,7 @@ def attendance(
     force_metadata = force_release.metadata_for_page(db, page_rows)
     direct_ords_identity = direct_ords.identity_hints_for_page(db, page_rows)
     notifications = checkin_notify.pills_for_page(db, page_rows)
+    additions = attendance_list.page_additions(db, page, force_metadata)
     return {
         "rows": [
             {
@@ -4516,21 +4496,25 @@ def attendance(
                 ),
                 "force_release": force_metadata.get(row.id),
                 "direct_ords_identity": direct_ords_identity.get(row.id),
-                "cnic_not_linked": bool(results[index][1]),
                 "checkin_notification": notifications.get(row.id),
+                # identity_link, cnic_not_linked, person_name(+source), auto_release.
+                **additions[row.id],
             }
-            for index, row in enumerate(page_rows)
+            for row in page_rows
         ],
-        "next_cursor": next_cursor,
-        # A compact summary for the first page; older pages do not repeat it.
-        # notify_summary=false (live list refreshes) skips it entirely.
-        "checkin_notifications": None if cursor or not notify_summary else checkin_notify.overview(db),
+        "next_cursor": page.next_cursor,
+        "partial": page.partial,
+        # A compact summary for the first page; older pages and live refreshes
+        # (cursor / after) do not repeat it, and notify_summary=false skips it.
+        "checkin_notifications": (
+            None if cursor or after is not None or not notify_summary else checkin_notify.overview(db)
+        ),
         # A fixed list: no DISTINCT scan of the whole table on every refresh.
         "status_options": [*attendance_groups.STATUS_OPTIONS, "CNIC_NOT_LINKED"],
     }
 
 
-def _place_connector_ids(db: Session, device_ids) -> list[int]:
+def _place_connector_ids(db: Session, device_ids, *, skip_unknown: bool = False) -> list[int]:
     """Connector pks for chosen devices, each main device with every board of its terminal.
 
     A backup reads its main device's terminal and keeps the punches it
@@ -4540,13 +4524,20 @@ def _place_connector_ids(db: Session, device_ids) -> list[int]:
     backup, a replaced board): their punches stay visible after they leave.
     An in-service board that claims the terminal without being linked is not
     added (that is a duplicate-serial conflict, not this place). Choosing a
-    backup itself still shows only its own punches.
+    backup itself still shows only its own punches. ``skip_unknown`` leaves
+    out an ID ADD does not know (a request for several devices must not fail
+    because one of them was removed meanwhile); otherwise it answers 404.
     """
     from zk_add.redundancy import ROLE_BACKUP, group_backups, in_service
 
     ids: list[int] = []
     for value in device_ids:
-        connector = connector_or_404(db, value)
+        if skip_unknown:
+            connector = db.scalar(select(Connector).where(Connector.connector_id == value))
+            if connector is None:
+                continue
+        else:
+            connector = connector_or_404(db, value)
         ids.append(connector.id)
         if connector.redundancy_role == ROLE_BACKUP:
             continue
@@ -4612,6 +4603,50 @@ def attendance_summary_totals(
             detail="Attendance totals are being refreshed. Try again shortly.",
             headers={"Retry-After": "5"},
         ) from error
+
+
+@app.get("/api/v1/attendance/count")
+def attendance_count(
+    filters: attendance_list.Filters = Depends(attendance_filters),
+    auth: tuple[Session, AdminContext] = Depends(require_admin),
+):
+    """How many punches the list filters match, up to 10,000 (``capped`` means more).
+
+    ``count`` is null when the database could not answer in time.
+    """
+    db, _context = auth
+    count, capped = attendance_list.count(db, _attendance_plan(db, filters))
+    return {"count": count, "capped": capped}
+
+
+@app.get("/api/v1/attendance/ids")
+def attendance_ids(
+    filters: attendance_list.Filters = Depends(attendance_filters),
+    auth: tuple[Session, AdminContext] = Depends(require_admin),
+):
+    """IDs of the matching punches Oracle has not confirmed, newest first, for "select all"."""
+    db, _context = auth
+    event_ids, truncated = attendance_list.event_ids(db, _attendance_plan(db, filters))
+    return {"event_ids": event_ids, "truncated": truncated}
+
+
+class AttendanceSuggestRequest(BaseModel):
+    """What was typed in the attendance search box. Kept out of the URL: it may be a CNIC."""
+
+    q: str = Field(min_length=2, max_length=100)
+
+
+@app.post("/api/v1/attendance/suggest")
+def attendance_suggest(
+    body: AttendanceSuggestRequest,
+    auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
+):
+    """People (from the machine user lists) and devices matching the typed text, best first."""
+    db, _context = auth
+    try:
+        return attendance_list.suggest(db, body.q)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/attendance/{event_id}/journey")
@@ -6750,7 +6785,7 @@ def serialize_user(
         "user_id": row.user_id,
         "display_name": row.display_name,
         # Both are the full CNIC. "cnic_masked" keeps its old name so every
-        # screen that prints it shows the number as written (36602-2369253-9);
+        # screen that prints it shows the number as written (90000-1234567-1);
         # "cnic" is the 13 plain digits for the terminal-name preview.
         "cnic_masked": format_cnic(cnic),
         "cnic": cnic,

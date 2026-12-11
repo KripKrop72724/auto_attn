@@ -477,13 +477,13 @@ export function metricsTime(overview: Overview) {
 export const availabilityTone = (percent: number, total: number): MetricTone =>
   !total ? 'neutral' : percent >= 95 ? 'positive' : percent >= 80 ? 'warning' : 'critical'
 
-// The owner's automatic release of unknown-identity punches, at a glance. It
+// The owner's automatic release of held punches (CNIC on synced user), at a glance. It
 // polls its own small status (saved counts only) and hides for non-admins.
 function UnknownReleaseMetric({ onOpen }: { onOpen: () => void }) {
   const { data } = useUnknownAutoReleaseStatus(true)
   if (!data) return null
   const headline = autoReleaseHeadline(data)
-  return <Metric label="Unknown-identity release" value={headline.value} detail={headline.detail} icon="refresh" tone={headline.tone} onClick={onOpen} />
+  return <Metric label="Automatic release" value={headline.value} detail={headline.detail} icon="refresh" tone={headline.tone} onClick={onOpen} />
 }
 
 export type FleetLoadError = { devices?: string; overview?: string }

@@ -1,158 +1,75 @@
-import { ManualForceRelease, ForcedPill } from './ManualForceRelease'
+import { ManualForceRelease } from './ManualForceRelease'
 import { SafeAttendanceRepair } from './SafeAttendanceRepair'
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type FocusEvent,
   type KeyboardEvent,
+  type RefObject,
 } from 'react'
 import './Attendance.css'
-import { api, queryString } from '../api'
-import {
-  Metric, PageHeader, StatusBadge, dateTime, pktInputToUtc, pktTodayBounds,
-  relativeTime, statusPattern,
-} from '../App'
+import { api } from '../api'
+import { PageHeader, statusPattern } from '../App'
 import { Icon } from '../Icon'
-import { formatCnic } from '../lib/cnic'
-import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
+import { pickerDevices } from '../lib/devicePickers'
 import { useThrottledRunner } from '../lib/throttle'
-import { humanizeStatus } from '../status'
 import type { RealtimeState } from '../realtime'
 import type { AttendanceEvent, CheckinNotificationOverview, CheckinNotificationStatus, Device } from '../types'
+import { AttendanceList, VIRTUAL_FROM } from './attendance/AttendanceList'
+import { AttendanceRow } from './attendance/AttendanceRow'
+import { FilterBar, type FilterUpdate } from './attendance/FilterBar'
+import { FilterChips, noCount, punchCount, type MatchCount } from './attendance/FilterChips'
+import {
+  attendanceConnectorIds, attendanceTimeBounds, buildAttendanceQuery, emptyFilters, expandConnectorIds, filterChips,
+  filterNotes, filtersFromSearch, filtersQueryKey, onlyUnsent, pktDay, sameAddress, writeFiltersToSearch,
+  type AttendanceFilters, type FilterChip,
+} from './attendance/filters'
+import { canSelectRow, isConfirmed, rowPerson } from './attendance/rowModel'
 import { AttendanceReleaseHistory } from './AttendanceRelease'
-import { CheckinNotifyPill, CheckinNotifySummary, notifyStatusLabels } from './CheckinNotification'
+import { CheckinNotifySummary, notifyStatusLabels } from './CheckinNotification'
 import { DirectOrdsSend } from './DirectOrdsSend'
+import type { HoldListTarget } from './holdReasons'
 import { IdentityBacklogRelease } from './IdentityBacklogRelease'
 import { UnknownSyncedRelease } from './UnknownSyncedRelease'
 
-type AttendanceRange = 'latest' | 'today' | 'last24' | 'custom'
+// The time and machine rules live with the filter model; they stay importable
+// from here, where the rest of the app and its tests have always found them.
+export { attendanceConnectorIds, attendanceTimeBounds, pktDay }
+
 type AttendanceViewMode = 'all-events' | 'needs-review' | 'release-history'
-type AttendanceFilters = {
-  device_id: string
-  q: string
-  cnic: string
-  punch: string
-  clock_quality: string
-  source: string
-  from_time: string
-  to_time: string
-  forced: string
-  ords_statuses: string[]
-  notify_statuses: CheckinNotificationStatus[]
-  cnic_presence: string
-  unknown_synced: string
-}
 type AttendanceResponse = {
   rows: AttendanceEvent[]
   next_cursor: number | null
+  /**
+   * A filter that needs a look at each punch ran out of time before the page
+   * was full: the rows are what was found so far (possibly none) and
+   * `next_cursor` continues the search. Not a sign that nothing matches.
+   */
+  partial?: boolean
   status_options?: string[]
   // Only the first page carries the phone notification summary.
   checkin_notifications?: CheckinNotificationOverview | null
 }
-
-const emptyFilters: AttendanceFilters = {
-  device_id: '', q: '', cnic: '', punch: '', clock_quality: '', source: '',
-  from_time: '', to_time: '', forced: '',
-  ords_statuses: [], notify_statuses: [], cnic_presence: '', unknown_synced: '',
-}
-
-const notifyFilterOptions: CheckinNotificationStatus[] = ['NOTIFIED', 'PENDING', 'RETRYING', 'FAILED', 'NOT_SENT']
 type Toast = { notice: (message: string) => void; error: (message: string) => void }
 
-const sourceLabels: Record<string, string> = {
-  LIVE: 'Live capture',
-  LIVE_POLL: 'Live poll',
-  FULL_HISTORY: 'Full history',
-  CURRENT_RECONCILE: 'Current reconcile',
-  RECONCILE_15M: 'Scheduled reconcile',
-  DUMP_RECONNECT: 'Reconnect recovery',
-  DUMP_STARTUP: 'Startup recovery',
-}
-
-const punchLabel = (punch: string | null) => {
-  if (punch === '0') return 'Check in'
-  if (punch === '1') return 'Check out'
-  return punch == null || punch === '' ? 'Punch not reported' : `Punch ${punch}`
-}
-
-const captureLabel = (source: string) =>
-  sourceLabels[source] || source.replaceAll('_', ' ').toLowerCase().replace(/^./, (value) => value.toUpperCase())
-
-// `cnic_masked` keeps its name but is the full CNIC; '' when the punch has none.
-const displayIdentity = (row: AttendanceEvent) => ({
-  display_name: row.display_name || row.force_release?.approved_identity?.display_name,
-  cnic_masked: formatCnic(row.cnic_masked || row.force_release?.approved_identity?.cnic_masked),
-})
-
-/**
- * The line for a punch with no CNIC of its own whose CNIC is on the synced
- * terminal user. It names that CNIC when the dashboard sent it
- * (`direct_ords_identity.current_cnic`; an older server does not).
- */
-const syncedUserCnicLine = (row: AttendanceEvent) => {
-  const cnic = formatCnic(row.direct_ords_identity?.current_cnic)
-  return cnic ? `User ${row.user_id} · CNIC ${cnic} on synced user` : `User ${row.user_id} · CNIC on synced user`
-}
-
-/** Pakistan has no daylight saving time: it is always UTC+5. */
-const PKT_OFFSET_MS = 5 * 60 * 60 * 1000
-const DAY_MS = 24 * 60 * 60 * 1000
 /** Realtime events arrive in bursts; the live list reads at most once per this interval. */
 export const LIVE_REFRESH_MS = 2500
 /** The phone-notification summary is a heavier query; live refreshes repeat it at most this often. */
 const NOTIFY_SUMMARY_REFRESH_MS = 60_000
+/** The number of matching punches is counted again at most this often while punches keep arriving. */
+const COUNT_REFRESH_MS = 20_000
+/** After a send or a release the count is read again, but while a send runs at most this often. */
+const COUNT_AFTER_ACTION_MS = 5000
+/** A read that found nothing and was not finished is continued by itself this many times before the person is asked. */
+export const SEARCH_ROUNDS = 4
 /** A page left open keeps at most this many punches; older ones stay one "Load older events" away. */
 export const LIVE_ROW_CAP = 1000
-
-/** The Pakistan calendar day (YYYY-MM-DD) at this moment. */
-export const pktDay = (now: Date) => new Date(now.getTime() + PKT_OFFSET_MS).toISOString().slice(0, 10)
-const pktMidnight = (day: string) => new Date(`${day}T00:00:00+05:00`)
-/** The end of a chosen PKT minute, as an exclusive bound, so every punch in that minute is included. */
-const pktMinuteEndUtc = (value: string) => value
-  ? new Date(new Date(`${value.slice(0, 16)}:00+05:00`).getTime() + 60_000).toISOString()
-  : ''
-
-type TimeBounds = { from_time?: string; to_time?: string; to_exclusive?: boolean }
-/**
- * Time bounds for one request, worked out when the request is made, so a page
- * left open keeps receiving new punches. "Today" is the Pakistan day up to the
- * next PKT midnight (exclusive); "24 hours" has no upper bound.
- */
-export function attendanceTimeBounds(
-  range: AttendanceRange,
-  times: Pick<AttendanceFilters, 'from_time' | 'to_time'>,
-  now = new Date(),
-): TimeBounds {
-  if (range === 'today') {
-    const start = pktMidnight(pktDay(now))
-    return { from_time: start.toISOString(), to_time: new Date(start.getTime() + DAY_MS).toISOString(), to_exclusive: true }
-  }
-  if (range === 'last24') return { from_time: new Date(now.getTime() - DAY_MS).toISOString() }
-  return {
-    from_time: pktInputToUtc(times.from_time) || undefined,
-    to_time: pktMinuteEndUtc(times.to_time) || undefined,
-    to_exclusive: times.to_time ? true : undefined,
-  }
-}
-
-/**
- * Connectors whose punches belong under one device choice. A replaced board
- * stays in ADD as a spare with the same terminal serial, or the same name in the
- * same zone; its punches from before the swap are still this terminal's punches.
- */
-export function attendanceConnectorIds(devices: readonly Device[], chosenId: string): string[] {
-  if (!chosenId) return []
-  const chosen = devices.find((device) => device.connector_id === chosenId)
-  if (!chosen || chosen.is_spare) return [chosenId]
-  const serial = chosen.zkt?.serial
-  const replaced = devices.filter((device) => device.connector_id !== chosenId && device.is_spare && (
-    (serial && device.zkt?.serial === serial) ||
-    (device.zone_id === chosen.zone_id && device.display_name === chosen.display_name)
-  ))
-  return [chosenId, ...replaced.map((device) => device.connector_id)].slice(0, 50)
-}
+/** "Select all matching" reaches at most this many punches; the server sends no more ids than this. */
+export const SELECTION_LIMIT = 5000
 
 const mergeByEventUid = (...lists: AttendanceEvent[][]) => {
   const rows = new Map<string, AttendanceEvent>()
@@ -161,6 +78,13 @@ const mergeByEventUid = (...lists: AttendanceEvent[][]) => {
   })
   return [...rows.values()]
 }
+
+/**
+ * The punch to keep after a refresh: the fresh one when anything changed,
+ * else the one already shown, so an unchanged row is not rendered again.
+ */
+const freshest = (shown: AttendanceEvent, fresh: AttendanceEvent | undefined) =>
+  fresh && JSON.stringify(fresh) !== JSON.stringify(shown) ? fresh : shown
 
 /**
  * Keeps the newest `cap` punches. The cursor reaches every punch that was
@@ -184,20 +108,35 @@ function AttendanceSkeleton() {
   )
 }
 
+const reducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+
+/** True when the element has been scrolled up past the place where the page would bring it into view. */
+function scrolledAbove(element: HTMLElement) {
+  const scroller = element.closest<HTMLElement>('.app-workspace')
+  const edge = scroller ? scroller.getBoundingClientRect().top + (parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0) : 0
+  return element.getBoundingClientRect().top < edge - 1
+}
+
+type SelectAll = { status: 'idle' | 'loading' | 'done' | 'failed'; total: number; truncated: boolean; message: string }
+const selectAllIdle: SelectAll = { status: 'idle', total: 0, truncated: false, message: '' }
+
 function AllAttendanceEvents({
   devices,
   revision,
   realtimeState,
   realtimeLastSyncAt,
-  onReviewEmployee,
+  onReviewMachine,
   toast,
+  memory,
 }: {
   devices: Device[]
   revision: number
   realtimeState: RealtimeState
   realtimeLastSyncAt: Date | null
-  onReviewEmployee: (row: AttendanceEvent) => void
+  onReviewMachine: (row: AttendanceEvent) => void
   toast: Toast
+  /** The filters as they were when this tab was last open, the CNIC included (it is never in the address). */
+  memory: RefObject<AttendanceFilters | null>
 }) {
   const [rows, setRows] = useState<AttendanceEvent[]>([])
   const [notifySummary, setNotifySummary] = useState<CheckinNotificationOverview | null>(null)
@@ -210,16 +149,26 @@ function AllAttendanceEvents({
   const pendingCursorRef = useRef(pendingCursor)
   const [nextCursor, setNextCursor] = useState<number | null>(null)
   const nextCursorRef = useRef(nextCursor)
-  const [filters, setFilters] = useState<AttendanceFilters>(emptyFilters)
+  // The filters come from the page address. What the address cannot hold (the
+  // CNIC, a person's name) comes back from this visit's memory when it still fits.
+  const [filters, setFilters] = useState<AttendanceFilters>(() => {
+    const fromAddress = filtersFromSearch(window.location.search)
+    return memory.current && sameAddress(memory.current, fromAddress) ? memory.current : fromAddress
+  })
+  const [resetKey, setResetKey] = useState(0)
   const [pageSize, setPageSize] = useState(100)
-  const [selected, setSelected] = useState<Map<number, AttendanceEvent>>(new Map())
+  const pageSizeRef = useRef(pageSize)
+  // Every ticked punch by id: the loaded ones and, after "Select all matching", the ones beyond them.
+  const [selected, setSelected] = useState<Set<number>>(new Set())
+  const [selectAll, setSelectAll] = useState<SelectAll>(selectAllIdle)
   const [singleSend, setSingleSend] = useState<AttendanceEvent | null>(null)
   const [singleSendRequest, setSingleSendRequest] = useState(0)
   const [statusOptions, setStatusOptions] = useState<string[]>([])
-  const [range, setRange] = useState<AttendanceRange>('latest')
   const [today, setToday] = useState(() => pktDay(new Date()))
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
+  // The last read for older punches found none and the server had not finished looking.
+  const [searchPaused, setSearchPaused] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [live, setLive] = useState(true)
   const liveRef = useRef(live)
@@ -227,10 +176,12 @@ function AllAttendanceEvents({
   const [topVisible, setTopVisible] = useState(true)
   const topVisibleRef = useRef(topVisible)
   topVisibleRef.current = topVisible
-  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [error, setError] = useState('')
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null)
   const [announcement, setAnnouncement] = useState('Live attendance is starting.')
+  const [match, setMatch] = useState<MatchCount>(noCount)
+  // Moves once a minute so "received 3 minutes ago" stays true on rows nothing else changes.
+  const [minute, setMinute] = useState(0)
   // One query owns the list. Every new query bumps the generation; a response
   // from an older generation is never applied.
   const generation = useRef(0)
@@ -238,15 +189,31 @@ function AllAttendanceEvents({
   const firstPageRequest = useRef<AbortController | null>(null)
   const refreshRequest = useRef<AbortController | null>(null)
   const pageRequest = useRef<AbortController | null>(null)
+  const countRequest = useRef<AbortController | null>(null)
+  const idsRequest = useRef<AbortController | null>(null)
   // A live event that arrived while a first page was loading: read once more after it lands.
   const refreshAfterFirstPage = useRef(false)
   const lastSummaryAt = useRef(0)
+  const lastCountAt = useRef(0)
+  const countTimer = useRef<number | null>(null)
   const revealNext = useRef(false)
   const summaryNext = useRef(false)
   const topSentinel = useRef<HTMLDivElement>(null)
+  const filterTop = useRef<HTMLDivElement>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const stickyRef = useRef<HTMLDivElement>(null)
+  // Scrolling waits for the rows it scrolls to: each is asked for here and done once they are in the page.
+  const [newestRequest, setNewestRequest] = useState(0)
+  const [landedQuery, setLandedQuery] = useState(0)
+  const [chipFocusRequest, setChipFocusRequest] = useState(0)
   const initialRevision = useRef(revision)
   const rowCap = Math.max(LIVE_ROW_CAP, pageSize * 2)
 
+  // Every answer repeats the same status list. Keeping the one already held
+  // spares the filter bar a re-render with each live refresh.
+  const keepStatusOptions = (next: string[]) => setStatusOptions((current) => (
+    current.length === next.length && current.every((status, index) => status === next[index]) ? current : next
+  ))
   // State and its ref change together, so back-to-back refreshes never read a stale list.
   const commitRows = (next: AttendanceEvent[]) => { rowsRef.current = next; setRows(next) }
   const commitPending = (next: AttendanceEvent[], cursor: number | null) => {
@@ -259,6 +226,7 @@ function AllAttendanceEvents({
     pageRequest.current?.abort()
     pageRequest.current = null
     setLoadingMore(false)
+    setSearchPaused(false)
   }
   const commitNextCursor = (next: number | null) => {
     if (next !== nextCursorRef.current) cancelOlder()
@@ -266,44 +234,79 @@ function AllAttendanceEvents({
     setNextCursor(next)
   }
 
-  const validationError = useMemo(() => {
-    if (filters.cnic && !/^\d{13}$/.test(filters.cnic)) return 'Enter an exact 13-digit CNIC before querying.'
-    if (filters.from_time && filters.to_time && filters.from_time > filters.to_time) {
-      return 'The From time must be earlier than or equal to the To time.'
-    }
-    return ''
-  }, [filters.cnic, filters.from_time, filters.to_time])
-  const validationRef = useRef(validationError)
-  validationRef.current = validationError
-
-  const connectorIds = useMemo(() => attendanceConnectorIds(devices, filters.device_id), [devices, filters.device_id])
+  const connectorIds = useMemo(() => expandConnectorIds(devices, filters.device_ids), [devices, filters.device_ids])
   const connectorKey = connectorIds.join('|')
-  const replacedBoards = Math.max(0, connectorIds.length - 1)
   // Everything that decides which punches belong in the list. "24 hours" moves
   // with time but is the same query; "Today" becomes a new query at PKT midnight.
-  const queryKey = JSON.stringify([filters, pageSize, range, range === 'today' ? today : '', connectorKey])
+  // The page size is not part of it: more rows per load is the same list.
+  const queryKey = JSON.stringify([filtersQueryKey(filters), filters.range === 'today' ? today : '', connectorKey])
 
-  const requestPath = useCallback((cursor?: number, summary = true) => {
-    const {
-      ords_statuses, notify_statuses, cnic_presence, unknown_synced,
-      device_id: _device, from_time: _from, to_time: _to, ...singleFilters
-    } = filters
-    const params = new URLSearchParams(queryString({
-      ...singleFilters,
-      ...attendanceTimeBounds(range, filters),
-      cursor,
-      limit: pageSize,
-    }).slice(1))
-    connectorKey.split('|').filter(Boolean).forEach((id) => params.append('device_id', id))
-    ords_statuses.forEach((status) => params.append('ords_status', status))
-    notify_statuses.forEach((status) => params.append('notify_status', status))
-    if (cnic_presence) params.set('cnic_present', String(cnic_presence === 'present'))
-    if (unknown_synced) params.set('unknown_synced_cnic', 'true')
+  /** The filter part of every request for the current query: list, count and ids ask for the same punches. */
+  const queryParams = useCallback(
+    () => buildAttendanceQuery(filters, { connectorIds: connectorKey ? connectorKey.split('|') : [] }),
+    [connectorKey, filters],
+  )
+  const queryParamsRef = useRef(queryParams)
+  queryParamsRef.current = queryParams
+  const requestPath = (cursor?: number, summary = true, limit = pageSizeRef.current) => {
+    const params = queryParamsRef.current()
+    if (cursor) params.set('cursor', String(cursor))
+    params.set('limit', String(limit))
     if (!summary && !cursor) params.set('notify_summary', 'false')
     return `/api/v1/attendance?${params.toString()}`
-  }, [connectorKey, filters, pageSize, range])
-  const requestPathRef = useRef(requestPath)
-  requestPathRef.current = requestPath
+  }
+
+  const chips = useMemo(() => filterChips(filters, {
+    deviceName: (id) => devices.find((device) => device.connector_id === id)?.display_name,
+    replacedBoards: (id) => Math.max(0, attendanceConnectorIds(devices, id).length - 1),
+    notifyLabel: (status: CheckinNotificationStatus) => notifyStatusLabels[status],
+  }), [devices, filters])
+  const notes = useMemo(() => filterNotes(filters), [filters])
+  const filtered = chips.length > 0
+  const filteredRef = useRef(filtered)
+  filteredRef.current = filtered
+
+  /**
+   * Counts the punches that match the filters. Without a filter the answer
+   * would only ever be "more than ADD counts", so it is not asked for.
+   */
+  const loadCount = (owner: number, fresh: boolean) => {
+    if (countTimer.current !== null) window.clearTimeout(countTimer.current)
+    countTimer.current = null
+    countRequest.current?.abort()
+    countRequest.current = null
+    if (!filteredRef.current) { setMatch(noCount); return }
+    const controller = new AbortController()
+    countRequest.current = controller
+    lastCountAt.current = Date.now()
+    if (fresh) setMatch({ status: 'loading', count: null, capped: false })
+    api<{ count?: number | null; capped?: boolean }>(`/api/v1/attendance/count?${queryParamsRef.current().toString()}`, { signal: controller.signal })
+      .then((value) => {
+        if (owner !== generation.current || controller.signal.aborted) return
+        if (typeof value?.count === 'number') setMatch({ status: 'ready', count: value.count, capped: Boolean(value.capped) })
+        else if (value?.capped === true) setMatch({ status: 'ready', count: null, capped: true })
+        else setMatch({ status: 'unavailable', count: null, capped: false })
+      })
+      .catch(() => {
+        // An older server has no count: the list works without it.
+        if (owner === generation.current && !controller.signal.aborted) setMatch({ status: 'unavailable', count: null, capped: false })
+      })
+  }
+
+  /**
+   * A send or a release just changed how many punches match: count again. A
+   * running send reports every few seconds, so the count is read at once only
+   * when the last one is not that fresh, and otherwise as soon as it is due.
+   */
+  const countAfterAction = (owner: number) => {
+    const wait = COUNT_AFTER_ACTION_MS - (Date.now() - lastCountAt.current)
+    if (wait <= 0) { loadCount(owner, false); return }
+    if (countTimer.current !== null) return
+    countTimer.current = window.setTimeout(() => {
+      countTimer.current = null
+      if (owner === generation.current) loadCount(owner, false)
+    }, wait)
+  }
 
   /** Starts a new query: older responses are dropped and live merges wait for its first page. */
   const beginQuery = () => {
@@ -311,37 +314,41 @@ function AllAttendanceEvents({
     firstPageRequest.current?.abort()
     refreshRequest.current?.abort()
     pageRequest.current?.abort()
+    idsRequest.current?.abort()
     firstPageLoading.current = true
     refreshAfterFirstPage.current = false
+    // Punches queued for the old query are not this query's news.
+    commitPending([], null)
     setLoading(true)
     setLoadingMore(false)
+    setSearchPaused(false)
+    // Its answer was dropped with the old query: the button must not stay "Finding…".
+    setSelectAll((current) => (current.status === 'loading' ? selectAllIdle : current))
     return generation.current
   }
 
   const loadFirstPage = async (owner: number) => {
     if (owner !== generation.current) return
-    if (validationRef.current) {
-      firstPageLoading.current = false
-      setLoading(false)
-      setError(validationRef.current)
-      return
-    }
     const controller = new AbortController()
     firstPageRequest.current = controller
     setError('')
-    commitRows([])
-    commitNextCursor(null)
-    commitPending([], null)
+    let keepLooking = false
     try {
-      const response = await api<AttendanceResponse>(requestPathRef.current(), { signal: controller.signal })
+      // The rows of the previous query stay on screen until this answer arrives.
+      const response = await api<AttendanceResponse>(requestPath(), { signal: controller.signal })
       if (owner !== generation.current) return
       lastSummaryAt.current = Date.now()
       commitRows(response.rows)
       commitNextCursor(response.next_cursor ?? null)
-      if (response.status_options) setStatusOptions(response.status_options)
+      commitPending([], null)
+      if (response.status_options) keepStatusOptions(response.status_options)
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
       setLastUpdatedAt(new Date())
       setAnnouncement(`${response.rows.length} attendance events loaded.`)
+      // The rows of another query are gone: show the top of this one, not the middle.
+      setLandedQuery((value) => value + 1)
+      // No row yet and the server had not finished looking: that is not "nothing matches".
+      keepLooking = response.rows.length === 0 && response.next_cursor != null
       if (refreshAfterFirstPage.current) {
         // A punch can be saved after the server read this page: read the newest page once more.
         refreshAfterFirstPage.current = false
@@ -350,6 +357,11 @@ function AllAttendanceEvents({
       }
     } catch (reason) {
       if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
+      // The rows on screen answer the previous query. With no answer for this
+      // one they would be wrong, so none are shown beside the error.
+      commitRows([])
+      commitNextCursor(null)
+      commitPending([], null)
       setError(reason instanceof Error ? reason.message : 'Attendance could not be loaded.')
     } finally {
       if (owner === generation.current) {
@@ -357,9 +369,14 @@ function AllAttendanceEvents({
         setLoading(false)
       }
     }
+    if (keepLooking && owner === generation.current) void loadOlder()
   }
 
-  const replaceFeed = () => { void loadFirstPage(beginQuery()) }
+  const replaceFeed = () => {
+    const owner = beginQuery()
+    loadCount(owner, true)
+    void loadFirstPage(owner)
+  }
 
   /** Reads the newest page of the current query and merges it without losing or skipping punches. */
   const refreshTask = async () => {
@@ -376,8 +393,7 @@ function AllAttendanceEvents({
       if (wantSummary) summaryNext.current = true
       return
     }
-    if (validationRef.current) return
-    if (range === 'today' && pktDay(new Date()) !== today) {
+    if (filters.range === 'today' && pktDay(new Date()) !== today) {
       // The Pakistan day changed: "Today" is now a new day and a new query.
       setToday(pktDay(new Date()))
       return
@@ -388,14 +404,19 @@ function AllAttendanceEvents({
     refreshRequest.current = controller
     setRefreshing(true)
     try {
-      const response = await api<AttendanceResponse>(requestPathRef.current(undefined, summary), { signal: controller.signal })
+      const response = await api<AttendanceResponse>(requestPath(undefined, summary), { signal: controller.signal })
       if (owner !== generation.current || controller.signal.aborted) return
       setError('')
       if (summary) lastSummaryAt.current = Date.now()
-      if (response.status_options) setStatusOptions(response.status_options)
+      if (response.status_options) keepStatusOptions(response.status_options)
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
-      mergeRefresh(response, reveal || topVisibleRef.current)
+      const added = mergeRefresh(response, reveal || topVisibleRef.current)
       setLastUpdatedAt(new Date())
+      // The Refresh button always counts again. So does the refresh a send or a
+      // release asks for: it changed how many match. New punches count again now and then.
+      if (wantSummary) loadCount(owner, false)
+      else if (reveal) countAfterAction(owner)
+      else if (added && Date.now() - lastCountAt.current >= COUNT_REFRESH_MS) loadCount(owner, false)
     } catch (reason) {
       if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
       setError(reason instanceof Error ? reason.message : 'Live attendance could not be refreshed.')
@@ -407,14 +428,17 @@ function AllAttendanceEvents({
     }
   }
 
+  /** Merges a newest page into the list. Answers whether it brought punches the list did not know. */
   const mergeRefresh = (response: AttendanceResponse, showNow: boolean) => {
     const current = rowsRef.current
     const queued = pendingRef.current
     const known = new Set([...current, ...queued].map((row) => row.event_uid))
     const unseen = response.rows.filter((row) => !known.has(row.event_uid))
+    // A new punch that can still be sent is not ticked: the selection is no longer "every matching punch".
+    if (unseen.some((row) => !isConfirmed(row))) setSelectAll((current) => (current.status === 'done' ? selectAllIdle : current))
     const newestById = new Map(response.rows.map((row) => [row.event_uid, row]))
-    const refreshedCurrent = current.map((row) => newestById.get(row.event_uid) || row)
-    const refreshedQueued = queued.map((row) => newestById.get(row.event_uid) || row)
+    const refreshedCurrent = current.map((row) => freshest(row, newestById.get(row.event_uid)))
+    const refreshedQueued = queued.map((row) => freshest(row, newestById.get(row.event_uid)))
     // Every punch on the newest page is new and there are more: punches between
     // this page and the list were not read. Never join them as if there were no gap.
     const gap = response.next_cursor != null && response.rows.length > 0 && unseen.length === response.rows.length
@@ -429,7 +453,7 @@ function AllAttendanceEvents({
         commitPending(response.rows, response.next_cursor)
         setAnnouncement(`More than ${response.rows.length} new attendance events are ready to review.`)
       }
-      return
+      return true
     }
     if (showNow) {
       if (pendingCursorRef.current != null) {
@@ -450,6 +474,7 @@ function AllAttendanceEvents({
       commitPending(capped.rows, capped.cursor ?? pendingCursorRef.current)
       setAnnouncement(unseen.length ? `${unseen.length} new attendance events are ready to review.` : 'Live attendance is up to date.')
     }
+    return unseen.length > 0
   }
 
   const refreshRunner = useThrottledRunner(refreshTask, LIVE_REFRESH_MS)
@@ -460,24 +485,44 @@ function AllAttendanceEvents({
     return refreshRunner.runNow()
   }, [refreshRunner])
 
-  const loadOlder = async () => {
-    const cursor = nextCursorRef.current
-    if (!cursor || validationError || firstPageLoading.current) return
+  const loadOlder = async (limit = pageSizeRef.current) => {
+    const from = nextCursorRef.current
+    if (!from || firstPageLoading.current) return
+    let cursor: number = from
     pageRequest.current?.abort()
     const owner = generation.current
     const controller = new AbortController()
     pageRequest.current = controller
     setLoadingMore(true)
+    setSearchPaused(false)
     setError('')
     try {
-      const response = await api<AttendanceResponse>(requestPath(cursor), { signal: controller.signal })
-      if (owner !== generation.current || pageRequest.current !== controller || nextCursorRef.current !== cursor) return
-      pageRequest.current = null
-      setLoadingMore(false)
-      commitRows(mergeByEventUid(rowsRef.current, response.rows))
-      commitNextCursor(response.next_cursor ?? null)
-      if (response.status_options) setStatusOptions(response.status_options)
-      setAnnouncement(`${response.rows.length} older attendance events loaded.`)
+      for (let round = 0; ; round += 1) {
+        const response: AttendanceResponse = await api<AttendanceResponse>(requestPath(cursor, true, limit), { signal: controller.signal })
+        if (owner !== generation.current || pageRequest.current !== controller || nextCursorRef.current !== cursor) return
+        const next: number | null = response.next_cursor ?? null
+        // Some filters need a look at each punch, and the server reads a stretch
+        // at a time. "None in this stretch, more to read" is not the end of the
+        // list: the next stretch is read by itself, a few times over.
+        const unfinished = response.rows.length === 0 && next != null && next < cursor
+        if (unfinished && round < SEARCH_ROUNDS) {
+          // The same read goes on from the new place: nothing is cancelled.
+          cursor = next
+          nextCursorRef.current = next
+          setNextCursor(next)
+          continue
+        }
+        pageRequest.current = null
+        setLoadingMore(false)
+        commitRows(mergeByEventUid(rowsRef.current, response.rows))
+        commitNextCursor(next)
+        setSearchPaused(unfinished)
+        if (response.status_options) keepStatusOptions(response.status_options)
+        setAnnouncement(unfinished
+          ? 'No older matching punch found yet. ADD has not finished looking.'
+          : `${response.rows.length} older attendance events loaded.`)
+        return
+      }
     } catch (reason) {
       if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
       setError(reason instanceof Error ? reason.message : 'Older attendance could not be loaded.')
@@ -486,13 +531,29 @@ function AllAttendanceEvents({
     }
   }
 
-  // A new query always loads, live or paused. Selected punches belong to the
-  // old query, so the selection is cleared rather than sent unseen.
+  /**
+   * More rows per load is the same list: nothing is reloaded and the
+   * selection stays. A larger size fills the list up to it at once, from
+   * where the list ends; every later read uses the new size.
+   */
+  const changePageSize = (next: number) => {
+    const larger = next > pageSizeRef.current
+    pageSizeRef.current = next
+    setPageSize(next)
+    const missing = next - rowsRef.current.length
+    if (larger && missing > 0 && nextCursorRef.current != null) void loadOlder(missing)
+  }
+
+  // A new query always loads, live or paused, and at once: typed text has
+  // already waited in its own box. Selected punches belong to the old query,
+  // so the selection is cleared rather than sent unseen.
   useEffect(() => {
     const owner = beginQuery()
-    setSelected(new Map())
-    const timeout = window.setTimeout(() => void loadFirstPage(owner), 300)
-    return () => window.clearTimeout(timeout)
+    setSelected(new Set())
+    setSelectAll(selectAllIdle)
+    // The count goes first, so the list read is the newest request of the two.
+    loadCount(owner, true)
+    void loadFirstPage(owner)
     // beginQuery and loadFirstPage read refs; the query key is the only trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queryKey])
@@ -502,6 +563,29 @@ function AllAttendanceEvents({
     firstPageRequest.current?.abort()
     refreshRequest.current?.abort()
     pageRequest.current?.abort()
+    countRequest.current?.abort()
+    idsRequest.current?.abort()
+    if (countTimer.current !== null) window.clearTimeout(countTimer.current)
+  }, [])
+
+  // The filters live in the page address, so Reload, Back and a link keep
+  // them. replaceState: choosing filters does not fill the Back history. The
+  // page's own parameters (view, direct_run and the rest) are left as they are.
+  useEffect(() => {
+    memory.current = filters
+    const search = writeFiltersToSearch(filters, window.location.search).toString()
+    const next = `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`
+    if (next !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+      window.history.replaceState(window.history.state, '', next)
+    }
+  }, [filters, memory])
+  useEffect(() => {
+    const restore = () => setFilters((current) => {
+      const fromAddress = filtersFromSearch(window.location.search)
+      return sameAddress(current, fromAddress) ? current : fromAddress
+    })
+    window.addEventListener('popstate', restore)
+    return () => window.removeEventListener('popstate', restore)
   }, [])
 
   useEffect(() => {
@@ -511,10 +595,17 @@ function AllAttendanceEvents({
   }, [refreshRunner, revision])
 
   useEffect(() => {
-    if (range !== 'today') return
+    if (filters.range !== 'today') return
+    // "Today" is the Pakistan day at this moment, not the day the page was opened.
+    setToday(pktDay(new Date()))
     const timer = window.setInterval(() => setToday(pktDay(new Date())), 30_000)
     return () => window.clearInterval(timer)
-  }, [range])
+  }, [filters.range])
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setMinute((value) => value + 1), 60_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   useEffect(() => {
     if (!topSentinel.current || typeof IntersectionObserver === 'undefined') return
@@ -523,28 +614,109 @@ function AllAttendanceEvents({
     return () => observer.disconnect()
   }, [])
 
-  const setRangePreset = (value: AttendanceRange) => {
-    setRange(value)
-    if (value === 'latest' || value === 'today' || value === 'last24') {
-      // Presets are worked out when each request is made, never frozen at the click.
-      if (value === 'today') setToday(pktDay(new Date()))
-      setFilters((current) => ({ ...current, from_time: '', to_time: '' }))
-    } else if (!filters.from_time && !filters.to_time) {
-      const bounds = pktTodayBounds()
-      setFilters((current) => ({ ...current, from_time: bounds.from, to_time: bounds.to }))
+  // "Show newest": once the new rows are in the page, go to them. A long list
+  // is virtual and places its rows as the page moves, which cuts a slow scroll
+  // short before it arrives: there the page jumps.
+  useLayoutEffect(() => {
+    if (!newestRequest) return
+    const jump = rowsRef.current.length >= VIRTUAL_FROM || reducedMotion()
+    topSentinel.current?.scrollIntoView?.({ block: 'start', behavior: jump ? 'instant' : 'smooth' })
+  }, [newestRequest])
+  // The first page of another query replaced the rows. The page keeps its
+  // scroll position, which would now show the middle of the new list with
+  // nothing to say so: bring the filter bar and the newest rows back.
+  useLayoutEffect(() => {
+    const marker = filterTop.current
+    if (landedQuery && marker && scrolledAbove(marker)) marker.scrollIntoView?.({ block: 'start', behavior: 'instant' })
+  }, [landedQuery])
+  // The bar that follows the scroll covers what is under it. Its height is
+  // handed to the stylesheet, so a control reached with the keyboard, and the
+  // newest rows after "Show newest", stop below the bar and not behind it.
+  useLayoutEffect(() => {
+    const root = rootRef.current
+    const bar = stickyRef.current
+    if (!root || !bar) return
+    const measure = () => {
+      const follows = getComputedStyle(bar).position === 'sticky'
+      root.style.setProperty('--attendance-sticky-height', `${follows ? Math.ceil(bar.getBoundingClientRect().height) : 0}px`)
+    }
+    measure()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    observer?.observe(bar)
+    window.addEventListener('resize', measure)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [])
+  /**
+   * A browser brings a control into view when the keyboard reaches it, but it
+   * does not know about the bar: a control under the bar counts as in view.
+   * Moving up the list with Shift+Tab, that control is brought out from under
+   * the bar here. Only for the keyboard: a click must not move what is clicked.
+   */
+  const revealFocused = (event: FocusEvent<HTMLElement>) => {
+    const bar = stickyRef.current
+    const target = event.target
+    // A popover or a dialog is portalled out of the page, but its focus events
+    // still reach here through React: it is not under the bar and must not move the page.
+    if (!event.currentTarget.contains(target)) return
+    if (!bar || !(bar.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING) || bar.contains(target)) return
+    if (getComputedStyle(bar).position !== 'sticky') return
+    let keyboard = true
+    try { keyboard = target.matches(':focus-visible') } catch { /* an engine without the selector: take it for the keyboard */ }
+    if (!keyboard) return
+    const edge = bar.getBoundingClientRect().bottom + 12
+    const box = target.getBoundingClientRect()
+    if (box.top < edge && box.bottom > bar.getBoundingClientRect().top) {
+      target.closest<HTMLElement>('.app-workspace')?.scrollBy?.({ top: box.top - edge, behavior: 'instant' })
     }
   }
+  // A ticked punch that Oracle has confirmed since is sent: it leaves the selection, so "Send N" stays true.
+  useEffect(() => {
+    setSelected((current) => {
+      if (!current.size) return current
+      const sent = rows.filter((row) => current.has(row.id) && isConfirmed(row))
+      if (!sent.length) return current
+      const next = new Set(current)
+      sent.forEach((row) => next.delete(row.id))
+      return next
+    })
+  }, [rows])
 
-  const resetFilters = () => {
-    setRange('latest')
+  const updateFilters = useCallback((update: FilterUpdate) => setFilters(update), [])
+  const clearFilters = useCallback(() => {
     setFilters(emptyFilters)
-    setAdvancedOpen(false)
+    setResetKey((value) => value + 1)
+  }, [])
+  const removeChip = useCallback((chip: FilterChip) => setFilters((current) => chip.remove(current)), [])
+  const focusSearch = useCallback(() => rootRef.current?.querySelector<HTMLInputElement>('.attendance-search-field input')?.focus(), [])
+  // A "Remove" button of the empty state goes away with its filter: the keyboard moves to the chips that are left.
+  const removeFromEmptyState = (chip: FilterChip | null) => {
+    if (chip) removeChip(chip)
+    else clearFilters()
+    setChipFocusRequest((value) => value + 1)
   }
+  // To the filter bar, not the first row: the chip that says what is listed must be in view too.
+  const scrollToList = () => filterTop.current?.scrollIntoView?.({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' })
 
-  const removeFilter = (key: keyof AttendanceFilters) => {
-    setFilters((current) => ({ ...current, [key]: '' }))
-    if (key === 'from_time' || key === 'to_time') setRange('custom')
-  }
+  /** A button in the release panel: list exactly those punches, with nothing else narrowing the list. */
+  const showPunches = useCallback((target: HoldListTarget) => {
+    setFilters({
+      ...emptyFilters,
+      hold_review: Boolean(target.review),
+      hold: target.review ? [] : [target.skip || 'any'],
+    })
+    setResetKey((value) => value + 1)
+    scrollToList()
+  }, [])
+  const heldSynced = filters.identity.includes('held_synced')
+  const toggleHeldSynced = useCallback(() => setFilters((current) => ({
+    ...current,
+    identity: current.identity.includes('held_synced')
+      ? current.identity.filter((choice) => choice !== 'held_synced')
+      : [...current.identity, 'held_synced'],
+  })), [])
 
   const revealPending = () => {
     const queued = pendingRef.current
@@ -558,7 +730,7 @@ function AllAttendanceEvents({
     }
     setAnnouncement(`${queued.length} new attendance events added.`)
     commitPending([], null)
-    topSentinel.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+    setNewestRequest((value) => value + 1)
   }
 
   const toggleLive = () => {
@@ -578,57 +750,150 @@ function AllAttendanceEvents({
     }
   }
 
-  const deviceBySerial = useMemo(
-    () => new Map(devices.flatMap((device) => device.zkt?.serial ? [[device.zkt.serial, device] as const] : [])),
+  // The machine that holds a serial today names its punches. A board in
+  // service wins over a spare that once read the same terminal.
+  const terminals = useMemo(() => {
+    const bySerial = new Map<string, Device>()
+    devices.forEach((device) => {
+      const serial = device.zkt?.serial
+      if (!serial) return
+      const known = bySerial.get(serial)
+      if (!known || (known.is_spare && !device.is_spare)) bySerial.set(serial, device)
+    })
+    return bySerial
+  }, [devices])
+  const machines = useMemo(
+    () => pickerDevices(devices).map(({ connector_id, display_name, zone_name }) => ({ connector_id, display_name, zone_name })),
     [devices],
   )
-  const canSelect = (row: AttendanceEvent) => (row.direct_ords_identity?.eligible ?? Boolean(row.cnic_masked)) &&
-    !row.oracle_confirmed_at && !row.ords_status.startsWith('ACK') &&
-    row.ords_status !== 'IN_FLIGHT' && !row.force_release
-  const selectableRows = useMemo(() => rows.filter(canSelect), [rows])
-  const toggleSelection = (row: AttendanceEvent) => setSelected((current) => {
-    const next = new Map(current)
-    if (next.has(row.id)) next.delete(row.id)
-    else if (next.size < 500) next.set(row.id, row)
-    return next
-  })
+
+  const selectableRows = useMemo(() => rows.filter(canSelectRow), [rows])
+  const selectedRows = useMemo(() => rows.filter((row) => selected.has(row.id)), [rows, selected])
+  const selectedIds = useMemo(() => [...selected], [selected])
+  const clearSelection = useCallback(() => {
+    idsRequest.current?.abort()
+    setSelected(new Set())
+    setSelectAll(selectAllIdle)
+  }, [])
+  const toggleSelection = useCallback((row: AttendanceEvent) => {
+    // While a new query loads, the rows on screen are the old query's.
+    if (firstPageLoading.current) return
+    // Changed by hand, the selection is no longer "every matching punch".
+    setSelectAll((current) => (current.status === 'done' ? selectAllIdle : current))
+    setSelected((current) => {
+      const next = new Set(current)
+      if (next.has(row.id)) next.delete(row.id)
+      else if (next.size < SELECTION_LIMIT) next.add(row.id)
+      return next
+    })
+  }, [])
+  const allOnScreen = selectableRows.length > 0 && selectableRows.every((row) => selected.has(row.id))
+  const someOnScreen = !allOnScreen && selectableRows.some((row) => selected.has(row.id))
+  const toggleOnScreen = (on: boolean) => {
+    setSelectAll((current) => (current.status === 'done' ? selectAllIdle : current))
+    setSelected((current) => {
+      const next = new Set(current)
+      selectableRows.forEach((row) => {
+        if (!on) next.delete(row.id)
+        else if (next.size < SELECTION_LIMIT) next.add(row.id)
+      })
+      return next
+    })
+  }
+  /** Ticks every matching punch Oracle has not confirmed, loaded or not; the send dialog works through them in parts. */
+  const selectAllMatching = async () => {
+    idsRequest.current?.abort()
+    const owner = generation.current
+    const controller = new AbortController()
+    idsRequest.current = controller
+    setSelectAll({ ...selectAllIdle, status: 'loading' })
+    try {
+      const answer = await api<{ event_ids?: number[]; truncated?: boolean }>(`/api/v1/attendance/ids?${queryParamsRef.current().toString()}`, { signal: controller.signal })
+      if (owner !== generation.current || controller.signal.aborted) return
+      const ids = (Array.isArray(answer?.event_ids) ? answer.event_ids : []).filter((id) => typeof id === 'number').slice(0, SELECTION_LIMIT)
+      setSelected(new Set(ids))
+      setSelectAll({ status: 'done', total: ids.length, truncated: Boolean(answer?.truncated), message: '' })
+    } catch (reason) {
+      if (owner !== generation.current || controller.signal.aborted) return
+      setSelectAll({ ...selectAllIdle, status: 'failed', message: reason instanceof Error ? reason.message : 'ADD could not list the matching punches.' })
+    }
+  }
+  const sendOne = useCallback((row: AttendanceEvent) => {
+    setSingleSend(row)
+    setSingleSendRequest((value) => value + 1)
+  }, [])
   const refreshDirectProgress = useCallback(() => { void refreshNow({ reveal: true }) }, [refreshNow])
   const refreshNotifications = useCallback(() => { void refreshNow({ reveal: true, summary: true }) }, [refreshNow])
-  const { confirmed, dataQualityAttention } = useMemo(() => ({
-    confirmed: rows.filter((row) => Boolean(row.oracle_confirmed_at) || row.ords_status.startsWith('ACK')).length,
-    dataQualityAttention: rows.filter((row) => {
-      const identity = displayIdentity(row)
-      return !identity.display_name || !identity.cnic_masked || row.clock_quality !== 'OK'
-    }).length,
-  }), [rows])
-  const filtered = Object.entries(filters).filter(([key, value]) => key !== 'ords_statuses' && key !== 'notify_statuses' && Boolean(value)) as Array<[keyof AttendanceFilters, string]>
-  const rangeLabel = range === 'today' ? 'Today (Pakistan time)' : range === 'last24' ? 'Last 24 hours' : ''
-  const activeFilterCount = filtered.length + filters.ords_statuses.length + filters.notify_statuses.length + (rangeLabel ? 1 : 0)
-  const filterLabels: Partial<Record<keyof AttendanceFilters, string>> = {
-    device_id: 'Device', q: 'Search', cnic: 'Exact CNIC', punch: 'Punch',
-    clock_quality: 'Clock', source: 'Capture', from_time: 'From', to_time: 'To',
-    forced: 'Forced attendance',
-    cnic_presence: 'CNIC',
-    unknown_synced: 'Unknown identity',
-  }
+
+  const loaded = useMemo(() => {
+    let confirmed = 0
+    let held = 0
+    let attention = 0
+    rows.forEach((row) => {
+      const person = rowPerson(row)
+      if (isConfirmed(row)) confirmed += 1
+      else if (statusPattern(row.ords_status) === 'blocked') held += 1
+      if (!person.name || !person.cnic || row.clock_quality !== 'OK') attention += 1
+    })
+    return { confirmed, held, waiting: rows.length - confirmed - held, attention }
+  }, [rows])
+  // More match than the screen holds: offer every one of them, but only for a
+  // filtered list. Without a filter that would be every unsent punch ADD has.
+  const moreMatch = nextCursor != null || (match.status === 'ready' && (match.count == null || match.count > rows.length))
+  const offerAll = filtered && moreMatch && !loading
+  const matchKnown = match.status === 'ready' && match.count != null && !match.capped ? match.count : null
+  // The count is of every matching punch; "select all" takes the ones Oracle
+  // has not confirmed. The button names the number only when the filters leave
+  // no sent punch in the list, so the two cannot differ.
+  const matchWords = !onlyUnsent(filters) ? ' matching not yet in Oracle' : matchKnown != null ? ` ${matchKnown.toLocaleString()} matching` : ' matching'
+  const offScreen = selected.size - selectedRows.length
+  const inOracle = selectAll.status === 'done' && matchKnown != null ? matchKnown - selected.size : 0
   const connectionLabel = {
     connecting: 'Connecting', live: 'Realtime connected', reconnecting: 'Reconnecting', stale: 'Cached connection',
   }[realtimeState]
 
   const pktClock = (value: Date) => value.toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour: 'numeric', minute: '2-digit' })
 
-  return (
-    <div className="attendance-all-events">
-      <section className="metric-grid attendance-metrics" aria-label="Loaded attendance results">
-        <Metric label="Events loaded" value={rows.length.toLocaleString()} detail="In this browser view" icon="clock" />
-        <Metric label="Oracle confirmed" value={confirmed.toLocaleString()} detail="Within loaded results" icon="check" />
-        <Metric label="Awaiting confirmation" value={(rows.length - confirmed).toLocaleString()} detail="Within loaded results" icon="refresh" />
-        <Metric label="Data-quality attention" value={dataQualityAttention.toLocaleString()} detail="Missing identity, CNIC, or clock concern" icon="alert" tone={dataQualityAttention ? 'warning' : 'neutral'} />
-      </section>
+  const renderRow = (row: AttendanceEvent) => {
+    const terminal = row.device_serial ? terminals.get(row.device_serial) : undefined
+    return (
+      <AttendanceRow
+        key={row.event_uid}
+        row={row}
+        terminalName={terminal?.display_name}
+        usersConnectorId={terminal?.connector_id || row.source_connector?.connector_id || row.release_connector_id || undefined}
+        selected={selected.has(row.id)}
+        selectionFull={selected.size >= SELECTION_LIMIT}
+        minute={minute}
+        onToggle={toggleSelection}
+        onSend={sendOne}
+        onReviewMachine={onReviewMachine}
+        onNotifyChanged={refreshNotifications}
+        toast={toast}
+      />
+    )
+  }
 
-      <section className="panel attendance-feed-panel">
+  const selectControl = (
+    <div className="attendance-select-controls">
+      <label className="attendance-select-all">
+        <input
+          type="checkbox"
+          ref={(node) => { if (node) node.indeterminate = someOnScreen }}
+          checked={allOnScreen}
+          disabled={!selectableRows.length || loading || (selected.size >= SELECTION_LIMIT && !allOnScreen)}
+          onChange={(event) => toggleOnScreen(event.target.checked)}
+        /> Select all on screen ({selectableRows.length.toLocaleString()})
+      </label>
+      {offerAll && <button className="text-button" type="button" disabled={selectAll.status === 'loading'} onClick={() => void selectAllMatching()}>{selectAll.status === 'loading' ? 'Finding every matching punch…' : `Select all${matchWords}`}</button>}
+    </div>
+  )
+
+  return (
+    <div ref={rootRef} className="attendance-all-events">
+      <section className="panel attendance-feed-panel" onFocus={revealFocused}>
         <header className="panel-header attendance-feed-header">
-          <div><h2>Live attendance</h2><p>{live ? lastUpdatedAt ? `Newest first · updated ${pktClock(lastUpdatedAt)} PKT` : 'Newest first · connecting' : 'Paused · new punches wait until you resume'}. Punch facts never change.</p></div>
+          <div><h2>Live attendance</h2><p>{live ? lastUpdatedAt ? `Latest received first · updated ${pktClock(lastUpdatedAt)} PKT` : 'Latest received first · connecting' : 'Paused · new punches wait until you resume'}. Punch facts never change.</p></div>
           <div className="attendance-live-actions">
             <span className={`attendance-live-state ${live ? 'is-live' : 'is-paused'}`} title={realtimeLastSyncAt ? `Realtime last synchronized ${realtimeLastSyncAt.toLocaleString('en-PK', { timeZone: 'Asia/Karachi' })} PKT` : connectionLabel}><i /> {live ? connectionLabel : 'Updates paused'}</span>
             <button className="button secondary" type="button" onClick={toggleLive}><Icon name={live ? 'pause' : 'pulse'} /> {live ? 'Pause' : 'Resume'}</button>
@@ -636,126 +901,81 @@ function AllAttendanceEvents({
           </div>
         </header>
 
-        <div className="attendance-primary-filters">
-          <label className="search-field"><span className="sr-only">Search employee name, user ID, or UID</span><Icon name="search" /><input type="search" value={filters.q} onChange={(event) => setFilters({ ...filters, q: event.target.value })} placeholder="Search employee, user ID, or UID" /></label>
-          <label><span className="sr-only">Attendance device</span><select value={filters.device_id} onChange={(event) => setFilters({ ...filters, device_id: event.target.value })}><option value="">All devices</option>{pickerDevices(devices, { keepId: filters.device_id }).map((device) => <option key={device.connector_id} value={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select></label>
-          <div className="segmented-control attendance-range" role="group" aria-label="Attendance range">
-            {([
-              ['latest', 'Latest'], ['today', 'Today'], ['last24', '24 hours'], ['custom', 'Custom'],
-            ] as Array<[AttendanceRange, string]>).map(([value, label]) => (
-              <button key={value} type="button" className={range === value ? 'active' : ''} aria-pressed={range === value} title={value === 'today' ? 'Today in Pakistan Standard Time' : undefined} onClick={() => setRangePreset(value)}>{label}</button>
-            ))}
-          </div>
-          <details className="attendance-advanced" open={advancedOpen} onToggle={(event) => {
-            const { open } = event.currentTarget
-            setAdvancedOpen(open)
-            if (!open) return
-            // Keep the whole popover, including "View results", on screen.
-            // The mobile bottom sheet is fixed and already fully visible.
-            const body = event.currentTarget.querySelector<HTMLElement>('.attendance-advanced-body')
-            if (!body || getComputedStyle(body).position === 'fixed') return
-            const smooth = !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-            window.requestAnimationFrame(() => body.scrollIntoView?.({ block: 'nearest', behavior: smooth ? 'smooth' : 'auto' }))
-          }}>
-            <summary><Icon name="list" /> Filters {activeFilterCount > 0 && <span>{activeFilterCount}</span>}</summary>
-            <div className="attendance-advanced-body">
-              <header><h3>Filter attendance</h3><button className="icon-button" type="button" aria-label="Close attendance filters" onClick={() => setAdvancedOpen(false)}><Icon name="x" /></button></header>
-              <div className="attendance-advanced-grid">
-                <label>Manual release<select value={filters.forced} onChange={event => setFilters({ ...filters, forced: event.target.value })}><option value="">All attendance</option><option value="true">Forced attendance</option></select></label>
-                <label>CNIC availability<select value={filters.cnic_presence} onChange={event => setFilters({ ...filters, cnic_presence: event.target.value })}><option value="">Any CNIC</option><option value="present">CNIC present</option><option value="missing">CNIC missing</option></select></label>
-                <label>Exact CNIC<input inputMode="numeric" autoComplete="off" value={filters.cnic} onChange={(event) => setFilters({ ...filters, cnic: event.target.value.replace(/\D/g, '').slice(0, 13) })} placeholder="13 digits" /></label>
-                <fieldset className="attendance-status-filter"><legend>Phone notification</legend><div>{notifyFilterOptions.map((status) => <label key={status}><input type="checkbox" checked={filters.notify_statuses.includes(status)} onChange={(event) => setFilters({ ...filters, notify_statuses: event.target.checked ? [...filters.notify_statuses, status] : filters.notify_statuses.filter((item) => item !== status) })} />{notifyStatusLabels[status]}</label>)}</div></fieldset>
-                <fieldset className="attendance-status-filter"><legend>Oracle delivery status</legend><div>{statusOptions.map((status) => <label key={status}><input type="checkbox" checked={filters.ords_statuses.includes(status)} onChange={(event) => setFilters({ ...filters, ords_statuses: event.target.checked ? [...filters.ords_statuses, status] : filters.ords_statuses.filter((item) => item !== status) })} />{humanizeStatus(status)}</label>)}</div>{!statusOptions.length && <small>Status choices will appear after attendance loads.</small>}</fieldset>
-                <label>Punch<select value={filters.punch} onChange={(event) => setFilters({ ...filters, punch: event.target.value })}><option value="">All punches</option><option value="0">Check in</option><option value="1">Check out</option></select></label>
-                <label>Clock quality<select value={filters.clock_quality} onChange={(event) => setFilters({ ...filters, clock_quality: event.target.value })}><option value="">Any quality</option><option value="OK">OK</option><option value="DRIFTED">Drifted</option><option value="UNKNOWN">Unknown</option></select></label>
-                <label>Capture source<select value={filters.source} onChange={(event) => setFilters({ ...filters, source: event.target.value })}><option value="">All sources</option>{Object.entries(sourceLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-                <label>From (PKT)<input type="datetime-local" value={filters.from_time} onChange={(event) => { setRange('custom'); setFilters({ ...filters, from_time: event.target.value }) }} /></label>
-                <label>To (PKT)<input type="datetime-local" value={filters.to_time} onChange={(event) => { setRange('custom'); setFilters({ ...filters, to_time: event.target.value }) }} /></label>
-              </div>
-              <footer><button className="button secondary" type="button" onClick={resetFilters}><Icon name="x" /> Clear all</button><button className="button primary" type="button" onClick={() => setAdvancedOpen(false)}>View results</button></footer>
-            </div>
-          </details>
-        </div>
-
-        {activeFilterCount > 0 && (
-          <div className="active-filter-bar" aria-label="Active attendance filters">
-            <span>{activeFilterCount} active</span>
-            {rangeLabel && <button type="button" onClick={() => setRangePreset('latest')}>Range: {rangeLabel}<Icon name="x" /></button>}
-            {filtered.map(([key, value]) => <button type="button" key={key} onClick={() => removeFilter(key)}>{filterLabels[key]}: {key === 'device_id' ? `${devices.find((device) => device.connector_id === value)?.display_name || value}${replacedBoards ? ` and ${replacedBoards} replaced board${replacedBoards === 1 ? '' : 's'}` : ''}` : key === 'source' ? captureLabel(value) : key === 'punch' ? punchLabel(value) : key === 'cnic_presence' ? value === 'missing' ? 'Missing' : 'Present' : key === 'unknown_synced' ? 'CNIC on synced user' : key === 'cnic' ? formatCnic(value) : value}<Icon name="x" /></button>)}
-            {filters.ords_statuses.map((status) => <button type="button" key={status} onClick={() => setFilters({ ...filters, ords_statuses: filters.ords_statuses.filter((item) => item !== status) })}>Oracle: {humanizeStatus(status)}<Icon name="x" /></button>)}
-            {filters.notify_statuses.map((status) => <button type="button" key={`notify-${status}`} onClick={() => setFilters({ ...filters, notify_statuses: filters.notify_statuses.filter((item) => item !== status) })}>Phone: {notifyStatusLabels[status]}<Icon name="x" /></button>)}
-            <button className="text-button" type="button" onClick={resetFilters}>Clear all</button>
-          </div>
-        )}
-
+        {/* What ADD is doing by itself comes first; then the filters, the chips, the selection and the
+            list follow each other with nothing in between, and the bar stays in reach while the list scrolls. */}
         {notifySummary && <CheckinNotifySummary summary={notifySummary} toast={toast} onChanged={refreshNotifications} />}
-        {(error || validationError) && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{validationError || error}</span><button className="button secondary" type="button" onClick={replaceFeed}>Retry</button></div>}
-        <UnknownSyncedRelease active={Boolean(filters.unknown_synced)} onToggle={() => { setSelected(new Map()); setFilters((current) => ({ ...current, unknown_synced: current.unknown_synced ? '' : 'true' })) }} selectedIds={[...selected.keys()]} clearSelection={() => setSelected(new Map())} refresh={refreshDirectProgress} toast={toast} />
-        <DirectOrdsSend selected={[...selected.values()]} single={singleSend} clearSelection={() => setSelected(new Map())} refresh={refreshDirectProgress} openRequest={singleSendRequest} selectControl={<label className="attendance-select-all"><input type="checkbox" checked={selectableRows.length > 0 && selectableRows.every((row) => selected.has(row.id))} disabled={!selectableRows.length || selected.size >= 500 && !selectableRows.every((row) => selected.has(row.id))} onChange={(event) => setSelected((current) => { const next = new Map(current); selectableRows.forEach((row) => { if (event.target.checked && next.size < 500) next.set(row.id, row); else if (!event.target.checked) next.delete(row.id) }); return next })} /> Select loaded punches</label>} />
+        <UnknownSyncedRelease active={heldSynced} onToggle={toggleHeldSynced} selectedIds={selectedIds} clearSelection={clearSelection} refresh={refreshDirectProgress} toast={toast} onShowPunches={showPunches} />
+        {/* A sticky bar has no fixed place to scroll to; this marks where it starts. */}
+        <div ref={filterTop} className="attendance-filter-top" aria-hidden="true" />
+        <div ref={stickyRef} className="attendance-sticky">
+          <FilterBar filters={filters} devices={devices} machines={machines} statusOptions={statusOptions} resetKey={resetKey} onChange={updateFilters} onClear={clearFilters} />
+          {pendingRows.length > 0 && <button className="attendance-new-events" type="button" onClick={revealPending}><Icon name="pulse" /> {pendingCursor != null ? `More than ${pendingRows.length.toLocaleString()} new events` : `${pendingRows.length.toLocaleString()} new event${pendingRows.length === 1 ? '' : 's'}`} · Show newest</button>}
+        </div>
+        <FilterChips chips={chips} notes={notes} match={match} focusRequest={chipFocusRequest} onRemove={removeChip} onClear={clearFilters} onEmptied={focusSearch} />
+
+        {error && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" type="button" onClick={replaceFeed}>Retry</button></div>}
+        <DirectOrdsSend selected={selectedRows} selectedIds={selectedIds} single={singleSend} clearSelection={clearSelection} refresh={refreshDirectProgress} openRequest={singleSendRequest} selectControl={selectControl} />
+        {(selectAll.status === 'done' || selectAll.status === 'failed' || offScreen > 0) && (
+          <p className={`attendance-selection-note ${selectAll.status === 'failed' ? 'attention-copy' : ''}`} role="status">
+            {selectAll.status === 'failed'
+              ? `The matching punches could not be listed: ${selectAll.message}`
+              : selectAll.status === 'done' && selectAll.total === 0 && selectAll.truncated
+                // The server stopped looking before it found one: not the same as "there is none".
+                ? 'ADD could not finish looking for the matching punches in time, so nothing is selected. Try again, or narrow the list with a machine or a date range.'
+                : selectAll.status === 'done' && selectAll.total === 0
+                  ? 'No matching punch is still waiting to be sent.'
+                  : selectAll.status === 'done' && selectAll.truncated
+                    ? `The newest ${punchCount(selected.size)} that match are selected. Send these, then select again for the rest.`
+                    : `${punchCount(selected.size)} selected${offScreen > 0 ? `, ${offScreen.toLocaleString()} of them beyond the rows on screen` : ''}.${selectAll.status === 'done' ? ` That is every matching punch Oracle has not confirmed.${inOracle > 0 ? ` The other ${inOracle.toLocaleString()} of the ${(matchKnown ?? 0).toLocaleString()} that match are already in Oracle.` : ''}` : ''}`}
+            {selectAll.status === 'done' && selectAll.total === 0 && selectAll.truncated && <button className="text-button" type="button" onClick={() => void selectAllMatching()}>Try again</button>}
+            {/* Punches beyond the screen cannot be unticked one by one: this lets all of them go. */}
+            {selected.size > 0 && <button className="text-button" type="button" onClick={clearSelection}>Clear selection</button>}
+          </p>
+        )}
         <div className="sr-only" aria-live="polite">{announcement}</div>
         <div ref={topSentinel} className="attendance-top-sentinel" aria-hidden="true" />
-        {pendingRows.length > 0 && <button className="attendance-new-events" type="button" onClick={revealPending}><Icon name="pulse" /> {pendingCursor != null ? `More than ${pendingRows.length.toLocaleString()} new events` : `${pendingRows.length.toLocaleString()} new event${pendingRows.length === 1 ? '' : 's'}`} · Show newest</button>}
 
-        <div className="attendance-event-list" aria-busy={loading || refreshing} aria-label="Live attendance events">
-          <div className="attendance-event-head" aria-hidden="true"><span /><span>Employee</span><span>Event</span><span>Terminal</span><span>Capture</span><span>Oracle delivery</span><span /></div>
+        <section className="attendance-loaded" aria-label="Loaded attendance results">
+          <span><strong>{rows.length.toLocaleString()}</strong> on screen</span>
+          <span><strong>{loaded.confirmed.toLocaleString()}</strong> confirmed by Oracle</span>
+          <span><strong>{loaded.waiting.toLocaleString()}</strong> on the way</span>
+          <span><strong>{loaded.held.toLocaleString()}</strong> held or set aside</span>
+          <span className={loaded.attention ? 'attention-copy' : undefined}><strong>{loaded.attention.toLocaleString()}</strong> need a look <small>(no name, no CNIC, or a clock that was not verified)</small></span>
+        </section>
+        <div className={`attendance-event-list ${loading && rows.length ? 'is-loading' : ''}`} aria-busy={loading || refreshing} aria-label="Live attendance events">
+          <div className="attendance-event-head" aria-hidden="true"><span /><span>Employee</span><span>Event</span><span>Machine</span><span>Capture</span><span>Oracle delivery</span><span /></div>
           {loading && !rows.length && <AttendanceSkeleton />}
-          {rows.map((row) => {
-            const terminal = row.device_serial ? deviceBySerial.get(row.device_serial) : undefined
-            const identity = displayIdentity(row)
-            const rowAttention = !identity.display_name || !identity.cnic_masked || row.clock_quality !== 'OK' || statusPattern(row.ords_status) === 'blocked' || row.release_state === 'LOCKED'
-            return (
-              <article className={`attendance-event ${rowAttention ? 'attendance-event-attention' : ''}`} key={row.event_uid} aria-label={`${identity.display_name || 'Unknown identity'}, ${punchLabel(row.punch)}, ${dateTime(row.device_event_time)}`}>
-                <label className="attendance-row-select"><input type="checkbox" aria-label={`Select punch for user ${row.user_id} at ${dateTime(row.device_event_time)}`} checked={selected.has(row.id)} disabled={!canSelect(row) || selected.size >= 500 && !selected.has(row.id)} onChange={() => toggleSelection(row)} /></label>
-                <div className="attendance-event-cell attendance-person" data-label="Employee"><span className="avatar">{(identity.display_name || '?').slice(0, 2).toUpperCase()}</span><span><strong>{identity.display_name || 'Unknown identity'}</strong><small>{identity.cnic_masked || (row.direct_ords_identity?.cnic_source === 'SYNCED_USER' ? syncedUserCnicLine(row) : `User ${row.user_id} · CNIC not linked to punch`)}</small></span></div>
-                <div className="attendance-event-cell" data-label="Event"><strong>{punchLabel(row.punch)}</strong><small>{dateTime(row.device_event_time)}<span className="attendance-received"> · received {relativeTime(row.received_at)}</span></small></div>
-                <div className="attendance-event-cell" data-label="Terminal">
-                  <strong>{terminal?.display_name || row.device_serial || (row.source_connector ? `Source connector: ${row.source_connector.display_name}` : 'Source connector unavailable')}</strong>
-                  {!row.device_serial && row.source_connector && <small>Current connector zone: {row.source_connector.zone_name || row.source_connector.zone_id}</small>}
-                  <small className={row.device_serial ? undefined : 'attention-copy'} title={!row.device_serial ? row.terminal_provenance?.explanation : undefined}>{!row.device_serial ? 'Terminal provenance unavailable' : terminal ? row.device_serial : row.terminal_provenance?.explanation || 'Terminal provenance requires review'}</small>
-                </div>
-                <div className="attendance-event-cell attendance-status-stack" data-label="Capture"><StatusBadge state={captureLabel(row.source)} /><small title={row.clock_quality === 'UNKNOWN' ? 'No contemporaneous terminal clock sample exists for this punch. A current sample cannot verify historical clock accuracy.' : undefined} className={row.clock_quality === 'OK' ? '' : 'attention-copy'}>{row.clock_quality === 'OK' ? 'Clock verified' : `Clock ${row.clock_quality.toLowerCase()}`}</small></div>
-                <div className="attendance-event-cell attendance-status-stack" data-label="Oracle delivery">
-                  <StatusBadge state={row.force_release?.needs_attention ? 'Needs attention' : row.force_release && ['PENDING', 'IN_FLIGHT', 'FAILED_RETRYABLE'].includes(row.ords_status) ? 'Waiting for Oracle' : row.ords_status} />
-                  {(row.cnic_not_linked ?? (!identity.cnic_masked && !row.direct_ords_identity?.cnic_source)) && <StatusBadge state="CNIC_NOT_LINKED" />}
-                  {row.force_release && <ForcedPill evidence={row.force_release} />}
-                  <CheckinNotifyPill row={row} toast={toast} onChanged={refreshNotifications} />
-                  {row.release_state && row.release_state !== 'NOT_APPLICABLE' && <StatusBadge state={row.release_state_label || row.release_state} />}
-                  <small>{row.release_state === 'RELEASED' && row.effective_identity_downstream_confirmed_at ? `Oracle and downstream verified ${relativeTime(row.effective_identity_downstream_confirmed_at)}` : row.oracle_confirmed_at ? `${row.release_state && row.release_state !== 'NOT_APPLICABLE' ? 'Original disposition confirmed' : 'Confirmed'} ${relativeTime(row.oracle_confirmed_at)}` : row.release_lock_reason ? explainReleaseLock(row.release_lock_reason) : 'Confirmation pending'}</small>
-                  {row.release_state === 'ELIGIBLE' && row.release_target_user_key && row.release_connector_id && <button className="text-button" type="button" onClick={() => onReviewEmployee(row)}>Review employee</button>}
-                  {canSelect(row) && <button className="text-button" type="button" onClick={() => { setSingleSend(row); setSingleSendRequest((value) => value + 1) }}>Send to ORDS</button>}
-                  {row.direct_ords_identity?.exclusion === 'INVALID_EVENT_UID' && !row.oracle_confirmed_at && <small className="attention-copy">Older punch ID needs repair before Oracle can accept it.</small>}
-                  {(row.direct_ords_identity?.exclusion === 'CLOCK_INVALID' || row.direct_ords_identity?.exclusion === 'TIME_IMPOSSIBLE') && !row.oracle_confirmed_at && <small className="attention-copy">Invalid punch time; it is never sent to Oracle.</small>}
-                  {row.direct_ords_identity?.punch_time_cnic === 'DIFFERS' && !row.oracle_confirmed_at && <small className="attention-copy">CNIC changed since this punch; sending asks which CNIC to use.</small>}
-                  {row.direct_ords_identity?.exclusion === 'CNIC_CONFLICT' && !row.oracle_confirmed_at && <small className="attention-copy">Another CNIC or person held this user ID at or near punch time; it cannot be sent by hand.</small>}
-                  {row.direct_ords_identity?.exclusion === 'IDENTITY_CONFLICT_UNRESOLVED' && !row.oracle_confirmed_at && <small className="attention-copy">Duplicate CNIC not resolved; resolve it in ADD Users before sending.</small>}
-                  {row.direct_ords_identity?.punch_time_cnic === 'CHANGED_NEAR_PUNCH' && !row.oracle_confirmed_at && <small className="attention-copy">CNIC changed near this punch; sending asks which CNIC to use.</small>}
-                </div>
-                <details className="attendance-event-details"><summary aria-label={`View event details for ${identity.display_name || `user ${row.user_id}`}`} title="Event details"><Icon name="chevron" /><span>Details</span></summary><div><span><small>Terminal IDs</small><strong>UID {row.uid || '—'} · User {row.user_id}</strong></span><span><small>Captured / received</small><strong>{dateTime(row.captured_at)} / {dateTime(row.received_at)}</strong></span><span><small>Clock evidence</small><strong>{row.clock_drift_seconds == null ? humanizeStatus(row.clock_quality) : `${Math.round(row.clock_drift_seconds)}s drift · ${humanizeStatus(row.clock_quality)}`}</strong></span><span><small>Event UID</small><code>{row.event_uid}</code></span><span><small>Original Oracle disposition</small><strong>{humanizeStatus(row.ords_status)}</strong></span><span><small>Effective release state</small><strong>{row.release_state_label || 'Not released'}{row.latest_release_job_id ? ` · job ${row.latest_release_job_id}` : ''}</strong></span></div></details>
-              </article>
-            )
-          })}
-          {!loading && !rows.length && !error && !validationError && <div className="empty-state"><Icon name={activeFilterCount ? 'search' : 'clock'} /><h3>{activeFilterCount ? 'No attendance matches these filters' : 'No attendance events yet'}</h3><p>{activeFilterCount ? 'Remove filters or choose a wider PKT range.' : 'Live events will appear here without changing terminal history.'}</p>{activeFilterCount > 0 && <button className="button secondary" type="button" onClick={resetFilters}>Clear filters</button>}</div>}
+          <AttendanceList rows={rows} renderRow={renderRow} />
+          {!loading && !rows.length && !error && nextCursor != null && (
+            // Nothing found so far, and the server has more to read: never "No punches match".
+            <div className="empty-state attendance-empty" role="status">
+              <Icon name="search" />
+              <h3>{loadingMore ? 'Still looking through older punches…' : 'No matching punch found yet'}</h3>
+              <p>{loadingMore
+                ? 'These filters need a look at each punch, so this takes a little longer.'
+                : 'ADD has not finished looking: there are older punches it has not checked yet.'}</p>
+              {!loadingMore && <button className="button secondary" type="button" onClick={() => void loadOlder()}>Keep looking</button>}
+            </div>
+          )}
+          {!loading && !rows.length && !error && nextCursor == null && (
+            <div className="empty-state attendance-empty">
+              <Icon name={filtered ? 'search' : 'clock'} />
+              <h3>{filtered ? 'No punches match these filters' : 'No attendance events yet'}</h3>
+              {filtered
+                ? <>
+                  <p>{notes[0] || 'Remove a filter to see more punches.'}</p>
+                  <ul aria-label="Filters in force">{chips.map((chip) => <li key={chip.key}><button className="button secondary small" type="button" onClick={() => removeFromEmptyState(chip)}><Icon name="x" /> Remove “{chip.label}”</button></li>)}</ul>
+                  <button className="button secondary" type="button" onClick={() => removeFromEmptyState(null)}>Clear all filters</button>
+                </>
+                : <p>Live events will appear here without changing terminal history.</p>}
+            </div>
+          )}
         </div>
-        <div className="load-more attendance-pagination"><label>Rows per load<select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value))}><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="250">250</option><option value="500">500</option></select></label>{nextCursor != null && !loading && <button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadOlder()}>{loadingMore ? 'Loading older events…' : 'Load older events'}</button>}<small>{rows.length.toLocaleString()} events loaded in this browser</small></div>
+        <div className="load-more attendance-pagination"><label>Rows per load<select value={pageSize} onChange={(event) => changePageSize(Number(event.target.value))}><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="250">250</option><option value="500">500</option></select></label>{nextCursor != null && !loading && rows.length > 0 && <button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadOlder()}>{loadingMore ? 'Loading older events…' : searchPaused ? 'Keep looking for older events' : 'Load older events'}</button>}<small>{rows.length.toLocaleString()} events loaded in this browser</small>{searchPaused && rows.length > 0 && <p className="attendance-search-paused" role="status">No older matching punch found yet. ADD has not finished looking: there are older punches it has not checked.</p>}</div>
       </section>
     </div>
   )
 }
-
-const explainReleaseLock = (code: string) =>
-  ({
-    TARGET_CNIC_MISSING: 'Add a valid CNIC before release',
-    TARGET_NOT_ACTIVE: 'Employee is not active',
-    TARGET_SNAPSHOT_UNSTABLE: 'Terminal employee snapshot is unstable',
-    IDENTITY_SNAPSHOT_UNSTABLE: 'Terminal employee snapshot is unstable',
-    TARGET_DUPLICATE_CNIC_UNRESOLVED: 'Duplicate CNIC conflict must be resolved',
-    CLOCK_NOT_OK: 'Invalid terminal time remains locked',
-    QUARANTINED_INVALID_DEVICE_TIME: 'Invalid terminal time remains locked',
-    QUARANTINED_INVALID_EVENT_UID: 'Invalid event UID remains locked',
-    QUARANTINED_ORDS_REJECTED: 'Oracle-rejected punch remains locked',
-    SOURCE_RECERTIFICATION_REQUIRED: 'Fresh terminal source certificate required',
-    TERMINAL_RELEASE_IN_PROGRESS: 'Another release is active on this terminal',
-  } as Record<string, string>)[code] || code.replaceAll('_', ' ').toLowerCase()
 
 export function AttendanceView({
   devices,
@@ -783,6 +1003,9 @@ export function AttendanceView({
     () => toast || { notice: () => undefined, error: () => undefined },
     [toast],
   )
+  // The All events filters, kept while this page stays open: a visit to
+  // another tab and back finds them as they were.
+  const filterMemory = useRef<AttendanceFilters | null>(null)
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
   const tabs = [
     { id: 'all-events', label: 'All events', icon: 'pulse' },
@@ -792,15 +1015,18 @@ export function AttendanceView({
 
   const navigateMode = useCallback((
     next: AttendanceViewMode,
-    values?: { connectorId?: string | null; userKey?: string | null; jobId?: string | null },
+    values?: { connectorId?: string | null; jobId?: string | null },
   ) => {
     const params = new URLSearchParams(window.location.search)
     params.set('view', next)
     params.delete('device_id')
     params.delete('user_key')
     params.delete('release_job')
+    // A saved run belongs to the tab that shows it. Carried to another tab and
+    // back, it would open the old run's box again.
+    if (next !== 'all-events') params.delete('direct_run')
+    if (next !== 'needs-review') params.delete('force_run')
     if (values?.connectorId) params.set('device_id', values.connectorId)
-    if (values?.userKey) params.set('user_key', values.userKey)
     if (values?.jobId) params.set('release_job', values.jobId)
     window.history.pushState(null, '', `${window.location.pathname}?${params}`)
     setReviewConnectorId(values?.connectorId || null)
@@ -840,15 +1066,13 @@ export function AttendanceView({
     tabRefs.current[next]?.focus()
   }
 
-  const reviewEmployee = (row: AttendanceEvent) => {
-    navigateMode('needs-review', {
-      connectorId: row.release_connector_id,
-      userKey: row.release_target_user_key,
-    })
-  }
+  // Needs review works one machine at a time: it opens with this punch's machine ticked.
+  const reviewMachine = useCallback((row: AttendanceEvent) => {
+    navigateMode('needs-review', { connectorId: row.release_connector_id })
+  }, [navigateMode])
 
   const descriptions: Record<AttendanceViewMode, string> = {
-    'all-events': 'Every punch from every terminal, newest first, with its Oracle delivery outcome.',
+    'all-events': 'Every punch from every terminal, latest received first, with its Oracle delivery outcome.',
     'needs-review': 'Release verified punches held for identity, and review records that need more evidence.',
     'release-history': 'Approvals, Oracle receipts, retries, downstream proof, and every per-punch outcome.',
   }
@@ -880,7 +1104,7 @@ export function AttendanceView({
         role="tabpanel"
         aria-labelledby={`attendance-${mode}-tab`}
       >
-        {mode === 'all-events' && <AllAttendanceEvents devices={devices} revision={revision} realtimeState={realtimeState} realtimeLastSyncAt={realtimeLastSyncAt} onReviewEmployee={reviewEmployee} toast={safeToast} />}
+        {mode === 'all-events' && <AllAttendanceEvents devices={devices} revision={revision} realtimeState={realtimeState} realtimeLastSyncAt={realtimeLastSyncAt} onReviewMachine={reviewMachine} toast={safeToast} memory={filterMemory} />}
         {mode === 'needs-review' && <ManualForceRelease devices={devices} toast={safeToast} initialConnectorId={reviewConnectorId} />}
         {mode === 'needs-review' && <IdentityBacklogRelease devices={devices} toast={safeToast} />}
         {mode === 'release-history' && <AttendanceReleaseHistory devices={devices} revision={revision} toast={safeToast} initialJobId={releaseJobId} />}

@@ -45,7 +45,9 @@ export function AttendanceHistory({ devices, toast, kind, onKind, releaseJobId, 
   const load = useCallback(async () => {
     setFailed(false)
     const [hand, held] = await Promise.allSettled([
-      api<{ rows: DirectRun[] }>('/api/v2/attendance-direct-ords'),
+      // "Sent by hand" means sent by a person: the automatic sending's own tasks are left out
+      // (an older server ignores the question and lists them too, as before).
+      api<{ rows: DirectRun[] }>('/api/v2/attendance-direct-ords?exclude_automatic=true'),
       api<{ rows: ForceRun[] }>('/api/v2/attendance-force-releases'),
     ])
     setDirect(hand.status === 'fulfilled' && Array.isArray(hand.value?.rows) ? hand.value.rows.filter((row) => row?.job_id) : [])

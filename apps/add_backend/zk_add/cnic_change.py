@@ -293,7 +293,7 @@ def masked(last4: str | None) -> str | None:
 def shown_cnic(
     encrypted: str | None, last4: str | None, lookup_hash: str | None = None,
 ) -> str | None:
-    """The CNIC as an operator reads it, in full: 36602-2369253-9.
+    """The CNIC as an operator reads it, in full: 90000-1234567-1.
 
     Read from the saved ciphertext. Only when that cannot be read (or is not
     the CNIC its lookup hash names) does the answer fall back to the old mask

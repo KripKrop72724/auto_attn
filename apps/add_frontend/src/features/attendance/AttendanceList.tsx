@@ -6,13 +6,18 @@ import { memo } from 'react'
 import { Icon } from '../../Icon'
 import { DivisionTag, StatusChip } from '../../ui'
 import { CheckinNotifyFailedMark } from '../CheckinNotification'
-import { checkinKind, cnicLabel, GROUP_CHIP, personName, placeDivision, placeLine, rowCnic, rowGroup, rowTime, statusNote } from './attendanceWords'
+import { checkinKind, cnicLabel, GROUP_CHIP, NAME_FROM_MACHINE, nameFromMachine, personName, placeDivision, placeLine, rowCnic, rowGroup, rowTime, statusNote } from './attendanceWords'
 import type { AttendanceRow as Row } from './types'
 
-/** The `canSelect` rule (unchanged): a check-in that can be sent by hand. */
+/**
+ * A check-in that can be sent by hand. One an admin already approved is left
+ * alone, unless that approval stopped and the check-in is not matched again:
+ * the server replaces a stopped approval, so it can be chosen and sent again.
+ */
 export const canSelect = (row: Row) => (row.direct_ords_identity?.eligible ?? Boolean(row.cnic_masked)) &&
   !row.oracle_confirmed_at && !row.ords_status.startsWith('ACK') &&
-  row.ords_status !== 'IN_FLIGHT' && !row.force_release
+  row.ords_status !== 'IN_FLIGHT' &&
+  (!row.force_release || (row.force_release.needs_attention === true && rowGroup(row) === 'not_matched'))
 
 export const rowName = (row: Row) => personName(row)
 export const rowSummary = (row: Row, now?: number) => `${rowName(row)}, ${checkinKind(row.punch)} ${rowTime(row.device_event_time, now)}`
@@ -43,12 +48,13 @@ export const AttendanceRowItem = memo(function AttendanceRowItem({ row, now, aut
       <article aria-label={`${name}, ${kind}, ${time}, ${chip.label}`} className="attendance-row-body">
         {selectMode && (
           <label className="attendance-row-select">
-            <input type="checkbox" aria-label={`Select ${row.display_name || `Employee ID ${row.user_id}`}, ${kind} ${time}`} checked={selected} disabled={selectDisabled} onChange={() => onToggle(row)} />
+            <input type="checkbox" aria-label={`Select ${row.person_name || row.display_name || `Employee ID ${row.user_id}`}, ${kind} ${time}`} checked={selected} disabled={selectDisabled} onChange={() => onToggle(row)} />
           </label>
         )}
         <button type="button" className="attendance-row-open" aria-label={`Open check-in ${name}, ${kind} ${time}, ${placeLine(row)}, ${chip.label}`} onClick={(event) => onOpen(row, event.currentTarget)}>
           <span className="attendance-cell attendance-person">
             <strong data-user-text>{name}</strong>
+            {nameFromMachine(row) && <small>{NAME_FROM_MACHINE}</small>}
             <small>Employee ID {row.user_id} · {kind}</small>
             {cnic && <small>{cnicLabel(cnic.saved)} <span className="attendance-cnic">{cnic.cnic}</span></small>}
           </span>

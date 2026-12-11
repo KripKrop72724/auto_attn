@@ -1466,7 +1466,7 @@ export interface DeviceUser {
   uid: string
   user_id: string
   display_name: string
-  /** The full CNIC as shown, "36602-2369253-9" (the field keeps its old name); null when none is saved. */
+  /** The full CNIC as shown, "61101-7654321-9" (the field keeps its old name); null when none is saved. */
   cnic_masked: string | null
   /** The same CNIC as 13 digits, for the name on the machine. Absent from an older server. */
   cnic?: string | null
@@ -1952,7 +1952,11 @@ export interface HistoricalIdentityReport {
 }
 
 export type PunchTimeCnicState = 'MATCHES_CURRENT' | 'DIFFERS' | 'CONFLICT' | 'CHANGED_NEAR_PUNCH' | 'AMBIGUOUS' | 'NONE'
-export type DirectOrdsCnicChoice = 'PUNCH_TIME' | 'CURRENT'
+/**
+ * HR_CONFIRMED_CURRENT: an administrator states that HR confirmed today's person made the punch,
+ * for a punch whose records show someone else on the user ID. Only ever chosen by an explicit tick.
+ */
+export type DirectOrdsCnicChoice = 'PUNCH_TIME' | 'CURRENT' | 'HR_CONFIRMED_CURRENT'
 /** One administrator CNIC decision, bound to the evidence the dialog showed. */
 export interface DirectOrdsCnicDecision {
   event_id: number
@@ -2012,8 +2016,8 @@ export interface DirectOrdsPreviewRow {
   cnic_choice_required: boolean
   cnic_choices: DirectOrdsCnicChoice[]
   default_cnic_choice: DirectOrdsCnicChoice | null
-  /** CHOOSE_CNIC: radio per group; CONFIRM_TODAY: an explicit tick per group. */
-  decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | null
+  /** CHOOSE_CNIC: radio per group; CONFIRM_TODAY: an explicit tick per group; CONFIRM_HR: an explicit tick per punch. */
+  decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_HR' | null
   /** Rows with identical evidence share one decision; mixed evidence is one row per group. */
   decision_group?: string | null
   auto_release_at_next_snapshot: boolean
@@ -2022,6 +2026,10 @@ export interface DirectOrdsPreviewRow {
   replaces_stopped_approval?: boolean
   /** Echoed with a CNIC choice so ADD can refuse a choice made on older evidence. */
   evidence_digest?: string | null
+  /** The punch can only go once HR confirmed who made it (choice HR_CONFIRMED_CURRENT). Absent from an older server. */
+  hr_confirmation_required?: boolean
+  /** How the name saved with the punch compares with today's person's name. Absent from an older server. */
+  name_check?: 'SAME' | 'SHORTER' | 'DIFFERENT' | null
 }
 
 export interface DirectOrdsPreview {
@@ -2109,7 +2117,18 @@ export interface AttendanceEvent {
     cnic_choice_required?: boolean
     /** The full CNIC the machine's person with this user ID has today; null when there is none. */
     current_cnic?: string | null
+    /** That person's name on the machine today. Absent from an older server. */
+    current_name?: string | null
+    /** The punch can be ticked, but only goes once HR confirmed who made it. Absent from an older server. */
+    hr_confirmation_required?: boolean
   } | null
+  /** Where the punch's CNIC comes from, by the same rules as the list filters. Absent from an older server. */
+  identity_link?: 'SAVED' | 'SYNCED' | 'NOT_LINKED' | null
+  /** The name to show: saved with the punch, else approved by an admin, else the machine person's name today. */
+  person_name?: string | null
+  person_name_source?: 'PUNCH' | 'APPROVAL' | 'MACHINE_USER' | null
+  /** The latest automatic send attempt on a punch that is still not sent; null when there was none. */
+  auto_release?: { status: 'SKIPPED' | 'NEEDS_REVIEW' | string; code: string | null; group?: string | null; at?: string | null } | null
   id: number
   event_uid: string
   device_serial: string | null
@@ -2128,7 +2147,7 @@ export interface AttendanceEvent {
   uid: string | null
   user_id: string
   display_name: string | null
-  /** The full CNIC saved with the punch, "36602-2369253-9" (old field name); null when none was saved. */
+  /** The full CNIC saved with the punch, "61101-7654321-9" (old field name); null when none was saved. */
   cnic_masked: string | null
   /** The same CNIC as 13 digits. Absent from an older server. */
   cnic?: string | null

@@ -10,7 +10,7 @@ code to the intent and say so in your report; do not silently pick another name.
 1. No hiding of CNICs anywhere in ADD (done in the foundation commit this release starts from).
 2. Attendance page: filters that are exact and combine in every useful way, several
    devices at once, fast search with intelligent suggestions, and a much better, fluid screen.
-3. Punches like "Rao Junaid-366022369253" (CNIC now on the synced user) must be released
+3. Punches like "Ali Raza-900001234567" (CNIC now on the synced user) must be released
    automatically, and every held punch of that kind must be recognised and released.
 4. "Why N punches were skipped" must be understandable to a layman: why a punch is held and
    what to do now.
@@ -27,8 +27,8 @@ code to the intent and say so in your report; do not silently pick another name.
   because `unknown_synced_cnic_expression()` required an empty `display_name`.
   All are punch-time state `NONE` (no CNIC on record at punch time; the CNIC was added
   later). 22,588 are LF-ZONE-MIRPUR-01 history (Hikvision), Sep 2024 to Nov 2026.
-* The owner's case: saved name "Rao Junaid-366022369253" (12 digits: the machine name field
-  cut the CNIC), today's user "Rao Junaid" with CNIC 36602-2369253-x. Two blockers:
+* The owner's case: saved name "Ali Raza-900001234567" (12 digits: the machine name field
+  cut the CNIC), today's user "Ali Raza" with CNIC 90000-1234567-x. Two blockers:
   (a) never selected (named punch), (b) `names_differ` says the names differ, so even if
   selected the automation would not decide.
 * How the saved name compares with today's name for those 310 people (punch counts):
@@ -73,7 +73,7 @@ False (same person) when any of these holds, else True:
 * R1 equal after today's normalisation (unchanged), or equal letters once spaces and
   punctuation are removed ("Rashid Mehmood" / "rashidmehmood").
 * R2 CNIC digits in the name: a trailing run of 6 or more digits, with or without a
-  separator before it ("Rao Junaid-366022369253", "asif3740512345671", "Asif 37405-1234567-1";
+  separator before it ("Ali Raza-900001234567", "asif3740512345671", "Asif 37405-1234567-1";
   an "S" shift marker before the digits is allowed), is removed from each name before
   comparing. Safety condition: let `d` be the digits removed from a name. When
   `current_cnic` is known and `current_cnic` does not start with `d[:13]`, the names
@@ -91,6 +91,44 @@ False (same person) when any of these holds, else True:
   letters), "Faisal Hayat" / "Kamran Azam", "Amoos Gill" / "Amous" (spelling), "Kamal" /
   "Akmal", "Ijaz Khan" / "Ejaz". Spelling variants are deliberately left to a person.
 * Empty or missing saved name: never differs (unchanged).
+
+Amended after the review of 11 Dec 2026 (track B2 fix, agreed by the owner the
+same day; details in `docs/attendance-release-rules.md` section 1):
+
+* R3: when deciding whether a cut-off or a piece is long enough (4 letters),
+  count only letters inside words of the longer name that are NOT common name
+  words (`attendance_release_safety.NAME_COMMON_WORDS`: muhammad, mohammad,
+  muhammed, mohammed, mohd, md, m, abdul, syed, hafiz, malik, sheikh, shaikh,
+  ghulam, chaudhry, chaudhary, choudhry, chaudary, rana, raja, mian, haji,
+  khan, shah, ali, ahmed, ahmad, hussain). The "Muhammad" at the start of a
+  word typed run together ("MuhammadAsif") does not count either. Reason: on
+  24-byte terminals ADD itself cuts today's name to 10 bytes (8 for a shift
+  worker) when it writes the CNIC, so the roster says "Muhammad A" or
+  "Muhammad", which is "written shorter" than every Muhammad's name. Every
+  example above keeps its answer. Now different: "Muhammad Asif" /
+  "Muhammad A", "Muhammad Tariq" / "Muhammad", "Hafiz Muhammad Tariq" /
+  "Hafiz Muha", "Chaudhry Mushtaq" / "Chaudhry M", "Imran Khan" / "Khan",
+  "Mehmood Khan" / "M Khan", and the three pairs the builder had accepted:
+  "Muhammad Usman" / "Muhammad", "Muhammad Imran Khan" / "Muhammad Khan" and
+  "M.I.Khan". Measured on production on 11 Dec 2026: 8 people (44 punches)
+  move from automatic to "needs your decision" (group `DECIDE`).
+* R3: a piece never runs across a space or punctuation of the shorter name. Every
+  boundary between two words of the shorter name (as `_name_words` splits it, a change from
+  small to capital letters included) is also a boundary between two pieces ("MIrfan" is
+  "m" + "irfan", "MumtaAhmed" is "mumta" + "ahmed"). Inside a word typed all in small or all
+  in capital letters a piece may end only after a whole word of the longer name or a single
+  initial ("mirfan", "imtiazakbar"), so "SheikhAli", "sheikhali", "AbdulAtif" and "HajiSha"
+  are different from "Sheikh Khalid", "Abdul Latif" and "Haji Ishaq", and "mumtaahmed" is
+  left to a person. The plain cut-off (`compact(T)` starts
+  with `s`) is unchanged. Reason (safety check of 11 Dec 2026): run together, "Sheikh Ali"
+  is "shei" + "khali", the start of "Sheikh Khalid", so a different person with the same
+  first word was "written shorter" and released automatically. Every example above keeps its
+  answer. Now different: "Sheikh Khalid" / "Sheikh Ali", "Abdul Latif" / "Abdul Atif",
+  "Saleem Malik" / "Saleem Ali", and against ADD's own cut of today's name "Haji Ishaq" /
+  "Haji Sha" (a shift worker "Haji Shahid") and "Sheikh Hamid" / "Sheikh Ami" ("Sheikh
+  Amir").
+* A name saved with the punch while today's user has no name at all: differs
+  (nothing to compare is not "the same").
 
 `NAME_DIFFERS` keeps its meaning and every consumer keeps using it: `quick_decisions`
 (the automation decides `CURRENT` for `NONE` only without it), the dialog grouping, the
@@ -116,6 +154,15 @@ back-pressure are unchanged (batch 50, 5 s, 1,500 in flight).
   do not wait 24 h: they are eligible again on the next pass.
 * One bad punch must not stall the releaser: on an unexpected exception from a batch, retry
   it one punch at a time and record the failing punch as tried.
+
+Amended after the review of 11 Dec 2026 (track B2 fix):
+
+* A skip that fixes itself is checked again on the next pass, but a punch is skipped that
+  way at most 3 times in a retry window. Some such skips never clear (a stopped force
+  release is the punch's latest approval); the punch is then saved with the releaser's own
+  code `STILL_WAITING` (group `TECH`) and waits the retry window like any other skip.
+* When every punch of a batch of 5 or more fails, nothing is recorded as tried and the
+  error is raised (a fault in the checks, not in one punch).
 
 ### 3.4 Skip groups and plain words (track B2 backend, track F2 classic words)
 
@@ -148,6 +195,9 @@ the code lists and adds the words.
 * `needs_review`: only punches whose automatic approval ended `NEEDS_REVIEW` AND that are
   still not confirmed by Oracle.
 * `retry_from`: ISO time or null.
+* Top level (added after the review of 11 Dec 2026): `hr_confirmed_release_allowed`,
+  false when the deployment turned the "HR confirmed" release (3.6) off; the screens then
+  must not send the operator to the HR tick for the `HR` group.
 * Stored item text and `_reason`'s fallback for stored text stay as they are (pinned by
   `tests/unit/test_attendance_words.py`).
 

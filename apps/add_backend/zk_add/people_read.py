@@ -32,7 +32,11 @@ ADDED_RECENTLY_DAYS = 7
 FIRST_READ_SETTLE = timedelta(hours=24)
 SORTS = ("problems", "name", "employee_id", "newest")
 SEARCH_LIMIT = 20
+# The attendance search box shows a few people; this many are read to rank them.
+SUGGEST_LIMIT = 8
+SUGGEST_CANDIDATES = 80
 _PRINTABLE_ID = re.compile(r"[\x21-\x7e]+")
+_CNIC_TAIL = re.compile(r"[0-9]{4,12}")
 
 
 def looks_damaged(user: DeviceUser, *, hikvision: bool) -> bool:
@@ -239,6 +243,101 @@ def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[
             "cnic": format_cnic(safe_cnic(user.cnic_encrypted)),
             "needs": needs,
         })
+    return result
+
+
+def _like(word: str, *, where: str = "inside") -> str:
+    """A LIKE pattern for text a person typed: ``%``, ``_`` and the backslash are literal."""
+    escaped = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return {"inside": f"%{escaped}%", "start": f"{escaped}%", "whole": escaped}[where]
+
+
+def suggest_people(db: Session, text: str, *, limit: int = SUGGEST_LIMIT) -> list[dict]:
+    """People for the attendance search box, from the machine user lists, best match first.
+
+    Every word must match the name or the user ID (exact, or its start when 3+
+    characters); a word of 4 to 12 digits also matches the end of the CNIC.
+    13 digits (dashes or spaces allowed) match the CNIC exactly. Removed
+    boards, spares and a backup's copy of a person its main device lists are
+    left out, as in ``search_people``. Each row carries the CNIC in full.
+    """
+    from zk_add.attendance_release_safety import safe_cnic
+    from zk_add.crypto import cnic_lookup, format_cnic
+
+    words = text.casefold().split()
+    if not words:
+        return []
+    statement = active_users().join(ZKTDevice, ZKTDevice.id == DeviceUser.zkt_device_id).join(
+        Connector, Connector.id == ZKTDevice.connector_id).where(
+        Connector.active.is_(True), Connector.removed_at.is_(None), Connector.is_spare.is_(False))
+    digits = re.sub(r"[\s-]", "", text)
+    cnic_typed = len(digits) == 13 and digits.isascii() and digits.isdigit()
+    whole = " ".join(words)
+    if cnic_typed:
+        statement = statement.where(DeviceUser.cnic_lookup_hash == cnic_lookup(digits))
+        best = DeviceUser.id
+    else:
+        for word in words:
+            matches = [
+                DeviceUser.display_name.ilike(_like(word), escape="\\"),
+                DeviceUser.user_id.ilike(_like(word, where="start" if len(word) >= 3 else "whole"), escape="\\"),
+            ]
+            if _CNIC_TAIL.fullmatch(word):
+                # Only the last four digits are stored readable; the rest is checked below.
+                matches.append(DeviceUser.cnic_last4 == word[-4:])
+            statement = statement.where(or_(*matches))
+        # Exact, then starts with, then contains: decided here so the limit keeps the best.
+        best = case(
+            (or_(DeviceUser.display_name.ilike(_like(whole, where="whole"), escape="\\"),
+                 DeviceUser.user_id.ilike(_like(whole, where="whole"), escape="\\")), 0),
+            (or_(DeviceUser.display_name.ilike(_like(whole, where="start"), escape="\\"),
+                 DeviceUser.user_id.ilike(_like(whole, where="start"), escape="\\")), 1),
+            else_=2,
+        )
+    backup_last = case((Connector.redundancy_role == ROLE_BACKUP, 1), else_=0)
+    users = db.scalars(
+        statement.order_by(best, backup_last, DeviceUser.display_name, DeviceUser.id).limit(SUGGEST_CANDIDATES)
+    ).all()
+    connectors = {
+        zkt.id: zkt.connector for zkt in db.scalars(
+            select(ZKTDevice).where(ZKTDevice.id.in_(list({user.zkt_device_id for user in users}) or [-1]))
+            .options(selectinload(ZKTDevice.connector))
+        )
+    }
+    users = _without_backup_copies(db, users, connectors)
+
+    def matched(user: DeviceUser, cnic: str | None) -> bool:
+        if cnic_typed:
+            return True
+        name, user_id = (user.display_name or "").casefold(), (user.user_id or "").casefold()
+        return all(
+            word in name or user_id == word or (len(word) >= 3 and user_id.startswith(word))
+            or bool(cnic and _CNIC_TAIL.fullmatch(word) and cnic.endswith(word))
+            for word in words
+        )
+
+    def rank(user: DeviceUser) -> tuple:
+        name, user_id = (user.display_name or "").casefold(), (user.user_id or "").casefold()
+        closeness = 0 if whole in (name, user_id) else 1 if name.startswith(whole) or user_id.startswith(whole) else 2
+        return (closeness, _is_backup(connectors[user.zkt_device_id]), name, _natural(user.user_id), user.id)
+
+    result = []
+    for user in sorted(users, key=rank):
+        cnic = safe_cnic(user.cnic_encrypted)
+        if not matched(user, cnic):
+            continue
+        connector = connectors[user.zkt_device_id]
+        result.append({
+            "connector_id": connector.connector_id,
+            "device_name": connector.display_name,
+            "zone_name": connector.zone_name,
+            "friendly_name": device_names.naming_for(connector)["friendly_name"],
+            "user_id": user.user_id,
+            "display_name": user.display_name,
+            "cnic": format_cnic(cnic),
+        })
+        if len(result) == limit:
+            break
     return result
 
 

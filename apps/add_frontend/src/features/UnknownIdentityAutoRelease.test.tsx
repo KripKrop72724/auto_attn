@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { queryClient } from '../data'
-import { UnknownIdentityAutoRelease } from './UnknownIdentityAutoRelease'
+import { expectPlainText } from '../words/testing'
+import { findPlainWordProblems } from '../words/glossary'
+import { skipGroups, UnknownIdentityAutoRelease } from './UnknownIdentityAutoRelease'
 import {
   autoReleaseHeadline,
   etaText,
@@ -42,7 +44,7 @@ const response = (body: unknown, status = 200) => new Response(JSON.stringify(bo
 
 const toast = () => ({ notice: vi.fn(), error: vi.fn() })
 
-describe('automatic release of unknown-identity punches', () => {
+describe('automatic release of held punches with a CNIC on the synced user', () => {
   beforeEach(() => queryClient.clear())
   afterEach(() => {
     cleanup()
@@ -67,13 +69,124 @@ describe('automatic release of unknown-identity punches', () => {
     expect(screen.getByText('30/min')).toBeTruthy()
     expect(screen.getByText('about 41 h 40 min left')).toBeTruthy()
     expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('29')
-    const skips = screen.getByText(/Why 12,000 check-ins were not sent/).closest('details') as HTMLElement
-    expect(within(skips).getByText(/someone else had this Employee ID/)).toBeTruthy()
-    expect(within(skips).getByText('9,000')).toBeTruthy()
-    expect(screen.getByText(/12 check-ins are waiting for you to choose/)).toBeTruthy()
+    // An older server sends only codes: they are still grouped by what to do, in the order to act on.
+    const skips = screen.getByRole('region', { name: 'Why 12,000 check-ins were not sent, and what to do' })
+    const groups = within(skips).getAllByRole('listitem')
+    expect(groups.map((item) => item.querySelector('p')?.textContent)).toEqual(['9,000 · Ask HR who checked in', "3,000 · Can't be sent"])
+    // An older server has no "HR confirmed" tick: nothing here tells the admin to tick or to send these.
+    expect(groups[0].textContent).toContain("Ask HR who checked in and give HR's answer to IT. These check-ins can't be sent from here.")
+    expect(groups[0].textContent).not.toMatch(/tick that HR confirmed/)
+    expect(within(groups[0]).getByText('9,000 someone else had this Employee ID')).toBeTruthy()
+    expect(within(groups[1]).getByText('3,000 wrong time on the machine')).toBeTruthy()
+    // It cannot list them by cause or check them again on request, so neither is offered.
+    expect(within(skips).queryByRole('button')).toBeNull()
+    expect(screen.getByText(/12 check-ins were approved by automatic sending, then stopped before the HR system confirmed them\. Open them and use Send by hand\./)).toBeTruthy()
     expect(screen.getByText(/Last sent 10 s ago: 50/)).toBeTruthy()
     // ON: nothing to click, so no one-shot button.
     expect(screen.queryByRole('button', { name: /Send all now/i })).toBeNull()
+  })
+
+  const grouped = () => status({
+    progress: {
+      ...status().progress, skipped_total: 337, needs_review: 1, retry_from: null,
+      skipped_by_reason: [
+        { code: 'CNIC_CHOICE_REQUIRED', reason: 'Choose which CNIC to send.', count: 140, group: 'DECIDE' },
+        { code: 'SOURCE_CHANGED', reason: 'Saved punch or employee changed before delivery.', count: 20, group: 'WAIT' },
+        { code: 'CNIC_CONFLICT', reason: 'Another CNIC or person is on record.', count: 120, group: 'HR' },
+        { code: 'IDENTITY_CONFLICT_UNRESOLVED', reason: 'Two active users share this CNIC.', count: 52, group: 'FIX' },
+        { code: 'SOMETHING_NEW', reason: 'A reason this page has no words for yet.', count: 5, group: 'TECH' },
+      ],
+      skipped_groups: [{ group: 'DECIDE', count: 140 }, { group: 'HR', count: 120 }, { group: 'FIX', count: 52 }, { group: 'TECH', count: 5 }, { group: 'WAIT', count: 20 }],
+    },
+  })
+
+  it('says in plain words why check-ins were not sent and what to do, by group, and opens each group', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => response(grouped())))
+    const show = vi.fn()
+    const { container } = render(<UnknownIdentityAutoRelease onShowSkipped={show} />)
+    const skips = await screen.findByRole('region', { name: 'Why 337 check-ins were not sent, and what to do' })
+    const groups = within(skips).getAllByRole('listitem')
+    expect(groups.map((item) => item.querySelector('p')?.textContent)).toEqual([
+      '140 · Waiting for your choice', '120 · Ask HR who checked in', '52 · Fix the person on the People page first', '5 · Needs a check by IT', '20 · Nothing to do',
+    ])
+    expect(groups[0].textContent).toContain("The dashboard didn't choose a CNIC by itself for these check-ins. Open them, check the names, select all and send them by hand.")
+    // True whether this server offers the "HR confirmed" tick or has it switched off.
+    expect(groups[1].textContent).toContain("Ask HR who checked in. Then open them: where a check-in can be chosen, tick that HR confirmed it and send it by hand; where it can't, give HR's answer to IT.")
+    expect(groups[2].textContent).toContain('Correct the person on the People page. Their check-ins are then sent by themselves.')
+    expect(within(groups[2]).getByText('52 two people share the CNIC')).toBeTruthy()
+    // A code with no words of its own still reads as a sentence, never as the code.
+    expect(within(groups[3]).getByText('5 not sent for safety')).toBeTruthy()
+    expect(skips.textContent).not.toMatch(/SOMETHING_NEW|Source Changed/)
+    fireEvent.click(within(skips).getByRole('button', { name: 'Show these check-ins: Waiting for your choice' }))
+    fireEvent.click(within(skips).getByRole('button', { name: 'Show these check-ins: Ask HR who checked in' }))
+    expect(show.mock.calls).toEqual([['decide'], ['hr']])
+    // Nothing to do means nothing to open.
+    expect(within(skips).queryByRole('button', { name: 'Show these check-ins: Nothing to do' })).toBeNull()
+    expect(screen.getByText(/1 check-in was approved by automatic sending, then stopped before the HR system confirmed it\. Open it and use Send by hand\./)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Show these check-ins: automatic sending stopped' }))
+    expect(show).toHaveBeenLastCalledWith('review')
+    expectPlainText(container)
+  })
+
+  it('asks the server to check everything not sent again now, in one click', async () => {
+    const fetchMock = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
+      if (String(path) === `${PATH}/retry-skipped` && init?.method === 'POST') {
+        return response(status({ progress: { ...grouped().progress, retry_from: '2026-11-05T14:00:06Z' } }), 202)
+      }
+      return response(grouped())
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const notices = toast()
+    render(<UnknownIdentityAutoRelease toast={notices} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Check these again now' }))
+    await waitFor(() => expect(notices.notice).toHaveBeenCalledWith('Checking these again now. The figures update within a minute.'))
+    const post = fetchMock.mock.calls.find(([path, init]) => String(path) === `${PATH}/retry-skipped` && init?.method === 'POST')
+    const body = JSON.parse(String(post?.[1]?.body))
+    expect(Object.keys(body)).toEqual(['idempotency_key'])
+    expect(body.idempotency_key).toMatch(/^unknown-retry-skipped:/)
+    expect(screen.queryByLabelText('Your password')).toBeNull()
+  })
+
+  it.each([
+    ['off', { enabled: false, active: false, drain_active: false }, 'Saved. These are checked again as soon as automatic sending is turned on or Send all now is pressed.'],
+    ['off while Send all now runs', { enabled: false, active: true, drain_active: true }, 'Checking these again now. The figures update within a minute.'],
+  ])('confirms only what really happens when the check is asked for while automatic sending is %s', async (_state, switches, said) => {
+    // The server saves the request in every state; it checks nothing until sending runs.
+    const current = status({
+      ...switches,
+      progress: {
+        ...grouped().progress, skipped_total: 6, needs_review: 0,
+        skipped_by_reason: [{ code: 'CHECK_FAILED', reason: 'ADD could not finish checking this punch because of an unexpected error.', count: 6, group: 'TECH' }],
+        skipped_groups: [{ group: 'TECH', count: 6 }],
+      },
+    })
+    const fetchMock = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => (
+      String(path) === `${PATH}/retry-skipped` && init?.method === 'POST' ? response({ ...current, outcome: 'STARTED' }, 202) : response(current)
+    ))
+    vi.stubGlobal('fetch', fetchMock)
+    const notices = toast()
+    const { container } = render(<UnknownIdentityAutoRelease toast={notices} />)
+    const skips = await screen.findByRole('region', { name: 'Why 6 check-ins were not sent, and what to do' })
+    // The new code has its own words: the check stopped, nothing was "not sent for safety".
+    expect(within(skips).getByText("6 the check couldn't be finished")).toBeTruthy()
+    expect(skips.textContent).not.toMatch(/not sent for safety/)
+    fireEvent.click(within(skips).getByRole('button', { name: 'Check these again now' }))
+    await waitFor(() => expect(notices.notice).toHaveBeenCalledTimes(1))
+    expect(notices.notice).toHaveBeenCalledWith(said)
+    expect(fetchMock.mock.calls.filter(([path, init]) => String(path) === `${PATH}/retry-skipped` && init?.method === 'POST')).toHaveLength(1)
+    expectPlainText(container)
+    expect(findPlainWordProblems(said)).toEqual([])
+  })
+
+  it('says plainly when the check could not be started', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => (
+      String(path) === `${PATH}/retry-skipped` && init?.method === 'POST' ? response({ detail: 'down' }, 500) : response(grouped())
+    )))
+    const { container } = render(<UnknownIdentityAutoRelease />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Check these again now' }))
+    expect(await screen.findByText(/Couldn't start the check\./)).toBeTruthy()
+    expect((screen.getByRole('button', { name: 'Check these again now' }) as HTMLButtonElement).disabled).toBe(false)
+    expectPlainText(container)
   })
 
   it('says how many another sending task or check has, not counted in Still to send', async () => {
@@ -246,6 +359,31 @@ describe('automatic release of unknown-identity punches', () => {
 })
 
 describe('automatic release helpers', () => {
+  it("groups the causes: the server's totals win, an older server's codes are added up", () => {
+    const progress = (value: Record<string, unknown>) => (normalizeAutoReleaseStatus(status({ progress: { ...status().progress, ...value } })) as AutoReleaseStatus).progress
+    // New server: its group totals and order of importance; a group it adds later needs a check by IT.
+    const fresh = progress({
+      skipped_by_reason: [{ code: 'CNIC_CONFLICT', reason: 'x', count: 7, group: 'HR' }, { code: 'CLOCK_INVALID', reason: 'x', count: 2, group: 'NEVER' }],
+      skipped_groups: [{ group: 'NEVER', count: 2 }, { group: 'HR', count: 9 }, { group: 'LATER', count: 4 }],
+      retry_from: null,
+    })
+    expect(fresh.retry_supported).toBe(true)
+    expect(skipGroups(fresh).map((entry) => [entry.group, entry.count, entry.items.map((item) => item.code)])).toEqual([
+      ['HR', 9, ['CNIC_CONFLICT']], ['TECH', 4, []], ['NEVER', 2, ['CLOCK_INVALID']],
+    ])
+    // Older server: no groups at all, and it still counts check-ins that were sent another way.
+    const old = progress({
+      skipped_by_reason: [
+        { code: 'ALREADY_CONFIRMED', reason: 'x', count: 3 }, { code: 'CNIC_CHOICE_REQUIRED', reason: 'x', count: 5 },
+        { code: 'PUNCH_TIME_CNIC_HELD_BY_OTHER', reason: 'x', count: 1 }, { code: 'UNKNOWN', reason: 'x', count: 2 },
+      ],
+    })
+    expect(old.retry_supported).toBe(false)
+    expect(old.skipped_groups).toBeNull()
+    expect(skipGroups(old).map((entry) => [entry.group, entry.count])).toEqual([['DECIDE', 6], ['TECH', 2], ['DONE', 3]])
+    expect(skipGroups(progress({ skipped_by_reason: [] }))).toEqual([])
+  })
+
   it('ignores answers that are not a status', () => {
     expect(normalizeAutoReleaseStatus({ rows: [] })).toBeNull()
     expect(normalizeAutoReleaseStatus(null)).toBeNull()
