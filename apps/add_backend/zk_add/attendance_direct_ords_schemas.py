@@ -6,11 +6,16 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 
 class DirectOrdsCnicChoice(BaseModel):
-    """Which CNIC to send when the punch-time CNIC is not today's CNIC."""
+    """Which CNIC to send when the punch-time CNIC is not today's CNIC.
+
+    ``HR_CONFIRMED_CURRENT`` is the administrator's statement that HR confirmed
+    today's terminal user made the punch. It sends today's CNIC for a punch
+    ADD's records refuse as CNIC_CONFLICT, and is ignored for any other punch.
+    """
 
     model_config = ConfigDict(extra="forbid")
     event_id: int = Field(ge=1)
-    choice: Literal["PUNCH_TIME", "CURRENT"]
+    choice: Literal["PUNCH_TIME", "CURRENT", "HR_CONFIRMED_CURRENT"]
     # The preview's evidence_digest for this punch. A choice made against
     # evidence that changed before approval is skipped, never re-applied.
     evidence_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -57,7 +62,7 @@ class DirectOrdsPreviewRequest(BaseModel):
 
 
 class DirectOrdsQuickReleaseRequest(BaseModel):
-    """One click: release selected unknown-identity punches with a synced CNIC."""
+    """One click: release selected held punches whose CNIC is on the synced user."""
 
     model_config = ConfigDict(extra="forbid")
     event_ids: list[int] = Field(min_length=1, max_length=500)

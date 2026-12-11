@@ -9,6 +9,13 @@ send, one other CNIC asks the administrator which to use, and today's CNIC is
 used without asking only when the punch-time records show nothing else.
 Punches ADD's own proof is about to release need an explicit "send now" too.
 
+A punch refused because the records show another CNIC or person (CNIC_CONFLICT)
+can be released in one way only: an administrator states, punch by punch, that
+HR confirmed today's terminal user made it (``HR_CONFIRMED_CURRENT``). ADD's
+own records can never make that choice, so the one-click release and the
+automatic release never do; the approval keeps the evidence it accepted, and
+anything new against it still stops the send before delivery.
+
 Every CNIC choice echoes the digest of the evidence the administrator saw in
 the read-only preview; a choice made against evidence that has since changed
 is skipped, never applied to the new evidence. Sending a punch-time CNIC that
@@ -51,6 +58,7 @@ from zk_add.attendance_release_safety import (
     auto_release_preview,
     classify,
     load_punch_evidence,
+    name_check,
     other_cnics_masked,
     punch_cnics_held_elsewhere,
     safe_cnic,
@@ -78,6 +86,7 @@ from zk_add.models import (
 from zk_add.ords_states import ORDS_ACKNOWLEDGED_STATUSES
 from zk_add.redundancy import provenance_hardware_id
 from zk_add.service import oracle_payload
+from zk_add.settings import settings
 from zk_add.time_utils import ensure_utc, utc_now
 
 
@@ -91,6 +100,10 @@ ACTIVE = {"RUNNING", "WAITING_ORACLE"}
 
 PUNCH_TIME = "PUNCH_TIME"
 CURRENT = "CURRENT"
+# An administrator states that HR confirmed today's terminal user made the
+# punch, against records that show another CNIC or person. Offered for
+# CNIC_CONFLICT only, never defaulted, never chosen by ADD itself.
+HR_CONFIRMED = "HR_CONFIRMED_CURRENT"
 PUNCH_TIME_SOURCE = "PUNCH_TIME_HISTORY"
 # A saved direct approval that no longer validates may be replaced by a new
 # explicit approval while ADD still holds or is about to retry the punch.
@@ -110,8 +123,8 @@ REASONS = {
     ),
     "CNIC_CONFLICT": (
         "ADD's records show another CNIC or another person for this terminal user ID at or "
-        "near the punch time, and nothing close enough to the punch says which. It is never "
-        "sent by hand; confirm with HR who punched. The punch stays saved and held in ADD."
+        "near the punch time, and nothing close enough to the punch says which. ADD never "
+        "sends it by itself; confirm with HR who punched. The punch stays saved and held in ADD."
     ),
     "IDENTITY_CONFLICT_UNRESOLVED": (
         "Two active terminal users have this CNIC and the duplicate is not resolved. Resolve "
@@ -199,6 +212,16 @@ def _current_and_saved(event, users):
     return users[0], saved_cnic, current_cnic, None
 
 
+def hr_confirmed_release_allowed() -> bool:
+    """The deployment's switch for the HR-confirmed release; OFF means CNIC_CONFLICT is never sent."""
+    return bool(settings.direct_ords_hr_confirmed_release_allowed)
+
+
+def hr_confirmation_offered(resolution: Resolution) -> bool:
+    """The punch is refused as CNIC_CONFLICT and only an HR confirmation can release it."""
+    return resolution.error == "CNIC_CONFLICT" and HR_CONFIRMED in resolution.choices
+
+
 def choices_for(punch: PunchTimeIdentity) -> tuple[str, ...]:
     """Which CNICs an administrator may choose for a punch with no saved CNIC."""
     if punch.state == DIFFERS:
@@ -259,7 +282,16 @@ def _resolve(event, users, identity_for, *, choice=None) -> Resolution:
             else "PUNCH_TIME_RECORDS_TOO_MANY" if RECORDS_TRUNCATED in punch.signals
             else "CNIC_CONFLICT"
         )
-        return Resolution(user, None, None, current_cnic, error, punch_time=punch)
+        if error != "CNIC_CONFLICT" or not hr_confirmed_release_allowed():
+            return Resolution(user, None, None, current_cnic, error, punch_time=punch)
+        # The records cannot say who punched; only HR's word, given for this
+        # punch, sends today's CNIC. Without it the punch stays refused.
+        if choice == HR_CONFIRMED:
+            return Resolution(
+                user, current_cnic, "SYNCED_USER", current_cnic,
+                punch_time=punch, choice=choice, choices=(HR_CONFIRMED,),
+            )
+        return Resolution(user, None, None, current_cnic, error, punch_time=punch, choices=(HR_CONFIRMED,))
     choices = choices_for(punch)
     if choice == PUNCH_TIME and PUNCH_TIME in choices:
         return _punch_time_resolution(user, current_cnic, punch, punch.interval, choice=choice, choices=choices)
@@ -330,7 +362,9 @@ def _revalidate(session, event, saved: dict, users=None) -> Resolution:
     already show the administrator. Better evidence for the same CNIC (a
     later snapshot covering the punch) never stops it; the choice label is
     not compared. Approvals saved before per-punch choices accepted no
-    contradicting evidence at all.
+    contradicting evidence at all. An HR-confirmed approval is held to the
+    same rule: it accepted the other CNICs and people shown at approval, and
+    any other one found since stops it.
     """
     users = _active_users(session, event) if users is None else users
     user, saved_cnic, current_cnic, error = _current_and_saved(event, users)
@@ -348,6 +382,9 @@ def _revalidate(session, event, saved: dict, users=None) -> Resolution:
     if saved_cnic:
         return Resolution(user, saved_cnic, "SAVED_PUNCH", current_cnic)
     punch = single_event_identity(session, event, user, current_hash)
+    if saved.get("cnic_choice") == HR_CONFIRMED and not hr_confirmed_release_allowed():
+        # Turned off for this deployment after the approval was saved.
+        return Resolution(user, None, None, current_cnic, "CNIC_CONFLICT", punch_time=punch)
     held = False
     if source == PUNCH_TIME_SOURCE:
         sent_hash = saved.get("sent_cnic_hash") or saved.get("punch_time_cnic_hash")
@@ -388,7 +425,11 @@ def identity_hints_for_page(session, events):
     ``current_cnic`` is today's CNIC of the one active synced terminal user,
     in full, so a row with no CNIC saved on the punch ("CNIC on synced user")
     can still show which CNIC that is. None when there is no such single user
-    or the user has no readable CNIC.
+    or the user has no readable CNIC. ``current_name`` is that user's name.
+
+    A punch only an HR confirmation can release (``hr_confirmation_required``)
+    is eligible like one that needs a CNIC choice: the row can be ticked and
+    the send dialog asks for the confirmation.
     """
     from zk_add.worker import event_uid_is_valid
 
@@ -408,26 +449,32 @@ def identity_hints_for_page(session, events):
                 "punch_time_cnic": None,
                 "cnic_choice_required": False,
                 "current_cnic": format_cnic(current_cnic),
+                "current_name": user.display_name if user else None,
+                "hr_confirmation_required": False,
             }
             continue
         resolution = _resolve(event, users_by_event[event.id], finders.get(event.id) or _no_identity)
         error = resolution.error
-        if error == "CNIC_CHOICE_REQUIRED":
-            error = None  # The administrator chooses in the send dialog.
+        hr_offered = hr_confirmation_offered(resolution)
+        if error == "CNIC_CHOICE_REQUIRED" or hr_offered:
+            error = None  # The administrator chooses, or confirms HR's answer, in the send dialog.
         if not error:
             error = time_refusal(event)
         if not error and not (event_uid_is_valid(event.event_uid) or potentially_recoverable(event.event_uid)):
             error = "INVALID_EVENT_UID"
         punch = resolution.punch_time
+        hr_required = hr_offered and error is None
         hints[event.id] = {
             "eligible": error is None,
             "cnic_source": resolution.source or (
-                "SYNCED_USER" if resolution.error == "CNIC_CHOICE_REQUIRED" else None
+                "SYNCED_USER" if resolution.error == "CNIC_CHOICE_REQUIRED" or hr_required else None
             ),
             "exclusion": error,
             "punch_time_cnic": punch.state if punch else None,
-            "cnic_choice_required": resolution.error == "CNIC_CHOICE_REQUIRED",
+            "cnic_choice_required": resolution.error == "CNIC_CHOICE_REQUIRED" or hr_required,
             "current_cnic": format_cnic(resolution.current_cnic),
+            "current_name": resolution.user.display_name if resolution.user else None,
+            "hr_confirmation_required": hr_required,
         }
     return hints
 
@@ -822,11 +869,15 @@ def _decision(row, punch, held_elsewhere: bool) -> tuple[str | None, str | None]
 
     Groups never span terminals, serials or user IDs. Punches whose records
     disagree near the punch time, or whose saved name is not today's user's,
-    are decided one at a time.
+    are decided one at a time, and so is every punch that needs HR's
+    confirmation (``CONFIRM_HR``).
     """
     if row["exclusion"] is not None or not row["cnic_choice_required"]:
         return None, None
     per_row = f"row|{row['event_id']}"
+    if row["hr_confirmation_required"]:
+        # HR answers for one punch at a time; nothing is confirmed for a group.
+        return "CONFIRM_HR", per_row
     choices = row["cnic_choices"]
     signals = sorted(punch.signals)
     if punch.state == DIFFERS:
@@ -863,6 +914,10 @@ def preview(session, event_ids) -> dict:
         ))
         other_cnic = bool(punch is not None and punch.cnic_hash and punch.interval is not None)
         hidden = {None, "CNIC_CHOICE_REQUIRED", "AUTO_RELEASE_PENDING"}
+        # Refused on ADD's records, but an administrator may state HR's answer
+        # for this punch: shown as a decision, not as a punch that cannot be sent.
+        hr_required = check.error == "CNIC_CONFLICT" and hr_confirmation_offered(resolution)
+        shown_error = None if check.error in hidden or hr_required else check.error
         row = {
             "event_id": event.id,
             "zkt_device_id": event.zkt_device_id,
@@ -870,8 +925,8 @@ def preview(session, event_ids) -> dict:
             "user_id": event.user_id,
             "display_name": user.display_name if user else event.display_name,
             "device_event_time": event.device_event_time,
-            "exclusion": None if check.error in hidden else check.error,
-            "exclusion_reason": None if check.error in hidden else _shown_reason(check.error),
+            "exclusion": shown_error,
+            "exclusion_reason": None if shown_error is None else _shown_reason(shown_error),
             "cnic_source": resolution.source,
             "punch_time_cnic": punch.state if punch else None,
             "punch_time_cnic_masked": format_cnic(punch.cnic) if other_cnic else None,
@@ -885,7 +940,15 @@ def preview(session, event_ids) -> dict:
             # An uncovered punch: when the record before it ended and the one after it started.
             "record_before_ended_at": punch.record_before_until if punch else None,
             "record_after_started_at": punch.record_after_from if punch else None,
-            "punch_display_name": event.display_name if punch and NAME_DIFFERS in punch.signals else None,
+            "punch_display_name": (
+                event.display_name if punch and (NAME_DIFFERS in punch.signals or hr_required) else None
+            ),
+            # How the name saved with the punch compares with today's user's
+            # name: SAME, SHORTER (written shorter), DIFFERENT, or None when
+            # there is no name to compare.
+            "name_check": name_check(
+                event.display_name, user.display_name, current_cnic=resolution.current_cnic,
+            ) if user else None,
             "other_cnics_masked": other_cnics_masked(punch, current_hash) if punch else [],
             "evidence_signals": signals,
             "current_cnic_masked": format_cnic(resolution.current_cnic),
@@ -898,8 +961,13 @@ def preview(session, event_ids) -> dict:
                 else None
             ),
             "punch_time_cnic_held_by_other": held_elsewhere,
-            "cnic_choice_required": check.error == "CNIC_CHOICE_REQUIRED",
-            "cnic_choices": list(resolution.choices),
+            "cnic_choice_required": check.error == "CNIC_CHOICE_REQUIRED" or hr_required,
+            # HR's confirmation is listed only where it would release the punch.
+            "cnic_choices": (
+                [] if HR_CONFIRMED in resolution.choices and not hr_required else list(resolution.choices)
+            ),
+            # Never preselected, never offered to a group: see CONFIRM_HR.
+            "hr_confirmation_required": hr_required,
             "default_cnic_choice": (
                 PUNCH_TIME if punch is not None and punch.state == DIFFERS
                 and PUNCH_TIME in resolution.choices and not held_elsewhere else None
@@ -921,7 +989,10 @@ def preview(session, event_ids) -> dict:
         "counts": {
             "selected": len(set(event_ids)),
             "refused": sum(row["exclusion"] is not None for row in result),
-            "cnic_choice_required": sum(row["cnic_choice_required"] for row in result),
+            "cnic_choice_required": sum(
+                row["cnic_choice_required"] and not row["hr_confirmation_required"] for row in result
+            ),
+            "hr_confirmation_required": sum(row["hr_confirmation_required"] for row in result),
             "auto_release_soon": sum(
                 row["auto_release_at_next_snapshot"] or row["awaiting_next_snapshot"]
                 for row in result
@@ -1043,6 +1114,7 @@ def create(session, *, actor: str, request):
     accepted = 0
     excluded_by_code: dict[str, int] = {}
     replaced = 0
+    hr_confirmed = 0
     for check in checks:
         event, error = check.event, check.error
         payload = (
@@ -1052,6 +1124,7 @@ def create(session, *, actor: str, request):
         if payload:
             accepted += 1
             replaced += int(check.replaces_decision)
+            hr_confirmed += int(check.resolution.choice == HR_CONFIRMED)
         else:
             excluded_by_code[error] = excluded_by_code.get(error, 0) + 1
         session.add(Item(
@@ -1095,16 +1168,19 @@ def create(session, *, actor: str, request):
             "send_now": len(send_now),
             "held_by_other_confirmed": len(decided.held_confirmed),
             "replaces_stopped_approvals": replaced,
+            # Punches approved on the administrator's statement that HR
+            # confirmed who punched, against ADD's own records.
+            "hr_confirmed": hr_confirmed,
         },
     )
     return job
 
 
-QUICK_REASON = "One-click release: unknown identity with a CNIC on the synced user"
+QUICK_REASON = "One-click release: held punch with a CNIC on the synced user"
 # Decisions the one-click release takes for the administrator. Everything
 # else (another CNIC or person near the punch, a CNIC another active user
-# holds, a record that does not prove today's CNIC) is skipped and stays held
-# for the per-punch send dialog.
+# holds, a record that does not prove today's CNIC, a saved name that is not
+# today's user's) is skipped and stays held for the per-punch send dialog.
 QUICK_DECISION_STATES = frozenset({DIFFERS, NONE})
 
 
@@ -1113,12 +1189,14 @@ def quick_decisions(rows) -> tuple[list[DirectOrdsCnicChoice], list[int]]:
 
     The punch-time CNIC where ADD's records name exactly one other CNIC (the
     send dialog's recommended choice), and today's synced CNIC only where ADD
-    holds no record at all for the user ID at the punch time. Punches ADD's
-    own proof releases at the next snapshot are sent now.
+    holds no record at all for the user ID at the punch time and the name
+    saved with the punch, if any, is today's user's (the same, or written
+    shorter). Punches ADD's own proof releases at the next snapshot are sent
+    now. HR's confirmation is a person's statement: it is never made here.
     """
     choices, send_now = [], []
     for row in rows:
-        if row["exclusion"] is not None:
+        if row["exclusion"] is not None or row.get("hr_confirmation_required"):
             continue
         if row["cnic_choice_required"]:
             state, digest = row["punch_time_cnic"], row["evidence_digest"]
@@ -1136,7 +1214,7 @@ def quick_decisions(rows) -> tuple[list[DirectOrdsCnicChoice], list[int]]:
 
 
 def unknown_synced_event_ids(session, event_ids=None, *, limit=None) -> list[int]:
-    """Punches still matching "Unknown identity · CNIC on synced user", newest first."""
+    """Punches still matching "Held · CNIC on synced user", newest first."""
     query = select(AttendanceEvent.id).where(unknown_synced_cnic_expression())
     if event_ids is not None:
         query = query.where(AttendanceEvent.id.in_(sorted(set(event_ids))))
@@ -1147,8 +1225,9 @@ def unknown_synced_event_ids(session, event_ids=None, *, limit=None) -> list[int
 def quick_release(session, *, actor: str, event_ids, idempotency_key: str):
     """One audited direct send of selected held punches, decided by ``quick_decisions``.
 
-    Only punches that still match the unknown-identity filter are sent; every
-    check of the send dialog still runs, and anything it refuses is skipped.
+    Only punches that still match the "Held · CNIC on synced user" filter
+    (named or not) are sent; every check of the send dialog still runs, and
+    anything it refuses is skipped.
     A retry with the same key returns the saved run before anything is
     re-filtered: the first run may already have moved its punches out of hold.
     """
@@ -1161,7 +1240,7 @@ def quick_release(session, *, actor: str, event_ids, idempotency_key: str):
     matching = sorted(unknown_synced_event_ids(session, event_ids))
     if not matching:
         raise RecoveryError(
-            "None of the selected punches is still an unknown identity with a CNIC on the synced user.",
+            "None of the selected punches is still held with a CNIC known only from the synced user.",
             "NOTHING_TO_RELEASE",
         )
     choices, send_now = quick_decisions(preview(session, matching)["rows"])
@@ -1280,6 +1359,9 @@ def _queue(session, job, item):
     outbox.payload_hash = decision.payload_digest
     item.status, item.error_code = "WAITING_ORACLE", None
     item.result = {"reason": "Waiting for Oracle confirmation.", "cnic_source": resolution.source}
+    if resolution.choice == HR_CONFIRMED:
+        # Kept with the item to its end: sent on HR's word, not on ADD's records.
+        item.result["cnic_choice"] = HR_CONFIRMED
     audit = append_audit(
         session, actor=job.actor, action="ATTENDANCE_DIRECT_ORDS_QUEUED",
         target_type="attendance_event", target_id=event.event_uid,

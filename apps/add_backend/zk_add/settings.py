@@ -134,6 +134,13 @@ class AddSettings(BaseSettings):
     unknown_identity_auto_release_in_flight_limit: int = Field(default=1500, ge=1, le=20_000)
     unknown_identity_auto_release_retry_hours: int = Field(default=24, ge=1, le=24 * 30)
     unknown_identity_auto_release_count_interval_seconds: int = Field(default=60, ge=10, le=3600)
+    # Direct ORDS by hand: an administrator may release a punch ADD's records
+    # refuse as CNIC_CONFLICT by stating, punch by punch, that HR confirmed
+    # today's terminal user made it. OFF removes the option everywhere (and
+    # stops such approvals not yet delivered); those punches are then never
+    # sent from ADD, as before 11 Dec 2026. The one-click release and the
+    # automatic release never use it, whatever this says.
+    direct_ords_hr_confirmed_release_allowed: bool = True
     # Held full-history, dump and 15-minute reconcile rows a source chunk
     # links to their saved record are released in the chunk's transaction,
     # at most this many per chunk (0: none); the next roster snapshot
