@@ -147,6 +147,7 @@ def steady(monkeypatch) -> None:
     monkeypatch.setattr(attendance_list, "utc_now", lambda: NOW)
     monkeypatch.setattr(attendance_list, "PAGE_SCAN_SECONDS", 3600.0)
     monkeypatch.setattr(attendance_list, "IDS_SCAN_SECONDS", 3600.0)
+    monkeypatch.setattr(attendance_list, "COUNT_TIMEOUT_MS", 30_000)
 
 
 @pytest.fixture()
