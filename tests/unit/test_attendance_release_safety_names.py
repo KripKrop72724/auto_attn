@@ -1,0 +1,391 @@
+"""The same person written differently is not another person; another spelling is.
+
+11 Dec 2026: about 26,500 held punches carry the name the terminal showed at
+punch time and no CNIC; the terminal user got a CNIC later. Today's CNIC may be
+sent without a person looking only when the saved name is today's name: the
+same, with CNIC digits typed after it, or written shorter. Every name and CNIC
+here is invented; the shapes are the ones seen on the terminals.
+"""
+
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import select
+
+from test_attendance_force_release import store as store  # noqa: F401 - fixture
+from test_attendance_release_safety import add_interval, clone_event, held_event
+from test_attendance_repair import CORRECT_CNIC, WRONG_CNIC, repair_store as repair_store  # noqa: F401 - fixture
+from zk_add import attendance_direct_ords as direct
+from zk_add.attendance_release_safety import (
+    NAME_CNIC_MIN_DIGITS,
+    NAME_DIFFERENT,
+    NAME_MIN_LETTERS,
+    NAME_SAME,
+    NAME_SHORTER,
+    name_check,
+    names_differ,
+)
+from zk_add.models import AttendanceEvent, AttendanceRecoveryItem as Item, DeviceUser
+
+# Today's CNIC of the user in the pure tables, and somebody else's.
+CNIC = "3520298765431"
+OTHER_CNIC = "4220112345679"
+
+# R1: the same name. (saved with the punch, today's name)
+SAME_NAMES = [
+    ("Rashid Mehmood", "Rashid Mehmood"),
+    ("Rashid Mehmood", "rashid mehmood"),
+    ("Rashid Mehmood", "RASHID   MEHMOOD"),
+    ("Rashid Mehmood", "rashidmehmood"),  # the terminal dropped the space
+    ("RashidMehmood", "Rashid Mehmood"),
+    ("Rashid-Mehmood", "Rashid Mehmood"),
+    ("Rashid.Mehmood.", "Rashid Mehmood"),
+    ("M. Aslam", "M Aslam"),
+    ("M.Aslam", "M Aslam"),
+    ("Dr. Sana (HR)", "Dr Sana HR"),
+    ("Imran", "IMRAN"),  # one word
+    ("Gul", "gul"),  # shorter than four letters, but the same
+    ("Ali Khan 2", "ali khan 2"),  # a number that is part of the name, on both sides
+    ("José Pérez", "JOSÉ PÉREZ"),
+    ("José Perez", "José Perez"),  # the accent typed as a separate mark
+    ("عمران خان", "عمران خان"),
+    ("عمران خان", "عمرانخان"),
+]
+
+# R3: one name is the other written shorter. (the longer name, the shorter writing)
+SHORTER_NAMES = [
+    ("Sohail Afzal", "Sohail Af"),  # cut off by the name field
+    ("Adnan Qureshi", "Adnan"),  # a word dropped at the end
+    ("Muhammad Imran Khan", "Imran"),  # words dropped on both sides
+    ("Muhammad Irfan", "MIrfan"),  # an initial for a word
+    ("Mumtaz Ahmed", "MumtaAhmed"),  # a word cut short in the middle of the name
+    ("Sheikh Muhammad Usman", "S.,.Usman"),
+    ("Muhammad Arsalan Aziz", "MArsalanAziz"),
+    ("Muhammad Imran Khan", "M.I.Khan"),
+    ("Muhammad Imran Khan", "Muhammad Khan"),
+    ("Muhammad Imran Khan", "Imran Khan"),
+    ("Imran Khan", "Imra"),  # exactly four letters
+    ("Abdul Rehman Siddiqui", "A R Siddiqui"),
+    ("Abdul Rehman Siddiqui", "AbdulRSidd"),
+    ("Imran Ali", "Imran"),  # the shorter name is wholly inside the longer one
+    ("عمران خان", "عمران"),
+    # Accepted by the rule as agreed, though they may be two names: a name
+    # that only starts another cannot be told from one the terminal cut off.
+    ("Zahida", "Zahid"),
+    ("Abdullah", "Abdul"),
+    ("Shahzad Ali", "Shah"),
+    ("Muhammad Usman", "Muhammad"),
+]
+
+# Not the same person as far as ADD can tell: a person decides.
+DIFFERENT_NAMES = [
+    ("Faisal Hayat", "Kamran Azam"),  # a reused user ID
+    ("FaisalHayat", "KamranAzam"),
+    ("Muhammad Ahmed", "Afzal"),
+    ("Muhammad Ali", "M.Ali"),  # no piece of four letters
+    ("Muhammad Ali", "M Ali"),
+    ("Muhammad Ali Khan", "M A K"),  # initials only
+    ("Muhammad Ali Khan", "MAK"),
+    ("Amoos Gill", "Amous"),  # another spelling
+    ("Kamal", "Akmal"),
+    ("Ijaz Khan", "Ejaz"),
+    ("Shoukat Ali", "Shaukat"),
+    ("Imran Khan", "Imran Ali"),  # two people who share a first name
+    ("Imran Khan", "Imran Khattak"),
+    ("Muhammad Aslam", "Muhammad Akram"),
+    ("Ali Khan", "Ali"),  # the shorter writing has fewer than four letters
+    ("Gul Zaman", "Gul"),
+    ("Ali Raza", "Raza Ali"),  # the words in another order
+    ("Imran Khan", "Khan Imran"),
+    ("Imran", "Imraan"),  # one-word names, another spelling
+    ("Sana", "Hina"),
+    ("Abdul Rehman", "Abdur Rehman"),
+    ("Abdul Rehman", "AbdulRahman"),
+    ("Muhammad Imran Khan", "Imrankhan Muhammad"),
+    ("José Pérez", "Jose Perez"),  # an accent is a spelling
+    ("عمران خان", "Imran Khan"),  # another script
+    ("Ali Khan 2", "Ali Khan"),  # a number tells two people apart
+    ("Ali Khan 2", "Ali Khan 3"),
+    ("Ali 12 Khan", "Ali Khan"),  # digits in the middle of a name
+    ("Ali2Khan", "AliKhan"),
+    ("Imran Khan 12345", "Imran Khan"),  # too few digits for a CNIC
+    ("Imran Khan 12345", "Imran"),
+]
+
+
+def ident(value) -> str:
+    return "none" if value is None else "".join(
+        character if character.isascii() and character.isalnum() else "_" for character in str(value)
+    ) or "empty"
+
+
+def pair_id(pair) -> str:
+    return "__".join(ident(value) for value in pair)
+
+
+@pytest.mark.parametrize("saved, current", SAME_NAMES, ids=map(pair_id, SAME_NAMES))
+def test_the_same_name_is_the_same_person(saved, current):
+    for cnic in (CNIC, None):
+        assert name_check(saved, current, current_cnic=cnic) == NAME_SAME
+        assert name_check(current, saved, current_cnic=cnic) == NAME_SAME
+        assert names_differ(saved, current, current_cnic=cnic) is False
+    assert names_differ(saved, current) is False
+
+
+@pytest.mark.parametrize("longer, shorter", SHORTER_NAMES, ids=map(pair_id, SHORTER_NAMES))
+def test_a_name_written_shorter_is_the_same_person_either_way_round(longer, shorter):
+    for cnic in (CNIC, None):
+        # The punch may carry the long name and today's user the short one, or the reverse.
+        assert name_check(longer, shorter, current_cnic=cnic) == NAME_SHORTER
+        assert name_check(shorter, longer, current_cnic=cnic) == NAME_SHORTER
+        assert names_differ(longer, shorter, current_cnic=cnic) is False
+        assert names_differ(shorter, longer, current_cnic=cnic) is False
+
+
+@pytest.mark.parametrize("saved, current", DIFFERENT_NAMES, ids=map(pair_id, DIFFERENT_NAMES))
+def test_another_name_or_spelling_is_left_to_a_person(saved, current):
+    for cnic in (CNIC, None):
+        assert name_check(saved, current, current_cnic=cnic) == NAME_DIFFERENT
+        assert name_check(current, saved, current_cnic=cnic) == NAME_DIFFERENT
+        assert names_differ(saved, current, current_cnic=cnic) is True
+        assert names_differ(current, saved, current_cnic=cnic) is True
+
+
+# R2: CNIC digits typed after the name. (saved, today's name, today's CNIC, the answer)
+DIGIT_NAMES = [
+    # The owner's case: the name field cut the CNIC at twelve digits.
+    ("Rana Javed-352029876543", "Rana Javed", CNIC, NAME_SAME),
+    ("Rana Javed-352029876543", "Rana Javed", None, NAME_SAME),
+    ("Rana Javed-352029876543", "Rana Javed", OTHER_CNIC, NAME_DIFFERENT),
+    # No separator, and digits on today's name too.
+    ("asif3520298765431", "asif352029", CNIC, NAME_SAME),
+    ("asif3520298765431", "asif352029", None, NAME_SAME),
+    ("asif3520298765431", "asif352029", OTHER_CNIC, NAME_DIFFERENT),
+    ("asif3520298765431", "asif352028", CNIC, NAME_DIFFERENT),  # today's digits are not this CNIC
+    # Dashes, dots and spaces as people type a CNIC.
+    ("Asif 35202-9876543-1", "Asif", CNIC, NAME_SAME),
+    ("Asif 35202 9876543 1", "Asif", CNIC, NAME_SAME),
+    ("Asif.35202.9876543.1", "Asif", CNIC, NAME_SAME),
+    ("Asif_3520298765431", "Asif", CNIC, NAME_SAME),
+    ("Asif 35202-9876543-1", "Asif", OTHER_CNIC, NAME_DIFFERENT),
+    ("Asif 35202-9876543-1", "Asif", None, NAME_SAME),
+    # ADD's shift-worker marker before the digits.
+    ("Asif-S-352029876543", "Asif", CNIC, NAME_SAME),
+    ("Asif -S 352029876543", "Asif", CNIC, NAME_SAME),
+    ("Asif-S-352029876543", "Asif", OTHER_CNIC, NAME_DIFFERENT),
+    # The whole CNIC, and more digits than a CNIC has.
+    ("Rana Javed-3520298765431", "Rana Javed", CNIC, NAME_SAME),
+    ("Rana Javed 3520298765431", "Rana Javed", CNIC, NAME_SAME),
+    ("Rana Javed-35202987654319", "Rana Javed", CNIC, NAME_SAME),  # only the first 13 count
+    ("Rana Javed-3520298765431", "Rana Javed", OTHER_CNIC, NAME_DIFFERENT),
+    ("Rana Javed-3520298765439", "Rana Javed", CNIC, NAME_DIFFERENT),  # the last digit mistyped
+    ("Rana Javed-352029876549", "Rana Javed", CNIC, NAME_DIFFERENT),  # a digit left out
+    # Just enough digits, and one too few.
+    ("Rana Javed-352029", "Rana Javed", CNIC, NAME_SAME),
+    ("Rana Javed-352028", "Rana Javed", CNIC, NAME_DIFFERENT),
+    ("Rana Javed-35202", "Rana Javed", CNIC, NAME_DIFFERENT),  # five digits stay part of the name
+    ("Rana Javed-35202", "Rana Javed", None, NAME_DIFFERENT),
+    # A run of digits that starts somewhere inside the CNIC is not its start.
+    ("Rana Javed-529876543", "Rana Javed", CNIC, NAME_DIFFERENT),
+    ("Rana Javed-298765431", "Rana Javed", CNIC, NAME_DIFFERENT),
+    # A letter typed before the digits, as ADD already reports.
+    ("A.Saleem-A3520298765431", "A.Saleem", CNIC, NAME_SAME),
+    ("A.Saleem-A3520298765431", "A.Saleem", OTHER_CNIC, NAME_DIFFERENT),
+    ("A.Saleem-A352029876543", "A.Saleem", CNIC, NAME_SHORTER),
+    # Digits removed, then the name written shorter or with no space.
+    ("Sohail Af-352029876543", "Sohail Afzal", CNIC, NAME_SHORTER),
+    ("SohailAfzal352029876543", "Sohail Afzal", CNIC, NAME_SAME),
+    ("MIrfan-3520298765", "Muhammad Irfan", CNIC, NAME_SHORTER),
+    ("MIrfan-3520298765", "Muhammad Irfan", OTHER_CNIC, NAME_DIFFERENT),
+    # The right digits never make another name the same.
+    ("Kamran Azam-352029876543", "Faisal Hayat", CNIC, NAME_DIFFERENT),
+    ("Kamran Azam-352029876543", "Faisal Hayat", None, NAME_DIFFERENT),
+    ("Amous-352029876543", "Amoos Gill", CNIC, NAME_DIFFERENT),
+    # A name made only of digits leaves no name to compare.
+    ("3520298765431", "Rana Javed", CNIC, NAME_DIFFERENT),
+    ("3520298765431", "Rana Javed", None, NAME_DIFFERENT),
+    ("352029876543", "Rana Javed", CNIC, NAME_DIFFERENT),
+    ("35202-9876543-1", "3520298765", CNIC, NAME_DIFFERENT),
+    ("35202-9876543-1", "3520298765", None, NAME_DIFFERENT),
+    ("4220112345679", "Rana Javed", CNIC, NAME_DIFFERENT),
+    # The same as written is the same, whatever the digits are.
+    ("Gate 100200", "gate 100200", CNIC, NAME_SAME),
+    ("3520298765431", "3520298765431", OTHER_CNIC, NAME_SAME),
+    # Digits in the middle are not at the end: nothing is removed.
+    ("Rana 352029876543 Javed", "Rana Javed", CNIC, NAME_DIFFERENT),
+    ("352029876543 Rana Javed", "Rana Javed", CNIC, NAME_DIFFERENT),
+    # Digits typed in another script are the same digits.
+    ("Rana Javed-٣٥٢٠٢٩٨٧٦٥٤٣", "Rana Javed", CNIC, NAME_SAME),
+    ("Rana Javed-٣٥٢٠٢٩٨٧٦٥٤٣", "Rana Javed", OTHER_CNIC, NAME_DIFFERENT),
+    ("Rana Javed-٣٥٢٠٢٩٨٧٦٥٤٣١", "Rana Javed", OTHER_CNIC, NAME_DIFFERENT),
+]
+
+
+def digit_id(row) -> str:
+    saved, current, cnic, answer = row
+    known = "unknown" if cnic is None else "own" if cnic == CNIC else "other"
+    return f"{ident(saved)}__{ident(current)}__{known}__{answer}"
+
+
+@pytest.mark.parametrize("saved, current, cnic, expected", DIGIT_NAMES, ids=map(digit_id, DIGIT_NAMES))
+def test_cnic_digits_after_a_name_must_be_the_start_of_todays_cnic(saved, current, cnic, expected):
+    assert name_check(saved, current, current_cnic=cnic) == expected
+    assert name_check(current, saved, current_cnic=cnic) == expected
+    assert names_differ(saved, current, current_cnic=cnic) is (expected == NAME_DIFFERENT)
+
+
+def test_todays_cnic_may_be_given_with_its_dashes():
+    assert name_check("Rana Javed-352029876543", "Rana Javed", current_cnic="35202-9876543-1") == NAME_SAME
+    assert name_check("Rana Javed-352029876543", "Rana Javed", current_cnic="42201-1234567-9") == NAME_DIFFERENT
+    # An unreadable CNIC is an unknown one: the digits are ignored, the letters still decide.
+    assert name_check("Rana Javed-352029876543", "Rana Javed", current_cnic="") == NAME_SAME
+    assert name_check("Kamran Azam-352029876543", "Rana Javed", current_cnic="") == NAME_DIFFERENT
+
+
+@pytest.mark.parametrize("saved, current", [
+    (None, "Rana Javed"), ("", "Rana Javed"), ("   ", "Rana Javed"), ("-.,", "Rana Javed"),
+    ("Rana Javed", None), ("Rana Javed", ""), (None, None), ("", ""),
+], ids=["no_saved", "empty_saved", "blank_saved", "punctuation_saved", "no_current", "empty_current",
+        "neither", "both_empty"])
+def test_a_missing_name_never_differs(saved, current):
+    """Unchanged: a punch saved without a name carries no name evidence either way."""
+    for cnic in (CNIC, OTHER_CNIC, None):
+        assert name_check(saved, current, current_cnic=cnic) is None
+        assert names_differ(saved, current, current_cnic=cnic) is False
+
+
+def test_the_limits_are_the_ones_the_owner_agreed():
+    assert NAME_MIN_LETTERS == 4 and NAME_CNIC_MIN_DIGITS == 6
+    # Three letters are never "written shorter", four are.
+    assert name_check("Imran Khan", "Imr") == NAME_DIFFERENT
+    assert name_check("Imran Khan", "Imra") == NAME_SHORTER
+    # Pieces must follow the order of the words and each start a different word.
+    assert name_check("Muhammad Imran Khan", "KhanImran") == NAME_DIFFERENT
+    assert name_check("Imran Khan", "ImranImran") == NAME_DIFFERENT
+    assert name_check("Imran Khan", "ImKhan") == NAME_SHORTER
+    assert name_check("Imran Khan", "ImKha") == NAME_DIFFERENT  # no piece of four letters
+
+
+def test_a_very_long_name_is_compared_without_trouble():
+    long_name = " ".join(["Muhammad"] * 30)
+    assert name_check(long_name, "Muhammad" * 30) == NAME_SAME
+    assert name_check(long_name, "M" * 29 + "Muhammad") == NAME_SHORTER
+    assert name_check(long_name, "M" * 31) == NAME_DIFFERENT
+    assert name_check("a" * 255, "a" * 254 + "b") == NAME_DIFFERENT
+
+
+# The rule as the send checks apply it ---------------------------------------------
+
+
+def preview_row(db, event_id):
+    return direct.preview(db, [event_id])["rows"][0]
+
+
+def test_named_punches_of_the_same_person_are_released_by_one_click(store):
+    """The owner's case: the saved name is today's name plus the cut-off CNIC."""
+    sessions, _connector_id, _uid = store
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = f"Correct Name-{CORRECT_CNIC[:12]}"
+        shorter = clone_event(
+            db, event, display_name="Correct Na", device_event_time=event.device_event_time + timedelta(hours=1),
+        )
+        compact = clone_event(
+            db, event, display_name="correctname", device_event_time=event.device_event_time + timedelta(hours=2),
+        )
+        db.commit()
+        ids = [event_id, shorter.id, compact.id]
+    with sessions() as db:
+        rows = {row["event_id"]: row for row in direct.preview(db, ids)["rows"]}
+        assert [rows[key]["name_check"] for key in ids] == ["SAME", "SHORTER", "SAME"]
+        for row in rows.values():
+            assert row["punch_time_cnic"] == "NONE" and "NAME_DIFFERS" not in row["evidence_signals"]
+            assert row["decision_kind"] == "CONFIRM_TODAY"
+        # One tick covers all three: no name here is another person's.
+        assert len({row["decision_group"] for row in rows.values()}) == 1
+        job, not_matching = direct.quick_release(
+            db, actor="operator", event_ids=ids, idempotency_key="same-person-quick-1",
+        )
+        db.commit()
+        assert not_matching == 0 and job.eligible_count == 3
+        items = db.scalars(select(Item).order_by(Item.attendance_event_id)).all()
+        assert [(item.status, item.result["cnic_choice"]) for item in items] == [("READY", "CURRENT")] * 3
+        direct.advance_once(db)
+        db.commit()
+        # Oracle gets today's CNIC with today's name, not the name typed on the terminal then.
+        from zk_add.crypto import decrypt_json
+        from zk_add.models import AttendanceForceReleaseDecision as Decision
+
+        payloads = [decrypt_json(row.payload_encrypted) for row in db.scalars(select(Decision)).all()]
+        assert {payload["cnic"] for payload in payloads} == {CORRECT_CNIC}
+        assert {payload["employee_name"] for payload in payloads} == {"Correct Name"}
+
+
+def test_digits_of_another_cnic_in_the_saved_name_stop_the_one_click_release(store):
+    sessions, _connector_id, _uid = store
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = f"Correct Name-{WRONG_CNIC[:12]}"
+        other_person = clone_event(
+            db, event, display_name="Kamran Azam", device_event_time=event.device_event_time + timedelta(hours=1),
+        )
+        spelling = clone_event(
+            db, event, display_name="Corect Name", device_event_time=event.device_event_time + timedelta(hours=2),
+        )
+        db.commit()
+        ids = [event_id, other_person.id, spelling.id]
+    with sessions() as db:
+        rows = {row["event_id"]: row for row in direct.preview(db, ids)["rows"]}
+        for key in ids:
+            assert rows[key]["name_check"] == "DIFFERENT" and "NAME_DIFFERS" in rows[key]["evidence_signals"]
+            # A person may still decide each punch on its own.
+            assert rows[key]["exclusion"] is None and rows[key]["decision_group"] == f"row|{key}"
+            assert rows[key]["punch_display_name"]
+        job, _not_matching = direct.quick_release(
+            db, actor="operator", event_ids=ids, idempotency_key="other-person-quick-1",
+        )
+        db.commit()
+        assert job.eligible_count == 0
+        items = db.scalars(select(Item)).all()
+        assert {(item.status, item.error_code) for item in items} == {("SKIPPED", "CNIC_CHOICE_REQUIRED")}
+        assert {db.get(AttendanceEvent, key).ords_status for key in ids} == {"BLOCKED_IDENTITY"}
+
+
+def test_the_name_rule_reads_todays_cnic_of_the_user(store):
+    """The digits are checked against the CNIC the send would carry, not against a guess."""
+    from zk_add.crypto import cnic_lookup, encrypt_cnic
+
+    sessions, _connector_id, _uid = store
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = f"Correct Name-{CORRECT_CNIC[:12]}"
+        db.commit()
+    with sessions() as db:
+        assert preview_row(db, event_id)["name_check"] == "SAME"
+        # HR corrects the user's CNIC: the digits saved with the old punch are no longer its start.
+        user = db.scalar(select(DeviceUser))
+        user.cnic_encrypted, user.cnic_lookup_hash = encrypt_cnic(WRONG_CNIC), cnic_lookup(WRONG_CNIC)
+        db.commit()
+    with sessions() as db:
+        row = preview_row(db, event_id)
+        assert row["name_check"] == "DIFFERENT" and "NAME_DIFFERS" in row["evidence_signals"]
+
+
+def test_a_same_name_never_overrides_what_the_records_show(store):
+    """The name is soft evidence only: another CNIC on record still refuses the send."""
+    sessions, _connector_id, _uid = store
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = "Correct Name"
+        add_interval(db, event, cnic=WRONG_CNIC, start=-timedelta(days=5), end=-timedelta(hours=2))
+        add_interval(db, event, cnic="3520255555551", start=timedelta(hours=1), end=timedelta(days=4))
+        db.commit()
+    with sessions() as db:
+        row = preview_row(db, event_id)
+        assert row["name_check"] == "SAME" and row["punch_time_cnic"] == "CONFLICT"
+        choices, _send_now = direct.quick_decisions([row])
+        assert choices == []

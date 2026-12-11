@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -66,7 +67,9 @@ TIME_REFUSALS = frozenset({CLOCK_INVALID, TIME_IMPOSSIBLE})
 # Which CNIC the terminal held for this user ID when the punch happened.
 MATCHES_CURRENT = "MATCHES_CURRENT"  # ADD's records at punch time show only today's CNIC
 DIFFERS = "DIFFERS"  # they name exactly one other CNIC (Toheed: edited on the terminal 19 Oct)
-CONFLICT = "CONFLICT"  # another CNIC or person, but not one usable CNIC: never sent by hand
+# Another CNIC or person, but not one usable CNIC: never sent on ADD's own
+# records; only an administrator stating that HR confirmed who punched can.
+CONFLICT = "CONFLICT"
 # No record covers the punch; the old CNIC's record ended before it and
 # today's started after it, so the CNIC changed around the punch.
 CHANGED_NEAR_PUNCH = "CHANGED_NEAR_PUNCH"
@@ -249,9 +252,150 @@ def _name_key(value: str | None) -> str:
     return " ".join(re.sub(r"[\W_]+", " ", cleaned.casefold()).split())
 
 
-def names_differ(saved: str | None, current: str | None) -> bool:
-    saved_key, current_key = _name_key(saved), _name_key(current)
-    return bool(saved_key and current_key and saved_key != current_key)
+# Same person, written differently (docs/attendance-clarity.md, 3.2) ------------
+#
+# The name saved with a held punch is compared with today's terminal user's
+# name before today's CNIC is sent without a person looking. Terminals cut
+# names off, drop spaces and carry CNIC digits in the name field, so "is not
+# the same string" would send thousands of one person's punches to a person
+# for nothing; "is roughly similar" would send a reused user ID's punches
+# under the new holder's CNIC. The rules below accept only a name written
+# shorter or with CNIC digits, never another spelling.
+
+NAME_SAME = "SAME"
+NAME_SHORTER = "SHORTER"
+NAME_DIFFERENT = "DIFFERENT"
+
+# The shorter writing needs this many letters, and so does one of its pieces:
+# "M.Ali" would otherwise match every Muhammad Ali, Mehmood Ali and Mumtaz Ali.
+NAME_MIN_LETTERS = 4
+# Fewer digits than this at the end of a name are not a CNIC being typed.
+NAME_CNIC_MIN_DIGITS = 6
+# A CNIC typed into the name: a run of digits at the end (dashes, dots or
+# spaces inside it as people type them), with or without a separator before
+# it, and ADD's own "-S" shift-worker marker before that.
+_NAME_CNIC_DIGITS_RE = re.compile(
+    r"^(?P<name>.*?)(?:[ _.\-]+S(?=[ _.\-]*\d))?[ _.\-]*"
+    r"(?P<digits>\d(?:[ _.\-]?\d){%d,})$" % (NAME_CNIC_MIN_DIGITS - 1)
+)
+
+
+def _name_words(value: str) -> list[str]:
+    """Lower-case words of letters and digits; anything else separates words."""
+    words: list[str] = []
+    word: list[str] = []
+    for character in unicodedata.normalize("NFKC", value).casefold():
+        if character.isalnum():
+            word.append(character)
+        elif unicodedata.category(character).startswith("M"):
+            continue  # an accent or vowel mark belongs to its letter; it never splits a word
+        elif word:
+            words.append("".join(word))
+            word = []
+    if word:
+        words.append("".join(word))
+    return words
+
+
+def _without_cnic_digits(value: str | None) -> tuple[str, str]:
+    """(the name without a CNIC typed at its end, the digits that were removed)."""
+    name = " ".join(str(value or "").split())
+    match = _NAME_CNIC_DIGITS_RE.match(name)
+    if match is None:
+        return name, ""
+    # Whatever script the digits were typed in, they are compared as 0-9.
+    digits = "".join(
+        str(unicodedata.decimal(character)) for character in match.group("digits") if character.isdecimal()
+    )
+    return match.group("name"), digits
+
+
+def _written_shorter(words: list[str], short: str) -> bool:
+    """``short`` is the longer name cut off, or made of the starts of its words in order."""
+    if len(short) < NAME_MIN_LETTERS:
+        return False
+    if "".join(words).startswith(short):
+        return True
+    failed: set[tuple[int, int, bool]] = set()
+
+    def fits(position: int, first_word: int, long_piece: bool) -> bool:
+        # short[position:] cut into pieces, each the start of a different later word.
+        if position == len(short):
+            return long_piece
+        state = (position, first_word, long_piece)
+        if state in failed:
+            return False
+        for index in range(first_word, len(words)):
+            word = words[index]
+            size = 0
+            while (
+                size < len(word) and position + size < len(short)
+                and word[size] == short[position + size]
+            ):
+                size += 1
+            for length in range(size, 0, -1):
+                if fits(position + length, index + 1, long_piece or length >= NAME_MIN_LETTERS):
+                    return True
+        failed.add(state)
+        return False
+
+    return fits(0, 0, False)
+
+
+def name_check(saved: str | None, current: str | None, *, current_cnic: str | None = None) -> str | None:
+    """How the name saved with a punch compares with today's user's name.
+
+    ``SAME``: the same name (case, spaces, punctuation and a CNIC typed after
+    it aside). ``SHORTER``: one is the other written shorter (cut off, a word
+    dropped, an initial for a word). ``DIFFERENT``: anything else, including
+    every spelling variant: a person decides. None: one of the names is
+    missing, so there is nothing to compare.
+
+    ``current_cnic`` is today's CNIC of the user. Digits typed after a name
+    must be the start of it: other digits are another person's CNIC, a
+    mistyped one or no CNIC at all, and the names are then different whatever
+    the letters say. Without it such digits are ignored. The digits are only
+    ever compared; they never become anyone's CNIC.
+    """
+    if not _name_key(saved) or not _name_key(current):
+        return None
+    saved_all, current_all = _name_words(saved or ""), _name_words(current or "")
+    if saved_all == current_all:
+        return NAME_SAME  # the same as written: nothing was removed to make them match
+    cnic = re.sub(r"[^0-9]", "", current_cnic or "")
+    (saved_name, saved_digits), (current_name, current_digits) = (
+        _without_cnic_digits(saved), _without_cnic_digits(current),
+    )
+    if cnic and any(
+        digits and not cnic.startswith(digits[:13]) for digits in (saved_digits, current_digits)
+    ):
+        return NAME_DIFFERENT
+    if _name_key(saved) == _name_key(current):
+        return NAME_SAME
+    saved_words, current_words = _name_words(saved_name), _name_words(current_name)
+    saved_compact, current_compact = "".join(saved_words), "".join(current_words)
+    if not saved_compact or not current_compact:
+        # Nothing but digits on one side: no name is left to compare.
+        return NAME_DIFFERENT
+    if saved_compact == current_compact:
+        return NAME_SAME
+    if not (saved_compact.isalpha() and current_compact.isalpha()):
+        # A digit that is not a CNIC at the end ("Ali Khan 2") tells two people apart.
+        return NAME_DIFFERENT
+    longer, shorter = (
+        (saved_words, current_compact) if len(saved_compact) >= len(current_compact)
+        else (current_words, saved_compact)
+    )
+    return NAME_SHORTER if _written_shorter(longer, shorter) else NAME_DIFFERENT
+
+
+def names_differ(saved: str | None, current: str | None, *, current_cnic: str | None = None) -> bool:
+    """Whether the name saved with a punch is another person's than today's user's.
+
+    False for the same person written differently (see ``name_check``) and
+    when either name is missing.
+    """
+    return name_check(saved, current, current_cnic=current_cnic) == NAME_DIFFERENT
 
 
 def _isolated(session: Session, read):
@@ -613,7 +757,9 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
             sources.append((prior.cnic_lookup_hash, prior))
         else:
             unknown_holder = True
-    if user is not None and names_differ(event.display_name, user.display_name):
+    if user is not None and event.display_name and names_differ(
+        event.display_name, user.display_name, current_cnic=safe_cnic(user.cnic_encrypted),
+    ):
         # Soft evidence: the name saved with the punch is someone else's name.
         signals.add(NAME_DIFFERS)
     position = first_observed_at = before_until = after_from = None
@@ -690,7 +836,7 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
         # after it, and nothing else names anyone: offer what is near the
         # punch (see _change_around_punch). Any other holder, another CNIC
         # with no record on the other side, or nothing near enough to offer
-        # is a conflict, never sent by hand.
+        # is a conflict: ADD's records cannot say who punched.
         if (
             CNIC_CHANGED_NEAR_PUNCH in signals and len(hashes - {current_hash}) == 1
             and not unknown_holder
