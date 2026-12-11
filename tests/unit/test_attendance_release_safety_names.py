@@ -122,6 +122,15 @@ DIFFERENT_NAMES = [
     ("Muhammad Usman", "Muhammad"),
     ("Muhammad Imran Khan", "Muhammad Khan"),
     ("Muhammad Imran Khan", "M.I.Khan"),
+    # Two people who share a first word. Run together, the shorter name could be
+    # cut into pieces of the longer one only by a piece across its space:
+    # "shei" + "khali(d)", "abdu" + "latif", "saleem" + "ali" from "Malik".
+    ("Sheikh Khalid", "Sheikh Ali"),
+    ("Abdul Latif", "Abdul Atif"),
+    ("Saleem Malik", "Saleem Ali"),
+    # The same with ADD's own cut of today's name (see the test below).
+    ("Haji Ishaq", "Haji Sha"),  # "Haji Shahid", a shift worker
+    ("Sheikh Hamid", "Sheikh Ami"),  # "Sheikh Amir"
 ]
 
 # 11 Dec 2026 review. On a 24-byte terminal ADD cuts today's name to 10 bytes
@@ -213,6 +222,29 @@ def test_adds_own_cut_of_a_name_is_what_the_common_words_guard_against():
     # A name with nothing common in its first letters is still recognised when cut.
     assert name_check("Sohail Afzal", roster_name("Sohail Afzal", shift_worker=True)) == NAME_SHORTER
     assert name_check("Adnan Qureshi", roster_name("Adnan Qureshi")) == NAME_SHORTER
+    # A cut that ends inside the second word is no piece of another person's name either.
+    assert roster_name("Haji Shahid", shift_worker=True) == "Haji Sha"
+    assert roster_name("Sheikh Amir") == "Sheikh Ami"
+    assert name_check("Haji Ishaq", "Haji Sha", current_cnic=CNIC) == NAME_DIFFERENT
+    assert name_check("Sheikh Hamid", "Sheikh Ami", current_cnic=CNIC) == NAME_DIFFERENT
+
+
+def test_a_piece_never_runs_across_a_space_of_the_shorter_name():
+    """11 Dec 2026 safety check. Run together, "Sheikh Ali" is "shei" + "khali", the start of
+    "Khalid": a piece that took the end of one written word and the start of the next. Every
+    space or mark between two words of the shorter name ends a piece; inside one written word
+    pieces may still be cut ("MIrfan", "MumtaAhmed")."""
+    assert name_check("Sheikh Khalid", "Sheikh Ali") == NAME_DIFFERENT
+    assert name_check("Sheikh Khalid", "Sheikh.Ali") == NAME_DIFFERENT  # punctuation is a space too
+    assert name_check("Abdul Latif", "Abdul-Atif") == NAME_DIFFERENT
+    assert name_check("Sheikh Khalid", "Sheikh Khali") == NAME_SHORTER  # a cut-off is unchanged
+    assert name_check("Muhammad Irfan", "MIrfan") == NAME_SHORTER
+    assert name_check("Mumtaz Ahmed", "MumtaAhmed") == NAME_SHORTER
+    assert name_check("Abdul Rehman Siddiqui", "A R Siddiqui") == NAME_SHORTER
+    assert name_check("Abdul Rehman Siddiqui", "Abd Reh Sidd") == NAME_SHORTER  # each word its own piece
+    # The longer name's words may still be skipped between the shorter name's words.
+    assert name_check("Muhammad Imran Khan", "M Khan") == NAME_DIFFERENT  # only common letters
+    assert name_check("Muhammad Imran Tariq", "M Tariq") == NAME_SHORTER
 
 
 def test_the_common_name_words_are_lower_case_words_of_letters():
@@ -518,6 +550,40 @@ def test_adds_own_cut_of_a_common_name_does_not_release_another_persons_punches(
         rows = direct.preview(db, ids)["rows"]
         assert [row["name_check"] for row in rows] == ["DIFFERENT", "DIFFERENT"]
         assert direct.quick_decisions(rows) == ([], [])
+
+
+def test_another_name_with_the_same_first_word_is_not_released_by_one_click(store):
+    """11 Dec 2026 safety check. The user ID changed hands; today's holder is "Abdul Atif". The
+    earlier holder's "Abdul Latif" was taken as "Abdul Atif" written shorter ("abdu" + "latif")
+    and his punches were queued for Oracle under today's CNIC."""
+    sessions, _connector_id, _uid = store
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = "Abdul Latif"  # who held the user ID when the punch was made
+        db.scalar(select(DeviceUser)).display_name = "Abdul Atif"
+        own = clone_event(  # today's holder's own earlier punch, under a longer name
+            db, event, display_name="Abdul Atif Qureshi", device_event_time=event.device_event_time + timedelta(hours=1),
+        )
+        db.commit()
+        ids = [event_id, own.id]
+    with sessions() as db:
+        rows = {row["event_id"]: row for row in direct.preview(db, ids)["rows"]}
+        assert rows[event_id]["name_check"] == "DIFFERENT" and "NAME_DIFFERS" in rows[event_id]["evidence_signals"]
+        assert rows[event_id]["decision_group"] == f"row|{event_id}"
+        assert rows[event_id]["punch_display_name"] == "Abdul Latif"
+        assert rows[own.id]["name_check"] == "SHORTER"
+        job, _not_matching = direct.quick_release(
+            db, actor="operator", event_ids=ids, idempotency_key="shared-first-word-1",  # gitleaks:allow -- test idempotency key, not a secret
+        )
+        db.commit()
+        assert job.eligible_count == 1
+        items = {item.attendance_event_id: (item.status, item.error_code) for item in db.scalars(select(Item)).all()}
+        assert items == {event_id: ("SKIPPED", "CNIC_CHOICE_REQUIRED"), own.id: ("READY", None)}
+        direct.advance_once(db)
+        db.commit()
+        assert db.get(AttendanceEvent, event_id).ords_status == "BLOCKED_IDENTITY"
+        assert db.get(AttendanceEvent, own.id).ords_status == "PENDING"
 
 
 def test_a_named_punch_is_not_released_to_a_user_who_has_no_name(store):

@@ -848,6 +848,38 @@ def test_the_automatic_release_leaves_a_cut_common_name_to_a_person(backend):
     assert body["progress"]["skipped_groups"] == [{"group": "DECIDE", "count": 2}]
 
 
+# 11 Dec 2026 safety check. (today's roster name, the earlier holder's saved name, a punch of
+# today's holder.) Run together, "Sheikh Ali" is "shei" + "khali", the start of "Sheikh Khalid";
+# ADD's cut "Haji Sha" (a shift worker "Haji Shahid") is "haj" + "isha" of "Haji Ishaq"; "Abdul
+# Atif" is "abdu" + "latif". Each piece ran across a space of the shorter name.
+SHARED_FIRST_WORD = [
+    ("Sheikh Ali", "Sheikh Khalid", f"Sheikh Ali-{CORRECT_CNIC[:12]}"),
+    ("Haji Sha", "Haji Ishaq", "HAJI SHA"),
+    ("Abdul Atif", "Abdul Latif", "Abdul Atif Qureshi"),
+]
+
+
+@pytest.mark.parametrize("roster, earlier, own", SHARED_FIRST_WORD, ids=[row[1].replace(" ", "_") for row in SHARED_FIRST_WORD])
+def test_the_automatic_release_leaves_another_name_with_the_same_first_word_to_a_person(backend, roster, earlier, own):
+    from zk_add.models import DeviceUser
+
+    sessions = backend
+    other_holder, own_punch = unknown_punches(sessions, 2)
+    with sessions() as db:
+        db.scalar(select(DeviceUser)).display_name = roster
+        db.get(AttendanceEvent, other_holder).display_name = earlier
+        db.get(AttendanceEvent, own_punch).display_name = own
+        db.commit()
+    assert auto.tick() == "BATCH"
+    assert items_of(sessions, other_holder) == [("SKIPPED", "CNIC_CHOICE_REQUIRED")]
+    assert items_of(sessions, own_punch) == [("READY", None)]
+    with sessions() as db:
+        direct.advance_once(db)
+        db.commit()
+        assert db.get(AttendanceEvent, other_holder).ords_status == "BLOCKED_IDENTITY"
+        assert db.get(AttendanceEvent, own_punch).ords_status == "PENDING"
+
+
 # Status ------------------------------------------------------------------------------------
 
 

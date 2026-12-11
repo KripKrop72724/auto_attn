@@ -112,6 +112,17 @@ same day; details in `docs/attendance-release-rules.md` section 1):
   "Muhammad Usman" / "Muhammad", "Muhammad Imran Khan" / "Muhammad Khan" and
   "M.I.Khan". Measured on production on 11 Dec 2026: 8 people (44 punches)
   move from automatic to "needs your decision" (group `DECIDE`).
+* R3: a piece never runs across a space or punctuation of the shorter name. Every
+  boundary between two words of the shorter name (as `_name_words` splits it) is also a
+  boundary between two pieces; inside one written word pieces may still be cut ("MIrfan" is
+  "m" + "irfan", "MumtaAhmed" is "mumta" + "ahmed"). The plain cut-off (`compact(T)` starts
+  with `s`) is unchanged. Reason (safety check of 11 Dec 2026): run together, "Sheikh Ali"
+  is "shei" + "khali", the start of "Sheikh Khalid", so a different person with the same
+  first word was "written shorter" and released automatically. Every example above keeps its
+  answer. Now different: "Sheikh Khalid" / "Sheikh Ali", "Abdul Latif" / "Abdul Atif",
+  "Saleem Malik" / "Saleem Ali", and against ADD's own cut of today's name "Haji Ishaq" /
+  "Haji Sha" (a shift worker "Haji Shahid") and "Sheikh Hamid" / "Sheikh Ami" ("Sheikh
+  Amir").
 * A name saved with the punch while today's user has no name at all: differs
   (nothing to compare is not "the same").
 
