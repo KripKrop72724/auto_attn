@@ -1,4 +1,10 @@
-FROM node:22-alpine AS build
+# Pinned to the image the production server last built with (4 Dec 2026), so
+# its build cache covers the pnpm and package-install steps below. The server
+# cannot always reach npm: each time the node:22-alpine tag moved upstream
+# (14 Nov, 20 Nov, 11 Dec) the cache missed, corepack tried to download pnpm,
+# and the deploy failed after its hour-long backup. Move this digest only
+# together with a deploy that is known to reach npm.
+FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS build
 WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@11.7.0 --activate
 COPY apps/add_frontend/package.json apps/add_frontend/pnpm-lock.yaml ./
