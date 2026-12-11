@@ -4261,7 +4261,9 @@ IDENTITY_RELEASE_HINTS = {
         "ADD's records show another CNIC or another person for this user ID at or near the "
         "punch time, and nothing close enough to the punch says which (see "
         "other_cnics_masked, evidence_signals, record_before_ended_at and "
-        "record_after_started_at). A manual send refuses this punch."
+        "record_after_started_at). A manual send refuses this punch, unless the HR-confirmed "
+        "release is switched on and an administrator states that HR confirmed today's "
+        "terminal user made it."
     ),
     "IDENTITY_CONFLICT_UNRESOLVED": (
         "Two active terminal users have today's CNIC and the duplicate is not resolved. A "

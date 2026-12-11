@@ -113,6 +113,15 @@ def test_the_setting_is_on_by_default_and_documented():
     assert "# ADD_DIRECT_ORDS_HR_CONFIRMED_RELEASE_ALLOWED=true" in example
 
 
+def test_the_identity_evidence_report_names_the_hr_confirmed_way_out_of_a_conflict():
+    # IT reads this report for one punch; it must not say a conflict can never be sent by hand.
+    from zk_add.web import IDENTITY_RELEASE_HINTS
+
+    hint = IDENTITY_RELEASE_HINTS["PUNCH_TIME_CNIC_CONFLICT"]
+    assert "A manual send refuses this punch, unless the HR-confirmed release is switched on" in hint
+    assert "HR confirmed today's terminal user made it." in hint
+
+
 def test_a_conflict_is_shown_as_a_decision_only_hr_can_take(store):
     sessions, _connector_id, _uid = store
     event_id = conflict_event(sessions)
