@@ -9,6 +9,7 @@ import {
   hasHoldWords,
   holdGroupWords,
   holdWords,
+  serverSentence,
   type HoldGroup,
   type HoldListTarget,
   type HoldWords,
@@ -54,12 +55,6 @@ function cardWords(item: AutoReleaseSkip): HoldWords {
   if (hasHoldWords(item.code) || item.group === 'TECH') return { ...words, group: item.group }
   const group = holdGroupWords(item.group)
   return { group: item.group, title: 'Other punches of this kind', why: group.summary, todo: group.todo, action: group.action }
-}
-
-/** The server's own sentence for a code without words here; never a code written out as words. */
-function serverNote(item: AutoReleaseSkip) {
-  if (hasHoldWords(item.code) || !/\s/.test(item.reason) || !/[.!?]$/.test(item.reason)) return ''
-  return item.reason.replace(/[.!?]$/, '').replace(/\s+/g, '_').toUpperCase() === item.code ? '' : item.reason
 }
 
 const groupClass = (group: HoldGroup) => `held-group held-group-${group.toLowerCase()}`
@@ -144,7 +139,7 @@ function HeldPunchesGuide({ status, summary, retrying, retryFailure, onRetry, on
                 title={text.title}
                 why={text.why}
                 todo={text.todo}
-                note={serverNote(item)}
+                note={serverSentence(item.code, item.reason)}
                 action={words.action === 'NONE' ? null : button(group, words.actionLabel, { skip: item.code })}
               />
             )

@@ -1,0 +1,52 @@
+/* The "Send N punches to Oracle" dialog: sections with counts, long lists that scroll inside their section, and the outcome pinned beside the buttons. */
+.dialog-panel.direct-send-panel { width: min(760px, 100%); }
+.direct-send > section, .direct-send > details, .direct-send > .check-field { margin-bottom: 12px; }
+.direct-send-rules { color: var(--text-secondary); font-size: 13px; }
+.direct-send-rules summary { color: var(--accent); font-weight: 500; cursor: pointer; }
+.direct-send-rules p { margin: 8px 0 0; line-height: 1.5; }
+
+.direct-send-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+.direct-send-head strong { font-size: 14px; }
+.direct-send-head span { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+/* No overscroll containment on the inner lists: at the end of a list the wheel must go on to scroll the dialog. */
+.direct-send-list { max-height: 300px; overflow: auto; padding-right: 2px; }
+.direct-send-list > * + * { margin-top: 6px; }
+.direct-send-list .check-field { min-height: 0; align-items: flex-start; }
+.direct-send-list .check-field input { margin-top: 3px; }
+.direct-send .check-field strong { overflow-wrap: anywhere; }
+/* The one tick that changes a whole section stands apart from the ticks it changes. */
+.direct-send-all { min-height: 0; border-color: var(--accent-border); background: var(--accent-subtle); }
+.direct-send-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+/* The reasons are all in view; only a reason's own list of punches scrolls. */
+.attendance-direct-check ul.direct-send-refused { max-height: none; overflow: visible; margin: 0; padding: 0; list-style: none; }
+.direct-send-refused > li { display: grid; gap: 2px; }
+.direct-send-refused > li + li { margin-top: 10px; }
+.attendance-direct-check .direct-send-refused > li > ul { max-height: 120px; overflow: auto; margin: 2px 0 0; padding-left: 20px; }
+.direct-send .message > .button { flex: none; margin-left: auto; }
+.direct-send .message p { margin: 0 0 4px; }
+.direct-send .message p:last-child { margin-bottom: 0; }
+
+.direct-send-punches { position: relative; max-height: 288px; overflow: auto; margin-top: 8px; }
+.attendance-direct-review .direct-send-punches ul { position: relative; max-height: none; overflow: visible; margin: 0; padding: 0; list-style: none; }
+.direct-send-punches li { height: 36px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 4px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.direct-send-punches li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.direct-send-punches li small { flex: none; max-width: 50%; overflow: hidden; color: var(--positive); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.direct-send-punches li.is-skipped small { color: var(--text-secondary); }
+
+/* Stays in view while the sections scroll: what will happen, then the buttons. */
+.direct-send-footer { position: sticky; bottom: 0; z-index: 2; display: grid; gap: 10px; margin: 20px -24px -24px; padding: 12px 24px 20px; border-top: 1px solid var(--border); background: var(--surface); }
+.direct-send-footer .dialog-actions { margin-top: 0; padding-top: 0; border-top: 0; }
+.direct-send-outcome { display: grid; gap: 2px; font-size: 13px; }
+.direct-send-outcome strong { font-size: 14px; font-variant-numeric: tabular-nums; }
+.direct-send-outcome ul { max-height: 96px; overflow: auto; margin: 0; padding-left: 18px; color: var(--text-secondary); }
+.direct-send-outcome small { color: var(--text-secondary); }
+
+.direct-send-parts { display: grid; gap: 2px; margin: 0 0 8px; padding: 0; list-style: none; max-height: none !important; font-size: 13px; }
+.direct-send-parts li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 0; }
+.direct-send-parts .text-button { min-height: var(--control-height-sm, 32px); font-size: 13px; }
+.direct-send-parts .text-button[aria-pressed="true"] { color: var(--text); font-weight: 600; }
+
+@media (max-width: 520px) {
+  .direct-send-footer { margin: 20px -16px -16px; padding: 10px 16px max(12px, env(safe-area-inset-bottom)); }
+  .direct-send-punches li small { max-width: 40%; }
+}

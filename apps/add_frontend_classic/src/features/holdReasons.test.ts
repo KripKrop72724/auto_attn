@@ -8,6 +8,7 @@ import {
   HOLD_REVIEW_WORDS,
   holdGroupWords,
   holdWords,
+  serverSentence,
   type HoldGroup,
 } from './holdReasons'
 
@@ -125,6 +126,18 @@ describe('plain words for held punches', () => {
     expect(holdGroupWords('NEVER').actionLabel).toBe('Show')
     expect(holdGroupWords('WAIT').action).toBe('NONE')
     expect(holdGroupWords('nonsense' as HoldGroup).group).toBe('TECH')
+  })
+
+  it('keeps a real server sentence for a code without words, and never a code written out as words', () => {
+    expect(serverSentence('NEW_CODE', 'ADD found something it has not seen before.')).toBe('ADD found something it has not seen before.')
+    // An older ADD answers an unknown code with the code in title case.
+    expect(serverSentence('SOURCE_GONE', 'Source Gone')).toBe('')
+    expect(serverSentence('SOURCE_GONE', 'Source gone.')).toBe('')
+    expect(serverSentence('NEW_CODE', 'Unfinished')).toBe('')
+    expect(serverSentence('NEW_CODE', '')).toBe('')
+    expect(serverSentence('NEW_CODE', null)).toBe('')
+    // A code with words never needs the server's sentence.
+    expect(serverSentence('CNIC_CONFLICT', 'It is never sent by hand; confirm with HR who punched.')).toBe('')
   })
 
   it('accepts only the server group names it knows', () => {

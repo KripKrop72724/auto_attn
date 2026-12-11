@@ -224,6 +224,18 @@ export const HOLD_CODES = Object.keys(WORDS)
 /** True when the dictionary has its own words for the code (not the fallback). */
 export const hasHoldWords = (code: string | null | undefined): boolean => Boolean(code && Object.hasOwn(WORDS, code))
 
+/**
+ * A sentence the server sent for a code this dictionary has no words for,
+ * shown beside the technical-check words as a note for IT. Empty for a code
+ * that has words, and for a "sentence" that is only the code written out
+ * ("Source Changed"), which an older ADD sends.
+ */
+export function serverSentence(code: string | null | undefined, sentence: string | null | undefined): string {
+  const text = (sentence || '').trim()
+  if (hasHoldWords(code) || !/\s/.test(text) || !/[.!?]$/.test(text)) return ''
+  return text.replace(/[.!?]$/, '').replace(/\s+/g, '_').toUpperCase() === code ? '' : text
+}
+
 /** A group name the server sent, or null when it is not one of ours. */
 export const asHoldGroup = (value: unknown): HoldGroup | null => (
   typeof value === 'string' && Object.hasOwn(GROUPS, value) ? value as HoldGroup : null

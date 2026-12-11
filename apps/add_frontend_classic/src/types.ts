@@ -2025,7 +2025,11 @@ export interface HistoricalIdentityReport {
 }
 
 export type PunchTimeCnicState = 'MATCHES_CURRENT' | 'DIFFERS' | 'CONFLICT' | 'CHANGED_NEAR_PUNCH' | 'AMBIGUOUS' | 'NONE'
-export type DirectOrdsCnicChoice = 'PUNCH_TIME' | 'CURRENT'
+/**
+ * HR_CONFIRMED_CURRENT: an administrator states that HR confirmed today's terminal user made the punch.
+ * Only offered for a punch whose records show another person or CNIC, and only by hand.
+ */
+export type DirectOrdsCnicChoice = 'PUNCH_TIME' | 'CURRENT' | 'HR_CONFIRMED_CURRENT'
 /** One administrator CNIC decision, bound to the evidence the dialog showed. */
 export interface DirectOrdsCnicDecision {
   event_id: number
@@ -2082,8 +2086,12 @@ export interface DirectOrdsPreviewRow {
   cnic_choice_required: boolean
   cnic_choices: DirectOrdsCnicChoice[]
   default_cnic_choice: DirectOrdsCnicChoice | null
-  /** CHOOSE_CNIC: radio per group; CONFIRM_TODAY: an explicit tick per group. */
-  decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | null
+  /** CHOOSE_CNIC: radio per group; CONFIRM_TODAY: an explicit tick per group; CONFIRM_HR: an explicit tick per punch. */
+  decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_HR' | null
+  /** The punch can only be sent with HR_CONFIRMED_CURRENT. Absent from an older server. */
+  hr_confirmation_required?: boolean
+  /** How the name saved with the punch compares with today's name. Absent from an older server. */
+  name_check?: 'SAME' | 'SHORTER' | 'DIFFERENT' | null
   /** Rows with identical evidence share one decision; mixed evidence is one row per group. */
   decision_group?: string | null
   auto_release_at_next_snapshot: boolean
