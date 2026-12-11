@@ -1,15 +1,18 @@
 import { useQuery } from '@tanstack/react-query'
 import { api, ApiError } from '../api'
 import { queryClient } from '../data'
+import { asHoldGroup, HOLD_GROUP_ORDER, HOLD_GROUPS_FOR_A_PERSON, holdWords, type HoldGroup } from './holdReasons'
 
-// Automatic release of "Unknown identity · CNIC on synced user" punches. The
+// Automatic release of "Held · CNIC on synced user" punches. The
 // server keeps the switch, the saved backlog count and the progress totals; a
 // poll reads only those (no backlog scan), so every 10 s is cheap.
 export const AUTO_RELEASE_PATH = '/api/v2/unknown-identity-auto-release'
 export const autoReleaseQueryKey = ['unknown-identity-auto-release'] as const
 export const AUTO_RELEASE_POLL_MS = 10_000
 
-export type AutoReleaseSkip = { code: string; reason: string; count: number }
+/** One reason ADD skipped punches for; `reason` is the server's own sentence ('' from an older ADD). */
+export type AutoReleaseSkip = { code: string; reason: string; count: number; group: HoldGroup }
+export type AutoReleaseSkipGroup = { group: HoldGroup; count: number }
 export type AutoReleaseOutcome = 'STARTED' | 'ALREADY_RUNNING' | 'ALREADY_AUTOMATIC'
 
 export type AutoReleaseStatus = {
@@ -41,8 +44,14 @@ export type AutoReleaseStatus = {
     confirmed_last_hour: number
     skipped_total: number
     skipped_window_hours: number
+    /** Punches still held, by reason. Punches that reached Oracle another way are left out. */
     skipped_by_reason: AutoReleaseSkip[]
+    /** The same punches by group, in the order a person can act on them; no zero counts. */
+    skipped_groups: AutoReleaseSkipGroup[]
+    /** Punches whose automatic approval was sent, then stopped, and that Oracle has not confirmed. */
     needs_review: number
+    /** Skipped punches are checked again from this moment ("Check skipped punches again now"). */
+    retry_from: string | null
     checked_total: number
     counted_at: string | null
   }
@@ -78,6 +87,25 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
   const ready = count(progress.ready)
   const waiting = count(progress.waiting_oracle)
   const outcome = value.outcome
+  // An older ADD sends no group: the classic words know which group a code belongs to.
+  // Punches that reached Oracle another way are not waiting for anything.
+  const skips: AutoReleaseSkip[] = (Array.isArray(progress.skipped_by_reason) ? progress.skipped_by_reason : [])
+    .map(record)
+    .filter((item) => typeof item.code === 'string' && item.code)
+    .map((item) => ({
+      code: String(item.code), reason: text(item.reason) || '', count: count(item.count),
+      group: asHoldGroup(item.group) ?? holdWords(String(item.code)).group,
+    }))
+    .filter((item) => item.group !== 'DONE' && item.count > 0)
+  const sentGroups = Array.isArray(progress.skipped_groups)
+    ? new Map(progress.skipped_groups.map(record).flatMap((item): Array<[HoldGroup, number]> => {
+      const group = asHoldGroup(item.group)
+      return group ? [[group, count(item.count)]] : []
+    }))
+    : null
+  // A group the server did not count still shows when a reason of that group is listed.
+  const groupCount = (group: HoldGroup) => sentGroups?.get(group)
+    ?? skips.filter((item) => item.group === group).reduce((total, item) => total + item.count, 0)
   return {
     allowed: value.allowed !== false,
     enabled: value.enabled,
@@ -105,11 +133,10 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
       confirmed_last_hour: count(progress.confirmed_last_hour),
       skipped_total: count(progress.skipped_total),
       skipped_window_hours: maybeNumber(progress.skipped_window_hours) ?? 24,
-      skipped_by_reason: (Array.isArray(progress.skipped_by_reason) ? progress.skipped_by_reason : [])
-        .map(record)
-        .filter((item) => typeof item.code === 'string')
-        .map((item) => ({ code: String(item.code), reason: text(item.reason) || String(item.code), count: count(item.count) })),
+      skipped_by_reason: skips,
+      skipped_groups: HOLD_GROUP_ORDER.map((group) => ({ group, count: groupCount(group) })).filter((item) => item.count > 0),
       needs_review: count(progress.needs_review),
+      retry_from: text(progress.retry_from) ?? text(value.retry_from),
       checked_total: count(progress.checked_total),
       counted_at: text(progress.counted_at),
     },
@@ -190,6 +217,36 @@ export function formatDuration(minutes: number) {
 }
 
 export const punchCount = (value: number) => `${value.toLocaleString()} ${value === 1 ? 'punch' : 'punches'}`
+
+export type HeldGroupView = { group: HoldGroup; count: number; reasons: AutoReleaseSkip[] }
+export type HeldSummary = {
+  /** One entry per group that has punches, in the order a person can act on them. */
+  groups: HeldGroupView[]
+  /** Approvals that were sent, then stopped. */
+  stopped: number
+  /** Everything ADD could not release by itself: every group plus the stopped approvals. */
+  total: number
+  /** The part of it that waits for a person (not for ADD, and not kept only for the record). */
+  forPerson: number
+  /** The part a person can release right now from the send box. */
+  canRelease: number
+}
+
+/** What the panel shows under "Punches ADD could not release by itself". */
+export function heldSummary(status: AutoReleaseStatus): HeldSummary {
+  const { skipped_by_reason: skips, skipped_groups: counts, needs_review: stopped } = status.progress
+  const groups = counts.map(({ group, count: total }) => ({
+    group, count: total,
+    reasons: skips.filter((item) => item.group === group).sort((left, right) => right.count - left.count || left.code.localeCompare(right.code)),
+  }))
+  const sum = (wanted: HoldGroup[]) => groups.filter((item) => wanted.includes(item.group)).reduce((total, item) => total + item.count, 0)
+  return {
+    groups, stopped,
+    total: groups.reduce((total, item) => total + item.count, 0) + stopped,
+    forPerson: sum(HOLD_GROUPS_FOR_A_PERSON) + stopped,
+    canRelease: sum(['DECIDE']),
+  }
+}
 
 /** What is still to release: the server's estimate, else the raw held count. */
 export const remainingOf = (status: AutoReleaseStatus) => status.backlog.remaining_estimate ?? status.backlog.count

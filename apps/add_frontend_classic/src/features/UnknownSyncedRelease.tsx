@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError } from '../api'
 import { idempotency } from '../App'
-import { humanizeStatus } from '../status'
 import { UnknownIdentityAutoRelease } from './UnknownIdentityAutoRelease'
-import type { HoldListTarget } from './holdReasons'
+import { holdWords, type HoldListTarget } from './holdReasons'
 
 export type UnknownSyncedSummary = {
   count: number
@@ -26,23 +25,19 @@ const retryable = (failure: unknown) => failure instanceof ApiError &&
   (failure.code === 'ADD_BUSY' || [502, 503, 504].includes(failure.status))
 const pause = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds))
 const punches = (value: number) => `${value.toLocaleString()} ${value === 1 ? 'punch' : 'punches'}`
-const SKIP_TEXT: Record<string, string> = {
-  CNIC_CHOICE_REQUIRED: 'need a CNIC decision',
-  CNIC_CONFLICT: 'another CNIC or person on record',
-  PUNCH_TIME_CNIC_HELD_BY_OTHER: 'punch-time CNIC held by another user',
-  IDENTITY_CONFLICT_UNRESOLVED: 'duplicate CNIC not resolved',
-  CLOCK_INVALID: 'invalid terminal clock',
-  TIME_IMPOSSIBLE: 'impossible punch time',
-  INVALID_EVENT_UID: 'older punch ID needs repair',
-  ALREADY_CONFIRMED: 'already in Oracle',
-  ALREADY_DELIVERING: 'already being delivered',
-  UNKNOWN_USER: 'terminal user not found',
-  CNIC_MISSING: 'synced user has no CNIC',
+/** Skipped punches by reason, in the same words as the panel; codes that read the same are one line. */
+export function skippedLines(reasons: Record<string, number>) {
+  const lines = new Map<string, { count: number; todo: string }>()
+  for (const [code, value] of Object.entries(reasons)) {
+    const words = holdWords(code)
+    lines.set(words.title, { count: (lines.get(words.title)?.count ?? 0) + value, todo: words.todo })
+  }
+  return [...lines].map(([title, line]) => ({ title, ...line }))
 }
-const skipLabel = (code: string) => SKIP_TEXT[code] || humanizeStatus(code).toLowerCase()
 
 /**
- * One click lists every held "Unknown identity · CNIC on synced user" punch.
+ * One click lists every "Held · CNIC on synced user" punch: held, no CNIC
+ * saved with it, and the one synced user of its user ID has a CNIC today.
  * Releasing all of them is server-side (the automatic release switch, or its
  * one-shot "Release all now"); a manual selection is still sent from here. No
  * reason or password: ADD's direct send checks still run per punch, and
@@ -52,7 +47,7 @@ const skipLabel = (code: string) => SKIP_TEXT[code] || humanizeStatus(code).toLo
  * counts. The heavy live filter (and its count) runs only when the operator
  * turns the filter on.
  */
-export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelection, refresh, toast }: {
+export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelection, refresh, toast, onShowPunches }: {
   active: boolean; onToggle: () => void; selectedIds: number[]; clearSelection: () => void; refresh: () => void;
   toast?: { notice: (message: string) => void; error: (message: string) => void };
   /** A panel button asks the ledger to list the punches of one reason. */
@@ -107,21 +102,24 @@ export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelec
   }
 
   const count = summary?.count ?? 0
-  return <section className={`attendance-unknown-synced ${active ? 'is-active' : ''}`} aria-label="Unknown identity with a CNIC on the synced user">
+  return <section className={`attendance-unknown-synced ${active ? 'is-active' : ''}`} aria-label="Held punches with a CNIC on the synced user">
     <div className="attendance-unknown-synced-bar">
       <button className={`button ${active ? 'primary' : 'secondary'}`} type="button" aria-pressed={active} onClick={onToggle}>
-        Unknown identity · CNIC on synced user{active && <span className="attendance-unknown-synced-count">{summary ? count.toLocaleString() : '…'}</span>}
+        Held · CNIC on synced user{active && <span className="attendance-unknown-synced-count">{summary ? count.toLocaleString() : '…'}</span>}
       </button>
       {active && (selectedIds.length > 0 || progress) && <div className="attendance-direct-actions">
         <button className="button secondary" type="button" disabled={Boolean(progress)} onClick={() => void release(selectedIds)}>{progress ? `Releasing ${progress.done.toLocaleString()} of ${progress.total.toLocaleString()}…` : `Release ${punches(selectedIds.length)} selected`}</button>
       </div>}
     </div>
     {active && summary && summary.devices.length > 0 && <p className="attendance-unknown-synced-devices">{summary.devices.slice(0, 8).map((device) => `${device.display_name}: ${device.count.toLocaleString()}`).join(' · ')}{summary.devices.length > 8 ? ` · and ${summary.devices.length - 8} more devices` : ''}</p>}
-    <UnknownIdentityAutoRelease toast={toast} onChanged={refresh} />
+    <UnknownIdentityAutoRelease toast={toast} onChanged={refresh} onShowPunches={onShowPunches} />
     {error && <p className="message pattern-blocked" role="alert">{error}</p>}
     {outcome && <div className="attendance-direct-progress" role="status" aria-live="polite">
-      <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> queued for Oracle</span><span><strong>{outcome.skipped.toLocaleString()}</strong> skipped</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> already released</span>}</div>
-      {outcome.skipped > 0 && <p>Skipped punches stay held: {Object.entries(outcome.reasons).map(([code, value]) => `${punches(value)} ${skipLabel(code)}`).join('; ')}. Use "Send to ORDS" on a punch to decide it.</p>}
+      <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> queued for Oracle</span><span><strong>{outcome.skipped.toLocaleString()}</strong> skipped</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> left out: already released, or no longer held this way</span>}</div>
+      {outcome.skipped > 0 && <>
+        <p>Skipped punches are safe in ADD and stay held. Why, and what to do now:</p>
+        <ul>{skippedLines(outcome.reasons).map((line) => <li key={line.title}><strong>{punches(line.count)} · {line.title}.</strong> {line.todo}</li>)}</ul>
+      </>}
       {outcome.failed && <p className="attention-copy">Stopped: {outcome.failed} Punches sent before this stay queued.</p>}
     </div>}
   </section>
