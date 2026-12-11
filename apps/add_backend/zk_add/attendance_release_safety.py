@@ -358,14 +358,20 @@ def _common_letters(word: str) -> int:
     return next((len(common) for common in _NAME_COMMON_STARTS if word.startswith(common)), 0)
 
 
-def _written_shorter(words: list[str], short: str) -> bool:
-    """``short`` is the longer name cut off, or made of the starts of its words in order.
+def _written_shorter(words: list[str], short_words: list[str]) -> bool:
+    """``short_words`` are the longer name cut off, or made of the starts of its words in order.
 
     Only letters inside words of the longer name that are not common name
     words count towards ``NAME_MIN_LETTERS``. "Sohail Af" is "Sohail Afzal"
     cut off; "Muhammad A" is not known to be "Muhammad Aslam" rather than
     "Muhammad Asif".
+
+    A piece never runs across a space or mark between two words of the
+    shorter name: "Sheikh Ali" run together is "shei" + "khali", the start of
+    "Sheikh Khalid", but "Ali" is not the start of "Khalid". Inside one written
+    word pieces may still be cut ("MIrfan" is "m" + "irfan").
     """
+    short = "".join(short_words)
     if len(short) < NAME_MIN_LETTERS:
         return False
     common = [_common_letters(word) for word in words]
@@ -380,6 +386,10 @@ def _written_shorter(words: list[str], short: str) -> bool:
         return telling >= NAME_MIN_LETTERS
     if len(words) > NAME_MAX_WORDS or len(short) > NAME_MAX_SHORT_LETTERS:
         return False
+    # For each letter of ``short``: where the written word it is in ends. A piece ends there at the latest.
+    word_end: list[int] = []
+    for written in short_words:
+        word_end.extend([len(word_end) + len(written)] * len(written))
     failed: set[tuple[int, int, bool]] = set()
 
     def fits(position: int, first_word: int, long_piece: bool) -> bool:
@@ -389,11 +399,12 @@ def _written_shorter(words: list[str], short: str) -> bool:
         state = (position, first_word, long_piece)
         if state in failed:
             return False
+        end = word_end[position]
         for index in range(first_word, len(words)):
             word = words[index]
             size = 0
             while (
-                size < len(word) and position + size < len(short)
+                size < len(word) and position + size < end
                 and word[size] == short[position + size]
             ):
                 size += 1
@@ -453,8 +464,8 @@ def name_check(saved: str | None, current: str | None, *, current_cnic: str | No
         # A digit that is not a CNIC at the end ("Ali Khan 2") tells two people apart.
         return NAME_DIFFERENT
     longer, shorter = (
-        (saved_words, current_compact) if len(saved_compact) >= len(current_compact)
-        else (current_words, saved_compact)
+        (saved_words, current_words) if len(saved_compact) >= len(current_compact)
+        else (current_words, saved_words)
     )
     return NAME_SHORTER if _written_shorter(longer, shorter) else NAME_DIFFERENT
 

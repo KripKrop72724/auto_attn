@@ -55,7 +55,15 @@ The steps, in this order:
    can be cut into pieces that each start a different word of the longer name,
    in order, words may be skipped, and at least one piece has 4 letters that
    count (`Muhammad Imran Khan` / `Imran`, `Muhammad Irfan` / `MIrfan`,
-   `Mumtaz Ahmed` / `MumtaAhmed`).
+   `Mumtaz Ahmed` / `MumtaAhmed`). A piece never runs across a space or
+   punctuation of the shorter name: each written word of it is cut into pieces
+   of its own (added after the safety check of 11 Dec 2026). Run together,
+   `Sheikh Ali` is `shei` + `khali`, the start of `Sheikh Khalid`; that piece
+   takes the end of one written word and the start of the next, so the two are
+   `DIFFERENT`. The same for `Abdul Latif` / `Abdul Atif` (`abdu` + `latif`),
+   `Saleem Malik` / `Saleem Ali`, and against ADD's own cut of today's name:
+   `Haji Ishaq` / `Haji Sha` (a shift worker `Haji Shahid`), `Sheikh Hamid` /
+   `Sheikh Ami` (`Sheikh Amir`).
 
    Which letters count (added after the review of 11 Dec 2026, agreed by the
    owner the same day). Only letters inside words of the longer name that are
@@ -99,7 +107,11 @@ Known limits of step 7, accepted with the rule: a name that only starts
 another one cannot be told from a name the terminal cut off, so `Zahida` /
 `Zahid`, `Abdullah` / `Abdul`, `Shahzad Ali` / `Shah` and `Imran Ali` /
 `Imran` are `SHORTER` (`Abdullah` and `Shahzad` are not common words, so all
-their letters count). The list of common words is a judgement: a word not in
+their letters count). Inside one written word pieces may still be cut
+anywhere (that is how `MIrfan` and `MumtaAhmed` are recognised), so a shorter
+name typed with no space at all is still matched piece by piece: `SheikhAli`
+is `SHORTER` than `Sheikh Khalid`, while `Sheikh Ali` is not. The list of
+common words is a judgement: a word not in
 it (a common given name) still counts. The name is soft evidence only: any
 record of another CNIC or person at or near the punch time still refuses the
 send whatever the names say.
