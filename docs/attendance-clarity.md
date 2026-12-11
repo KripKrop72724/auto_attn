@@ -10,7 +10,7 @@ code to the intent and say so in your report; do not silently pick another name.
 1. No hiding of CNICs anywhere in ADD (done in the foundation commit this release starts from).
 2. Attendance page: filters that are exact and combine in every useful way, several
    devices at once, fast search with intelligent suggestions, and a much better, fluid screen.
-3. Punches like "Rao Junaid-366022369253" (CNIC now on the synced user) must be released
+3. Punches like "Ali Raza-900001234567" (CNIC now on the synced user) must be released
    automatically, and every held punch of that kind must be recognised and released.
 4. "Why N punches were skipped" must be understandable to a layman: why a punch is held and
    what to do now.
@@ -27,8 +27,8 @@ code to the intent and say so in your report; do not silently pick another name.
   because `unknown_synced_cnic_expression()` required an empty `display_name`.
   All are punch-time state `NONE` (no CNIC on record at punch time; the CNIC was added
   later). 22,588 are LF-ZONE-MIRPUR-01 history (Hikvision), Sep 2024 to Nov 2026.
-* The owner's case: saved name "Rao Junaid-366022369253" (12 digits: the machine name field
-  cut the CNIC), today's user "Rao Junaid" with CNIC 36602-2369253-x. Two blockers:
+* The owner's case: saved name "Ali Raza-900001234567" (12 digits: the machine name field
+  cut the CNIC), today's user "Ali Raza" with CNIC 90000-1234567-x. Two blockers:
   (a) never selected (named punch), (b) `names_differ` says the names differ, so even if
   selected the automation would not decide.
 * How the saved name compares with today's name for those 310 people (punch counts):
@@ -73,7 +73,7 @@ False (same person) when any of these holds, else True:
 * R1 equal after today's normalisation (unchanged), or equal letters once spaces and
   punctuation are removed ("Rashid Mehmood" / "rashidmehmood").
 * R2 CNIC digits in the name: a trailing run of 6 or more digits, with or without a
-  separator before it ("Rao Junaid-366022369253", "asif3740512345671", "Asif 37405-1234567-1";
+  separator before it ("Ali Raza-900001234567", "asif3740512345671", "Asif 37405-1234567-1";
   an "S" shift marker before the digits is allowed), is removed from each name before
   comparing. Safety condition: let `d` be the digits removed from a name. When
   `current_cnic` is known and `current_cnic` does not start with `d[:13]`, the names

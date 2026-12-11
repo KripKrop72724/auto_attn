@@ -959,27 +959,27 @@ describe('Live attendance workspace', () => {
       direct_ords_identity: { eligible: true, cnic_source: 'SYNCED_USER', exclusion: null, current_cnic },
     })
     const rows = [
-      synced(1, '36602-2369253-9', '259'),
+      synced(1, '90000-1234567-1', '259'),
       // 13 plain digits are shown the same way.
-      synced(2, '3660223692539', '260'),
+      synced(2, '9000012345671', '260'),
       // No CNIC named (null, or a dashboard that does not send the field): the line without a number.
       synced(3, null, '261'),
       synced(4, undefined, '262'),
       // A CNIC saved with the punch is the one shown; the synced user's is not added to it.
-      event({ id: 5, event_uid: 'saved-5', user_id: '263', direct_ords_identity: { eligible: true, cnic_source: 'SAVED_PUNCH', exclusion: null, current_cnic: '36602-2369253-9' } }),
+      event({ id: 5, event_uid: 'saved-5', user_id: '263', direct_ords_identity: { eligible: true, cnic_source: 'SAVED_PUNCH', exclusion: null, current_cnic: '90000-1234567-1' } }),
       // No synced user at all: today's CNIC is not offered as this punch's.
       event({ id: 6, event_uid: 'unlinked-6', user_id: '264', display_name: null, cnic_masked: null, cnic: null, direct_ords_identity: { eligible: false, cnic_source: null, exclusion: 'UNKNOWN_USER', current_cnic: null } }),
     ]
     vi.stubGlobal('fetch', vi.fn(async () => response({ rows, next_cursor: null })))
     render(<AttendanceView {...attendanceProps} />)
     await screen.findAllByRole('article', { name: /Unknown identity, Check in/i })
-    expect(screen.getByText('User 259 · CNIC 36602-2369253-9 on synced user')).toBeTruthy()
-    expect(screen.getByText('User 260 · CNIC 36602-2369253-9 on synced user')).toBeTruthy()
+    expect(screen.getByText('User 259 · CNIC 90000-1234567-1 on synced user')).toBeTruthy()
+    expect(screen.getByText('User 260 · CNIC 90000-1234567-1 on synced user')).toBeTruthy()
     expect(screen.getByText('User 261 · CNIC on synced user')).toBeTruthy()
     expect(screen.getByText('User 262 · CNIC on synced user')).toBeTruthy()
     const saved = screen.getByRole('article', { name: /Ayesha Khan, Check in/i })
     expect(within(saved).getByText('35202-1234567-1')).toBeTruthy()
-    expect(saved.textContent).not.toContain('36602-2369253-9')
+    expect(saved.textContent).not.toContain('90000-1234567-1')
     expect(screen.getByText('User 264 · CNIC not linked to punch')).toBeTruthy()
     // Nothing on the page is starred.
     expect(document.body.textContent).not.toContain('*')
@@ -987,22 +987,22 @@ describe('Live attendance workspace', () => {
 
   it('shows the CNIC saved with a punch in full, whether it came dashed or as 13 digits', async () => {
     const rows = [
-      event({ id: 1, event_uid: 'dashed', display_name: 'Dashed Employee', cnic_masked: '36602-2369253-9', cnic: '3660223692539' }),
-      event({ id: 2, event_uid: 'plain', display_name: 'Plain Employee', cnic_masked: '3660223692540' }),
+      event({ id: 1, event_uid: 'dashed', display_name: 'Dashed Employee', cnic_masked: '90000-1234567-1', cnic: '9000012345671' }),
+      event({ id: 2, event_uid: 'plain', display_name: 'Plain Employee', cnic_masked: '9000012345682' }),
       // An older dashboard still sends stars: they are shown as they came.
       event({ id: 3, event_uid: 'starred', display_name: 'Starred Employee', cnic_masked: '*****-****254-1' }),
     ]
     vi.stubGlobal('fetch', vi.fn(async () => response({ rows, next_cursor: null })))
     render(<AttendanceView {...attendanceProps} />)
-    expect(within(await screen.findByRole('article', { name: /Dashed Employee/i })).getByText('36602-2369253-9')).toBeTruthy()
-    expect(within(screen.getByRole('article', { name: /Plain Employee/i })).getByText('36602-2369254-0')).toBeTruthy()
+    expect(within(await screen.findByRole('article', { name: /Dashed Employee/i })).getByText('90000-1234567-1')).toBeTruthy()
+    expect(within(screen.getByRole('article', { name: /Plain Employee/i })).getByText('90000-1234568-2')).toBeTruthy()
     expect(within(screen.getByRole('article', { name: /Starred Employee/i })).getByText('*****-****254-1')).toBeTruthy()
   })
 
   it('names other CNICs on record in full, and keeps the word for one that cannot be read', () => {
     const base = { evidence_signals: [], identity_conflict_code: null, punch_display_name: null } as unknown as DirectOrdsPreviewRow
-    expect(evidenceText({ ...base, other_cnics_masked: ['36602-2369253-9', '3660223692540', 'unreadable'] }))
-      .toBe('other CNIC on record: 36602-2369253-9, 36602-2369254-0, unreadable')
+    expect(evidenceText({ ...base, other_cnics_masked: ['90000-1234567-1', '9000012345682', 'unreadable'] }))
+      .toBe('other CNIC on record: 90000-1234567-1, 90000-1234568-2, unreadable')
     // An older dashboard still sends stars: they are passed on as they came.
     expect(evidenceText({ ...base, other_cnics_masked: ['*****-****254-1'] })).toBe('other CNIC on record: *****-****254-1')
     expect(evidenceText({ ...base, other_cnics_masked: [] })).toBe('')

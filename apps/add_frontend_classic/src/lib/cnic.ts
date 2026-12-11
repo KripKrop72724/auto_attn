@@ -1,10 +1,10 @@
 // CNICs are shown in full everywhere in the dashboard. The server sends them
-// as `36602-2369253-9`; an older server may still send stars, and one list can
+// as `90000-1234567-1`; an older server may still send stars, and one list can
 // carry the word "unreadable" for a damaged record.
 
 /**
- * A CNIC the way it is shown: `3660223692539` or `36602-2369253-9` becomes
- * `36602-2369253-9`. Anything that is not exactly 13 digits (stars from an
+ * A CNIC the way it is shown: `9000012345671` or `90000-1234567-1` becomes
+ * `90000-1234567-1`. Anything that is not exactly 13 digits (stars from an
  * older server, "unreadable") is returned as it came; nothing gives ''.
  */
 export const formatCnic = (value: string | null | undefined): string => {
@@ -15,6 +15,6 @@ export const formatCnic = (value: string | null | undefined): string => {
 
 /**
  * Only the digits of a CNIC, the way it is written at the end of a terminal
- * name and sent to the server (`36602-2369253-9` gives `3660223692539`).
+ * name and sent to the server (`90000-1234567-1` gives `9000012345671`).
  */
 export const cnicDigitsOf = (value: string | null | undefined): string => (value || '').replace(/\D/g, '')

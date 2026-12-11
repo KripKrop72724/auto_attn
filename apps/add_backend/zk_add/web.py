@@ -6785,7 +6785,7 @@ def serialize_user(
         "user_id": row.user_id,
         "display_name": row.display_name,
         # Both are the full CNIC. "cnic_masked" keeps its old name so every
-        # screen that prints it shows the number as written (36602-2369253-9);
+        # screen that prints it shows the number as written (90000-1234567-1);
         # "cnic" is the 13 plain digits for the terminal-name preview.
         "cnic_masked": format_cnic(cnic),
         "cnic": cnic,

@@ -13,7 +13,7 @@ const device = {
 const queueRow = (overrides: Partial<AttendanceReleaseQueueRow> = {}): AttendanceReleaseQueueRow => ({
   connector_id: device.connector_id, device_id: device.device_id, device_name: device.display_name,
   user_key: '11111111-1111-4111-8111-111111111111', row_version: 3, display_name: 'Dr Farzana',
-  user_id: '1007', uid: '7', cnic_masked: '36602-2369253-9', eligible: true, lock_reason: null, lock_reasons: [],
+  user_id: '1007', uid: '7', cnic_masked: '90000-1234567-1', eligible: true, lock_reason: null, lock_reasons: [],
   source_current: true, active_release_job_id: null,
   counts: { ordinary_blocked: 1, identity_reuse: 0, eligible: 1, locked: 0, in_progress: 0 },
   first_event_at: '2026-08-12T08:00:00Z', last_event_at: '2026-08-12T09:00:00Z', ...overrides,
@@ -63,20 +63,20 @@ describe('Attendance release review', () => {
     const fetchMock = stubQueue([
       queueRow(),
       // 13 plain digits are shown the same way.
-      queueRow({ user_key: '22222222-2222-4222-8222-222222222222', user_id: '1008', uid: '8', display_name: 'Plain Digits', cnic_masked: '3660223692540' }),
+      queueRow({ user_key: '22222222-2222-4222-8222-222222222222', user_id: '1008', uid: '8', display_name: 'Plain Digits', cnic_masked: '9000012345682' }),
       // An older dashboard still sends stars: they are shown as they came.
       queueRow({ user_key: '33333333-3333-4333-8333-333333333333', user_id: '1009', uid: '9', display_name: 'Older Server', cnic_masked: '*****-****254-1' }),
-    ], '3660223692539')
+    ], '9000012345671')
     view()
     const first = (await screen.findByText('Dr Farzana')).closest('article') as HTMLElement
-    expect(within(first).getByText('User 1007 · UID 7 · 36602-2369253-9')).toBeTruthy()
-    expect(screen.getByText('User 1008 · UID 8 · 36602-2369254-0')).toBeTruthy()
+    expect(within(first).getByText('User 1007 · UID 7 · 90000-1234567-1')).toBeTruthy()
+    expect(screen.getByText('User 1008 · UID 8 · 90000-1234568-2')).toBeTruthy()
     expect(screen.getByText('User 1009 · UID 9 · *****-****254-1')).toBeTruthy()
 
     fireEvent.click(within(first).getByRole('button', { name: 'Review punches' }))
-    expect(await screen.findByText('User 1007 · UID 7 · 36602-2369253-9 · SLICTOWER · 3rd Floor')).toBeTruthy()
+    expect(await screen.findByText('User 1007 · UID 7 · 90000-1234567-1 · SLICTOWER · 3rd Floor')).toBeTruthy()
     // The CNIC is on screen only: it is not put into an address.
-    expect(fetchMock.mock.calls.some(([input]) => /3660223692539|36602-2369253-9/.test(String(input)))).toBe(false)
+    expect(fetchMock.mock.calls.some(([input]) => /9000012345671|90000-1234567-1/.test(String(input)))).toBe(false)
   })
 
   it('says a CNIC is missing, or cannot be read, in plain words', async () => {

@@ -57,7 +57,7 @@ def mask_cnic(value: str | None) -> str | None:
 
 
 def format_cnic(value: str | None) -> str | None:
-    """The full CNIC as an operator reads it: 36602-2369253-9.
+    """The full CNIC as an operator reads it: 90000-1234567-1.
 
     The owner's rule is that the dashboard hides no CNIC from a signed-in
     operator.  None still means "no CNIC": never an empty string, because the

@@ -1521,7 +1521,7 @@ export interface DeviceUser {
   uid: string
   user_id: string
   display_name: string
-  /** The saved CNIC in full, as written (36602-2369253-9). The field keeps its old name. */
+  /** The saved CNIC in full, as written (90000-1234567-1). The field keeps its old name. */
   cnic_masked: string | null
   /** The same CNIC as 13 plain digits, the way a terminal name ends. Absent from an older server. */
   cnic?: string | null
@@ -1557,7 +1557,7 @@ export interface PeopleSearchRow {
   division?: string | null
   is_spare?: boolean
   display_name?: string | null
-  /** The person's CNIC in full (36602-2369253-9); null when none is saved. Absent from an older server. */
+  /** The person's CNIC in full (90000-1234567-1); null when none is saved. Absent from an older server. */
   cnic?: string | null
   needs?: string[]
 }
@@ -2182,7 +2182,7 @@ export interface AttendanceEvent {
     cnic_source: 'SAVED_PUNCH' | 'SYNCED_USER' | null
     /**
      * Today's CNIC of the one active synced terminal user, in full
-     * (36602-2369253-9), so a punch with no CNIC of its own can show it.
+     * (90000-1234567-1), so a punch with no CNIC of its own can show it.
      * Null when there is no such user or CNIC; absent from an older server.
      */
     current_cnic?: string | null
@@ -2220,7 +2220,7 @@ export interface AttendanceEvent {
   uid: string | null
   user_id: string
   display_name: string | null
-  /** The CNIC saved with the punch, in full, as written (36602-2369253-9). The field keeps its old name. */
+  /** The CNIC saved with the punch, in full, as written (90000-1234567-1). The field keeps its old name. */
   cnic_masked: string | null
   /** The same CNIC as 13 plain digits. Absent from an older server. */
   cnic?: string | null
