@@ -4,6 +4,10 @@
 // send dialog, so the same reason never reads three different ways. The codes
 // are the skip and exclusion codes ADD's direct send checks answer with; the
 // groups match attendance_hold_reasons.py on the server.
+//
+// Wording rules: a short title, one sentence for why the punch is held and one
+// sentence for what to do now. No code names and no technical words: say
+// punch, machine, ADD, Oracle, HR and the Users page.
 
 export type HoldGroup = 'DECIDE' | 'HR' | 'FIX' | 'WAIT' | 'NEVER' | 'TECH' | 'DONE'
 export type HoldAction = 'SHOW_PUNCHES' | 'OPEN_USERS' | 'NONE'
@@ -39,41 +43,44 @@ export interface HoldListTarget {
 /** The order groups are shown in: what a person can act on first. */
 export const HOLD_GROUP_ORDER: HoldGroup[] = ['DECIDE', 'HR', 'FIX', 'TECH', 'NEVER', 'WAIT']
 
+/** The groups where a punch waits for a person, not for ADD. */
+export const HOLD_GROUPS_FOR_A_PERSON: HoldGroup[] = ['DECIDE', 'HR', 'FIX', 'TECH']
+
 const GROUPS: Record<HoldGroup, HoldGroupWords> = {
   DECIDE: {
     group: 'DECIDE', title: 'You can release these now',
-    summary: 'ADD did not pick a CNIC by itself for these punches.',
-    todo: 'Open them, check the names, select all and send.',
+    summary: 'ADD did not choose a CNIC by itself for these punches.',
+    todo: 'Open them, check the names, press Select all in the send box and send them.',
     action: 'SHOW_PUNCHES', actionLabel: 'Review and release these',
   },
   HR: {
     group: 'HR', title: 'Ask HR who punched, then release',
-    summary: 'ADD\'s records show another person or CNIC on this user ID around the punch.',
-    todo: 'Ask HR who punched. Then open them, tick "HR confirmed" and send.',
+    summary: 'ADD\'s records show another person or another CNIC on the same user ID around the punch.',
+    todo: 'Ask HR who punched, then open them, tick "HR confirmed" and send them.',
     action: 'SHOW_PUNCHES', actionLabel: 'Show these punches',
   },
   FIX: {
-    group: 'FIX', title: 'Fix the person in Users first',
-    summary: 'The person on the machine is missing a CNIC or shares one with someone else.',
-    todo: 'Correct the person in Users. ADD then sends these punches by itself.',
+    group: 'FIX', title: 'Fix the person on the Users page first',
+    summary: 'The person on the machine has no CNIC, or shares a CNIC with someone else.',
+    todo: 'Correct the person on the Users page; ADD then sends these punches by itself.',
     action: 'SHOW_PUNCHES', actionLabel: 'Show these punches',
   },
   TECH: {
     group: 'TECH', title: 'Needs a technical check',
     summary: 'ADD could not read everything it needs to be sure about these punches.',
-    todo: 'Tell IT. The punches stay saved in ADD.',
-    action: 'SHOW_PUNCHES', actionLabel: 'Show these punches',
+    todo: 'Tell IT; the punches stay saved in ADD.',
+    action: 'SHOW_PUNCHES', actionLabel: 'Show',
   },
   NEVER: {
-    group: 'NEVER', title: 'Cannot be sent',
-    summary: 'These punches have a wrong time or a number Oracle refuses.',
-    todo: 'Nothing to release. They are kept for the record.',
+    group: 'NEVER', title: 'Can never be sent',
+    summary: 'These punches have a wrong time, or a punch number Oracle refuses.',
+    todo: 'Nothing to release; they are kept in ADD for the record.',
     action: 'SHOW_PUNCHES', actionLabel: 'Show',
   },
   WAIT: {
     group: 'WAIT', title: 'Nothing to do',
     summary: 'Something changed while ADD was checking these punches.',
-    todo: 'ADD checks them again by itself.',
+    todo: 'Nothing to do: ADD checks them again by itself.',
     action: 'NONE', actionLabel: 'Show',
   },
   DONE: {
@@ -88,78 +95,123 @@ const word = (group: HoldGroup, title: string, why: string, todo: string, action
   { group, title, why, todo, action }
 )
 
+const AGAIN = 'Nothing to do: ADD checks it again by itself.'
+const TELL_IT = 'Tell IT; the punch stays saved in ADD.'
+const SEND_AGAIN = 'Open the punch and send it again; if it cannot be ticked, tell IT.'
+const CLOCK = 'Nothing to release; tell IT so the clock of the machine is corrected.'
+
+const stopped = word('TECH', 'Sent, then stopped',
+  'ADD started sending this punch, then the details of the person changed, so it stopped and kept the punch.', SEND_AGAIN)
+const oracleDiffers = word('TECH', 'Oracle has this punch with other details',
+  'Oracle already holds this punch with details that are different from ADD.',
+  'Ask IT to compare the Oracle record with ADD before anything is sent again.')
+const oracleRefused = word('TECH', 'Oracle refused the punch',
+  'Oracle answered that it cannot accept this punch.', TELL_IT)
+const oldNumber = word('TECH', 'Old punch number needs repair',
+  'This punch has an old kind of number, and ADD could not match it to one record in Oracle.',
+  'Tell IT; the punch is kept in ADD for repair.')
+
 const WORDS: Record<string, HoldWords> = {
+  // You can release these now.
   CNIC_CHOICE_REQUIRED: word('DECIDE', 'Needs your OK on the CNIC',
-    'ADD has no saved record of who had this user ID on the day of the punch, so it did not pick a CNIC by itself.',
-    'Check the name, then select the punches and send them with today\'s CNIC.'),
-  PUNCH_TIME_CNIC_HELD_BY_OTHER: word('DECIDE', 'The old CNIC now belongs to another user',
-    'The CNIC this user ID had on the day of the punch is on a different user today.',
-    'Ask HR who punched. Then open the punch, choose the CNIC and send.'),
-  CNIC_CONFLICT: word('HR', 'Another person or CNIC appears on this user ID',
-    'Around the time of the punch, ADD\'s records show a different CNIC or a different person on this user ID.',
-    'Ask HR who punched. If it was today\'s person, tick "HR confirmed" and send.'),
-  IDENTITY_CONFLICT_UNRESOLVED: word('FIX', 'Two users have the same CNIC',
-    'Two users on the same machine share one CNIC, so ADD cannot tell whose punch it is.',
-    'Open Users for that machine and correct the CNIC, or confirm they are the same person.', 'OPEN_USERS'),
+    'ADD cannot prove by itself who used this user ID on the day of the punch, so it did not choose a CNIC.',
+    'Open these punches, check the names, press Select all in the send box and send them.'),
+  PUNCH_TIME_CNIC_HELD_BY_OTHER: word('DECIDE', 'The old CNIC is now on another person',
+    'On the day of the punch this user ID had a CNIC that another person on the machine has today.',
+    'Ask HR who punched, then open the punch, choose the right CNIC and send it.'),
+
+  // Ask HR who punched.
+  CNIC_CONFLICT: word('HR', 'Another person or CNIC shows on this user ID',
+    'Around the time of the punch, ADD\'s records show another CNIC or another person on this user ID.',
+    'Ask HR who punched; if it was today\'s person, open the punches, tick "HR confirmed" and send them.'),
+
+  // Fix the person first.
+  IDENTITY_CONFLICT_UNRESOLVED: word('FIX', 'Two people have the same CNIC',
+    'Two people on the same machine have one CNIC, so ADD cannot tell whose punch it is.',
+    'On the Users page, correct the CNIC or confirm they are the same person; ADD then sends the punches by itself.', 'OPEN_USERS'),
   CNIC_MISSING: word('FIX', 'The person has no CNIC',
     'The person on the machine has no CNIC that ADD can read.',
-    'Add the CNIC in Users. ADD then sends these punches by itself.', 'OPEN_USERS'),
+    'Add the CNIC on the Users page; ADD then sends the punches by itself.', 'OPEN_USERS'),
   UNKNOWN_USER: word('FIX', 'The person is not on the machine',
-    'This user ID is not on the machine now, so ADD does not know whose punch it is.',
-    'Add the person again on the machine or in Users.', 'OPEN_USERS'),
+    'This user ID is not on the machine now, or two people share it, so ADD does not know whose punch it is.',
+    'Add the person again on the machine or on the Users page; ADD then sends the punches by itself.', 'OPEN_USERS'),
+
+  // Nothing to do: ADD tries again by itself.
   SOURCE_CHANGED: word('WAIT', 'Changed while ADD was checking',
-    'The punch or the person\'s details changed between the check and the send.',
-    'Nothing to do. ADD checks it again by itself.', 'NONE'),
+    'The punch or the details of the person changed between the check and the send.', AGAIN, 'NONE'),
   CNIC_CHOICE_STALE: word('WAIT', 'Changed while ADD was checking',
-    'ADD\'s records for this punch changed after the check.',
-    'Nothing to do. ADD checks it again by itself.', 'NONE'),
+    'ADD\'s records for this punch changed after the check.', AGAIN, 'NONE'),
   AUTO_RELEASE_PENDING: word('WAIT', 'ADD is about to send it',
-    'ADD\'s normal check will release this punch at the next user sync.',
-    'Nothing to do.', 'NONE'),
+    'ADD\'s normal check sends this punch after the next user sync from the machine.',
+    'Nothing to do: it goes by itself, normally within 15 minutes.', 'NONE'),
   ALREADY_DELIVERING: word('WAIT', 'On its way to Oracle',
-    'This punch is being sent to Oracle now.',
+    'This punch is being sent to Oracle right now.',
     'Nothing to do.', 'NONE'),
   TERMINAL_NEWEST_RECORD_UNCONFIRMED: word('WAIT', 'The machine has not confirmed this punch yet',
-    'It was read from the machine\'s newest record, which may not be final.',
-    'Nothing to do. ADD sends it once the machine confirms it.', 'NONE'),
-  PUNCH_TIME_CNIC_DIFFERS: word('WAIT', 'Changed while ADD was checking',
-    'New information about this user ID arrived after the check.',
-    'Nothing to do. ADD checks it again by itself.', 'NONE'),
+    'It is the newest punch read from the machine, and the machine may still change it.',
+    'Nothing to do: ADD sends it once the machine confirms it.', 'NONE'),
+  PUNCH_TIME_CNIC_DIFFERS: word('WAIT', 'New information arrived',
+    'After ADD approved this punch, new information about this user ID arrived, so ADD stopped to be safe.', AGAIN, 'NONE'),
+
+  // Can never be sent.
   CLOCK_INVALID: word('NEVER', 'Wrong time on the machine',
-    'The machine clock was wrong, so the punch time cannot be true.',
-    'Nothing to release. Tell IT so the machine clock is fixed.'),
+    'The clock of the machine was wrong, so the time of the punch cannot be trusted.', CLOCK),
   TIME_IMPOSSIBLE: word('NEVER', 'Impossible punch time',
-    'The punch time is before 2010 or later than the moment it was read.',
-    'Nothing to release. Tell IT so the machine clock is fixed.'),
+    'The punch time is impossible: it is before 2010, or later than the moment ADD read it.', CLOCK),
   INVALID_EVENT_UID: word('NEVER', 'Old punch number Oracle cannot accept',
     'This punch has an old kind of number that Oracle refuses.',
-    'Nothing to do here. It is kept for IT to repair.'),
-  SUPERSEDED: word('DONE', 'Already sent', 'A later approval sent this punch.', 'Nothing to do.', 'NONE'),
+    'Nothing to do here; the punch is kept in ADD for IT to repair.'),
+
+  // Already handled another way.
+  SUPERSEDED: word('DONE', 'Already sent', 'A later approval by a person sent this punch.', 'Nothing to do.', 'NONE'),
   AUTO_RELEASED: word('DONE', 'Already sent', 'ADD\'s normal check sent this punch.', 'Nothing to do.', 'NONE'),
-  ALREADY_CONFIRMED: word('DONE', 'Already sent', 'Oracle already has this punch.', 'Nothing to do.', 'NONE'),
+  ALREADY_CONFIRMED: word('DONE', 'Already in Oracle', 'Oracle already has this punch.', 'Nothing to do.', 'NONE'),
+
+  // Needs a technical check.
   PREVIOUS_POST_UNCERTAIN: word('TECH', 'May already be in Oracle under another person',
     'An earlier try may have reached Oracle with a different CNIC.',
-    'Ask IT to check the Oracle record first.'),
+    'Ask IT to check the Oracle record before anything is sent again.'),
   PUNCH_TIME_RECORDS_TOO_MANY: word('TECH', 'Too many records to check',
-    'ADD holds too many records for this user ID at the punch time to check them all.',
-    'Tell IT. The punch stays saved.'),
+    'ADD holds too many records for this user ID around the punch time to check them all.', TELL_IT),
   PUNCH_TIME_CNIC_UNREADABLE: word('TECH', 'A saved CNIC cannot be read',
-    'ADD cannot read the CNIC it saved for the punch time.',
-    'Tell IT. The punch stays saved.'),
+    'ADD cannot read the CNIC it saved for the time of the punch.', TELL_IT),
   PUNCH_TIME_NAME_MISSING: word('TECH', 'No name for the CNIC',
-    'ADD has no name for the CNIC it saved for the punch time.',
-    'Tell IT. The punch stays saved.'),
-  SOURCE_MISSING: word('TECH', 'The machine record is missing',
-    'ADD no longer has the machine this punch came from.',
-    'Tell IT. The punch stays saved.'),
+    'ADD has no name for the CNIC it saved for the time of the punch.', TELL_IT),
+  SOURCE_MISSING: word('TECH', 'The machine is missing in ADD',
+    'ADD no longer has the machine this punch came from.', TELL_IT),
+  UNKNOWN: word('TECH', 'No reason was saved',
+    'ADD skipped this punch and did not save why.', TELL_IT),
+
+  // An approval that was sent, then stopped. ADD records these with the
+  // state the punch went back to, or with what Oracle answered.
+  APPROVAL_PAYLOAD_UNREADABLE: word('TECH', 'The saved approval cannot be read',
+    'ADD cannot read the approval it saved for this punch.', SEND_AGAIN),
+  BLOCKED_IDENTITY: stopped,
+  WAITING_FOR_SNAPSHOT: stopped,
+  EVIDENCE_CHANGED: oracleDiffers,
+  ORACLE_CONFLICT: oracleDiffers,
+  QUARANTINED_IDENTITY_CONFLICT: oracleDiffers,
+  ORACLE_REJECTED: oracleRefused,
+  QUARANTINED_ORDS_REJECTED: oracleRefused,
+  LEGACY_SOURCE_MISSING: oldNumber,
+  LEGACY_SOURCE_CONFLICT: oldNumber,
+  LEGACY_SOURCE_AMBIGUOUS: oldNumber,
+  QUARANTINED_INVALID_DEVICE_TIME: word('TECH', 'Stopped for a wrong punch time',
+    'ADD stopped this punch because its time cannot be right.',
+    'Tell IT so the clock of the machine is checked.'),
+  QUARANTINED_MISSING_TERMINAL_PROVENANCE: word('TECH', 'ADD is not sure which machine it came from',
+    'ADD could not confirm which machine recorded this punch.', TELL_IT),
+  QUARANTINED_IDENTITY_REUSE: word('TECH', 'The user ID may belong to another person now',
+    'ADD saw signs that this user ID was given to a different person.',
+    'Ask HR who used this user ID on that day, then tell IT.'),
 }
 
 const FALLBACK: HoldWords = word('TECH', 'Needs a technical check',
-  'ADD could not be sure about this punch.', 'Tell IT. The punch stays saved.')
+  'ADD could not be sure about this punch.', TELL_IT)
 
 /** Words for one skip / exclusion code; unknown codes get the technical-check words. */
 export function holdWords(code: string | null | undefined): HoldWords {
-  return (code && WORDS[code]) || FALLBACK
+  return (code && Object.hasOwn(WORDS, code) && WORDS[code]) || FALLBACK
 }
 
 export function holdGroupWords(group: HoldGroup): HoldGroupWords {
@@ -168,3 +220,18 @@ export function holdGroupWords(group: HoldGroup): HoldGroupWords {
 
 /** Every code this dictionary has its own words for. */
 export const HOLD_CODES = Object.keys(WORDS)
+
+/** True when the dictionary has its own words for the code (not the fallback). */
+export const hasHoldWords = (code: string | null | undefined): boolean => Boolean(code && Object.hasOwn(WORDS, code))
+
+/** A group name the server sent, or null when it is not one of ours. */
+export const asHoldGroup = (value: unknown): HoldGroup | null => (
+  typeof value === 'string' && Object.hasOwn(GROUPS, value) ? value as HoldGroup : null
+)
+
+/** The automatic approval that was sent, then stopped: its own card in the panel. */
+export const HOLD_REVIEW_WORDS: { title: string; why: string; todo: string } = {
+  title: 'Sent, then stopped',
+  why: 'ADD started sending these punches, then something changed or Oracle answered differently, so it stopped.',
+  todo: 'Open them; if a punch can be ticked, send it again, and if not, tell IT.',
+}
