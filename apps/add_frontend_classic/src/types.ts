@@ -2078,6 +2078,8 @@ export interface DirectOrdsPreviewRow {
   punch_display_name?: string | null
   /** Full CNICs of anyone else ADD's records show at or near the punch time; "unreadable" for a damaged record. */
   other_cnics_masked?: string[]
+  /** Names ADD kept of other people on record for this user ID whose CNIC it never had. Absent from an older server. */
+  unknown_holder_names?: string[]
   evidence_signals?: PunchTimeEvidenceSignal[]
   current_cnic_masked: string | null
   uid_matches_current: boolean
@@ -2191,6 +2193,14 @@ export interface AttendanceEvent {
     punch_time_cnic?: PunchTimeCnicState | null
     /** The send dialog must ask which CNIC to use; ADD never picks today's by user ID alone. */
     cnic_choice_required?: boolean
+    /**
+     * Another person or CNIC is on record, and this ADD offers the "HR confirmed"
+     * release: the punch can be ticked, and is sent only with HR's word. Absent
+     * from an older server, and false when that release is switched off.
+     */
+    hr_confirmation_required?: boolean
+    /** Today's name of the one active synced machine user. Absent from an older server. */
+    current_name?: string | null
   } | null
   id: number
   event_uid: string

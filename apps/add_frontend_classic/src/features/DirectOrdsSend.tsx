@@ -122,6 +122,9 @@ export function hrEvidence(row: DirectOrdsPreviewRow): string[] {
     .map((value) => (value === 'unreadable' ? 'a CNIC that ADD cannot read' : formatCnic(value)))
     .filter((value) => value && value !== atPunch)
   if (others.length) lines.push(`${others.length === 1 ? 'Another CNIC' : 'Other CNICs'} on this user ID around the punch: ${others.join(', ')}.`)
+  // People on record without a CNIC have no CNIC to show: their names are all ADD has of them.
+  const unnamed = (row.unknown_holder_names || []).map((name) => name.trim()).filter(Boolean)
+  if (unnamed.length) lines.push(`${unnamed.length === 1 ? 'Another person' : 'Other people'} on this user ID around the punch, with no CNIC in ADD: ${unnamed.join(', ')}.`)
   if (row.punch_display_name) lines.push(`Name saved with the punch: ${row.punch_display_name}.`)
   // The record after the punch can be today's CNIC or another one, and ADD does not say which here:
   // the sentence names the record, never whose it is. ADD's first record of the user ID is that same record.

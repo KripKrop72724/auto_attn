@@ -42,7 +42,7 @@ export function skippedLines(reasons: Record<string, number>, options?: HoldWord
  * Releasing all of them is server-side (the automatic release switch, or its
  * one-shot "Release all now"); a manual selection is still sent from here. No
  * reason or password: ADD's direct send checks still run per punch, and
- * anything that needs a person stays held for the per-punch "Send to ORDS".
+ * anything that needs a person stays held for the per-punch "Send to Oracle".
  *
  * The switch and its progress always show: they read only the worker's saved
  * counts. The heavy live filter (and its count) runs only when the operator

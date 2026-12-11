@@ -816,6 +816,16 @@ describe('automatic release helpers', () => {
     expect(conflict('It is never sent by hand; confirm with HR who punched.')).toBe(false)
     expect(conflict('Ask HR who punched, then send the punch by hand and tick that HR confirmed it.')).toBe(true)
     expect(conflict(null)).toBe(true)
+    // ADD's own flag wins over the sentence, also when no conflict is listed at all.
+    const flagged = (allowed: unknown, reason?: string) => (normalizeAutoReleaseStatus({
+      ...status(), hr_confirmed_release_allowed: allowed, progress: {
+        ...status().progress, skipped_by_reason: reason ? [{ code: 'CNIC_CONFLICT', reason, count: 4, group: 'HR' }] : [],
+      },
+    }) as AutoReleaseStatus).hr_release
+    expect(flagged(false)).toBe(false)
+    expect(flagged(false, 'Ask HR who punched, then send the punch by hand and tick that HR confirmed it.')).toBe(false)
+    expect(flagged(true, 'It cannot be sent from ADD; ask HR who punched and give the answer to IT.')).toBe(true)
+    expect(flagged('no')).toBe(true)
 
     const base = status()
     const older = normalizeAutoReleaseStatus({ ...base, retry_from: '2026-11-05T13:00:00Z', progress: {

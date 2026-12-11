@@ -702,13 +702,14 @@ describe('Attendance page: where the page is after the list changes', () => {
       let reads = 0
       server({ list: () => { reads += 1; return page(many(length, reads === 1 ? 1000 : 1002), 1) } })
       const view = render(<AttendanceView {...props} />)
-      await screen.findByRole('article', { name: /Person 1000,/ })
+      // A virtual list of 200 and more rows renders slowly on a busy machine: wait longer than the default second.
+      await screen.findByRole('article', { name: /Person 1000,/ }, { timeout: 10_000 })
       TopOfList.scrolledAway()
       view.rerender(<AttendanceView {...props} revision={1} />)
-      const show = await screen.findByRole('button', { name: /2 new events · Show newest/ })
+      const show = await screen.findByRole('button', { name: /2 new events · Show newest/ }, { timeout: 10_000 })
       scrolled.mockClear()
       fireEvent.click(show)
-      expect(await screen.findByRole('article', { name: /Person 1002,/ })).toBeTruthy()
+      expect(await screen.findByRole('article', { name: /Person 1002,/ }, { timeout: 10_000 })).toBeTruthy()
       // The scroll is asked for once the new rows are in the page, on the marker above the first row.
       expect(scrolled).toHaveBeenCalledTimes(1)
       expect((scrolled.mock.contexts[0] as HTMLElement).className).toBe('attendance-top-sentinel')

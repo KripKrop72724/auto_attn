@@ -112,9 +112,12 @@ export function rowHold(row: AttendanceEvent): RowHold | null {
   if (!isHeld(row)) return null
   const hint = row.direct_ords_identity
   // Sent by a newer server for a punch whose records show another person or
-  // CNIC: it can be ticked, but only with HR's word. The send hints are typed
-  // with the send dialog; this one field is read here without widening them.
-  const askHr = Boolean((hint as { hr_confirmation_required?: boolean } | null | undefined)?.hr_confirmation_required)
+  // CNIC: it can be ticked, but only with HR's word.
+  const askHr = Boolean(hint?.hr_confirmation_required)
+  // The send check still refuses such a punch outright: this ADD does not offer
+  // the "HR confirmed" release (it is switched off, or the ADD is older), so the
+  // line must not tell anyone to tick it.
+  const options = hint?.exclusion === 'CNIC_CONFLICT' ? { hrRelease: false } : undefined
   const known = row.auto_release?.code || hint?.exclusion || (askHr ? 'CNIC_CONFLICT' : null)
   const code = known || (hint?.cnic_choice_required ? 'CNIC_CHOICE_REQUIRED' : null)
   if (!code) {
@@ -126,7 +129,7 @@ export function rowHold(row: AttendanceEvent): RowHold | null {
     const fallback = holdWords(row.ords_status.startsWith('QUARANTINED') ? row.ords_status : null)
     return { code: row.ords_status, words: fallback, why: fallback.why, todo: fallback.todo }
   }
-  const words = holdWords(code)
+  const words = holdWords(code, options)
   if (words.group === 'DONE') return null
   // The general words say ADD has no record for the day of the punch. When it
   // has one and the CNIC changed, say that instead.

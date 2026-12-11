@@ -80,8 +80,16 @@ describe('attendance row rules', () => {
     expect(rowHold(changed)?.code).toBe('CNIC_CHOICE_REQUIRED')
     expect(rowHold(changed)?.why).toMatch(/changed near the time of this punch/)
     // Only an HR-confirmed send is open: the line says to ask HR, not to check the name.
-    const askHr = heldRow({ direct_ords_identity: { ...hint({ cnic_choice_required: true }), hr_confirmation_required: true } as AttendanceEvent['direct_ords_identity'] })
-    expect(rowHold(askHr)).toMatchObject({ code: 'CNIC_CONFLICT', why: holdWords('CNIC_CONFLICT').why })
+    const askHr = heldRow({ direct_ords_identity: hint({ cnic_choice_required: true, hr_confirmation_required: true }) })
+    expect(rowHold(askHr)).toMatchObject({ code: 'CNIC_CONFLICT', why: holdWords('CNIC_CONFLICT').why, todo: holdWords('CNIC_CONFLICT').todo })
+    expect(rowHold(askHr)?.todo).toMatch(/HR confirmed/)
+    // The send check still refuses the conflict (that release is switched off, or an older ADD):
+    // the line never tells anyone to tick "HR confirmed", whoever named the reason first.
+    const refused = hint({ eligible: false, exclusion: 'CNIC_CONFLICT' })
+    const notHere = holdWords('CNIC_CONFLICT', { hrRelease: false })
+    expect(rowHold(heldRow({ direct_ords_identity: refused }))).toMatchObject({ code: 'CNIC_CONFLICT', todo: notHere.todo })
+    expect(rowHold(heldRow({ auto_release: { status: 'SKIPPED', code: 'CNIC_CONFLICT', group: 'HR' }, direct_ords_identity: refused }))?.todo).toBe(notHere.todo)
+    expect(notHere.todo).not.toMatch(/HR confirmed/)
     // A reason no dictionary knows still gets words.
     expect(rowHold(heldRow({ auto_release: { status: 'NEEDS_REVIEW', code: 'SOMETHING_NEW' } }))?.words.group).toBe('TECH')
   })

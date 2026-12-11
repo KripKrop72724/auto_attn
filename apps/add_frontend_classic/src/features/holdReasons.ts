@@ -112,6 +112,7 @@ const word = (group: HoldGroup, title: string, why: string, todo: string, action
 
 const AGAIN = 'Nothing to do: ADD checks it again by itself.'
 const TELL_IT = 'Tell IT; the punch stays saved in ADD.'
+const TRY_LATER = 'Nothing to do now: ADD tries it again later; tell IT if it stays here.'
 const SEND_AGAIN = 'Open the punch and send it again; if it cannot be ticked, tell IT.'
 const CLOCK = 'Nothing to release; tell IT so the clock of the machine is corrected.'
 
@@ -159,9 +160,9 @@ const WORDS: Record<string, HoldWords> = {
   AUTO_RELEASE_PENDING: word('WAIT', 'ADD is about to send it',
     'ADD\'s normal check sends this punch the next time it reads the people from the machine.',
     'Nothing to do: it goes by itself, normally within 15 minutes.', 'NONE'),
-  ALREADY_DELIVERING: word('WAIT', 'On its way to Oracle',
-    'This punch is being sent to Oracle right now.',
-    'Nothing to do.', 'NONE'),
+  ALREADY_DELIVERING: word('WAIT', 'Another approval has this punch',
+    'Another approval already has this punch: it may be on its way to Oracle, or that approval has not finished yet.',
+    AGAIN, 'NONE'),
   TERMINAL_NEWEST_RECORD_UNCONFIRMED: word('WAIT', 'The machine has not confirmed this punch yet',
     'It is the newest punch read from the machine, and the machine may still change it.',
     'Nothing to do: ADD sends it once the machine confirms it.', 'NONE'),
@@ -194,6 +195,13 @@ const WORDS: Record<string, HoldWords> = {
     'ADD has no name for the CNIC it saved for the time of the punch.', TELL_IT),
   SOURCE_MISSING: word('TECH', 'The machine is missing in ADD',
     'ADD no longer has the machine this punch came from.', TELL_IT),
+  // Saved by the automatic release itself: its own check of the punch stopped on an error,
+  // or a reason that normally clears by itself did not clear after several checks.
+  CHECK_FAILED: word('TECH', 'ADD could not finish the check',
+    'An unexpected error stopped ADD while it was checking this punch.', TRY_LATER),
+  STILL_WAITING: word('TECH', 'Still waiting after several checks',
+    'ADD checked this punch several times and each time it was still waiting for something that normally clears by itself.',
+    TRY_LATER),
   UNKNOWN: word('TECH', 'No reason was saved',
     'ADD skipped this punch and did not save why.', TELL_IT),
 

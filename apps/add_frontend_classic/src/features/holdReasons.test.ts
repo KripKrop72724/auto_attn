@@ -27,6 +27,8 @@ const CONTRACT: Record<HoldGroup, string[]> = {
   TECH: [
     'PREVIOUS_POST_UNCERTAIN', 'PUNCH_TIME_RECORDS_TOO_MANY', 'PUNCH_TIME_CNIC_UNREADABLE',
     'PUNCH_TIME_NAME_MISSING', 'SOURCE_MISSING',
+    // Saved by the automatic release itself (attendance_hold_reasons.CHECK_FAILED / STILL_WAITING).
+    'CHECK_FAILED', 'STILL_WAITING',
   ],
 }
 // Codes the server has no group for, so it files them under the technical check:

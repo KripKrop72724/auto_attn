@@ -283,6 +283,11 @@ describe('decisions before a send', () => {
     for (const line of lines) expect(line).not.toMatch(/terminal|UID|evidence|snapshot|[A-Z]{3,}_[A-Z]/)
     expect(hrEvidence(hrPunch(2, '301', 'Nadia Farooq', { other_cnics_masked: [], evidence_signals: [] })))
       .toEqual(["ADD's records show another person or another CNIC on this user ID around the punch."])
+    // A person on record whose CNIC ADD never had is named, so HR can be asked about them too.
+    expect(hrEvidence(hrPunch(3, '301', 'Nadia Farooq', { other_cnics_masked: [], evidence_signals: [], unknown_holder_names: ['Bushra Anjum', 'name not kept'] })))
+      .toEqual(['Other people on this user ID around the punch, with no CNIC in ADD: Bushra Anjum, name not kept.'])
+    expect(hrEvidence(hrPunch(4, '301', 'Nadia Farooq', { other_cnics_masked: [OTHER], unknown_holder_names: [' Bushra Anjum '] })))
+      .toContain('Another person on this user ID around the punch, with no CNIC in ADD: Bushra Anjum.')
   })
 
   it('never says whose record follows the punch: for an HR punch it can be another CNIC', () => {

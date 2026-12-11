@@ -71,8 +71,9 @@ export type AutoReleaseStatus = {
   server_time: string | null
   /**
    * This ADD offers the "HR confirmed" release for a punch with another person
-   * or CNIC on record. False when ADD's own sentence for that reason says the
-   * punch cannot be sent from ADD (the option is off, or an older ADD).
+   * or CNIC on record: ADD's `hr_confirmed_release_allowed`. An older ADD does
+   * not send it; there it is false when ADD's own sentence for that reason says
+   * the punch cannot be sent from ADD.
    */
   hr_release: boolean
   outcome?: AutoReleaseOutcome
@@ -160,7 +161,10 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
     last_error_code: text(value.last_error_code),
     last_error_at: text(value.last_error_at),
     server_time: text(value.server_time),
-    hr_release: hrReleaseOffered(skips.find((item) => item.code === 'CNIC_CONFLICT')?.reason),
+    // ADD says so itself (hr_confirmed_release_allowed); an older ADD only through its sentence for the reason.
+    hr_release: typeof value.hr_confirmed_release_allowed === 'boolean'
+      ? value.hr_confirmed_release_allowed
+      : hrReleaseOffered(skips.find((item) => item.code === 'CNIC_CONFLICT')?.reason),
     outcome: outcome === 'STARTED' || outcome === 'ALREADY_RUNNING' || outcome === 'ALREADY_AUTOMATIC' ? outcome : undefined,
   }
 }
