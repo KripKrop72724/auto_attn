@@ -7,26 +7,99 @@
 .attendance-live-state.is-live i, .status-dot.live { background: var(--positive-solid); box-shadow: 0 0 0 3px rgba(23, 178, 106, .16); }
 .attendance-live-state.is-paused { color: var(--warning); }
 .attendance-live-state.is-paused i { background: var(--warning-solid); }
-.attendance-metrics { margin-bottom: 20px; }
 .attendance-feed-header { align-items: center; }
 
-.attendance-primary-filters { display: grid; grid-template-columns: minmax(240px, 1fr) minmax(180px, .45fr) auto auto; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
-.attendance-primary-filters label { margin: 0; }
-.attendance-range { justify-self: start; }
-.attendance-advanced { position: relative; }
-.attendance-advanced > summary { min-height: var(--control-height); display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); color: var(--text); background: var(--surface); box-shadow: var(--shadow-xs); list-style: none; font-size: 14px; font-weight: 500; white-space: nowrap; }
-.attendance-advanced > summary:hover { background: var(--surface-hover); }
-.attendance-advanced[open] > summary { border-color: var(--accent-border); color: var(--accent); background: var(--accent-subtle); }
-.attendance-advanced > summary::-webkit-details-marker { display: none; }
-.attendance-advanced > summary svg { width: 16px; height: 16px; }
-.attendance-advanced > summary span { min-width: 20px; height: 20px; display: inline-grid; place-items: center; padding: 0 6px; border-radius: var(--radius-full); color: #fff; background: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; }
-.attendance-advanced-body { position: absolute; z-index: 26; top: calc(100% + 8px); right: 0; width: min(640px, calc(100vw - 340px)); max-height: calc(100dvh - var(--app-header-height) - 32px); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); animation: popover-enter var(--motion-content) var(--ease-corporate); }
-.attendance-advanced-body > header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; padding: 12px 12px 12px 16px; border-bottom: 1px solid var(--border); }
-.attendance-advanced-body > header h3 { margin: 0; font-size: 15px; }
-.attendance-advanced-grid { min-height: 0; flex: 1 1 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; overflow-y: auto; padding: 16px; }
-/* The feed panel clips for its rounded corners; let the open filter popover escape it. */
-.attendance-feed-panel:has(.attendance-advanced[open]) { overflow: visible; }
-.attendance-advanced-grid label { display: grid; gap: 6px; margin: 0; color: var(--text); font-size: 13px; font-weight: 500; }
+/* Filter bar: stays under the app header while the list scrolls. The panel clips (not scrolls), so sticky still works. */
+.attendance-sticky { position: sticky; z-index: 9; top: var(--app-header-height); border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
+.attendance-filter-top { height: 0; }
+.attendance-filter-bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; padding: 12px 16px; }
+.attendance-search { flex: 1 1 200px; min-width: 0; }
+.attendance-search-field input { padding-right: 40px; }
+.attendance-search-clear, .attendance-search-key { position: absolute; top: 50%; right: 8px; transform: translateY(-50%); }
+.attendance-search-clear { width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 0; border-radius: var(--radius-xs); color: var(--text-tertiary); background: transparent; transition: color var(--motion-control) var(--ease-corporate), background-color var(--motion-control) var(--ease-corporate); }
+.attendance-search-clear:hover { color: var(--text); background: var(--surface-sunken); }
+.attendance-search-clear svg { width: 14px; height: 14px; }
+.attendance-search-key { min-width: 20px; padding: 1px 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-xs); color: var(--text-tertiary); background: var(--surface-subtle); font-size: 11px; line-height: 1.5; text-align: center; pointer-events: none; }
+.attendance-search-hint { margin: 4px 2px 0; color: var(--text-secondary); font-size: 12px; }
+.attendance-search-hint:empty { display: none; }
+.attendance-suggest { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); }
+.attendance-suggest [role="listbox"] { min-height: 0; overflow-y: auto; padding: 4px; transition: opacity var(--motion-control) var(--ease-corporate); }
+.attendance-suggest [role="listbox"]:empty { display: none; }
+.attendance-suggest [role="listbox"][aria-busy="true"] { opacity: .7; }
+.attendance-suggest-heading { padding: 8px 10px 4px; color: var(--text-tertiary); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.attendance-suggest-option { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--radius-sm); cursor: pointer; }
+/* The same ring the app's other pickers use: the tint alone is too faint to see. */
+.attendance-suggest-option.is-active { background: var(--accent-subtle); box-shadow: inset 0 0 0 2px var(--brand); }
+.attendance-suggest-option > svg { width: 16px; height: 16px; color: var(--text-tertiary); }
+.attendance-suggest-option strong, .attendance-suggest-option small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attendance-suggest-option strong { font-size: 14px; font-weight: 500; }
+.attendance-suggest-option small { color: var(--text-tertiary); font-size: 12px; }
+.attendance-suggest-cnic { font-variant-numeric: tabular-nums; }
+.attendance-suggest-hint, .attendance-suggest-empty, .attendance-suggest-foot { margin: 0; padding: 8px 14px; color: var(--text-secondary); font-size: 12px; }
+.attendance-suggest-hint { border-bottom: 1px solid var(--border); color: var(--text); background: var(--surface-subtle); }
+.attendance-suggest-foot { border-top: 1px solid var(--border); color: var(--text-tertiary); background: var(--surface-subtle); }
+
+.attendance-machines { flex: 0 1 170px; min-width: 150px; }
+.attendance-machines-trigger { width: 100%; justify-content: flex-start; }
+.attendance-machines-trigger.has-value { border-color: var(--accent-border); color: var(--accent); }
+.attendance-machines-summary { min-width: 0; flex: 1; overflow: hidden; text-align: left; text-overflow: ellipsis; }
+.attendance-caret { transform: rotate(90deg); color: var(--text-tertiary); }
+.attendance-range { flex: none; max-width: 100%; }
+/* Pushed to the end of its row, so its panel opens from the same side when the bar wraps. */
+.attendance-filters-trigger { flex: none; margin-left: auto; }
+.attendance-filter-count { min-width: 20px; height: 20px; display: inline-grid; place-items: center; padding: 0 6px; border-radius: var(--radius-full); color: var(--surface); background: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; }
+.attendance-custom-range { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; animation: popover-enter var(--motion-content) var(--ease-corporate); }
+.attendance-custom-range label { display: grid; gap: 4px; margin: 0; color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.attendance-custom-range input { width: auto; min-width: 200px; }
+.attendance-custom-range .field-error { flex: 1 1 100%; margin: 0; }
+
+/* Popovers are portalled next to the dialogs, so the clipped panel never cuts them. */
+.attendance-popover { display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); }
+.attendance-popover:focus { outline: none; }
+.attendance-popover > header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 12px 12px 16px; border-bottom: 1px solid var(--border); }
+.attendance-popover > header h3 { margin: 0; font-size: 15px; }
+.attendance-popover > footer { flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); background: var(--surface-subtle); }
+.attendance-filter-groups { min-height: 0; flex: 1 1 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 12px; overflow: hidden auto; padding: 16px; }
+.attendance-filter-groups > .attendance-filter-note { grid-column: 1 / -1; margin: 0; }
+/* Short groups sit side by side; the pills of a group wrap instead of scrolling inside the panel. */
+.attendance-filter-groups > .attendance-status-filter.is-compact { grid-column: auto; }
+.attendance-filter-groups .attendance-status-filter > div { max-height: none; overflow: visible; }
+.attendance-technical { margin-top: 10px; }
+.attendance-technical > summary { color: var(--accent); font-size: 12px; font-weight: 500; }
+.attendance-technical > div { display: flex; flex-wrap: wrap; gap: 6px; max-height: 150px; overflow: auto; margin-top: 8px; }
+.attendance-machines-panel > header { display: grid; grid-template-columns: minmax(0, 1fr); align-items: stretch; justify-content: stretch; gap: 8px; padding: 12px; }
+.attendance-machines-panel .segmented-control { width: 100%; }
+.attendance-machines-panel .segmented-control button { flex: 1; justify-content: center; }
+.attendance-machines-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.attendance-machines-actions .text-button { min-height: 28px; font-size: 13px; }
+.attendance-machines-note { margin: 0; color: var(--text-tertiary); font-size: 12px; }
+.attendance-machines-list { min-height: 0; flex: 1 1 auto; max-height: min(50dvh, 420px); overflow-y: auto; padding: 4px 8px 8px; }
+.attendance-machines-list fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.attendance-machines-list legend { position: sticky; z-index: 1; top: 0; width: 100%; padding: 8px 6px 4px; color: var(--text-tertiary); background: var(--surface); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.attendance-machines-list label { min-height: 36px; display: flex; align-items: center; gap: 10px; padding: 4px 8px; border-radius: var(--radius-sm); font-size: 14px; cursor: pointer; transition: background-color var(--motion-control) var(--ease-corporate); }
+.attendance-machines-list label:hover { background: var(--surface-hover); }
+.attendance-machines-list label.is-ticked { color: var(--accent); background: var(--accent-subtle); }
+.attendance-machines-list label span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attendance-machines-list label small { color: var(--text-tertiary); }
+.attendance-machines-panel > footer { justify-content: space-between; }
+.attendance-machines-spares { display: inline-flex; align-items: center; gap: 8px; margin: 0; color: var(--text-secondary); font-size: 13px; cursor: pointer; }
+
+/* What is in force: the count, one chip per filter, and one line for choices that cannot work together. */
+.attendance-chips { border-bottom: 1px solid var(--border); background: var(--surface); animation: popover-enter var(--motion-content) var(--ease-corporate); }
+.attendance-chip-bar { min-height: 48px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 16px; }
+.attendance-match-count { margin-right: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.attendance-match-count:empty { display: none; }
+.attendance-chip { min-height: 28px; max-width: 100%; display: inline-flex; align-items: center; gap: 2px; padding: 0 2px 0 10px; border: 1px solid var(--accent-border); border-radius: var(--radius-full); color: var(--accent); background: var(--accent-subtle); font-size: 12px; font-weight: 500; }
+.attendance-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attendance-chip > button { width: 22px; height: 22px; display: grid; flex: none; place-items: center; padding: 0; border: 0; border-radius: 50%; color: inherit; background: transparent; transition: background-color var(--motion-control) var(--ease-corporate); }
+.attendance-chip > button:hover { background: var(--accent-muted); }
+.attendance-chip > button svg { width: 12px; height: 12px; }
+.attendance-chip-bar .text-button { min-height: 28px; margin-left: auto; font-size: 13px; }
+.attendance-filter-note { display: flex; align-items: flex-start; gap: 8px; margin: 0 16px 10px; padding: 8px 12px; border: 1px solid var(--warning-border); border-radius: var(--radius-sm); color: var(--text); background: var(--warning-subtle); font-size: 13px; }
+.attendance-filter-note svg { width: 16px; height: 16px; margin-top: 1px; color: var(--warning); }
+.attendance-new-events { position: absolute; z-index: 1; top: calc(100% + 10px); left: 50%; min-height: 36px; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; border: 0; border-radius: var(--radius-full); color: var(--surface); background: var(--accent); box-shadow: var(--shadow-md); font-size: 13px; font-weight: 500; white-space: nowrap; transform: translateX(-50%); animation: popover-enter var(--motion-content) var(--ease-corporate); }
+.attendance-new-events svg { width: 16px; height: 16px; }
+
 .attendance-status-filter { grid-column: 1 / -1; min-width: 0; margin: 0; padding: 10px 12px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); }
 .attendance-status-filter legend { padding: 0 4px; color: var(--text); font-size: 13px; font-weight: 500; }
 .attendance-status-filter > div { display: flex; flex-wrap: wrap; gap: 6px; max-height: 150px; overflow: auto; }
@@ -34,13 +107,19 @@
 .attendance-status-filter label:has(input:checked) { border-color: var(--accent-border); color: var(--accent); background: var(--accent-subtle); }
 .attendance-status-filter input { width: 14px; height: 14px; }
 .attendance-status-filter small { color: var(--text-tertiary); }
+/* What each choice means, in words on the page: a tooltip cannot be read on a phone or with the keyboard. */
+.attendance-choice-hints { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 16px; margin: 8px 0 0; padding: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.45; list-style: none; }
+.attendance-choice-hints strong { color: var(--text); font-weight: 500; }
+.attendance-status-filter.is-compact .attendance-choice-hints { grid-template-columns: minmax(0, 1fr); }
 .attendance-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .attendance-pagination label { display: inline-flex; align-items: center; gap: 8px; margin: 0; color: var(--text-secondary); font-size: 13px; }
 .attendance-pagination select { width: auto; min-width: 80px; }
-.attendance-advanced-body > footer { flex: 0 0 auto; display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--surface-subtle); }
-.attendance-top-sentinel { height: 1px; }
-.attendance-new-events { position: sticky; z-index: 8; top: calc(var(--app-header-height) + 12px); min-height: 36px; display: flex; align-items: center; justify-content: center; gap: 8px; margin: 10px auto; padding: 0 14px; border: 0; border-radius: var(--radius-full); color: #fff; background: var(--accent); box-shadow: var(--shadow-md); font-size: 13px; font-weight: 500; }
-.attendance-new-events svg { width: 16px; height: 16px; }
+/* The bar that follows the scroll covers what is under it. "Show newest" stops the list below the bar, and so
+   does a control the keyboard reaches above the screen: its focus ring is never behind the bar. The page sets the
+   height, and itself moves a control that takes focus while already under the bar (a browser leaves it there). */
+.attendance-top-sentinel { height: 1px; scroll-margin-top: var(--attendance-sticky-height, 0px); }
+.attendance-event-list :is(input, button, a, summary), .attendance-pagination :is(select, button) { scroll-margin-top: calc(var(--attendance-sticky-height, 0px) + 12px); }
+.attendance-search-paused { flex: 1 1 100%; margin: 0; color: var(--text-secondary); font-size: 13px; }
 
 .attendance-direct-send { border-bottom: 1px solid var(--border); background: var(--surface); transition: background-color var(--motion-content) var(--ease-corporate); }
 .attendance-direct-send.has-selection { background: var(--accent-subtle); }
@@ -85,17 +164,44 @@
 
 /* Zero track minimums: the columns share the width and never push delivery status or Details out of the clipped panel. */
 .attendance-event-head, .attendance-event { display: grid; grid-template-columns: 24px minmax(0, 1.15fr) minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, .7fr) minmax(0, .9fr) 32px; align-items: center; gap: 16px; }
-/* The filter chips also appear before the Users screen (which defines them) has loaded. */
-.attendance-feed-panel .active-filter-bar { min-height: 48px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
-.attendance-feed-panel .active-filter-bar > span { margin-right: 4px; color: var(--text-tertiary); font-size: 12px; }
-.attendance-feed-panel .active-filter-bar > button:not(.text-button) { min-height: 28px; display: inline-flex; align-items: center; gap: 6px; padding: 0 8px 0 10px; border: 1px solid var(--accent-border); border-radius: var(--radius-full); color: var(--accent); background: var(--accent-subtle); font-size: 12px; font-weight: 500; }
-.attendance-feed-panel .active-filter-bar > button:not(.text-button):hover { border-color: var(--accent); }
-.attendance-feed-panel .active-filter-bar > button svg { width: 12px; height: 12px; }
-.attendance-feed-panel .active-filter-bar .text-button { min-height: 28px; margin-left: auto; font-size: 13px; }
 .attendance-event-head { min-height: 40px; padding: 0 18px; border-bottom: 1px solid var(--border); color: var(--text-tertiary); background: var(--surface-subtle); font-size: 12px; font-weight: 500; }
 .attendance-event { position: relative; min-height: 72px; padding: 10px 18px; border-top: 1px solid var(--border); background: var(--surface); transition: background-color var(--motion-control) var(--ease-corporate); }
-.attendance-event-head + .attendance-event, .attendance-skeleton + .attendance-event { border-top: 0; }
 .attendance-event:hover { background: var(--surface-hover); }
+.attendance-event.is-selected { background: var(--accent-subtle); }
+/* In a long list the first row in the page is not the first punch: only punch number one loses its top line,
+   so no row changes height as the list moves. */
+.attendance-rows > .attendance-event:first-child, .attendance-virtual-row[data-index="0"] > .attendance-event { border-top: 0; }
+/* A long list keeps only the rows near the screen: each sits at its own offset inside a box as tall as the whole list. */
+.attendance-rows.is-virtual { position: relative; }
+.attendance-virtual-row { position: absolute; top: 0; left: 0; width: 100%; }
+/* While the next query loads, the previous rows stay, dimmed and out of reach. */
+.attendance-event-list { position: relative; }
+.attendance-rows { transition: opacity var(--motion-content) var(--ease-corporate); }
+.attendance-event-list.is-loading .attendance-rows { opacity: .55; pointer-events: none; }
+.attendance-event-list.is-loading::before { content: ""; position: absolute; z-index: 2; top: 0; left: 0; width: 100%; height: 2px; background: linear-gradient(90deg, transparent, var(--brand), transparent); background-size: 40% 100%; background-repeat: no-repeat; animation: attendance-loading 1.1s linear infinite; }
+@keyframes attendance-loading { from { background-position: -40% 0; } to { background-position: 140% 0; } }
+.attendance-loaded { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 8px 18px; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: var(--surface); font-size: 12px; }
+.attendance-loaded strong { font-variant-numeric: tabular-nums; }
+.attendance-loaded .attention-copy strong { color: inherit; }
+.attendance-loaded small { color: var(--text-tertiary); font-size: inherit; }
+.attendance-select-controls { display: inline-flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding-right: 16px; border-right: 1px solid var(--border); }
+.attendance-select-controls .attendance-select-all { padding-right: 0; border-right: 0; }
+.attendance-select-controls .text-button { min-height: 28px; font-size: 13px; }
+.attendance-selection-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 0; padding: 8px 18px; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: var(--accent-subtle); font-size: 13px; }
+.attendance-selection-note .text-button { min-height: 24px; padding: 0; font-size: 13px; }
+.attendance-name-source { font-style: italic; }
+.attendance-user-id { color: var(--text-tertiary); }
+/* Why a punch is held and what to do, under the row it belongs to. */
+.attendance-hold { grid-column: 2 / -1; display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; gap: 4px 10px; margin: 0; padding: 8px 12px; border: 1px solid var(--warning-border); border-radius: var(--radius-sm); color: var(--text-secondary); background: var(--warning-subtle); font-size: 13px; line-height: 1.45; }
+.attendance-hold > svg { width: 16px; height: 16px; margin-top: 1px; color: var(--warning); }
+.attendance-hold > span { min-width: 0; }
+.attendance-hold > a { grid-column: 2; justify-self: start; }
+.attendance-hold strong { font-weight: 600; }
+.attendance-hold .text-button { min-height: 20px; padding: 0; font-size: 13px; }
+.attendance-hold-never, .attendance-hold-wait { border-color: var(--border); background: var(--surface-subtle); }
+.attendance-hold-never > svg, .attendance-hold-wait > svg { color: var(--text-tertiary); }
+.attendance-empty ul { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; max-width: 720px; margin: 8px 0; padding: 0; list-style: none; }
+.attendance-empty .button.small { max-width: 100%; }
 .attendance-event::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: transparent; }
 .attendance-event-attention::before { background: var(--warning-solid); }
 .attendance-row-select { display: flex; align-items: center; justify-content: center; margin: 0; }
@@ -244,13 +350,10 @@
   .attendance-status-stack > small, .attendance-event-cell small { overflow-wrap: anywhere; }
 }
 @media (max-width: 1199px) {
-  .attendance-primary-filters { grid-template-columns: minmax(0, 1fr) minmax(0, .6fr) auto; }
-  .attendance-range { grid-column: 1 / -1; grid-row: 2; }
   .release-review-layout.has-detail, .release-history-layout.has-detail { grid-template-columns: 320px minmax(0, 1fr); }
   .release-candidate-filters { grid-template-columns: repeat(3, minmax(120px, 1fr)); }
   .release-punch-row { grid-template-columns: 24px minmax(120px, .8fr) minmax(130px, .8fr) minmax(140px, .9fr) minmax(150px, 1fr); }
   .release-punch-row > div:nth-of-type(2) { display: none; }
-  .attendance-advanced-body { width: min(620px, calc(100vw - 150px)); }
 }
 @media (max-width: 1023px) {
   .attendance-feed-header { align-items: stretch; flex-direction: column; gap: 12px; }
@@ -268,6 +371,7 @@
   .attendance-event > .attendance-event-cell:nth-child(6) { grid-column: 3; grid-row: 3; }
   .attendance-event-cell:not(.attendance-person)::before { content: attr(data-label); display: block; margin-bottom: 2px; color: var(--text-tertiary); font-size: 11px; }
   .attendance-event-details, .attendance-event-details[open] { grid-column: 2 / -1; grid-row: 4; }
+  .attendance-hold { grid-row: 5; }
   .attendance-event-details > summary, .attendance-event-details[open] > summary { width: auto; height: 32px; display: inline-flex; gap: 4px; margin: 0 0 0 -8px; padding: 0 8px; color: var(--accent); font-size: 13px; font-weight: 500; }
   .attendance-event-details > summary span { display: inline; }
   .attendance-event-details > summary svg { width: 14px; height: 14px; }
@@ -286,18 +390,25 @@
   .attendance-feed-header { align-items: stretch; }
   .attendance-live-actions { width: 100%; }
   .attendance-live-state { margin-right: auto; }
-  .attendance-primary-filters { grid-template-columns: minmax(0, 1fr) auto; padding: 12px; }
-  .attendance-primary-filters > .search-field { grid-column: 1 / -1; }
-  .attendance-range { grid-column: 1 / -1; grid-row: auto; width: 100%; }
+  .attendance-filter-bar { padding: 12px; }
+  .attendance-search { flex-basis: 100%; }
+  .attendance-machines { flex: 1 1 160px; }
+  .attendance-range { order: 3; width: 100%; }
+  /* Five choices share a 360 px screen: equal parts, so "Custom" is never cut off at the edge. */
+  .attendance-range button { flex: 1 1 0; min-width: 0; padding: 0 2px; font-size: 13px; white-space: nowrap; }
+  .attendance-choice-hints { grid-template-columns: minmax(0, 1fr); }
+  .attendance-custom-range { order: 4; }
+  .attendance-custom-range label { flex: 1 1 100%; }
+  .attendance-custom-range input { width: 100%; min-width: 0; }
+  .attendance-filter-groups { grid-template-columns: minmax(0, 1fr); }
+  .attendance-machines-list { max-height: none; }
+  /* The controls take a row of their own and wrap inside it: "Select all matching not yet in Oracle" is long. */
+  .attendance-select-controls { flex: 1 1 100%; min-width: 0; padding-right: 0; border-right: 0; }
+  .attendance-select-controls .text-button { min-width: 0; padding: 0; text-align: left; white-space: normal; }
   .attendance-direct-toolbar { flex-wrap: wrap; gap: 10px; padding: 10px 16px; }
   .attendance-select-all { padding-right: 0; border-right: 0; }
   .attendance-direct-summary { flex-basis: 100%; order: 3; }
   .attendance-direct-actions { margin-left: auto; }
-  .attendance-advanced[open]::before { content: ""; position: fixed; z-index: 70; inset: 0; background: rgba(16, 24, 40, .42); }
-  .attendance-advanced-body { position: fixed; z-index: 71; top: auto; left: 0; right: 0; bottom: calc(var(--app-bottom-nav-height) + env(safe-area-inset-bottom)); width: 100%; max-height: min(82dvh, 720px); overflow: auto; border-radius: 16px 16px 0 0; animation: sheet-enter var(--motion-surface) var(--ease-corporate); }
-  .attendance-advanced-grid { grid-template-columns: minmax(0, 1fr); }
-  .attendance-advanced-body > footer { position: sticky; bottom: 0; }
-  .attendance-new-events { top: calc(var(--app-header-height) + 12px); }
   .attendance-event { grid-template-columns: 24px auto minmax(0, 1fr); gap: 4px 10px; padding: 12px 14px 6px; scroll-margin-bottom: 92px; }
   .attendance-row-select { height: 22px; }
   .attendance-event .avatar { display: none; }
@@ -311,6 +422,7 @@
   .attendance-event > .attendance-event-cell:nth-child(3) > strong::after, .attendance-event > .attendance-event-cell:nth-child(4) > strong::after { content: " · "; color: var(--text-tertiary); font-weight: 400; }
   .attendance-event > .attendance-event-cell:nth-child(5) small:not(.attention-copy) { display: none; }
   .attendance-event-details, .attendance-event-details[open] { grid-column: 2 / -1; grid-row: 5; }
+  .attendance-hold { grid-row: 6; margin-bottom: 6px; }
   .attendance-event-details > div > :last-child { scroll-margin-bottom: 92px; }
   .release-queue-filters, .release-history-filters, .release-candidate-filters { grid-template-columns: minmax(0, 1fr); }
   .release-queue-row { grid-template-columns: minmax(0, 1fr); gap: 10px; }
@@ -322,15 +434,33 @@
   .release-reuse-proof, .release-detail-metadata { grid-template-columns: minmax(0, 1fr); }
   .release-detail-actions .button { width: 100%; }
 }
+/* A phone has no room for a bar that follows the scroll, upright (narrow) or on its side (low): the bar stays
+   in the page and only the "new events" pill stays in reach. */
+@media (max-width: 760px), (max-height: 560px) {
+  .attendance-sticky { position: static; }
+  .attendance-new-events { position: fixed; z-index: 30; top: calc(var(--app-header-height) + 12px); }
+}
 @media (max-width: 520px) {
   .attendance-event-details > div { grid-template-columns: minmax(0, 1fr); }
   .release-punch-row, .release-outcome-row { grid-template-columns: 24px minmax(0, 1fr); }
   .release-punch-row > div, .release-punch-eligibility, .release-outcome-row > span { grid-column: 2; }
   .release-outcome-row > span:nth-child(4) { grid-column: 2; }
 }
+@media (pointer: coarse) {
+  /* No keyboard: no "/" shortcut and no Shift key to advertise. */
+  .attendance-search-key, .attendance-suggest-shift { display: none; }
+  /* A finger needs more than a mouse pointer does. */
+  .attendance-search-clear { width: 36px; height: 36px; right: 4px; }
+  .attendance-chip { min-height: 36px; padding-left: 12px; }
+  .attendance-chip > button { width: 34px; height: 34px; }
+  .attendance-chip-bar .text-button, .attendance-machines-actions .text-button, .attendance-select-controls .text-button, .attendance-selection-note .text-button { min-height: 36px; }
+  .attendance-hold .text-button { min-height: 36px; display: inline-flex; align-items: center; }
+  .attendance-status-filter label { min-height: 36px; padding: 6px 12px; }
+  .attendance-status-filter input { width: 18px; height: 18px; }
+  .attendance-machines-list label { min-height: 44px; }
+}
 @media (prefers-reduced-motion: reduce) {
   .attendance-skeleton i { animation: none; }
-  .attendance-new-events { scroll-behavior: auto; }
 }
 @media (forced-colors: active) {
   .attendance-event-attention { border-left: 4px solid CanvasText; }

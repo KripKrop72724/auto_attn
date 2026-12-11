@@ -2,9 +2,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   AttendanceEvent,
-  AttendanceReleaseCandidate,
-  AttendanceReleaseCandidates,
-  AttendanceReleaseQueueRow,
   AttendanceRepairJob,
   Device,
 } from '../types'
@@ -12,6 +9,7 @@ import { AttendanceView, attendanceTimeBounds, capNewest, LIVE_REFRESH_MS } from
 import { queryClient } from '../data'
 import { autoReleaseQueryKey } from './unknownAutoRelease'
 import { directSendDecisions, evidenceText } from './DirectOrdsSend'
+import { holdWords } from './holdReasons'
 import type { DirectOrdsPreviewRow } from '../types'
 
 const device: Device = {
@@ -62,93 +60,21 @@ const attendanceProps = {
   devices: [device], revision: 0, realtimeState: 'live' as const, realtimeLastSyncAt: null,
 }
 
-const queueRow = (
-  overrides: Partial<AttendanceReleaseQueueRow> = {},
-): AttendanceReleaseQueueRow => ({
-  connector_id: device.connector_id,
-  device_id: device.device_id,
-  device_name: device.display_name,
-  user_key: '11111111-1111-4111-8111-111111111111',
-  row_version: 3,
-  display_name: 'Dr Farzana',
-  user_id: '1007',
-  uid: '7',
-  cnic_masked: '35202-1234567-1',
-  eligible: true,
-  lock_reason: null,
-  lock_reasons: [],
-  source_current: true,
-  active_release_job_id: null,
-  counts: {
-    ordinary_blocked: 1,
-    identity_reuse: 1,
-    eligible: 2,
-    locked: 0,
-    in_progress: 0,
-  },
-  first_event_at: '2026-08-12T08:00:00Z',
-  last_event_at: '2026-08-12T09:00:00Z',
-  ...overrides,
-})
-
-const releaseCandidate = (
-  overrides: Partial<AttendanceReleaseCandidate> = {},
-): AttendanceReleaseCandidate => ({
-  event_token: 'event-token-one',
-  event_uid: 'release-event-one',
-  device_event_time: '2026-08-12T08:00:00Z',
-  punch: '0',
-  status: '0',
-  source: 'FULL_HISTORY',
-  device_serial: 'ADZV211860253',
-  uid: '7',
-  user_id: '1007',
-  display_name: 'Dr Farzana',
-  clock_quality: 'OK',
-  source_ords_status: 'BLOCKED_IDENTITY',
-  risk_class: 'ORDINARY_BLOCKED',
-  evidence_classification: 'CURRENT_USER_LINEAGE',
-  eligible: true,
-  lock_reason: null,
-  ...overrides,
-})
-
-const releaseCandidates = (
-  rows: AttendanceReleaseCandidate[],
-  overrides: Partial<AttendanceReleaseCandidates> = {},
-): AttendanceReleaseCandidates => ({
-  candidate_set_token: 'candidate-set-token',
-  expires_at: '2026-08-12T10:15:00Z',
-  source_current: true,
-  source_certificate: { certificate_digest: 'c'.repeat(64) },
-  target: {
-    user_key: '11111111-1111-4111-8111-111111111111',
-    row_version: 3,
-    display_name: 'Dr Farzana',
-    user_id: '1007',
-    uid: '7',
-    cnic_masked: '35202-1234567-1',
-    eligible: true,
-    lock_reason: null,
-  },
-  filters: {
-    date_from: null,
-    date_to: null,
-    hold_statuses: ['BLOCKED_IDENTITY', 'QUARANTINED_IDENTITY_REUSE'],
-    punch: null,
-    source: null,
-  },
-  totals: {
-    all: rows.length,
-    eligible: rows.filter((row) => row.eligible).length,
-    locked: rows.filter((row) => !row.eligible).length,
-    ordinary_blocked: rows.filter((row) => row.risk_class === 'ORDINARY_BLOCKED').length,
-    identity_reuse: rows.filter((row) => row.risk_class === 'IDENTITY_REUSE').length,
-  },
-  rows,
-  next_cursor: null,
-  ...overrides,
-})
+// The filter controls, the way a person reaches them.
+const machinesDialog = () => {
+  if (!screen.queryByRole('dialog', { name: 'Choose machines' })) fireEvent.click(screen.getByRole('button', { name: /^Machines:/ }))
+  return screen.getByRole('dialog', { name: 'Choose machines' })
+}
+const chooseMachine = (name: string) => fireEvent.click(within(machinesDialog()).getByLabelText(name))
+const filterPanel = () => {
+  if (!screen.queryByRole('dialog', { name: 'Filter attendance' })) fireEvent.click(screen.getByText(/^Filters$/i))
+  return screen.getByRole('dialog', { name: 'Filter attendance' })
+}
+const selectOnScreen = () => fireEvent.click(screen.getByLabelText(/^Select all on screen/))
+const isList = (input: unknown) => new URL(String(input), 'https://add.test').pathname === '/api/v1/attendance'
+const listUrls = (fetchMock: ReturnType<typeof vi.fn>) => fetchMock.mock.calls
+  .filter(([input]) => isList(input))
+  .map(([input]) => new URL(String(input), 'https://add.test'))
 
 const releaseJob = (
   overrides: Partial<AttendanceRepairJob> = {},
@@ -224,7 +150,7 @@ describe('Live attendance workspace', () => {
     queryClient.clear()
   })
 
-  it('defaults to an all-source live chronology with loaded-result metrics and human labels', async () => {
+  it('defaults to an all-source live chronology with a loaded-result summary and human labels', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL) => response({ rows: [event({
       ords_status: 'ACKNOWLEDGED', oracle_confirmed_at: '2026-08-12T08:00:05Z',
       oracle_confirmation_path: 'ADD_EVENT_UID',
@@ -237,9 +163,11 @@ describe('Live attendance workspace', () => {
     expect(within(row).getByText('Live capture')).toBeTruthy()
     expect(within(row).getByText('Clock verified')).toBeTruthy()
     expect(within(row).getByLabelText('Status: ACKNOWLEDGED')).toBeTruthy()
-    expect(screen.getByText('Events loaded').closest('article')?.textContent).toContain('1')
-    expect(screen.getByText('Oracle confirmed').closest('article')?.textContent).toContain('1')
-    expect(screen.getByText('Data-quality attention').closest('article')?.textContent).toContain('0')
+    const loaded = screen.getByLabelText('Loaded attendance results').textContent
+    expect(loaded).toContain('1 on screen')
+    expect(loaded).toContain('1 confirmed by Oracle')
+    expect(loaded).toContain('0 held or set aside')
+    expect(loaded).toContain('0 need a look')
     expect(String(fetchMock.mock.calls[0][0])).not.toContain('source=')
 
     fireEvent.click(within(row).getByLabelText(/view event details/i))
@@ -280,8 +208,12 @@ describe('Live attendance workspace', () => {
 
     const row = await screen.findByRole('article', { name: /Ayesha Khan, Check in/i })
     expect(within(row).getByText('Reserve board')).toBeTruthy()
-    const select = screen.getByLabelText('Attendance device') as HTMLSelectElement
-    expect(Array.from(select.options).map((option) => option.textContent)).toEqual(['All devices', 'SLICTOWER · 3rd Floor'])
+    const machines = machinesDialog()
+    expect(within(machines).getByLabelText('SLICTOWER · 3rd Floor')).toBeTruthy()
+    expect(within(machines).queryByLabelText(/Reserve board/)).toBeNull()
+    // Spares are reserve stock: listed only when asked for.
+    fireEvent.click(within(machines).getByLabelText(/Show spare devices \(1\)/))
+    expect(within(machines).getByLabelText(/Reserve board/)).toBeTruthy()
   })
 
   it('keeps the provenance warning when connector custody is unavailable', async () => {
@@ -363,60 +295,108 @@ describe('Live attendance workspace', () => {
     expect(screen.getByText('Realtime connected')).toBeTruthy()
   })
 
-  it('validates exact CNIC and PKT ranges before sending advanced filters', async () => {
+  it('searches a complete CNIC only, keeps it out of the page address, and never applies a backwards range', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL) => response({ rows: [event()], next_cursor: null }))
     vi.stubGlobal('fetch', fetchMock)
     render(<AttendanceView {...attendanceProps} />)
     await screen.findByRole('article', { name: /Ayesha Khan/i })
-    fireEvent.click(screen.getByText(/^Filters$/i))
+    const search = screen.getByRole('combobox', { name: /Search by name/ })
 
-    fireEvent.change(screen.getByLabelText('Exact CNIC'), { target: { value: '35202' } })
-    expect((await screen.findByRole('alert')).textContent).toMatch(/exact 13-digit cnic/i)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    // A CNIC still being typed is not searched: the list stays live and no chip claims a filter.
+    fireEvent.change(search, { target: { value: '35202-12' } })
+    expect(await screen.findByText(/A CNIC has 13 digits/)).toBeTruthy()
+    await new Promise((resolve) => window.setTimeout(resolve, 350))
+    expect(listUrls(fetchMock)).toHaveLength(1)
+    expect(screen.queryByLabelText('Active attendance filters')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
 
-    fireEvent.change(screen.getByLabelText('Exact CNIC'), { target: { value: '3520212345671' } })
-    fireEvent.change(screen.getByLabelText('Capture source'), { target: { value: 'FULL_HISTORY' } })
+    fireEvent.change(search, { target: { value: '35202-1234567-1' } })
+    await waitFor(() => expect(listUrls(fetchMock).at(-1)?.searchParams.get('cnic')).toBe('3520212345671'))
+    expect(listUrls(fetchMock).at(-1)?.searchParams.has('q')).toBe(false)
+    // The filter chip names the CNIC the way it is shown everywhere else.
+    expect(screen.getByLabelText('Active attendance filters').textContent).toContain('CNIC 35202-1234567-1')
+    expect(window.location.search).toBe('')
+
+    fireEvent.click(within(filterPanel()).getByLabelText('Full history'))
+    fireEvent.click(screen.getByRole('button', { name: 'Custom' }))
     fireEvent.change(screen.getByLabelText('From (PKT)'), { target: { value: '2026-08-12T10:00' } })
     fireEvent.change(screen.getByLabelText('To (PKT)'), { target: { value: '2026-08-12T11:00' } })
-    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(1))
-    const sent = new URL(String(fetchMock.mock.calls.at(-1)?.[0]), 'https://add.test')
+    await waitFor(() => expect(listUrls(fetchMock).at(-1)?.searchParams.get('to_time')).toBe('2026-08-12T06:01:00.000Z'))
+    const sent = listUrls(fetchMock).at(-1)!
     expect(sent.searchParams.get('cnic')).toBe('3520212345671')
     expect(sent.searchParams.get('source')).toBe('FULL_HISTORY')
     expect(sent.searchParams.get('from_time')).toBe('2026-08-12T05:00:00.000Z')
     // The chosen To minute is included whole: the bound is the next minute, exclusive.
-    expect(sent.searchParams.get('to_time')).toBe('2026-08-12T06:01:00.000Z')
     expect(sent.searchParams.get('to_exclusive')).toBe('true')
-    // The filter chip names the CNIC the way it is shown everywhere else.
-    expect(screen.getByLabelText('Active attendance filters').textContent).toContain('Exact CNIC: 35202-1234567-1')
+    expect(window.location.search).toContain('range=custom')
+    expect(window.location.search).not.toMatch(/cnic|3520212345671/i)
 
+    // A From later than the To is explained beside the fields and never sent.
+    const before = listUrls(fetchMock).length
     fireEvent.change(screen.getByLabelText('From (PKT)'), { target: { value: '2026-08-12T12:00' } })
     expect((await screen.findByRole('alert')).textContent).toMatch(/from time must be earlier/i)
+    await new Promise((resolve) => window.setTimeout(resolve, 350))
+    expect(listUrls(fetchMock)).toHaveLength(before)
+    expect(screen.getByRole('article', { name: /Ayesha Khan/i })).toBeTruthy()
   })
 
-  it('combines Oracle status choices, missing CNIC, and a chosen page size', async () => {
+  it('combines status groups, technical statuses and identity choices, and removes each from its chip', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL) => response({
       rows: [event()], next_cursor: null,
-      status_options: ['BLOCKED_IDENTITY', 'FAILED_RETRYABLE', 'ACKED'],
+      status_options: ['BLOCKED_IDENTITY', 'FAILED_RETRYABLE', 'ACKED', 'CNIC_NOT_LINKED'],
     }))
     vi.stubGlobal('fetch', fetchMock)
     render(<AttendanceView {...attendanceProps} />)
     await screen.findByRole('article', { name: /Ayesha Khan/i })
-    fireEvent.click(screen.getByText(/^Filters$/i))
-    fireEvent.click(screen.getByLabelText('Blocked identity'))
-    fireEvent.click(screen.getByLabelText('Failed retryable'))
-    fireEvent.change(screen.getByLabelText('CNIC availability'), { target: { value: 'missing' } })
-    fireEvent.change(screen.getByLabelText('Rows per load'), { target: { value: '250' } })
+    const panel = filterPanel()
+    fireEvent.click(within(panel).getByLabelText('Held'))
+    fireEvent.click(within(panel).getByText(/^Technical status/))
+    fireEvent.click(within(panel).getByLabelText('Blocked identity'))
+    fireEvent.click(within(panel).getByLabelText('Failed retryable'))
+    fireEvent.click(within(panel).getByLabelText('CNIC on synced user'))
+    fireEvent.click(within(panel).getByLabelText('CNIC not linked'))
     await waitFor(() => {
-      const sent = new URL(String(fetchMock.mock.calls.at(-1)?.[0]), 'https://add.test')
+      const sent = listUrls(fetchMock).at(-1)!
+      expect(sent.searchParams.getAll('delivery_group')).toEqual(['not_matched'])
       expect(sent.searchParams.getAll('ords_status')).toEqual(['BLOCKED_IDENTITY', 'FAILED_RETRYABLE'])
-      expect(sent.searchParams.get('cnic_present')).toBe('false')
-      expect(sent.searchParams.get('limit')).toBe('250')
+      expect(sent.searchParams.getAll('identity')).toEqual(['synced', 'not_linked'])
     })
-    fireEvent.click(screen.getByRole('button', { name: /Oracle: BLOCKED IDENTITY/i }))
-    await waitFor(() => {
-      const sent = new URL(String(fetchMock.mock.calls.at(-1)?.[0]), 'https://add.test')
-      expect(sent.searchParams.getAll('ords_status')).toEqual(['FAILED_RETRYABLE'])
+    // "CNIC not linked" is an identity choice, never a delivery code.
+    expect(within(panel).getAllByLabelText('CNIC not linked')).toHaveLength(1)
+    expect(screen.getByText('Filters').textContent).toContain('5')
+    fireEvent.click(screen.getByRole('button', { name: 'Remove filter: Technical status: Blocked identity' }))
+    await waitFor(() => expect(listUrls(fetchMock).at(-1)?.searchParams.getAll('ords_status')).toEqual(['FAILED_RETRYABLE']))
+    fireEvent.click(within(screen.getByLabelText('Active attendance filters')).getByRole('button', { name: 'Clear all' }))
+    await waitFor(() => expect([...listUrls(fetchMock).at(-1)!.searchParams.keys()]).toEqual(['limit']))
+    expect(screen.queryByLabelText('Active attendance filters')).toBeNull()
+  })
+
+  it('changes rows per load without reloading the list or losing the selection', async () => {
+    const second = event({ id: 2, event_uid: 'event-two', user_id: '1008', display_name: 'Bilal Ahmed' })
+    const older = event({ id: 0, event_uid: 'event-old', user_id: '900', display_name: 'Older Event' })
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'https://add.test')
+      if (url.searchParams.get('cursor') === '1') return response({ rows: [older], next_cursor: null })
+      return response({ rows: [second, event()], next_cursor: 1 })
     })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<AttendanceView {...attendanceProps} />)
+    await screen.findByRole('article', { name: /Bilal Ahmed/i })
+    selectOnScreen()
+    expect(screen.getByRole('button', { name: 'Send 2 punches' })).toBeTruthy()
+
+    // Fewer rows per load: nothing is read again.
+    fireEvent.change(screen.getByLabelText('Rows per load'), { target: { value: '50' } })
+    await new Promise((resolve) => window.setTimeout(resolve, 50))
+    expect(listUrls(fetchMock)).toHaveLength(1)
+    // More rows per load: the list is filled from where it ends, and stays as it is above.
+    fireEvent.change(screen.getByLabelText('Rows per load'), { target: { value: '250' } })
+    expect(await screen.findByRole('article', { name: /Older Event/i })).toBeTruthy()
+    expect(listUrls(fetchMock)).toHaveLength(2)
+    expect(listUrls(fetchMock)[1].searchParams.get('cursor')).toBe('1')
+    expect(listUrls(fetchMock)[1].searchParams.get('limit')).toBe('248')
+    expect(screen.getByRole('article', { name: /Bilal Ahmed/i })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Send 2 punches' })).toBeTruthy()
   })
 
   it('lets an administrator select a held punch when the synced user has a CNIC', async () => {
@@ -430,7 +410,7 @@ describe('Live attendance workspace', () => {
     // An older dashboard does not say which CNIC that is: the line stays as it was.
     expect(within(row).getByText('User 1007 · CNIC on synced user')).toBeTruthy()
     expect(within(row).queryByLabelText('Status: CNIC NOT LINKED')).toBeNull()
-    fireEvent.click(within(row).getByRole('button', { name: 'Send to ORDS' }))
+    fireEvent.click(within(row).getByRole('button', { name: 'Send to Oracle' }))
     const dialog = screen.getByRole('dialog')
     expect(dialog.textContent).toMatch(/compares the CNIC the terminal held for this user ID at punch time/i)
     expect(dialog.textContent).toMatch(/does not prove who owned the terminal user ID/i)
@@ -525,7 +505,7 @@ describe('Live attendance workspace', () => {
     expect(screen.queryByText(/Stopped:/)).toBeNull()
   }, 15000)
 
-  it('marks impossible punch times and CNIC changes on held ledger rows', async () => {
+  it('says on each held row why it is held and what to do, in the shared plain words', async () => {
     const invalid = event({
       ords_status: 'BLOCKED_IDENTITY', clock_quality: 'INVALID',
       direct_ords_identity: { eligible: false, cnic_source: 'SAVED_PUNCH', exclusion: 'CLOCK_INVALID', punch_time_cnic: null, cnic_choice_required: false },
@@ -535,15 +515,96 @@ describe('Live attendance workspace', () => {
       ords_status: 'BLOCKED_IDENTITY',
       direct_ords_identity: { eligible: true, cnic_source: 'SYNCED_USER', exclusion: null, punch_time_cnic: 'DIFFERS', cnic_choice_required: true },
     })
-    vi.stubGlobal('fetch', vi.fn(async () => response({ rows: [invalid, changed], next_cursor: null })))
+    // The automatic release's own reason wins over the send check's.
+    const skipped = event({
+      id: 3, event_uid: 'skipped', display_name: 'Nadia Hussain', user_id: '512', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY',
+      direct_ords_identity: { eligible: true, cnic_source: 'SYNCED_USER', exclusion: null, punch_time_cnic: 'NONE', cnic_choice_required: true },
+      auto_release: { status: 'SKIPPED', code: 'CNIC_CONFLICT', group: 'HR', at: '2026-08-12T09:00:00Z' },
+    })
+    const noCnic = event({
+      id: 4, event_uid: 'no-cnic', display_name: 'Imran Sheikh', user_id: '77', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY',
+      source_connector: { connector_id: 'connector one/2', display_name: 'ZONE-KARACHI-01', zone_id: 'ZONE-KARACHI', zone_name: 'Karachi' },
+      device_serial: null,
+      direct_ords_identity: { eligible: false, cnic_source: null, exclusion: 'CNIC_MISSING' },
+    })
+    const sent = event({
+      id: 5, event_uid: 'sent', display_name: 'Sana Tariq', user_id: '9', ords_status: 'ACKED', oracle_confirmed_at: '2026-08-12T08:01:00Z',
+      direct_ords_identity: { eligible: false, cnic_source: 'SAVED_PUNCH', exclusion: 'ALREADY_CONFIRMED' },
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => response({ rows: [invalid, changed, skipped, noCnic, sent], next_cursor: null })))
     render(<AttendanceView {...attendanceProps} />)
     const invalidRow = await screen.findByRole('article', { name: /Ayesha Khan/i })
-    expect(within(invalidRow).getByText(/Invalid punch time; it is never sent to Oracle/)).toBeTruthy()
+    expect(within(invalidRow).getByText(holdWords('CLOCK_INVALID').why)).toBeTruthy()
+    expect(within(invalidRow).getByText(holdWords('CLOCK_INVALID').todo)).toBeTruthy()
     expect(within(invalidRow).getByRole('checkbox').hasAttribute('disabled')).toBe(true)
-    expect(within(invalidRow).queryByRole('button', { name: 'Send to ORDS' })).toBeNull()
+    expect(within(invalidRow).queryByRole('button', { name: 'Send to Oracle' })).toBeNull()
+    expect(within(invalidRow).queryByRole('link', { name: 'Open this person in Users' })).toBeNull()
+
     const changedRow = screen.getByRole('article', { name: /Toheed/i })
-    expect(within(changedRow).getByText(/CNIC changed since this punch/)).toBeTruthy()
-    expect(within(changedRow).getByRole('button', { name: 'Send to ORDS' })).toBeTruthy()
+    expect(within(changedRow).getByText(/CNIC on this user ID changed since this punch/)).toBeTruthy()
+    expect(within(changedRow).getByText(/choose which CNIC to send/)).toBeTruthy()
+    expect(within(changedRow).getByRole('button', { name: 'Send to Oracle' })).toBeTruthy()
+
+    const skippedRow = screen.getByRole('article', { name: /Nadia Hussain/i })
+    expect(within(skippedRow).getByText(holdWords('CNIC_CONFLICT').why)).toBeTruthy()
+    expect(within(skippedRow).queryByText(holdWords('CNIC_CHOICE_REQUIRED').why)).toBeNull()
+
+    // A person to fix in Users gets the way there: the machine and the user ID, nothing else.
+    const fixRow = screen.getByRole('article', { name: /Imran Sheikh/i })
+    expect(within(fixRow).getByText(holdWords('CNIC_MISSING').why)).toBeTruthy()
+    expect(within(fixRow).getByRole('link', { name: 'Open this person in Users' }).getAttribute('href')).toBe('/users/connector%20one%2F2?user_id=77')
+
+    // A punch Oracle has is not held: it carries no such line.
+    expect(screen.getByRole('article', { name: /Sana Tariq/i }).textContent).not.toMatch(/Why held/)
+  })
+
+  it('names the person from the server, says when the name is from the machine list, and always shows the user ID', async () => {
+    const rows = [
+      event({ id: 1, event_uid: 'machine-name', display_name: null, cnic_masked: null, cnic: null, user_id: '259', ords_status: 'BLOCKED_IDENTITY', person_name: 'Hamza Qadir', person_name_source: 'MACHINE_USER', identity_link: 'SYNCED', direct_ords_identity: { eligible: true, cnic_source: 'SYNCED_USER', exclusion: null, current_cnic: '35202-1234609-2' } }),
+      event({ id: 2, event_uid: 'saved-name', display_name: 'Ayesha Khan', person_name: 'Ayesha Khan', person_name_source: 'PUNCH', identity_link: 'SAVED' }),
+      // The server's linkage decides the line even when the older hint is missing.
+      event({ id: 3, event_uid: 'not-linked', display_name: null, cnic_masked: null, cnic: null, user_id: '300', person_name: null, person_name_source: null, identity_link: 'NOT_LINKED', direct_ords_identity: null }),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async () => response({ rows, next_cursor: null })))
+    render(<AttendanceView {...attendanceProps} />)
+    const machine = await screen.findByRole('article', { name: /Hamza Qadir, Check in/i })
+    expect(within(machine).getByText('from the machine user list')).toBeTruthy()
+    expect(within(machine).getByText('User 259 · CNIC 35202-1234609-2 on synced user')).toBeTruthy()
+    const saved = screen.getByRole('article', { name: /Ayesha Khan, Check in/i })
+    expect(within(saved).queryByText('from the machine user list')).toBeNull()
+    expect(within(saved).getByText('35202-1234567-1')).toBeTruthy()
+    expect(saved.textContent).toContain('User 1007')
+    const unknown = screen.getByRole('article', { name: /Unknown identity, Check in/i })
+    expect(within(unknown).getByText('User 300 · CNIC not linked to punch')).toBeTruthy()
+    expect(within(unknown).getByLabelText('Status: CNIC NOT LINKED')).toBeTruthy()
+  })
+
+  it('lets a punch whose earlier approval stopped be ticked and sent again', async () => {
+    const approval: NonNullable<AttendanceEvent['force_release']> = {
+      run_id: 'stopped-run', policy: 'manual-direct-ords-v1', administrator: 'StateHealthAdmin',
+      approved_at: '2026-08-12T09:00:00Z', reason: 'First try', audit_id: 21, snapshot_id: null, sync_command_id: null,
+      needs_attention: true,
+    }
+    const hint = { eligible: true, cnic_source: 'SYNCED_USER' as const, exclusion: null }
+    const rows = [
+      // Stopped, and ADD holds the punch again: a new approval replaces the stopped one.
+      event({ id: 1, event_uid: 'stopped-held', display_name: 'Stopped Held', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', force_release: approval, direct_ords_identity: hint }),
+      // Stopped while it may still be on its way: left alone.
+      event({ id: 2, event_uid: 'stopped-pending', display_name: 'Stopped Pending', cnic_masked: null, ords_status: 'PENDING', force_release: approval, direct_ords_identity: hint }),
+      // An approval that is running normally is never replaced from here.
+      event({ id: 3, event_uid: 'running', display_name: 'Running Approval', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', force_release: { ...approval, needs_attention: false }, direct_ords_identity: hint }),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async () => response({ rows, next_cursor: null })))
+    render(<AttendanceView {...attendanceProps} />)
+    const held = await screen.findByRole('article', { name: /Stopped Held/i })
+    expect(within(held).getByRole('checkbox').hasAttribute('disabled')).toBe(false)
+    expect(within(held).getByRole('button', { name: 'Send to Oracle' })).toBeTruthy()
+    for (const name of [/Stopped Pending/i, /Running Approval/i]) {
+      const row = screen.getByRole('article', { name })
+      expect(within(row).getByRole('checkbox').hasAttribute('disabled')).toBe(true)
+      expect(within(row).queryByRole('button', { name: 'Send to Oracle' })).toBeNull()
+    }
+    expect(screen.getByLabelText('Select all on screen (1)')).toBeTruthy()
   })
 
   it('asks which CNIC to send, defaults to the punch-time CNIC and confirms imminent automatic releases', async () => {
@@ -580,7 +641,7 @@ describe('Live attendance workspace', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<AttendanceView {...attendanceProps} />)
     await screen.findByRole('article', { name: /Toheed/i })
-    fireEvent.click(screen.getByLabelText('Select loaded punches'))
+    selectOnScreen()
     fireEvent.click(screen.getByRole('button', { name: 'Send 4 punches' }))
     const dialog = screen.getByRole('dialog')
     expect((screen.getByRole('button', { name: 'Approve and send 4 punches' }) as HTMLButtonElement).disabled).toBe(true)
@@ -637,7 +698,7 @@ describe('Live attendance workspace', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<AttendanceView {...attendanceProps} />)
     const row = await screen.findByRole('article', { name: /Toheed/i })
-    fireEvent.click(within(row).getByRole('button', { name: 'Send to ORDS' }))
+    fireEvent.click(within(row).getByRole('button', { name: 'Send to Oracle' }))
     const approve = screen.getByRole('button', { name: 'Approve and send 1 punch' }) as HTMLButtonElement
     await screen.findByRole('region', { name: 'CNIC changed since the punch' })
     fireEvent.change(screen.getByLabelText('Reason for sending'), { target: { value: 'Punch-time identity' } })
@@ -721,7 +782,7 @@ describe('Live attendance workspace', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<AttendanceView {...attendanceProps} />)
     await screen.findByRole('article', { name: /Babar/i })
-    fireEvent.click(screen.getByLabelText('Select loaded punches'))
+    selectOnScreen()
     fireEvent.click(screen.getByRole('button', { name: 'Send 3 punches' }))
     const dialog = screen.getByRole('dialog')
     const refused = await within(dialog).findByRole('region', { name: 'Punches that cannot be sent' })
@@ -779,7 +840,7 @@ describe('Live attendance workspace', () => {
     }))
     render(<AttendanceView {...attendanceProps} />)
     await screen.findByRole('article', { name: /Toheed/i })
-    fireEvent.click(screen.getByLabelText('Select loaded punches'))
+    selectOnScreen()
     fireEvent.click(screen.getByRole('button', { name: 'Send 1 punch' }))
     const changed = await within(screen.getByRole('dialog')).findByRole('region', { name: 'CNIC changed since the punch' })
     const old = within(changed).getByLabelText(/CNIC on today's terminal user record until/) as HTMLInputElement
@@ -818,7 +879,7 @@ describe('Live attendance workspace', () => {
     }))
     render(<AttendanceView {...attendanceProps} />)
     await screen.findAllByRole('article', { name: /A\.Saleem/i })
-    fireEvent.click(screen.getByLabelText('Select loaded punches'))
+    selectOnScreen()
     fireEvent.click(screen.getByRole('button', { name: 'Send 2 punches' }))
     const confirm = await within(screen.getByRole('dialog')).findByRole('region', { name: "Confirm today's CNIC" })
     expect(within(confirm).getAllByRole('checkbox')).toHaveLength(3)
@@ -838,11 +899,11 @@ describe('Live attendance workspace', () => {
     expect(within(delivery).getByLabelText('Status: BLOCKED IDENTITY')).toBeTruthy()
     expect(within(delivery).getByLabelText('Status: CNIC NOT LINKED').getAttribute('data-pattern')).toBe('blocked')
     expect(within(delivery).getByText('CNIC not linked')).toBeTruthy()
-    expect(within(row).queryByRole('button', { name: 'Send to ORDS' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Send to Oracle' })).toBeNull()
     expect(within(row).getByRole('checkbox').hasAttribute('disabled')).toBe(true)
   })
 
-  it('uses server CNIC linkage for delivery pills and filters it with other Oracle states', async () => {
+  it('uses server CNIC linkage for delivery pills and filters by it as an identity choice', async () => {
     const missing = event({
       display_name: 'Unlinked Employee', user_id: '14', cnic_masked: null,
       cnic_not_linked: true, ords_status: 'BLOCKED_IDENTITY',
@@ -855,9 +916,9 @@ describe('Live attendance workspace', () => {
     })
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), 'https://add.test')
-      const statuses = url.searchParams.getAll('ords_status')
+      const identity = url.searchParams.getAll('identity')
       return response({
-        rows: statuses.includes('CNIC_NOT_LINKED') && !statuses.includes('BLOCKED_IDENTITY') ? [missing] : [missing, synced],
+        rows: identity.length === 1 && identity[0] === 'not_linked' ? [missing] : [missing, synced],
         next_cursor: null,
         status_options: ['ACKED', 'BLOCKED_IDENTITY', 'CNIC_NOT_LINKED'],
       })
@@ -869,24 +930,26 @@ describe('Live attendance workspace', () => {
     expect(within(missingRow).getByLabelText('Status: CNIC NOT LINKED')).toBeTruthy()
     expect(within(syncedRow).queryByLabelText('Status: CNIC NOT LINKED')).toBeNull()
 
-    fireEvent.click(screen.getByText(/^Filters$/i))
-    fireEvent.click(screen.getByLabelText('CNIC not linked'))
+    const panel = filterPanel()
+    fireEvent.click(within(panel).getByLabelText('CNIC not linked'))
     await waitFor(() => {
-      const sent = new URL(String(fetchMock.mock.calls.at(-1)?.[0]), 'https://add.test')
-      expect(sent.searchParams.getAll('ords_status')).toEqual(['CNIC_NOT_LINKED'])
+      expect(listUrls(fetchMock).at(-1)?.searchParams.getAll('identity')).toEqual(['not_linked'])
       expect(screen.queryByRole('article', { name: /Synced Employee/i })).toBeNull()
     })
     expect(screen.getByRole('article', { name: /Unlinked Employee/i })).toBeTruthy()
-    fireEvent.click(screen.getByLabelText('Blocked identity'))
+    // With a technical status as well, a punch must fit both: the two narrow each other.
+    fireEvent.click(within(panel).getByLabelText('Blocked identity'))
     await waitFor(() => {
-      const sent = new URL(String(fetchMock.mock.calls.at(-1)?.[0]), 'https://add.test')
-      expect(sent.searchParams.getAll('ords_status')).toEqual(['CNIC_NOT_LINKED', 'BLOCKED_IDENTITY'])
-      expect(screen.getByRole('article', { name: /Synced Employee/i })).toBeTruthy()
-    })
-    fireEvent.click(screen.getByRole('button', { name: /Oracle: CNIC not linked/i }))
-    await waitFor(() => {
-      const sent = new URL(String(fetchMock.mock.calls.at(-1)?.[0]), 'https://add.test')
+      const sent = listUrls(fetchMock).at(-1)!
+      expect(sent.searchParams.getAll('identity')).toEqual(['not_linked'])
       expect(sent.searchParams.getAll('ords_status')).toEqual(['BLOCKED_IDENTITY'])
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Remove filter: Identity: CNIC not linked' }))
+    await waitFor(() => {
+      const sent = listUrls(fetchMock).at(-1)!
+      expect(sent.searchParams.has('identity')).toBe(false)
+      expect(sent.searchParams.getAll('ords_status')).toEqual(['BLOCKED_IDENTITY'])
+      expect(screen.getByRole('article', { name: /Synced Employee/i })).toBeTruthy()
     })
   })
 
@@ -973,7 +1036,7 @@ describe('Live attendance workspace', () => {
     const capturedRow = screen.getByRole('article', { name: /Ayesha Khan, Check in/i })
     expect(within(capturedRow).getByText('35202-1234567-1')).toBeTruthy()
     expect(within(capturedRow).queryByText(approvedIdentity.cnic_masked)).toBeNull()
-    expect(screen.getByText('Data-quality attention').closest('article')?.textContent).toContain('1')
+    expect(screen.getByLabelText('Loaded attendance results').textContent).toContain('1 need a look')
     fireEvent.click(within(approvedRow).getByRole('button', { name: /Forced attendance/i }))
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).getByText('Administrator Oracle send')).toBeTruthy()
@@ -1017,7 +1080,7 @@ describe('Live attendance workspace', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<AttendanceView {...attendanceProps} />)
     await screen.findByRole('article', { name: /Bilal Ahmed/i })
-    fireEvent.click(screen.getByLabelText('Select loaded punches'))
+    selectOnScreen()
     fireEvent.click(screen.getByRole('button', { name: 'Send 2 punches' }))
     expect(screen.getByRole('dialog').textContent).toMatch(/older damaged punch IDs are checked against records already in Oracle/i)
     fireEvent.change(screen.getByLabelText('Reason for sending'), { target: { value: 'Verified by administrator' } })
@@ -1164,14 +1227,6 @@ describe('Live attendance workspace', () => {
       if (url.pathname === '/api/v1/attendance')
         return response({ rows: [], next_cursor: null })
       if (['/api/v2/attendance-force-releases', '/api/v2/attendance-recovery/checks'].includes(url.pathname)) return response({ enabled: true, rows: [], next_cursor: null })
-      if (url.pathname === '/api/v2/attendance-release-queue')
-        return response({
-          preview_enabled: true,
-          execution_enabled: true,
-          totals: { employees: 0, events: 0, eligible: 0, locked: 0 },
-          rows: [],
-          next_cursor: null,
-        })
       if (url.pathname === '/api/v2/attendance-releases')
         return response({
           preview_enabled: true,
@@ -1261,7 +1316,7 @@ describe('Live attendance feed under realtime load', () => {
     const view = render(<AttendanceView {...attendanceProps} />)
     await screen.findByRole('article', { name: /Ayesha Khan/i })
 
-    fireEvent.change(screen.getByLabelText('Attendance device'), { target: { value: device.connector_id } })
+    chooseMachine(device.display_name)
     await waitFor(() => expect(releaseDevice).not.toBeNull())
     const before = feedUrls(fetchMock).length
     view.rerender(<AttendanceView {...attendanceProps} revision={1} />)
@@ -1302,7 +1357,7 @@ describe('Live attendance feed under realtime load', () => {
     view.rerender(<AttendanceView {...attendanceProps} revision={1} />)
     await waitFor(() => expect(releaseRefresh).not.toBeNull())
 
-    fireEvent.change(screen.getByLabelText('Attendance device'), { target: { value: device.connector_id } })
+    chooseMachine(device.display_name)
     await screen.findByRole('article', { name: /Zone Person/i })
     await act(async () => { releaseRefresh!(response({ rows: [stranger, event()], next_cursor: null })) })
     await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 20)) })
@@ -1338,7 +1393,7 @@ describe('Live attendance feed under realtime load', () => {
     expect((screen.getByRole('button', { name: /Refresh/ }) as HTMLButtonElement).disabled).toBe(false)
   })
 
-  it('still loads filter and page-size changes while paused, and resumes without mixing queries', async () => {
+  it('still loads filter changes while paused, keeps the list on a page-size change, and resumes without mixing queries', async () => {
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       if (!isFeed(input)) return other()
       const url = new URL(String(input), 'https://add.test')
@@ -1349,18 +1404,21 @@ describe('Live attendance feed under realtime load', () => {
     await screen.findByRole('article', { name: /Ayesha Khan/i })
     fireEvent.click(screen.getByRole('button', { name: 'Pause' }))
 
-    fireEvent.change(screen.getByLabelText('Attendance device'), { target: { value: device.connector_id } })
+    chooseMachine(device.display_name)
     expect(await screen.findByRole('article', { name: /Zone Person/i })).toBeTruthy()
     expect(screen.queryByRole('article', { name: /Ayesha Khan/i })).toBeNull()
 
+    // Rows per load is the same list: nothing is read again, and the next read uses the new size.
+    const loads = feedUrls(fetchMock).length
     fireEvent.change(screen.getByLabelText('Rows per load'), { target: { value: '50' } })
-    await waitFor(() => expect(feedUrls(fetchMock).at(-1)?.searchParams.get('limit')).toBe('50'))
-    expect(await screen.findByRole('article', { name: /Zone Person/i })).toBeTruthy()
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 50)) })
+    expect(feedUrls(fetchMock)).toHaveLength(loads)
+    expect(screen.getByRole('article', { name: /Zone Person/i })).toBeTruthy()
     expect(screen.queryByText('No attendance events yet')).toBeNull()
 
-    const loads = feedUrls(fetchMock).length
     fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
     await waitFor(() => expect(feedUrls(fetchMock).length).toBe(loads + 1))
+    expect(feedUrls(fetchMock).at(-1)?.searchParams.get('limit')).toBe('50')
     expect(feedUrls(fetchMock).at(-1)?.searchParams.get('device_id')).toBe(device.connector_id)
     expect(screen.queryByRole('article', { name: /Ayesha Khan/i })).toBeNull()
   })
@@ -1451,16 +1509,16 @@ describe('Live attendance feed under realtime load', () => {
       : other()))
     render(<AttendanceView {...attendanceProps} />)
     const bilal = await screen.findByRole('article', { name: /Bilal Ahmed/i })
-    fireEvent.click(screen.getByLabelText('Select loaded punches'))
+    selectOnScreen()
     expect(screen.getByRole('button', { name: 'Send 2 punches' })).toBeTruthy()
 
-    fireEvent.click(within(bilal).getByRole('button', { name: 'Send to ORDS' }))
+    fireEvent.click(within(bilal).getByRole('button', { name: 'Send to Oracle' }))
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).getByRole('heading', { name: 'Send 1 punch to Oracle' })).toBeTruthy()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     expect(screen.getByRole('button', { name: 'Send 2 punches' })).toBeTruthy()
 
-    fireEvent.change(screen.getByLabelText('Attendance device'), { target: { value: device.connector_id } })
+    chooseMachine(device.display_name)
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Send 2 punches' })).toBeNull())
     expect((screen.getByRole('button', { name: 'Send selected punches' }) as HTMLButtonElement).disabled).toBe(true)
   })
@@ -1473,12 +1531,12 @@ describe('Live attendance feed under realtime load', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<AttendanceView {...attendanceProps} devices={[device, replaced]} />)
     await screen.findByRole('article', { name: /Ayesha Khan/i })
-    const select = screen.getByLabelText('Attendance device') as HTMLSelectElement
-    expect(Array.from(select.options).map((option) => option.textContent)).toEqual(['All devices', 'SLICTOWER · 3rd Floor'])
+    // The replaced board is a spare: it is not offered, its punches come with the active board.
+    expect(within(machinesDialog()).getAllByRole('checkbox').filter((box) => box.closest('fieldset'))).toHaveLength(1)
 
-    fireEvent.change(select, { target: { value: device.connector_id } })
+    chooseMachine(device.display_name)
     await waitFor(() => expect(feedUrls(fetchMock).at(-1)?.searchParams.getAll('device_id')).toEqual([device.connector_id, 'connector-old']))
-    expect(screen.getByRole('button', { name: /Device: SLICTOWER · 3rd Floor and 1 replaced board/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /Machine: SLICTOWER · 3rd Floor and 1 replaced board/ })).toBeTruthy()
   })
 
   it('works out Today in Pakistan time at request time, includes 23:59 punches and rolls over at PKT midnight', async () => {

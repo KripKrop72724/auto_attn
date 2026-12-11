@@ -2241,6 +2241,16 @@ export interface AttendanceEvent {
   release_target_user_key?: string | null
   release_connector_id?: string | null
   release_lock_reason?: string | null
+  // Attendance list additions. An older server sends none of them.
+  /** Where this punch's CNIC is known from, by the same rule as the identity filter. */
+  identity_link?: 'SAVED' | 'SYNCED' | 'NOT_LINKED' | null
+  /** The name to show: saved with the punch, else the approved one, else the machine user's. */
+  person_name?: string | null
+  person_name_source?: 'PUNCH' | 'APPROVAL' | 'MACHINE_USER' | null
+  /** The latest automatic release attempt on a punch that is still held. */
+  auto_release?: { status: 'SKIPPED' | 'NEEDS_REVIEW'; code: string | null; group?: string | null; at?: string | null } | null
+  /** The punch's Status group as the server sorts it: sent, waiting, not_matched, set_aside or problem. */
+  delivery_group?: string | null
 }
 
 export interface DeviceLog {
