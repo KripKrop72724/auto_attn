@@ -40,6 +40,15 @@ export interface HoldListTarget {
   review?: boolean
 }
 
+/**
+ * `hrRelease: false` asks for the words of an ADD that does not offer the
+ * "HR confirmed" release (it is switched off, or it is an older ADD): there a
+ * punch with another person or CNIC on record cannot be sent from ADD at all.
+ */
+export interface HoldWordOptions {
+  hrRelease?: boolean
+}
+
 /** The order groups are shown in: what a person can act on first. */
 export const HOLD_GROUP_ORDER: HoldGroup[] = ['DECIDE', 'HR', 'FIX', 'TECH', 'NEVER', 'WAIT']
 
@@ -50,7 +59,7 @@ const GROUPS: Record<HoldGroup, HoldGroupWords> = {
   DECIDE: {
     group: 'DECIDE', title: 'You can release these now',
     summary: 'ADD did not choose a CNIC by itself for these punches.',
-    todo: 'Open them, check the names, press Select all in the send box and send them.',
+    todo: 'Open them, check the names, press Select all, choose a CNIC where the send box asks for one, and send them.',
     action: 'SHOW_PUNCHES', actionLabel: 'Review and release these',
   },
   HR: {
@@ -91,6 +100,12 @@ const GROUPS: Record<HoldGroup, HoldGroupWords> = {
   },
 }
 
+// The same group on an ADD without the "HR confirmed" release: nothing here promises a tick that is not offered.
+const HR_GROUP_NOT_HERE: HoldGroupWords = {
+  ...GROUPS.HR, title: 'Ask HR who punched',
+  todo: 'Ask HR who punched and give the answer to IT; ADD cannot send these punches from here.',
+}
+
 const word = (group: HoldGroup, title: string, why: string, todo: string, action: HoldAction = 'SHOW_PUNCHES'): HoldWords => (
   { group, title, why, todo, action }
 )
@@ -115,7 +130,7 @@ const WORDS: Record<string, HoldWords> = {
   // You can release these now.
   CNIC_CHOICE_REQUIRED: word('DECIDE', 'Needs your OK on the CNIC',
     'ADD cannot prove by itself who used this user ID on the day of the punch, so it did not choose a CNIC.',
-    'Open these punches, check the names, press Select all in the send box and send them.'),
+    'Open these punches, check the names, press Select all, choose a CNIC where the send box asks for one, and send them.'),
   PUNCH_TIME_CNIC_HELD_BY_OTHER: word('DECIDE', 'The old CNIC is now on another person',
     'On the day of the punch this user ID had a CNIC that another person on the machine has today.',
     'Ask HR who punched, then open the punch, choose the right CNIC and send it.'),
@@ -142,7 +157,7 @@ const WORDS: Record<string, HoldWords> = {
   CNIC_CHOICE_STALE: word('WAIT', 'Changed while ADD was checking',
     'ADD\'s records for this punch changed after the check.', AGAIN, 'NONE'),
   AUTO_RELEASE_PENDING: word('WAIT', 'ADD is about to send it',
-    'ADD\'s normal check sends this punch after the next user sync from the machine.',
+    'ADD\'s normal check sends this punch the next time it reads the people from the machine.',
     'Nothing to do: it goes by itself, normally within 15 minutes.', 'NONE'),
   ALREADY_DELIVERING: word('WAIT', 'On its way to Oracle',
     'This punch is being sent to Oracle right now.',
@@ -209,14 +224,33 @@ const WORDS: Record<string, HoldWords> = {
 const FALLBACK: HoldWords = word('TECH', 'Needs a technical check',
   'ADD could not be sure about this punch.', TELL_IT)
 
+// Another person or CNIC on record, on an ADD without the "HR confirmed" release.
+const HR_NOT_HERE: HoldWords = {
+  ...WORDS.CNIC_CONFLICT,
+  todo: 'Ask HR who punched and give the answer to IT; ADD cannot send these punches from here.',
+}
+
 /** Words for one skip / exclusion code; unknown codes get the technical-check words. */
-export function holdWords(code: string | null | undefined): HoldWords {
+export function holdWords(code: string | null | undefined, options?: HoldWordOptions): HoldWords {
+  if (code === 'CNIC_CONFLICT' && options?.hrRelease === false) return HR_NOT_HERE
   return (code && Object.hasOwn(WORDS, code) && WORDS[code]) || FALLBACK
 }
 
-export function holdGroupWords(group: HoldGroup): HoldGroupWords {
+export function holdGroupWords(group: HoldGroup, options?: HoldWordOptions): HoldGroupWords {
+  if (group === 'HR' && options?.hrRelease === false) return HR_GROUP_NOT_HERE
   return GROUPS[group] || GROUPS.TECH
 }
+
+/**
+ * Whether this ADD offers the "HR confirmed" release, read from its own
+ * sentence for a punch with another person or CNIC on record. With the option
+ * switched off ADD says the punch cannot be sent from ADD; an ADD from before
+ * the option says it is never sent by hand. Any other sentence, or none, means
+ * the option is offered (ADD's default).
+ */
+export const hrReleaseOffered = (sentence: string | null | undefined): boolean => (
+  !/cannot be sent from ADD|never sent by hand/i.test(sentence || '')
+)
 
 /** Every code this dictionary has its own words for. */
 export const HOLD_CODES = Object.keys(WORDS)

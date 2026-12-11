@@ -12,6 +12,7 @@ import {
   serverSentence,
   type HoldGroup,
   type HoldListTarget,
+  type HoldWordOptions,
   type HoldWords,
 } from './holdReasons'
 import {
@@ -22,6 +23,7 @@ import {
   heldSummary,
   normalizeAutoReleaseStatus,
   punchCount,
+  recheckState,
   remainingOf,
   secondsSince,
   storeAutoReleaseStatus,
@@ -29,6 +31,7 @@ import {
   type AutoReleaseSkip,
   type AutoReleaseStatus,
   type HeldSummary,
+  type Recheck,
 } from './unknownAutoRelease'
 import './UnknownIdentityAutoRelease.css'
 
@@ -38,11 +41,27 @@ const REASON_MIN = 3
 const REASON_MAX = 500
 
 const errorText = (code: string, at: string) => {
-  if (code === 'ADD_BUSY') return `ADD's database was busy ${at}; the next batch tries again by itself.`
-  if (code === 'COUNT_BUSY') return `The backlog count was skipped ${at} because the database was busy; it is tried again in a minute, and less often while the database stays busy.`
-  if (code === 'BATCH_FAILED') return `A batch failed ${at}; the releaser moved on and keeps going.`
+  if (code === 'ADD_BUSY') return `ADD was busy ${at}; it tries again by itself.`
+  if (code === 'COUNT_BUSY') return `ADD was too busy to count the punches ${at}, so the numbers here may be a little old; it counts again by itself.`
+  if (code === 'BATCH_FAILED') return `ADD could not release one group of punches ${at}; it went on with the next ones and keeps going.`
   // Any other code is a technical one: say what happened, not its name.
-  return `The last batch ${at} stopped on a technical problem; the releaser moved on and keeps going.`
+  return `ADD met a technical problem ${at}; it went on with the next punches and keeps going.`
+}
+
+/** How far a new check of the skipped punches is, in one sentence. */
+function recheckText(recheck: Exclude<Recheck, { kind: 'NONE' }>, status: AutoReleaseStatus) {
+  if (recheck.kind === 'DONE') {
+    return `ADD has looked at every skipped punch again since ${dateTime(recheck.since)}. What is listed here still needs the step on its card.`
+  }
+  const left = recheck.left === null ? null : `${punchCount(recheck.left)} ${recheck.left === 1 ? 'is' : 'are'} still to check`
+  if (recheck.kind === 'CHECKING') {
+    return left
+      ? `ADD has been checking the skipped punches again since ${dateTime(recheck.since)}; ${left}. The numbers here change by themselves as it goes.`
+      : 'ADD is starting to check the skipped punches again. The numbers here are from before; they change by themselves within a few minutes.'
+  }
+  const why = status.allowed ? 'automatic release is OFF' : 'automatic release is turned off for this ADD by IT'
+  const next = status.allowed ? ' Turn it ON or press Release all now; the list here fills again as ADD goes.' : ''
+  return `ADD has not checked every punch again${left ? ` (${left})` : ''} and is not checking now, because ${why}.${next}`
 }
 
 /**
@@ -50,10 +69,10 @@ const errorText = (code: string, at: string) => {
  * the technical-check words, unless the server filed it under another group:
  * then that group's own words, so the card never contradicts its heading.
  */
-function cardWords(item: AutoReleaseSkip): HoldWords {
-  const words = holdWords(item.code)
+function cardWords(item: AutoReleaseSkip, options?: HoldWordOptions): HoldWords {
+  const words = holdWords(item.code, options)
   if (hasHoldWords(item.code) || item.group === 'TECH') return { ...words, group: item.group }
-  const group = holdGroupWords(item.group)
+  const group = holdGroupWords(item.group, options)
   return { group: item.group, title: 'Other punches of this kind', why: group.summary, todo: group.todo, action: group.action }
 }
 
@@ -100,9 +119,16 @@ function HeldPunchesGuide({ status, summary, retrying, retryFailure, onRetry, on
   const { progress } = status
   const cards = summary.groups.filter((item) => item.group !== 'WAIT')
   const waiting = summary.groups.find((item) => item.group === 'WAIT')
-  const retryAge = secondsSince(progress.retry_from, status.server_time)
-  // A request older than the retry window no longer changes anything: ADD has been through them since.
-  const retryRecent = retryAge !== null && retryAge < progress.skipped_window_hours * 3600
+  const recheck = recheckState(status)
+  // Until a new check is through, a punch ADD has not looked at again is not listed: an empty list proves nothing.
+  const unfinished = recheck.kind === 'CHECKING' || recheck.kind === 'STOPPED'
+  // On an ADD without the "HR confirmed" release the cards must not promise that tick.
+  const wordOptions: HoldWordOptions = { hrRelease: status.hr_release }
+  // Asking again only makes sense while ADD releases; during a check it would start that check over.
+  const retryHint = !status.allowed ? 'Automatic release is turned off for this ADD by IT.'
+    : !status.active ? 'Turn automatic release ON or press Release all now first.'
+      : recheck.kind === 'CHECKING' ? 'ADD is checking them again right now.'
+        : `ADD also checks them again by itself every ${progress.skipped_window_hours} hours.`
   const show = (target: HoldListTarget) => (onShowPunches ? () => onShowPunches(target) : null)
   const button = (group: HoldGroup, label: string, target: HoldListTarget) => {
     const onClick = show(target)
@@ -111,12 +137,12 @@ function HeldPunchesGuide({ status, summary, retrying, retryFailure, onRetry, on
   // Reasons that need nothing from a person are one quiet line each; codes with the same title are one line.
   const waitLines = new Map<string, number>()
   for (const item of waiting?.reasons ?? []) {
-    const title = cardWords(item).title
+    const title = cardWords(item, wordOptions).title
     waitLines.set(title, (waitLines.get(title) ?? 0) + item.count)
   }
 
   const groupSection = ({ group, count, reasons }: HeldSummary['groups'][number]) => {
-    const words = holdGroupWords(group)
+    const words = holdGroupWords(group, wordOptions)
     const key = group.toLowerCase()
     return (
       <section key={group} className={groupClass(group)} aria-label={`${words.title}: ${punchCount(count)}`}>
@@ -131,7 +157,7 @@ function HeldPunchesGuide({ status, summary, retrying, retryFailure, onRetry, on
         </header>
         <ul className="held-cards">
           {reasons.map((item) => {
-            const text = cardWords(item)
+            const text = cardWords(item, wordOptions)
             return (
               <HeldCard
                 key={item.code}
@@ -182,26 +208,30 @@ function HeldPunchesGuide({ status, summary, retrying, retryFailure, onRetry, on
           <h4 id="held-guide-title">Punches ADD could not release by itself ({summary.total.toLocaleString()})</h4>
           <p>{summary.total > 0
             ? 'These punches are safe in ADD and nothing is lost. Each card below says why the punches are held and what to do now.'
-            : 'None right now: ADD has not had to leave any punch for a person.'}</p>
+            : unfinished
+              ? 'Nothing is listed yet, because ADD has not checked every punch again. A punch ADD cannot release by itself shows here once ADD has looked at it.'
+              : 'None right now: ADD has not had to leave any punch for a person.'}</p>
         </div>
         {summary.total > 0 && (
           <div className="held-guide-retry">
-            <button type="button" className="button secondary" disabled={retrying || !status.allowed} onClick={onRetry}>
+            <button
+              type="button"
+              className="button secondary"
+              disabled={retrying || !status.active || recheck.kind === 'CHECKING'}
+              aria-describedby="held-guide-retry-hint"
+              onClick={onRetry}
+            >
               <Icon name="refresh" /> {retrying ? 'Starting the check…' : 'Check skipped punches again now'}
             </button>
-            <small>ADD also checks them again by itself every {progress.skipped_window_hours} hours.</small>
+            <small id="held-guide-retry-hint">{retryHint}</small>
           </div>
         )}
       </header>
       {retryFailure && <p className="message pattern-blocked" role="alert">{retryFailure}</p>}
-      {retryRecent && (
+      {recheck.kind !== 'NONE' && (
         <p className="unknown-auto-release-note" role="status">
           <Icon name="refresh" />
-          {status.resting_until
-            ? `ADD has looked at every skipped punch again since ${dateTime(progress.retry_from as string)}. What is listed here still needs the step on its card.`
-            : status.active
-              ? `ADD is checking the skipped punches again (asked ${formatAgo(retryAge)}). The numbers here change by themselves as it goes.`
-              : `A new check was asked for ${formatAgo(retryAge)}. ADD starts it as soon as automatic release is ON or Release all now is pressed.`}
+          {recheckText(recheck, status)}
         </p>
       )}
       {office.map(groupSection)}
@@ -220,7 +250,7 @@ function HeldPunchesGuide({ status, summary, retrying, retryFailure, onRetry, on
 }
 
 function stateBadge(status: AutoReleaseStatus) {
-  if (!status.allowed) return { text: 'Blocked for this deployment', pattern: 'blocked' }
+  if (!status.allowed) return { text: 'Turned off by IT', pattern: 'blocked' }
   if (status.enabled) return { text: status.backpressure ? 'ON · waiting for Oracle' : 'ON · releasing automatically', pattern: 'confirmed' }
   if (status.drain_active) return { text: 'OFF · Release all running', pattern: 'waiting' }
   return { text: 'OFF', pattern: 'waiting' }
@@ -231,8 +261,8 @@ function stateSentence(status: AutoReleaseStatus) {
   const who = status.changed_by ? ` · turned ${status.enabled ? 'on' : 'off'} by ${status.changed_by}` : ''
   if (status.enabled) {
     return status.changed_by
-      ? `ON${when}${who}. ADD releases these punches to Oracle by itself in small paced batches; nothing to click.`
-      : 'ON by default. ADD releases these punches to Oracle by itself in small paced batches; nothing to click.'
+      ? `ON${when}${who}. ADD releases these punches to Oracle by itself, a few at a time; nothing to click.`
+      : 'ON by default. ADD releases these punches to Oracle by itself, a few at a time; nothing to click.'
   }
   if (status.drain_active) {
     return `OFF${when}${who}. Release all now was started${status.drain_requested_by ? ` by ${status.drain_requested_by}` : ''}${status.drain_requested_at ? ` at ${dateTime(status.drain_requested_at)}` : ''}; it stops by itself once every such punch has been tried.`
@@ -291,7 +321,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
         ? 'Automatic release is ON, so ADD is already releasing these punches.'
         : outcome === 'ALREADY_RUNNING'
           ? 'Release all is already running.'
-          : 'Release all started. ADD releases every such punch in paced batches; progress shows here.')
+          : 'Release all started. ADD releases every such punch, a few at a time; progress shows here.')
       onChanged?.()
     } catch (error) {
       setFailure(explainOperatorError(error, 'ADD could not start Release all.'))
@@ -302,8 +332,9 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
   }
 
   // One click, no password: ADD forgets which punches it skipped lately and looks at all of them again.
+  // Only while ADD releases: asked while it does not, the list would empty and nothing would fill it again.
   const retrySkipped = async () => {
-    if (retrying) return
+    if (retrying || !status.active) return
     setRetrying(true)
     setRetryFailure('')
     try {
@@ -311,7 +342,9 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
         method: 'POST', body: JSON.stringify({ idempotency_key: idempotency('unknown-retry-skipped') }),
       }))
       storeAutoReleaseStatus(value)
-      toast?.notice('ADD is checking the skipped punches again. The numbers update by themselves.')
+      toast?.notice((value ?? status).active
+        ? 'ADD is checking the skipped punches again. The numbers update by themselves.'
+        : 'The new check is saved. ADD starts it once automatic release is ON or Release all now is pressed.')
       onChanged?.()
     } catch (error) {
       const message = error instanceof ApiError && error.status === 404
@@ -328,6 +361,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
   const badge = stateBadge(status)
   const { progress, backlog } = status
   const held = heldSummary(status)
+  const recheck = recheckState(status)
   const remaining = remainingOf(status)
   const elsewhere = elsewhereText(status)
   const countedAgo = secondsSince(backlog.counted_at, status.server_time)
@@ -373,7 +407,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
       </header>
 
       {!status.allowed && (
-        <div className="message pattern-blocked" role="note"><Icon name="alert" /><span>Automatic release is blocked for this ADD deployment (setting ADD_UNKNOWN_IDENTITY_AUTO_RELEASE_ALLOWED is false). Nothing is released automatically, whatever the switch says.</span></div>
+        <div className="message pattern-blocked" role="note" title="For IT: the setting ADD_UNKNOWN_IDENTITY_AUTO_RELEASE_ALLOWED is false."><Icon name="alert" /><span>Automatic release is turned off for this ADD by IT. Nothing is released automatically, whatever the switch says.</span></div>
       )}
       {failure && <OperatorFailureMessage failure={failure} />}
       {query.isError && <p className="unknown-auto-release-note attention-copy" role="status">The last refresh failed; showing figures from {formatAgo(secondsSince(status.server_time, null))}.</p>}
@@ -416,7 +450,9 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
           <dd><strong>{held.forPerson.toLocaleString()}</strong>
             <small>{held.canRelease > 0
               ? `${held.canRelease.toLocaleString()} you can release now · see below`
-              : held.forPerson > 0 ? 'see below what to do' : 'nothing needs you now'}</small></dd>
+              : held.forPerson > 0 ? 'see below what to do'
+                : recheck.kind === 'CHECKING' || recheck.kind === 'STOPPED' ? 'ADD has not checked every punch again yet · see below'
+                  : 'nothing needs you now'}</small></dd>
         </div>
         <div>
           <dt>Speed</dt>
@@ -439,7 +475,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
           ? `Last batch ${formatAgo(secondsSince(status.last_batch_at, status.server_time))}: ${punchCount(status.last_batch_size)}. `
           : 'No batch yet. '}
         {status.batches_created.toLocaleString()} batches, {punchCount(status.punches_submitted)} checked so far.
-        {' '}Pace: up to {status.batch_size.toLocaleString()} every {status.min_interval_seconds.toLocaleString()} s, never more than {status.in_flight_limit.toLocaleString()} waiting for Oracle. Updates every 10 seconds.
+        {' '}ADD sends up to {status.batch_size.toLocaleString()} punches every {status.min_interval_seconds.toLocaleString()} seconds and never keeps more than {status.in_flight_limit.toLocaleString()} waiting for Oracle. This panel updates every 10 seconds.
       </p>
 
       {target !== null && (
@@ -525,7 +561,7 @@ export function AutoReleaseSwitchDialog({
             <Icon name="info" />
             <div>
               <p>ADD releases every “Held · CNIC on synced user” punch to Oracle by itself: up to {status.batch_size.toLocaleString()} at a time, at most every {status.min_interval_seconds.toLocaleString()} seconds, and it pauses while {status.in_flight_limit.toLocaleString()} are waiting for Oracle.</p>
-              <p>Every punch still passes the Direct ORDS checks. Anything that needs a person stays held.</p>
+              <p>ADD still checks every punch before it goes to Oracle. Anything that needs a person stays held.</p>
             </div>
           </div>
         ) : (

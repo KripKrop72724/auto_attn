@@ -8,6 +8,7 @@ import {
   HOLD_REVIEW_WORDS,
   holdGroupWords,
   holdWords,
+  hrReleaseOffered,
   serverSentence,
   type HoldGroup,
 } from './holdReasons'
@@ -126,6 +127,50 @@ describe('plain words for held punches', () => {
     expect(holdGroupWords('NEVER').actionLabel).toBe('Show')
     expect(holdGroupWords('WAIT').action).toBe('NONE')
     expect(holdGroupWords('nonsense' as HoldGroup).group).toBe('TECH')
+  })
+
+  it('tells the same steps for a punch a person can release as the send box asks for', () => {
+    // The send box has Select all only where today's CNIC is confirmed; where the CNIC changed it asks per person.
+    for (const todo of [holdGroupWords('DECIDE').todo, holdWords('CNIC_CHOICE_REQUIRED').todo]) {
+      expect(todo).toMatch(/check the names, press Select all, choose a CNIC where the send box asks for one, and send them\.$/)
+      expect(todo).not.toMatch(/HR/)
+    }
+  })
+
+  it('never promises the "HR confirmed" tick on an ADD that does not offer that release', () => {
+    const here = holdWords('CNIC_CONFLICT')
+    const notHere = holdWords('CNIC_CONFLICT', { hrRelease: false })
+    expect(here.todo).toMatch(/tick "HR confirmed" and send them\.$/)
+    expect(holdWords('CNIC_CONFLICT', { hrRelease: true })).toEqual(here)
+    expect(holdWords('CNIC_CONFLICT', {})).toEqual(here)
+    // The same reason under the same name, so lists that group by title stay one line.
+    expect(notHere).toMatchObject({ group: 'HR', title: here.title, why: here.why, action: 'SHOW_PUNCHES' })
+    expect(notHere.todo).toBe('Ask HR who punched and give the answer to IT; ADD cannot send these punches from here.')
+    expect(notHere.todo).not.toMatch(/tick|HR confirmed|open/i)
+    expectPlain(notHere.todo, 'conflict without the HR release')
+    expect(sentences(notHere.todo)).toHaveLength(1)
+
+    const group = holdGroupWords('HR', { hrRelease: false })
+    expect(group).toMatchObject({ group: 'HR', title: 'Ask HR who punched', action: 'SHOW_PUNCHES', actionLabel: 'Show these punches' })
+    expect(group.todo).toBe(notHere.todo)
+    expect(group.title).not.toMatch(/release/)
+    expect(holdGroupWords('HR', { hrRelease: true })).toEqual(holdGroupWords('HR'))
+    // No other reason or group changes with it.
+    for (const code of HOLD_CODES.filter((item) => item !== 'CNIC_CONFLICT')) expect(holdWords(code, { hrRelease: false }), code).toEqual(holdWords(code))
+    for (const other of GROUPS.filter((item) => item !== 'HR')) expect(holdGroupWords(other, { hrRelease: false }), other).toEqual(holdGroupWords(other))
+    expect(holdWords('SOMETHING_NEW', { hrRelease: false })).toEqual(holdWords('SOMETHING_NEW'))
+  })
+
+  it('reads from ADD\'s own sentence whether the "HR confirmed" release is offered', () => {
+    // Switched off: ADD says the punch cannot be sent from ADD.
+    expect(hrReleaseOffered("ADD's records show another CNIC or another person on this user ID around the time of the punch, so ADD cannot tell who punched. It cannot be sent from ADD; ask HR who punched and give the answer to IT.")).toBe(false)
+    // An ADD from before the release existed.
+    expect(hrReleaseOffered('It is never sent by hand; confirm with HR who punched. The punch stays saved and held in ADD.')).toBe(false)
+    // Offered: ADD's default.
+    expect(hrReleaseOffered('Ask HR who punched, then send the punch by hand and tick that HR confirmed it.')).toBe(true)
+    expect(hrReleaseOffered('')).toBe(true)
+    expect(hrReleaseOffered(null)).toBe(true)
+    expect(hrReleaseOffered(undefined)).toBe(true)
   })
 
   it('keeps a real server sentence for a code without words, and never a code written out as words', () => {

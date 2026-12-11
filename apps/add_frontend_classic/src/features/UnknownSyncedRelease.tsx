@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError } from '../api'
 import { idempotency } from '../App'
 import { UnknownIdentityAutoRelease } from './UnknownIdentityAutoRelease'
-import { holdWords, type HoldListTarget } from './holdReasons'
+import { holdWords, type HoldListTarget, type HoldWordOptions } from './holdReasons'
+import { useUnknownAutoReleaseStatus } from './unknownAutoRelease'
 
 export type UnknownSyncedSummary = {
   count: number
@@ -26,10 +27,10 @@ const retryable = (failure: unknown) => failure instanceof ApiError &&
 const pause = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds))
 const punches = (value: number) => `${value.toLocaleString()} ${value === 1 ? 'punch' : 'punches'}`
 /** Skipped punches by reason, in the same words as the panel; codes that read the same are one line. */
-export function skippedLines(reasons: Record<string, number>) {
+export function skippedLines(reasons: Record<string, number>, options?: HoldWordOptions) {
   const lines = new Map<string, { count: number; todo: string }>()
   for (const [code, value] of Object.entries(reasons)) {
-    const words = holdWords(code)
+    const words = holdWords(code, options)
     lines.set(words.title, { count: (lines.get(words.title)?.count ?? 0) + value, todo: words.todo })
   }
   return [...lines].map(([title, line]) => ({ title, ...line }))
@@ -57,6 +58,8 @@ export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelec
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const [error, setError] = useState('')
+  // The panel below reads the same status; here it only says whether this ADD offers the "HR confirmed" release.
+  const hrRelease = useUnknownAutoReleaseStatus(true).data?.hr_release ?? true
   const load = useCallback(async () => {
     try {
       const value = await api<UnknownSyncedSummary>(`${root}/unknown-synced`)
@@ -118,7 +121,7 @@ export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelec
       <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> queued for Oracle</span><span><strong>{outcome.skipped.toLocaleString()}</strong> skipped</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> left out: already released, or no longer held this way</span>}</div>
       {outcome.skipped > 0 && <>
         <p>Skipped punches are safe in ADD and nothing is lost. Why, and what to do now:</p>
-        <ul>{skippedLines(outcome.reasons).map((line) => <li key={line.title}><strong>{punches(line.count)} · {line.title}.</strong> {line.todo}</li>)}</ul>
+        <ul>{skippedLines(outcome.reasons, { hrRelease }).map((line) => <li key={line.title}><strong>{punches(line.count)} · {line.title}.</strong> {line.todo}</li>)}</ul>
       </>}
       {outcome.failed && <p className="attention-copy">Stopped: {outcome.failed} Punches sent before this stay queued.</p>}
     </div>}

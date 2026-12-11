@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { api, ApiError } from '../api'
 import { queryClient } from '../data'
-import { asHoldGroup, HOLD_GROUP_ORDER, HOLD_GROUPS_FOR_A_PERSON, holdWords, type HoldGroup } from './holdReasons'
+import { asHoldGroup, HOLD_GROUP_ORDER, HOLD_GROUPS_FOR_A_PERSON, holdWords, hrReleaseOffered, type HoldGroup } from './holdReasons'
 
 // Automatic release of "Held · CNIC on synced user" punches. The
 // server keeps the switch, the saved backlog count and the progress totals; a
@@ -69,6 +69,12 @@ export type AutoReleaseStatus = {
   last_error_code: string | null
   last_error_at: string | null
   server_time: string | null
+  /**
+   * This ADD offers the "HR confirmed" release for a punch with another person
+   * or CNIC on record. False when ADD's own sentence for that reason says the
+   * punch cannot be sent from ADD (the option is off, or an older ADD).
+   */
+  hr_release: boolean
   outcome?: AutoReleaseOutcome
 }
 
@@ -154,6 +160,7 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
     last_error_code: text(value.last_error_code),
     last_error_at: text(value.last_error_at),
     server_time: text(value.server_time),
+    hr_release: hrReleaseOffered(skips.find((item) => item.code === 'CNIC_CONFLICT')?.reason),
     outcome: outcome === 'STARTED' || outcome === 'ALREADY_RUNNING' || outcome === 'ALREADY_AUTOMATIC' ? outcome : undefined,
   }
 }
@@ -248,6 +255,41 @@ export function heldSummary(status: AutoReleaseStatus): HeldSummary {
   }
 }
 
+/**
+ * Where "Check skipped punches again now" (or a new ADD version, which asks
+ * the same) stands. While it is not DONE the list of skipped punches is not
+ * complete: a punch shows there again only once ADD has looked at it again.
+ */
+export type Recheck =
+  | { kind: 'NONE' }
+  /** ADD is going through the punches; `left` is how many it has not looked at yet, null until it has counted. */
+  | { kind: 'CHECKING'; since: string; left: number | null }
+  /** Punches are still to check and nothing is checking them: automatic release is OFF or blocked. */
+  | { kind: 'STOPPED'; since: string; left: number | null }
+  | { kind: 'DONE'; since: string }
+
+/**
+ * Read from what ADD reports, never guessed from the clock:
+ * - a rest after a full pass means every punch was looked at since the request
+ *   (the request ends any earlier rest);
+ * - otherwise ADD's own count of punches it has not checked since the request
+ *   decides: "Still to release" without what already waits for Oracle. A count
+ *   from before the request says nothing yet.
+ * A request older than the retry window changes nothing any more.
+ */
+export function recheckState(status: AutoReleaseStatus): Recheck {
+  const { retry_from: since, skipped_window_hours: hours, counted_at: counted, in_flight: waiting } = status.progress
+  const age = secondsSince(since, status.server_time)
+  if (!since || age === null || age >= hours * 3600) return { kind: 'NONE' }
+  if (status.resting_until) return { kind: 'DONE', since }
+  const countedAt = Date.parse(counted ?? status.backlog.counted_at ?? '')
+  const estimate = status.backlog.remaining_estimate
+  const left = Number.isFinite(countedAt) && countedAt >= Date.parse(since) && estimate !== null
+    ? Math.max(0, estimate - waiting) : null
+  if (left === 0) return { kind: 'DONE', since }
+  return { kind: status.active ? 'CHECKING' : 'STOPPED', since, left }
+}
+
 /** What is still to release: the server's estimate, else the raw held count. */
 export const remainingOf = (status: AutoReleaseStatus) => status.backlog.remaining_estimate ?? status.backlog.count
 
@@ -276,7 +318,7 @@ export function autoReleaseHeadline(status: AutoReleaseStatus): { value: string;
   const left = remaining === null ? 'counting' : `${remaining.toLocaleString()} left${elsewhere ? ` here · ${elsewhere}` : ''}`
   const flow = `${status.progress.in_flight.toLocaleString()} waiting for Oracle · ${status.progress.confirmed_last_hour.toLocaleString()} confirmed last hour`
   if (!status.allowed) {
-    return { value: 'Blocked', tone: 'warning', detail: 'Turned off for this ADD deployment; nothing is released automatically.' }
+    return { value: 'Blocked', tone: 'warning', detail: 'Turned off for this ADD by IT; nothing is released automatically.' }
   }
   if (status.enabled) {
     return { value: 'ON', tone: 'positive', detail: `${left} · ${flow}${status.eta_minutes ? ` · ${etaText(status)}` : ''}` }
