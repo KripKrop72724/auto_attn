@@ -68,6 +68,12 @@ do not choose today's CNIC with it; the send dialog asks per punch) and the
 preview field `name_check`. The live snapshot proof in `service.py` still
 needs the exact name.
 
+Every send of today's CNIC records the answer (the label only, no name) in its
+audit row `ATTENDANCE_DIRECT_ORDS_QUEUED`, field `name_check`. So the punches
+the automatic release sent on a name "written shorter" can be listed later:
+audit rows with that action, actor `ADD automatic release` and
+`name_check = SHORTER`; the row's target is the punch ID.
+
 Tests: `tests/unit/test_attendance_release_safety_names.py`.
 
 ## 2. Released on HR's word (CNIC conflicts)

@@ -331,6 +331,13 @@ def test_named_punches_of_the_same_person_are_released_by_one_click(store):
         payloads = [decrypt_json(row.payload_encrypted) for row in db.scalars(select(Decision)).all()]
         assert {payload["cnic"] for payload in payloads} == {CORRECT_CNIC}
         assert {payload["employee_name"] for payload in payloads} == {"Correct Name"}
+        # The audit trail says on what kind of name match each punch went, and nothing else about the name.
+        from zk_add.models import AuditEvent
+
+        queued = db.scalars(select(AuditEvent).where(
+            AuditEvent.action == "ATTENDANCE_DIRECT_ORDS_QUEUED").order_by(AuditEvent.id)).all()
+        assert [row.after["name_check"] for row in queued] == ["SAME", "SHORTER", "SAME"]
+        assert all("Correct" not in str(row.after) and CORRECT_CNIC[:12] not in str(row.after) for row in queued)
 
 
 def test_digits_of_another_cnic_in_the_saved_name_stop_the_one_click_release(store):

@@ -1368,6 +1368,13 @@ def _queue(session, job, item):
         outcome="WAITING_ORACLE", after={
             "job_id": job.job_id, "payload_digest": decision.payload_digest,
             "cnic_source": resolution.source, "cnic_choice": resolution.choice,
+            # For a send of today's CNIC: how the name saved with the punch
+            # compared with today's user's (SAME, SHORTER, DIFFERENT or none).
+            # The label only, so every punch sent on a name "written shorter"
+            # can be listed afterwards; no name or CNIC is kept here.
+            "name_check": name_check(
+                event.display_name, resolution.user.display_name, current_cnic=resolution.current_cnic,
+            ) if resolution.source == "SYNCED_USER" else None,
             "auto_release_override": decision.proof["auto_release_override"],
             "replaces_decision_id": previous.id if previous is not None else None,
         },

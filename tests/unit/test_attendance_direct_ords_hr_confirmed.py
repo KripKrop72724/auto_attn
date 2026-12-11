@@ -218,6 +218,8 @@ def test_hr_confirmed_sends_todays_cnic_and_name_and_is_recorded(store):
         assert payload["cnic"] == CORRECT_CNIC and payload["employee_name"] == "Correct Name"
         queued = db.scalar(select(AuditEvent).where(AuditEvent.action == "ATTENDANCE_DIRECT_ORDS_QUEUED"))
         assert queued.after["cnic_choice"] == HR and queued.after["cnic_source"] == "SYNCED_USER"
+        assert queued.after["name_check"] == "DIFFERENT"  # sent on HR's word although the names differ
+        assert "Former Holder" not in str(queued.after) and "Correct Name" not in str(queued.after)
         assert approved(db, event_id)["cnic"] == CORRECT_CNIC
     normal, forced = delivery.split_claims(worker.claim_ords_batch(5))
     assert normal == [] and len(forced) == 1
