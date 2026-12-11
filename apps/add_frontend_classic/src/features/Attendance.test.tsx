@@ -2,9 +2,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   AttendanceEvent,
-  AttendanceReleaseCandidate,
-  AttendanceReleaseCandidates,
-  AttendanceReleaseQueueRow,
   AttendanceRepairJob,
   Device,
 } from '../types'
@@ -78,94 +75,6 @@ const isList = (input: unknown) => new URL(String(input), 'https://add.test').pa
 const listUrls = (fetchMock: ReturnType<typeof vi.fn>) => fetchMock.mock.calls
   .filter(([input]) => isList(input))
   .map(([input]) => new URL(String(input), 'https://add.test'))
-
-const queueRow = (
-  overrides: Partial<AttendanceReleaseQueueRow> = {},
-): AttendanceReleaseQueueRow => ({
-  connector_id: device.connector_id,
-  device_id: device.device_id,
-  device_name: device.display_name,
-  user_key: '11111111-1111-4111-8111-111111111111',
-  row_version: 3,
-  display_name: 'Dr Farzana',
-  user_id: '1007',
-  uid: '7',
-  cnic_masked: '35202-1234567-1',
-  eligible: true,
-  lock_reason: null,
-  lock_reasons: [],
-  source_current: true,
-  active_release_job_id: null,
-  counts: {
-    ordinary_blocked: 1,
-    identity_reuse: 1,
-    eligible: 2,
-    locked: 0,
-    in_progress: 0,
-  },
-  first_event_at: '2026-08-12T08:00:00Z',
-  last_event_at: '2026-08-12T09:00:00Z',
-  ...overrides,
-})
-
-const releaseCandidate = (
-  overrides: Partial<AttendanceReleaseCandidate> = {},
-): AttendanceReleaseCandidate => ({
-  event_token: 'event-token-one',
-  event_uid: 'release-event-one',
-  device_event_time: '2026-08-12T08:00:00Z',
-  punch: '0',
-  status: '0',
-  source: 'FULL_HISTORY',
-  device_serial: 'ADZV211860253',
-  uid: '7',
-  user_id: '1007',
-  display_name: 'Dr Farzana',
-  clock_quality: 'OK',
-  source_ords_status: 'BLOCKED_IDENTITY',
-  risk_class: 'ORDINARY_BLOCKED',
-  evidence_classification: 'CURRENT_USER_LINEAGE',
-  eligible: true,
-  lock_reason: null,
-  ...overrides,
-})
-
-const releaseCandidates = (
-  rows: AttendanceReleaseCandidate[],
-  overrides: Partial<AttendanceReleaseCandidates> = {},
-): AttendanceReleaseCandidates => ({
-  candidate_set_token: 'candidate-set-token',
-  expires_at: '2026-08-12T10:15:00Z',
-  source_current: true,
-  source_certificate: { certificate_digest: 'c'.repeat(64) },
-  target: {
-    user_key: '11111111-1111-4111-8111-111111111111',
-    row_version: 3,
-    display_name: 'Dr Farzana',
-    user_id: '1007',
-    uid: '7',
-    cnic_masked: '35202-1234567-1',
-    eligible: true,
-    lock_reason: null,
-  },
-  filters: {
-    date_from: null,
-    date_to: null,
-    hold_statuses: ['BLOCKED_IDENTITY', 'QUARANTINED_IDENTITY_REUSE'],
-    punch: null,
-    source: null,
-  },
-  totals: {
-    all: rows.length,
-    eligible: rows.filter((row) => row.eligible).length,
-    locked: rows.filter((row) => !row.eligible).length,
-    ordinary_blocked: rows.filter((row) => row.risk_class === 'ORDINARY_BLOCKED').length,
-    identity_reuse: rows.filter((row) => row.risk_class === 'IDENTITY_REUSE').length,
-  },
-  rows,
-  next_cursor: null,
-  ...overrides,
-})
 
 const releaseJob = (
   overrides: Partial<AttendanceRepairJob> = {},
@@ -1318,14 +1227,6 @@ describe('Live attendance workspace', () => {
       if (url.pathname === '/api/v1/attendance')
         return response({ rows: [], next_cursor: null })
       if (['/api/v2/attendance-force-releases', '/api/v2/attendance-recovery/checks'].includes(url.pathname)) return response({ enabled: true, rows: [], next_cursor: null })
-      if (url.pathname === '/api/v2/attendance-release-queue')
-        return response({
-          preview_enabled: true,
-          execution_enabled: true,
-          totals: { employees: 0, events: 0, eligible: 0, locked: 0 },
-          rows: [],
-          next_cursor: null,
-        })
       if (url.pathname === '/api/v2/attendance-releases')
         return response({
           preview_enabled: true,
