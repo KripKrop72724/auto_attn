@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AttendanceEvent } from '../../types'
 import { holdWords } from '../holdReasons'
-import { canSelectRow, isHeld, rowCnicLine, rowCnicNotLinked, rowHold, rowIdentityLink, rowPerson, stoppedAndHeldAgain, usersLink } from './rowModel'
+import { canSelectRow, isHeld, rowCnicLine, rowCnicNotLinked, rowDelivery, rowHold, rowIdentityLink, rowPerson, stoppedAndHeldAgain, usersLink } from './rowModel'
 
 const row = (overrides: Partial<AttendanceEvent> = {}): AttendanceEvent => ({
   id: 1, event_uid: 'event-one', device_serial: 'SN-1', uid: '7', user_id: '1007', display_name: 'Ayesha Khan',
@@ -86,14 +86,40 @@ describe('attendance row rules', () => {
     expect(rowHold(heldRow({ auto_release: { status: 'NEEDS_REVIEW', code: 'SOMETHING_NEW' } }))?.words.group).toBe('TECH')
   })
 
-  it('has no hold line for a punch that is not held, is already sent, or has no reason', () => {
+  it('has no hold line for a punch that is not held, or is already sent', () => {
     expect(rowHold(row({ direct_ords_identity: hint({ cnic_choice_required: true }) }))).toBeNull()
     expect(isHeld(row({ ords_status: 'QUARANTINED_INVALID_DEVICE_TIME' }))).toBe(true)
     expect(isHeld(row({ ords_status: 'BLOCKED_IDENTITY', oracle_confirmed_at: '2026-08-12T09:00:00Z' }))).toBe(false)
     expect(rowHold(row({ ords_status: 'ACKED', direct_ords_identity: hint({ eligible: false, exclusion: 'ALREADY_CONFIRMED' }) }))).toBeNull()
     expect(rowHold(row({ ords_status: 'BLOCKED_IDENTITY', direct_ords_identity: hint({ eligible: false, exclusion: 'ALREADY_CONFIRMED' }) }))).toBeNull()
-    expect(rowHold(row({ ords_status: 'BLOCKED_IDENTITY', direct_ords_identity: hint() }))).toBeNull()
-    expect(rowHold(row({ ords_status: 'BLOCKED_IDENTITY' }))).toBeNull()
+  })
+
+  it('gives a held punch with no reason on record a line too: never a held row without a why and a what-to-do', () => {
+    // Nothing stands in its way (the CNIC on the machine user matches ADD's records): it only has not been sent yet.
+    const waiting = rowHold(row({ ords_status: 'BLOCKED_IDENTITY', cnic_masked: null, direct_ords_identity: hint() }))
+    expect(waiting).toMatchObject({ code: 'NOT_SENT_YET' })
+    expect(waiting?.words.group).toBe('WAIT')
+    expect(waiting?.why).toMatch(/has not sent this punch yet/)
+    expect(waiting?.todo).toMatch(/tick it and send/)
+    // ADD sends it by itself only while the automatic release is on: the line never promises more.
+    expect(waiting?.todo).toMatch(/^Nothing while the automatic release is on/)
+    // The same for a held punch with a CNIC saved with it, from a server that sends no send hint.
+    expect(rowHold(row({ ords_status: 'WAITING_FOR_SNAPSHOT' }))?.code).toBe('NOT_SENT_YET')
+    // It cannot be ticked and nothing says why: the technical-check words, not silence.
+    const unknown = rowHold(row({ ords_status: 'BLOCKED_IDENTITY', cnic_masked: null }))
+    expect(unknown).toMatchObject({ why: holdWords(null).why, todo: holdWords(null).todo })
+    expect(unknown?.words.group).toBe('TECH')
+    // A punch set aside is explained by its status.
+    const aside = rowHold(row({ ords_status: 'QUARANTINED_INVALID_DEVICE_TIME', cnic_masked: null }))
+    expect(aside).toMatchObject({ code: 'QUARANTINED_INVALID_DEVICE_TIME', why: holdWords('QUARANTINED_INVALID_DEVICE_TIME').why })
+  })
+
+  it('puts a row in the Status filter\'s own group and words when the server says which', () => {
+    expect(rowDelivery(row({ ords_status: 'BLOCKED_IDENTITY', delivery_group: 'not_matched' }))).toEqual({ group: 'not_matched', label: 'Held' })
+    expect(rowDelivery(row({ ords_status: 'ACKED', delivery_group: 'sent' }))?.label).toBe('Sent to Oracle')
+    // An older server does not say: the row falls back to the delivery code.
+    expect(rowDelivery(row({ ords_status: 'ACKED' }))).toBeNull()
+    expect(rowDelivery(row({ ords_status: 'ACKED', delivery_group: 'something_new' }))).toBeNull()
   })
 
   it('links to one person on one machine in Users, with nothing but the two ids', () => {

@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PersonPick } from './filters'
-import { SEARCH_DEBOUNCE_MS, SearchBox, type MachineSuggestion } from './SearchBox'
+import { SEARCH_DEBOUNCE_MS, SUGGEST_DEBOUNCE_MS, SearchBox, type MachineSuggestion } from './SearchBox'
 
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
   status, headers: { 'Content-Type': 'application/json' },
@@ -174,6 +174,95 @@ describe('Attendance search box', () => {
     await pause(30)
     expect(screen.queryByRole('option', { name: /Hamza Qadri/ })).toBeNull()
     expect(screen.getByRole('option', { name: /Hamza Qadir/ })).toBeTruthy()
+  })
+
+  it('never offers a person of an earlier text under text they do not match', async () => {
+    suggestServer({
+      hamza: { people: [hamza], devices: [] },
+      // Its answer is slow: it has not come by the end of this test.
+      bilal: new Promise<Response>(() => undefined),
+    })
+    const { input, type, onPickPerson, onSearch } = mount()
+    type('hamza')
+    await screen.findByRole('option', { name: /Hamza Qadir/ })
+
+    // Other text. Hamza does not match "bilal": he is not offered while its own answer is awaited.
+    type('bilal')
+    expect(screen.queryByRole('option', { name: /Hamza Qadir/ })).toBeNull()
+    await pause(SUGGEST_DEBOUNCE_MS + 120)
+    expect(screen.queryAllByRole('option')).toHaveLength(0)
+    expect(screen.getByRole('status').textContent).toBe('Looking…')
+    // So the arrow keys and Enter cannot pick him for text he does not match: Enter searches the text.
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onPickPerson).not.toHaveBeenCalled()
+    expect(onSearch).toHaveBeenLastCalledWith('bilal')
+  })
+
+  it('keeps the people who still fit while a name is typed on, and drops them when the box is emptied', async () => {
+    let answerLonger: (value: Response) => void = () => undefined
+    suggestServer({
+      hamza: { people: [hamza, namesake], devices: [] },
+      'hamza qadir': new Promise<Response>((resolve) => { answerLonger = resolve }),
+    })
+    const { type } = mount()
+    type('hamza')
+    await screen.findByRole('option', { name: /Hamza Qadri/ })
+
+    // One more word: "Hamza Qadir" still fits and stays (no empty flash); "Hamza Qadri" no longer does.
+    type('hamza qadir')
+    expect(screen.getByRole('option', { name: /Hamza Qadir/ })).toBeTruthy()
+    expect(screen.queryByRole('option', { name: /Hamza Qadri/ })).toBeNull()
+    expect(screen.getByRole('listbox').getAttribute('aria-busy')).toBe('true')
+    await pause(SUGGEST_DEBOUNCE_MS + 60)
+    await act(async () => { answerLonger(response({ people: [hamza], devices: [] })) })
+    await waitFor(() => expect(screen.getByRole('listbox').getAttribute('aria-busy')).toBe('false'))
+
+    // The user ID and (from four digits) the CNIC fit as well as the name.
+    type('259')
+    expect(screen.getByRole('option', { name: /Hamza Qadir/ })).toBeTruthy()
+    type('1234567')
+    expect(screen.getByRole('option', { name: /Hamza Qadir/ })).toBeTruthy()
+    // Emptied and typed anew: nobody from before is listed under text they do not match.
+    type('')
+    type('zo')
+    expect(screen.queryByRole('option', { name: /Hamza/ })).toBeNull()
+  })
+
+  it('drops the highlight when the options change, even to as many others', async () => {
+    suggestServer({
+      hamza: { people: [hamza], devices: [] },
+      hamz: { people: [namesake], devices: [] },
+    })
+    const { input, type, onPickPerson } = mount({ machines: [] })
+    type('hamza')
+    await screen.findByRole('option', { name: /Hamza Qadir/ })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(input.getAttribute('aria-activedescendant')).toBe(screen.getByRole('option', { name: /Hamza Qadir/ }).id)
+
+    // One option before, one option after, but another person: Enter must not pick him unseen.
+    type('hamz')
+    await screen.findByRole('option', { name: /Hamza Qadri/ })
+    expect(screen.queryByRole('option', { name: /Hamza Qadir/ })).toBeNull()
+    expect(input.hasAttribute('aria-activedescendant')).toBe(false)
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onPickPerson).not.toHaveBeenCalled()
+  })
+
+  it('keeps the highlighted option in sight as the arrow keys move down a long list', async () => {
+    const scrolled = vi.fn()
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: scrolled })
+    suggestServer({ hamza: { people: [hamza, namesake], devices: [] } })
+    const { input, type } = mount()
+    type('hamza')
+    await screen.findByRole('option', { name: /Hamza Qadri/ })
+    expect(scrolled).not.toHaveBeenCalled()
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(scrolled).toHaveBeenCalledTimes(2)
+    expect(scrolled).toHaveBeenLastCalledWith({ block: 'nearest' })
+    expect(scrolled.mock.contexts.at(-1)).toBe(screen.getByRole('option', { name: /Hamza Qadri/ }))
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
   })
 
   it('asks for each text once and does not ask while the person is still typing', async () => {

@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FilterChips, matchCountLabel, noCount, type MatchCount } from './FilterChips'
-import { emptyFilters, filterChips } from './filters'
+import { emptyFilters, filterChips, type AttendanceFilters } from './filters'
 
 afterEach(cleanup)
 
@@ -40,5 +41,58 @@ describe('Attendance filter chips', () => {
     fireEvent.click(within(bar).getByRole('button', { name: 'Clear all' }))
     expect(onClear).toHaveBeenCalledTimes(1)
     expect(screen.getByRole('note').textContent).toBe('Nothing can match.')
+  })
+
+  // The chips with real filters behind them, as on the page: removing a chip removes its filter.
+  function Live({ start, focusRequest, onEmptied }: { start: AttendanceFilters; focusRequest?: number; onEmptied?: () => void }) {
+    const [filters, setFilters] = useState(start)
+    return (
+      <>
+        <input aria-label="Search" />
+        <FilterChips
+          chips={filterChips(filters)} notes={[]} match={noCount} focusRequest={focusRequest} onEmptied={onEmptied}
+          onRemove={(chip) => setFilters((current) => chip.remove(current))} onClear={() => setFilters(emptyFilters)}
+        />
+      </>
+    )
+  }
+  const removeButtons = () => screen.getAllByRole('button', { name: /^Remove filter: / })
+  const focused = () => document.activeElement?.getAttribute('aria-label')
+
+  it('keeps the keyboard in the chips when one is removed: on the chip that took its place, or the last', () => {
+    render(<Live start={{ ...emptyFilters, q: 'hamza', identity: ['held_synced'], delivery_groups: ['sent'] }} />)
+    // The middle chip goes: the one after it moved into its place.
+    removeButtons()[1].focus()
+    fireEvent.click(removeButtons()[1])
+    expect(removeButtons()).toHaveLength(2)
+    expect(focused()).toBe('Remove filter: Identity: Held · CNIC on synced user')
+    // The last chip goes: the one before it is now the last.
+    fireEvent.click(removeButtons()[1])
+    expect(focused()).toBe('Remove filter: Search: “hamza”')
+    expect(document.activeElement).not.toBe(document.body)
+  })
+
+  it('hands the keyboard back when the last chip is removed, and after Clear all', () => {
+    const onEmptied = vi.fn(() => screen.getByLabelText('Search').focus())
+    const view = render(<Live start={{ ...emptyFilters, q: 'hamza' }} onEmptied={onEmptied} />)
+    fireEvent.click(removeButtons()[0])
+    expect(screen.queryByRole('group', { name: 'Active attendance filters' })).toBeNull()
+    expect(onEmptied).toHaveBeenCalledTimes(1)
+    expect(document.activeElement).toBe(screen.getByLabelText('Search'))
+    view.unmount()
+
+    render(<Live start={{ ...emptyFilters, q: 'hamza', manual: 'only' }} onEmptied={onEmptied} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Clear all' }))
+    expect(onEmptied).toHaveBeenCalledTimes(2)
+    expect(document.activeElement).toBe(screen.getByLabelText('Search'))
+  })
+
+  it('takes the keyboard when a filter was removed elsewhere on the page, and never by itself', () => {
+    const start = { ...emptyFilters, q: 'hamza', manual: 'only' as const }
+    const view = render(<Live start={start} focusRequest={0} />)
+    // Chips that only appear or change do not pull focus to themselves.
+    expect(document.activeElement).toBe(document.body)
+    view.rerender(<Live start={start} focusRequest={1} />)
+    expect(focused()).toBe('Remove filter: Search: “hamza”')
   })
 })

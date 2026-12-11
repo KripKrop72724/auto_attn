@@ -410,7 +410,7 @@ describe('Live attendance workspace', () => {
     // An older dashboard does not say which CNIC that is: the line stays as it was.
     expect(within(row).getByText('User 1007 · CNIC on synced user')).toBeTruthy()
     expect(within(row).queryByLabelText('Status: CNIC NOT LINKED')).toBeNull()
-    fireEvent.click(within(row).getByRole('button', { name: 'Send to ORDS' }))
+    fireEvent.click(within(row).getByRole('button', { name: 'Send to Oracle' }))
     const dialog = screen.getByRole('dialog')
     expect(dialog.textContent).toMatch(/compares the CNIC the terminal held for this user ID at punch time/i)
     expect(dialog.textContent).toMatch(/does not prove who owned the terminal user ID/i)
@@ -537,13 +537,13 @@ describe('Live attendance workspace', () => {
     expect(within(invalidRow).getByText(holdWords('CLOCK_INVALID').why)).toBeTruthy()
     expect(within(invalidRow).getByText(holdWords('CLOCK_INVALID').todo)).toBeTruthy()
     expect(within(invalidRow).getByRole('checkbox').hasAttribute('disabled')).toBe(true)
-    expect(within(invalidRow).queryByRole('button', { name: 'Send to ORDS' })).toBeNull()
+    expect(within(invalidRow).queryByRole('button', { name: 'Send to Oracle' })).toBeNull()
     expect(within(invalidRow).queryByRole('link', { name: 'Open this person in Users' })).toBeNull()
 
     const changedRow = screen.getByRole('article', { name: /Toheed/i })
     expect(within(changedRow).getByText(/CNIC on this user ID changed since this punch/)).toBeTruthy()
     expect(within(changedRow).getByText(/choose which CNIC to send/)).toBeTruthy()
-    expect(within(changedRow).getByRole('button', { name: 'Send to ORDS' })).toBeTruthy()
+    expect(within(changedRow).getByRole('button', { name: 'Send to Oracle' })).toBeTruthy()
 
     const skippedRow = screen.getByRole('article', { name: /Nadia Hussain/i })
     expect(within(skippedRow).getByText(holdWords('CNIC_CONFLICT').why)).toBeTruthy()
@@ -598,11 +598,11 @@ describe('Live attendance workspace', () => {
     render(<AttendanceView {...attendanceProps} />)
     const held = await screen.findByRole('article', { name: /Stopped Held/i })
     expect(within(held).getByRole('checkbox').hasAttribute('disabled')).toBe(false)
-    expect(within(held).getByRole('button', { name: 'Send to ORDS' })).toBeTruthy()
+    expect(within(held).getByRole('button', { name: 'Send to Oracle' })).toBeTruthy()
     for (const name of [/Stopped Pending/i, /Running Approval/i]) {
       const row = screen.getByRole('article', { name })
       expect(within(row).getByRole('checkbox').hasAttribute('disabled')).toBe(true)
-      expect(within(row).queryByRole('button', { name: 'Send to ORDS' })).toBeNull()
+      expect(within(row).queryByRole('button', { name: 'Send to Oracle' })).toBeNull()
     }
     expect(screen.getByLabelText('Select all on screen (1)')).toBeTruthy()
   })
@@ -698,7 +698,7 @@ describe('Live attendance workspace', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<AttendanceView {...attendanceProps} />)
     const row = await screen.findByRole('article', { name: /Toheed/i })
-    fireEvent.click(within(row).getByRole('button', { name: 'Send to ORDS' }))
+    fireEvent.click(within(row).getByRole('button', { name: 'Send to Oracle' }))
     const approve = screen.getByRole('button', { name: 'Approve and send 1 punch' }) as HTMLButtonElement
     await screen.findByRole('region', { name: 'CNIC changed since the punch' })
     fireEvent.change(screen.getByLabelText('Reason for sending'), { target: { value: 'Punch-time identity' } })
@@ -899,7 +899,7 @@ describe('Live attendance workspace', () => {
     expect(within(delivery).getByLabelText('Status: BLOCKED IDENTITY')).toBeTruthy()
     expect(within(delivery).getByLabelText('Status: CNIC NOT LINKED').getAttribute('data-pattern')).toBe('blocked')
     expect(within(delivery).getByText('CNIC not linked')).toBeTruthy()
-    expect(within(row).queryByRole('button', { name: 'Send to ORDS' })).toBeNull()
+    expect(within(row).queryByRole('button', { name: 'Send to Oracle' })).toBeNull()
     expect(within(row).getByRole('checkbox').hasAttribute('disabled')).toBe(true)
   })
 
@@ -1512,7 +1512,7 @@ describe('Live attendance feed under realtime load', () => {
     selectOnScreen()
     expect(screen.getByRole('button', { name: 'Send 2 punches' })).toBeTruthy()
 
-    fireEvent.click(within(bilal).getByRole('button', { name: 'Send to ORDS' }))
+    fireEvent.click(within(bilal).getByRole('button', { name: 'Send to Oracle' }))
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).getByRole('heading', { name: 'Send 1 punch to Oracle' })).toBeTruthy()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))

@@ -5,6 +5,7 @@ import { withBase } from '../../classic'
 import { formatCnic } from '../../lib/cnic'
 import type { AttendanceEvent } from '../../types'
 import { holdWords, type HoldWords } from '../holdReasons'
+import { DELIVERY_GROUP_OPTIONS } from './filters'
 
 /** A punch ADD holds for identity: the statuses a stopped approval hands it back in. */
 const HELD_AGAIN = new Set(['BLOCKED_IDENTITY', 'WAITING_FOR_SNAPSHOT'])
@@ -18,6 +19,14 @@ export const isHeld = (row: AttendanceEvent) => !isConfirmed(row) &&
 /** An earlier approval stopped and ADD holds the punch again: a new approval replaces the stopped one. */
 export const stoppedAndHeldAgain = (row: AttendanceEvent) =>
   Boolean(row.force_release?.needs_attention) && HELD_AGAIN.has(row.ords_status)
+
+/** A held punch nothing stands in the way of: it waits for the automatic release, or for a person to send it. */
+const NOT_SENT_YET: HoldWords = {
+  group: 'WAIT', title: 'Not sent yet', action: 'NONE',
+  why: 'ADD has not sent this punch yet. No check stands in its way.',
+  // The automatic release is on unless an administrator turned it off: only then does ADD send these by itself.
+  todo: 'Nothing while the automatic release is on: it sends such punches by itself. To send it now, tick it and send.',
+}
 
 /** May this punch be ticked and sent by hand? */
 export const canSelectRow = (row: AttendanceEvent) =>
@@ -70,6 +79,16 @@ export function rowCnicLine(row: AttendanceEvent) {
   return cnic ? `User ${row.user_id} · CNIC ${cnic} on synced user` : `User ${row.user_id} · CNIC on synced user`
 }
 
+/**
+ * The punch's place among the Status filter's choices, with that choice's
+ * words. Null from an older server, which does not say: the row then shows
+ * the delivery code as before.
+ */
+export function rowDelivery(row: AttendanceEvent): { group: string; label: string } | null {
+  const option = DELIVERY_GROUP_OPTIONS.find((item) => item.value === row.delivery_group)
+  return option ? { group: option.value, label: option.label } : null
+}
+
 export interface RowHold {
   code: string
   words: HoldWords
@@ -83,8 +102,11 @@ export interface RowHold {
  * Why a held punch is held and what to do, in the shared plain words. The
  * reason is the automatic release's own, else the send check's, else "ask
  * HR" when only an HR-confirmed send is open, else "needs your OK" when the
- * send would ask which CNIC to use. Null for a punch that is not held, or
- * that is already on its way.
+ * send would ask which CNIC to use. A held punch that carries none of these
+ * still gets a line: nothing stands in its way and ADD has just not sent it
+ * yet; or, when it cannot be ticked either, the words for the status it
+ * stands in. Null only for a punch that is not held, or that is already
+ * handled another way.
  */
 export function rowHold(row: AttendanceEvent): RowHold | null {
   if (!isHeld(row)) return null
@@ -95,7 +117,15 @@ export function rowHold(row: AttendanceEvent): RowHold | null {
   const askHr = Boolean((hint as { hr_confirmation_required?: boolean } | null | undefined)?.hr_confirmation_required)
   const known = row.auto_release?.code || hint?.exclusion || (askHr ? 'CNIC_CONFLICT' : null)
   const code = known || (hint?.cnic_choice_required ? 'CNIC_CHOICE_REQUIRED' : null)
-  if (!code) return null
+  if (!code) {
+    // The punch could be sent as it is: no check stands in its way.
+    if (canSelectRow(row)) return { code: 'NOT_SENT_YET', words: NOT_SENT_YET, why: NOT_SENT_YET.why, todo: NOT_SENT_YET.todo }
+    // No reason on record. A punch set aside is explained by its status; for
+    // any other the technical-check words stand in (the dictionary's words for
+    // a held status describe an approval that stopped, which this is not).
+    const fallback = holdWords(row.ords_status.startsWith('QUARANTINED') ? row.ords_status : null)
+    return { code: row.ords_status, words: fallback, why: fallback.why, todo: fallback.todo }
+  }
   const words = holdWords(code)
   if (words.group === 'DONE') return null
   // The general words say ADD has no record for the day of the punch. When it
@@ -106,7 +136,7 @@ export function rowHold(row: AttendanceEvent): RowHold | null {
       why: hint.punch_time_cnic === 'DIFFERS'
         ? 'The CNIC on this user ID changed since this punch.'
         : 'The CNIC on this user ID changed near the time of this punch.',
-      todo: 'Press “Send to ORDS” and choose which CNIC to send.',
+      todo: 'Press “Send to Oracle” and choose which CNIC to send.',
     }
   }
   return { code, words, why: words.why, todo: words.todo }

@@ -8,10 +8,11 @@ import { notifyStatusLabels } from '../CheckinNotification'
 import { holdGroupWords, type HoldGroup } from '../holdReasons'
 import { DeviceMultiSelect } from './DeviceMultiSelect'
 import {
-  CLOCK_OPTIONS, DELIVERY_GROUP_OPTIONS, HOLD_GROUP_KEYS, IDENTITY_OPTIONS, MANUAL_OPTIONS, NOTIFY_OPTIONS,
+  CLOCK_OPTIONS, DELIVERY_GROUP_OPTIONS, HOLD_FILTER_NAME, HOLD_GROUP_KEYS, IDENTITY_OPTIONS, MANUAL_OPTIONS, NOTIFY_OPTIONS,
   PUNCH_OPTIONS, RANGE_OPTIONS, customRangeError, filterNotes, holdChoiceLabel, panelFilterCount, searchText, sourceLabels,
   toggled, withCustomTimes, withHold, withHoldReview, withPerson, withRange, withSearch, type AttendanceFilters,
 } from './filters'
+import { makeRoomBelow, usePopoverFocus } from './popover'
 import { SEARCH_DEBOUNCE_MS, SearchBox, type MachineSuggestion } from './SearchBox'
 
 export type FilterUpdate = (current: AttendanceFilters) => AttendanceFilters
@@ -55,24 +56,43 @@ function CustomRange({ from, to, onCommit }: { from: string; to: string; onCommi
   )
 }
 
+type Choice<T extends string> = { value: T; label: string; hint?: string }
+
+/**
+ * What each choice of a group means, in words on the page. A tooltip cannot
+ * be read on a phone or with the keyboard, and these are the labels a person
+ * most needs explained. Each line is tied to its tick box for a screen reader.
+ */
+function ChoiceHints<T extends string>({ id, options }: { id: string; options: Array<Choice<T>> }) {
+  const explained = options.filter((option) => option.hint)
+  if (!explained.length) return null
+  return (
+    <ul className="attendance-choice-hints">
+      {explained.map((option) => <li key={option.value} id={`${id}-${option.value}`}><strong>{option.label}:</strong> {option.hint}</li>)}
+    </ul>
+  )
+}
+
 function Choices<T extends string>({ legend, hint, compact, options, chosen, onToggle }: {
   legend: string
   hint?: string
   /** A short group: it shares its row with the next one. */
   compact?: boolean
-  options: Array<{ value: T; label: string; hint?: string }>
+  options: Array<Choice<T>>
   chosen: readonly string[]
   onToggle: (value: T, on: boolean) => void
 }) {
+  const id = useId()
   return (
     <fieldset className={`attendance-status-filter ${compact ? 'is-compact' : ''}`}>
       <legend>{legend}</legend>
       <div>{options.map((option) => (
-        <label key={option.value} title={option.hint}>
-          <input type="checkbox" checked={chosen.includes(option.value)} onChange={(event) => onToggle(option.value, event.target.checked)} />{option.label}
+        <label key={option.value}>
+          <input type="checkbox" checked={chosen.includes(option.value)} aria-describedby={option.hint ? `${id}-${option.value}` : undefined} onChange={(event) => onToggle(option.value, event.target.checked)} />{option.label}
         </label>
       ))}</div>
       {hint && <small>{hint}</small>}
+      <ChoiceHints id={id} options={options} />
     </fieldset>
   )
 }
@@ -87,13 +107,18 @@ function FilterPanel({ id, filters, statusOptions, onChange, onClear, onClose }:
   onClose: () => void
 }) {
   const panelRef = useRef<HTMLDivElement>(null)
+  const hintId = useId()
   // "CNIC not linked" is an identity choice here, not a delivery code.
   const codes = [...new Set([...statusOptions, ...filters.ords_statuses])].filter((status) => status !== 'CNIC_NOT_LINKED')
   const [technicalOpen, setTechnicalOpen] = useState(filters.ords_statuses.length > 0)
-  const holdValues = [...new Set([...HOLD_GROUP_KEYS, ...filters.hold])]
+  const holdChoices: Array<Choice<string>> = [...new Set([...HOLD_GROUP_KEYS, ...filters.hold])].map((value) => ({
+    value, label: holdChoiceLabel(value),
+    hint: HOLD_GROUP_KEYS.includes(value) ? holdGroupWords(value.toUpperCase() as HoldGroup).summary : undefined,
+  }))
+  const stopped: Choice<string> = { value: 'stopped', label: 'Stopped after approval', hint: 'ADD started sending these punches after an approval, then stopped.' }
   const notes = filterNotes(filters)
-  // Keyboard users land inside the panel; Escape brings them back to the button.
-  useEffect(() => { panelRef.current?.focus() }, [])
+  // Keyboard users land inside the panel and Tab stays in it; Escape brings them back to the button.
+  usePopoverFocus(panelRef)
   const list = <K extends 'delivery_groups' | 'ords_statuses' | 'identity' | 'punch' | 'sources' | 'clock' | 'notify_statuses'>(key: K) =>
     (value: AttendanceFilters[K][number], on: boolean) => onChange((current) => ({ ...current, [key]: toggled(current[key] as string[], value, on) }))
   return (
@@ -104,10 +129,11 @@ function FilterPanel({ id, filters, statusOptions, onChange, onClear, onClose }:
         <fieldset className="attendance-status-filter">
           <legend>Status</legend>
           <div>{DELIVERY_GROUP_OPTIONS.map((option) => (
-            <label key={option.value} title={option.hint}>
-              <input type="checkbox" checked={filters.delivery_groups.includes(option.value)} onChange={(event) => list('delivery_groups')(option.value, event.target.checked)} />{option.label}
+            <label key={option.value}>
+              <input type="checkbox" checked={filters.delivery_groups.includes(option.value)} aria-describedby={`${hintId}-status-${option.value}`} onChange={(event) => list('delivery_groups')(option.value, event.target.checked)} />{option.label}
             </label>
           ))}</div>
+          <ChoiceHints id={`${hintId}-status`} options={DELIVERY_GROUP_OPTIONS} />
           <details className="attendance-technical" open={technicalOpen} onToggle={(event) => setTechnicalOpen(event.currentTarget.open)}>
             <summary>Technical status{filters.ords_statuses.length > 0 ? ` (${filters.ords_statuses.length})` : ''}</summary>
             <div>{codes.map((status) => (
@@ -120,18 +146,20 @@ function FilterPanel({ id, filters, statusOptions, onChange, onClear, onClose }:
         </fieldset>
         <Choices legend="Identity" hint="A punch is shown when it fits any ticked choice." options={IDENTITY_OPTIONS} chosen={filters.identity} onToggle={list('identity')} />
         <fieldset className="attendance-status-filter">
-          <legend>Why held</legend>
+          {/* Not "Why held": that is the line on a row, and most held rows were never checked by the automatic release. */}
+          <legend>{HOLD_FILTER_NAME}</legend>
           <div>
-            {holdValues.map((value) => (
-              <label key={value} title={HOLD_GROUP_KEYS.includes(value) ? holdGroupWords(value.toUpperCase() as HoldGroup).summary : undefined}>
-                <input type="checkbox" checked={filters.hold.includes(value)} onChange={(event) => onChange((current) => withHold(current, value, event.target.checked))} />{holdChoiceLabel(value)}
+            {holdChoices.map(({ value, label, hint }) => (
+              <label key={value}>
+                <input type="checkbox" checked={filters.hold.includes(value)} aria-describedby={hint ? `${hintId}-hold-${value}` : undefined} onChange={(event) => onChange((current) => withHold(current, value, event.target.checked))} />{label}
               </label>
             ))}
-            <label title="ADD started sending these punches after an approval, then stopped.">
-              <input type="checkbox" checked={filters.hold_review} onChange={(event) => onChange((current) => withHoldReview(current, event.target.checked))} />Stopped after approval
+            <label>
+              <input type="checkbox" checked={filters.hold_review} aria-describedby={`${hintId}-hold-${stopped.value}`} onChange={(event) => onChange((current) => withHoldReview(current, event.target.checked))} />{stopped.label}
             </label>
           </div>
-          <small>Punches the automatic release looked at and left held. “Stopped after approval” is a list of its own.</small>
+          <small>Only punches the automatic release has checked and left held. For every held punch, tick Status “Held” instead. “Stopped after approval” is a list of its own.</small>
+          <ChoiceHints id={`${hintId}-hold`} options={[...holdChoices, stopped]} />
         </fieldset>
         <Choices legend="Capture source" options={Object.entries(sourceLabels).map(([value, label]) => ({ value, label }))} chosen={filters.sources} onToggle={list('sources')} />
         <Choices compact legend="Punch type" hint="Hikvision machines do not say check in or check out: choosing one hides their punches." options={PUNCH_OPTIONS} chosen={filters.punch} onToggle={list('punch')} />
@@ -193,7 +221,7 @@ export const FilterBar = memo(function FilterBar({ filters, devices, machines, s
           <button key={option.value} type="button" className={filters.range === option.value ? 'active' : ''} aria-pressed={filters.range === option.value} title={option.hint} onClick={() => onChange((current) => withRange(current, option.value, pktTodayBounds()))}>{option.label}</button>
         ))}
       </div>
-      <button ref={filtersButton} className="button secondary attendance-filters-trigger" type="button" aria-haspopup="dialog" aria-expanded={panelOpen} aria-controls={panelOpen ? panelId : undefined} onClick={() => setPanelOpen((value) => !value)}>
+      <button ref={filtersButton} className="button secondary attendance-filters-trigger" type="button" aria-haspopup="dialog" aria-expanded={panelOpen} aria-controls={panelOpen ? panelId : undefined} onClick={() => { if (!panelOpen) makeRoomBelow(filtersButton.current); setPanelOpen(!panelOpen) }}>
         <Icon name="list" /> Filters {inPanel > 0 && <span className="attendance-filter-count">{inPanel}</span>}
       </button>
       {filters.range === 'custom' && <CustomRange from={filters.from_time} to={filters.to_time} onCommit={(from, to) => onChange((current) => withCustomTimes(current, from, to))} />}

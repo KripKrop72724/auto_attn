@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Device } from '../../types'
@@ -29,7 +29,27 @@ const ticked = (panel: HTMLElement) => within(panel).getAllByRole('checkbox')
   .filter((box) => (box as HTMLInputElement).checked && box.closest('fieldset'))
   .map((box) => box.closest('label')?.textContent)
 
-afterEach(cleanup)
+// Focus is given one turn after the panel opens (see usePopoverFocus).
+const settle = () => act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 5)) })
+
+/**
+ * A browser ignores focus() on an element that is not shown yet, and a
+ * popover's layer is hidden until it has been placed. A test page does not
+ * know that rule; this teaches it, so a focus() that comes too early is lost
+ * here exactly as it is in a real browser.
+ */
+function ignoreFocusOnHiddenLayers() {
+  const focus = HTMLElement.prototype.focus
+  return vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement, options?: FocusOptions) {
+    if (this.closest<HTMLElement>('.anchored-layer')?.style.visibility === 'hidden') return
+    focus.call(this, options)
+  })
+}
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
 
 describe('Attendance machine picker', () => {
   it('lists active machines grouped by zone and lets several be ticked', () => {
@@ -50,11 +70,12 @@ describe('Attendance machine picker', () => {
     expect(trigger().textContent).toContain('ZONE-KARACHI-01')
   })
 
-  it('finds machines by name or zone, selects everything shown, and clears', () => {
+  it('finds machines by name or zone, selects everything shown, and clears', async () => {
     const onChange = vi.fn()
     render(<Harness onChange={onChange} />)
     const panel = open()
     const search = within(panel).getByLabelText('Search machine or zone')
+    await settle()
     expect(document.activeElement).toBe(search)
     fireEvent.change(search, { target: { value: 'lahore' } })
     expect(within(panel).queryByLabelText('ZONE-KARACHI-01')).toBeNull()
@@ -125,17 +146,85 @@ describe('Attendance machine picker', () => {
     expect(document.activeElement).toBe(trigger())
   })
 
-  it('stops at the number of machines one list can combine', () => {
-    const many = Array.from({ length: 55 }, (_, index) => device(`m-${index}`, `ZONE-TEST-${String(index).padStart(2, '0')}`, 'Test'))
+  it('takes the keyboard into the panel once it is shown, where typing starts at once', async () => {
+    const focus = ignoreFocusOnHiddenLayers()
+    render(<Harness />)
+    trigger().focus()
+    const panel = open()
+    await settle()
+    // Not lost on a layer that was still hidden, and not left on the button behind the panel.
+    expect(document.activeElement).toBe(within(panel).getByLabelText('Search machine or zone'))
+    expect(focus).toHaveBeenCalled()
+  })
+
+  it('focuses the panel, not its text box, on a touch screen, so the keyboard does not cover the sheet', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)', addEventListener: () => undefined, removeEventListener: () => undefined }))
+    render(<Harness />)
+    const panel = open()
+    await settle()
+    expect(document.activeElement).toBe(panel)
+    vi.unstubAllGlobals()
+  })
+
+  it('keeps Tab inside the open panel, round from the last control to the first and back', async () => {
+    render(<Harness />)
+    const panel = open()
+    await settle()
+    const search = within(panel).getByLabelText('Search machine or zone')
+    const done = within(panel).getByRole('button', { name: 'Done' })
+    // The panel sits at the end of the page: without this, Tab from "Done" would leave it for the page behind.
+    done.focus()
+    expect(fireEvent.keyDown(done, { key: 'Tab' })).toBe(false)
+    expect(document.activeElement).toBe(search)
+    expect(fireEvent.keyDown(search, { key: 'Tab', shiftKey: true })).toBe(false)
+    expect(document.activeElement).toBe(done)
+    // Between two controls of the panel Tab is the browser's own.
+    search.focus()
+    expect(fireEvent.keyDown(search, { key: 'Tab' })).toBe(true)
+    // From the button that opened it, Tab goes into the panel, not on down the page.
+    trigger().focus()
+    expect(fireEvent.keyDown(trigger(), { key: 'Tab' })).toBe(false)
+    expect(document.activeElement).toBe(search)
+
+    // Closed, Tab is left alone again.
+    fireEvent.click(done)
+    expect(fireEvent.keyDown(trigger(), { key: 'Tab' })).toBe(true)
+  })
+
+  it('never ticks a part of the machines when asked for all of them', () => {
+    const many = Array.from({ length: 55 }, (_, index) => device(`m-${index}`, `ZONE-TEST-${String(index).padStart(2, '0')}`, index < 30 ? 'North' : 'South'))
+    const onChange = vi.fn()
+    render(<Harness devices={many} initial={{ device_ids: ['m-3'], division: '' }} onChange={onChange} />)
+    const panel = open()
+    // More machines than one list can combine, and nothing typed: "all of them" is what nothing ticked means.
+    expect(within(panel).queryByRole('button', { name: /^Select all shown/ })).toBeNull()
+    fireEvent.click(within(panel).getByRole('button', { name: 'Include every machine (55)' }))
+    expect(onChange).toHaveBeenLastCalledWith({ device_ids: [], division: '' })
+    expect(trigger().textContent).toContain('All machines')
+    expect(within(panel).getByText('Nothing ticked means every machine.')).toBeTruthy()
+    // Already every machine: there is nothing for the button to do.
+    expect((within(panel).getByRole('button', { name: 'Include every machine (55)' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('says how many it will tick when more match a search than still fit, and stops at the limit', () => {
+    const many = Array.from({ length: 80 }, (_, index) => device(`m-${index}`, `ZONE-${index < 60 ? 'NORTH' : 'SOUTH'}-${String(index).padStart(2, '0')}`, index < 60 ? 'North' : 'South'))
     const onChange = vi.fn()
     render(<Harness devices={many} onChange={onChange} />)
     const panel = open()
-    fireEvent.click(within(panel).getByRole('button', { name: 'Select all shown (55)' }))
+    const search = within(panel).getByLabelText('Search machine or zone')
+    fireEvent.change(search, { target: { value: 'south' } })
+    fireEvent.click(within(panel).getByRole('button', { name: 'Select all shown (20)' }))
+    expect(onChange.mock.lastCall?.[0].device_ids).toHaveLength(20)
+
+    // 60 match, 30 still fit: the button does not promise "all shown".
+    fireEvent.change(search, { target: { value: 'north' } })
+    fireEvent.click(within(panel).getByRole('button', { name: 'Select the first 30 shown' }))
     expect(onChange.mock.lastCall?.[0].device_ids).toHaveLength(50)
+    expect(onChange.mock.lastCall?.[0].device_ids.slice(-1)).toEqual(['m-29'])
     expect(within(panel).getByText('50 machines is the most one list can combine.')).toBeTruthy()
     // The rest cannot be added, but a ticked one can still be unticked.
-    expect((within(panel).getByLabelText('ZONE-TEST-54') as HTMLInputElement).disabled).toBe(true)
-    expect((within(panel).getByLabelText('ZONE-TEST-00') as HTMLInputElement).disabled).toBe(false)
+    expect((within(panel).getByLabelText('ZONE-NORTH-59') as HTMLInputElement).disabled).toBe(true)
+    expect((within(panel).getByLabelText('ZONE-NORTH-00') as HTMLInputElement).disabled).toBe(false)
   })
 
   it('names the choice in a few words', () => {

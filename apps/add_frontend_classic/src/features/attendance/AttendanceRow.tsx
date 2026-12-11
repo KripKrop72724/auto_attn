@@ -1,12 +1,12 @@
 import { memo } from 'react'
-import { StatusBadge, dateTime, relativeTime } from '../../App'
+import { StatusBadge, dateTime, relativeTime, statusIcon } from '../../App'
 import { Icon } from '../../Icon'
-import { humanizeStatus, statusPattern } from '../../status'
+import { humanizeStatus, statusPattern, type StatusPattern } from '../../status'
 import type { AttendanceEvent } from '../../types'
 import { CheckinNotifyPill } from '../CheckinNotification'
 import { ForcedPill } from '../ManualForceRelease'
 import { captureLabel, punchLabel } from './filters'
-import { canSelectRow, isConfirmed, rowCnicLine, rowCnicNotLinked, rowHold, rowPerson, usersLink } from './rowModel'
+import { canSelectRow, isConfirmed, rowCnicLine, rowCnicNotLinked, rowDelivery, rowHold, rowPerson, usersLink } from './rowModel'
 
 type Toast = { notice: (message: string) => void; error: (message: string) => void }
 
@@ -24,6 +24,25 @@ const explainReleaseLock = (code: string) =>
     SOURCE_RECERTIFICATION_REQUIRED: 'Fresh terminal source certificate required',
     TERMINAL_RELEASE_IN_PROGRESS: 'Another release is active on this terminal',
   } as Record<string, string>)[code] || code.replaceAll('_', ' ').toLowerCase()
+
+const groupPattern: Record<string, StatusPattern> = {
+  sent: 'confirmed', waiting: 'waiting', not_matched: 'blocked', set_aside: 'blocked', problem: 'blocked',
+}
+
+/**
+ * Where the punch stands, in the words of the Status filter ("Held", "Sent to
+ * Oracle"), so a row and the filter that lists it say the same thing. The
+ * exact code stays one click away, under Details.
+ */
+function DeliveryBadge({ group, label, code }: { group: string; label: string; code: string }) {
+  const pattern = groupPattern[group] || 'notice'
+  return (
+    <span className={`status-badge pattern-${pattern}`} data-pattern={pattern} aria-label={`Status: ${label}`} title={humanizeStatus(code)}>
+      <Icon name={statusIcon[pattern]} />
+      <span>{label}</span>
+    </span>
+  )
+}
 
 export type AttendanceRowProps = {
   row: AttendanceEvent
@@ -55,11 +74,12 @@ export const AttendanceRow = memo(function AttendanceRow({
   const confirmed = isConfirmed(row)
   const selectable = canSelectRow(row)
   const hold = rowHold(row)
+  const delivery = rowDelivery(row)
   const attention = !person.name || !person.cnic || row.clock_quality !== 'OK' || statusPattern(row.ords_status) === 'blocked' || row.release_state === 'LOCKED'
   const when = dateTime(row.device_event_time)
   return (
     <article className={`attendance-event ${attention ? 'attendance-event-attention' : ''} ${selected ? 'is-selected' : ''}`} aria-label={`${person.name || 'Unknown identity'}, ${punchLabel(row.punch)}, ${when}`}>
-      <label className="attendance-row-select"><input type="checkbox" aria-label={`Select punch for user ${row.user_id} at ${when}`} checked={selected} disabled={!selectable || selectionFull && !selected} onChange={() => onToggle(row)} /></label>
+      <label className="attendance-row-select"><input type="checkbox" aria-label={`Select punch for user ${row.user_id} at ${when}`} checked={selected} disabled={!selected && (!selectable || selectionFull)} onChange={() => onToggle(row)} /></label>
       <div className="attendance-event-cell attendance-person" data-label="Employee">
         <span className="avatar">{(person.name || '?').slice(0, 2).toUpperCase()}</span>
         <span>
@@ -71,21 +91,27 @@ export const AttendanceRow = memo(function AttendanceRow({
         </span>
       </div>
       <div className="attendance-event-cell" data-label="Event"><strong>{punchLabel(row.punch)}</strong><small>{when}<span className="attendance-received"> · received {relativeTime(row.received_at)}</span></small></div>
-      <div className="attendance-event-cell" data-label="Terminal">
+      <div className="attendance-event-cell" data-label="Machine">
         <strong>{terminalName || row.device_serial || (row.source_connector ? `Source connector: ${row.source_connector.display_name}` : 'Source connector unavailable')}</strong>
         {!row.device_serial && row.source_connector && <small>Current connector zone: {row.source_connector.zone_name || row.source_connector.zone_id}</small>}
         <small className={row.device_serial ? undefined : 'attention-copy'} title={!row.device_serial ? row.terminal_provenance?.explanation : undefined}>{!row.device_serial ? 'Terminal provenance unavailable' : terminalName ? row.device_serial : row.terminal_provenance?.explanation || 'Terminal provenance requires review'}</small>
       </div>
       <div className="attendance-event-cell attendance-status-stack" data-label="Capture"><StatusBadge state={captureLabel(row.source)} /><small title={row.clock_quality === 'UNKNOWN' ? 'No contemporaneous terminal clock sample exists for this punch. A current sample cannot verify historical clock accuracy.' : undefined} className={row.clock_quality === 'OK' ? '' : 'attention-copy'}>{row.clock_quality === 'OK' ? 'Clock verified' : `Clock ${row.clock_quality.toLowerCase()}`}</small></div>
       <div className="attendance-event-cell attendance-status-stack" data-label="Oracle delivery">
-        <StatusBadge state={row.force_release?.needs_attention ? 'Needs attention' : row.force_release && ['PENDING', 'IN_FLIGHT', 'FAILED_RETRYABLE'].includes(row.ords_status) ? 'Waiting for Oracle' : row.ords_status} />
+        {row.force_release?.needs_attention
+          ? <StatusBadge state="Needs attention" />
+          : row.force_release && ['PENDING', 'IN_FLIGHT', 'FAILED_RETRYABLE'].includes(row.ords_status)
+            ? <StatusBadge state="Waiting for Oracle" />
+            : delivery
+              ? <DeliveryBadge group={delivery.group} label={delivery.label} code={row.ords_status} />
+              : <StatusBadge state={row.ords_status} />}
         {rowCnicNotLinked(row, person) && <StatusBadge state="CNIC_NOT_LINKED" />}
         {row.force_release && <ForcedPill evidence={row.force_release} />}
         <CheckinNotifyPill row={row} toast={toast} onChanged={onNotifyChanged} />
         {row.release_state && row.release_state !== 'NOT_APPLICABLE' && <StatusBadge state={row.release_state_label || row.release_state} />}
-        <small>{row.release_state === 'RELEASED' && row.effective_identity_downstream_confirmed_at ? `Oracle and downstream verified ${relativeTime(row.effective_identity_downstream_confirmed_at)}` : row.oracle_confirmed_at ? `${row.release_state && row.release_state !== 'NOT_APPLICABLE' ? 'Original disposition confirmed' : 'Confirmed'} ${relativeTime(row.oracle_confirmed_at)}` : row.release_lock_reason ? explainReleaseLock(row.release_lock_reason) : 'Confirmation pending'}</small>
+        <small>{row.release_state === 'RELEASED' && row.effective_identity_downstream_confirmed_at ? `Oracle and downstream verified ${relativeTime(row.effective_identity_downstream_confirmed_at)}` : row.oracle_confirmed_at ? `${row.release_state && row.release_state !== 'NOT_APPLICABLE' ? 'Original disposition confirmed' : 'Confirmed'} ${relativeTime(row.oracle_confirmed_at)}` : row.release_lock_reason ? explainReleaseLock(row.release_lock_reason) : delivery?.group === 'not_matched' ? 'Held by ADD' : delivery?.group === 'set_aside' ? 'Not sent' : 'Confirmation pending'}</small>
         {row.release_state === 'ELIGIBLE' && row.release_connector_id && <button className="text-button" type="button" onClick={() => onReviewMachine(row)}>Review this machine's held punches</button>}
-        {selectable && <button className="text-button" type="button" onClick={() => onSend(row)}>Send to ORDS</button>}
+        {selectable && <button className="text-button" type="button" onClick={() => onSend(row)}>Send to Oracle</button>}
       </div>
       <details className="attendance-event-details"><summary aria-label={`View event details for ${person.name || `user ${row.user_id}`}`} title="Event details"><Icon name="chevron" /><span>Details</span></summary><div><span><small>Terminal IDs</small><strong>UID {row.uid || '—'} · User {row.user_id}</strong></span><span><small>Captured / received</small><strong>{dateTime(row.captured_at)} / {dateTime(row.received_at)}</strong></span><span><small>Clock evidence</small><strong>{row.clock_drift_seconds == null ? humanizeStatus(row.clock_quality) : `${Math.round(row.clock_drift_seconds)}s drift · ${humanizeStatus(row.clock_quality)}`}</strong></span><span><small>Event UID</small><code>{row.event_uid}</code></span><span><small>Original Oracle disposition</small><strong>{humanizeStatus(row.ords_status)}</strong></span><span><small>Effective release state</small><strong>{row.release_state_label || 'Not released'}{row.latest_release_job_id ? ` · job ${row.latest_release_job_id}` : ''}</strong></span></div></details>
       {hold && !confirmed && (

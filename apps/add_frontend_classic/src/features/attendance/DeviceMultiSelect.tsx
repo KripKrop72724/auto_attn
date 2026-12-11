@@ -1,9 +1,10 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { AnchoredLayer } from '../../AnchoredLayer'
 import { Icon } from '../../Icon'
 import { isSpareDevice, spareDeviceCount } from '../../lib/devicePickers'
 import type { Device } from '../../types'
 import { deviceDivision, MAX_DEVICES, type Division } from './filters'
+import { makeRoomBelow, usePopoverFocus } from './popover'
 
 export type MachineChoice = { device_ids: string[]; division: Division }
 
@@ -14,6 +15,13 @@ export function machineSummary(devices: readonly Device[], { device_ids, divisio
   const first = devices.find((device) => device.connector_id === device_ids[0])?.display_name || device_ids[0]
   const chosen = device_ids.length === 1 ? first : `${device_ids.length} machines`
   return side ? `${side} · ${chosen}` : chosen
+}
+
+/** The open panel. Typing starts at once (the list is long) and Tab stays inside until it is closed. */
+function MachinesPanel({ id, searchRef, children }: { id: string; searchRef: RefObject<HTMLInputElement | null>; children: ReactNode }) {
+  const panelRef = useRef<HTMLDivElement>(null)
+  usePopoverFocus(panelRef, searchRef)
+  return <div ref={panelRef} id={id} className="attendance-popover attendance-machines-panel" role="dialog" aria-label="Choose machines" tabIndex={-1}>{children}</div>
 }
 
 /**
@@ -59,12 +67,6 @@ export function DeviceMultiSelect({ devices, value, onChange }: {
     return [...groups.entries()].sort(([left], [right]) => left.localeCompare(right))
   }, [listed])
 
-  useEffect(() => {
-    if (!open) return
-    // Typing starts at once; the list is long.
-    searchRef.current?.focus()
-  }, [open])
-
   const close = (returnFocus: boolean) => {
     setOpen(false)
     setQuery('')
@@ -82,9 +84,23 @@ export function DeviceMultiSelect({ devices, value, onChange }: {
       })
       : value.device_ids,
   })
-  const selectShown = () => setIds([...new Set([...value.device_ids, ...listed.map((device) => device.connector_id)])])
   const full = value.device_ids.length >= MAX_DEVICES
-  const shownUnchosen = listed.filter((device) => !chosen.has(device.connector_id)).length
+  const unchosen = listed.filter((device) => !chosen.has(device.connector_id))
+  const room = Math.max(0, MAX_DEVICES - value.device_ids.length)
+  // Everything listed, with nothing typed, is every machine there is (of the
+  // chosen division): that is what "nothing ticked" already means, so more
+  // machines than one list can combine never ends as a part of them.
+  const everyMachine = !query.trim() && unchosen.length > room
+  const selectShown = () => {
+    if (everyMachine) { setIds([]); return }
+    setIds([...value.device_ids, ...unchosen.slice(0, room).map((device) => device.connector_id)])
+  }
+  const selectLabel = everyMachine
+    ? `Include every machine (${listed.length.toLocaleString()})`
+    : unchosen.length > room
+      // More match the search than still fit: the button says how many it will tick.
+      ? `Select the first ${room.toLocaleString()} shown`
+      : `Select all shown (${listed.length.toLocaleString()})`
   const summary = machineSummary(devices, value)
 
   return (
@@ -96,13 +112,17 @@ export function DeviceMultiSelect({ devices, value, onChange }: {
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        onClick={() => (open ? close(false) : setOpen(true))}
+        onClick={() => {
+          if (open) { close(false); return }
+          makeRoomBelow(triggerRef.current)
+          setOpen(true)
+        }}
       >
         <Icon name="server" /><span className="sr-only">Machines: </span><span className="attendance-machines-summary">{summary}</span><Icon name="chevron" className="attendance-caret" />
       </button>
       {open && (
         <AnchoredLayer anchorRef={triggerRef} className="attendance-popover-layer" matchAnchor mobileSheet preferredWidth={380} onDismiss={(reason) => close(reason === 'escape')}>
-          <div id={panelId} className="attendance-popover attendance-machines-panel" role="dialog" aria-label="Choose machines">
+          <MachinesPanel id={panelId} searchRef={searchRef}>
             <header>
               <label className="search-field"><span className="sr-only">Search machine or zone</span><Icon name="search" /><input ref={searchRef} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search machine or zone" autoComplete="off" /></label>
               {hasBothDivisions && (
@@ -113,7 +133,7 @@ export function DeviceMultiSelect({ devices, value, onChange }: {
                 </div>
               )}
               <div className="attendance-machines-actions">
-                <button className="text-button" type="button" disabled={!shownUnchosen || full} onClick={selectShown}>Select all shown ({listed.length.toLocaleString()})</button>
+                <button className="text-button" type="button" disabled={everyMachine ? !value.device_ids.length : !unchosen.length || full} onClick={selectShown}>{selectLabel}</button>
                 <button className="text-button" type="button" disabled={!value.device_ids.length} onClick={() => setIds([])}>Clear</button>
               </div>
               <p className="attendance-machines-note" role="status">
@@ -145,7 +165,7 @@ export function DeviceMultiSelect({ devices, value, onChange }: {
               {spares > 0 && <label className="attendance-machines-spares"><input type="checkbox" checked={showSpares} onChange={(event) => setShowSpares(event.target.checked)} /> Show spare devices ({spares.toLocaleString()})</label>}
               <button className="button primary small" type="button" onClick={() => close(true)}>Done</button>
             </footer>
-          </div>
+          </MachinesPanel>
         </AnchoredLayer>
       )}
     </div>

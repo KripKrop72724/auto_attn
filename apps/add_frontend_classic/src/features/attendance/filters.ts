@@ -132,7 +132,22 @@ export const punchLabel = (punch: string | null) => {
 const optionLabel = <T extends string>(options: Array<Option<T>>, value: string) =>
   options.find((option) => option.value === value)?.label
 
-/** The words for one "Why held" value: a group key ("decide"), "any", or an exact code. */
+/**
+ * The name of the filter over `auto_release_skip`. It lists only punches the
+ * automatic release has checked and left held. A row's own "Why held" line
+ * also comes from the send check, for punches the automatic release never
+ * looks at, so this filter must not carry the row line's name.
+ */
+export const HOLD_FILTER_NAME = 'Left held by the automatic release'
+const HOLD_CHIP_PREFIX = 'Automatic release'
+
+/** The group a "left held" value belongs to: its own for a group key, the code's group for an exact code. */
+const holdChoiceGroup = (value: string): HoldGroup | null => {
+  if (value === 'any') return null
+  return HOLD_GROUP_KEYS.includes(value) ? value.toUpperCase() as HoldGroup : holdWords(value).group
+}
+
+/** The words for one "left held" value: a group key ("decide"), "any", or an exact code. */
 export function holdChoiceLabel(value: string) {
   if (value === 'any') return 'Any reason'
   if (HOLD_GROUP_KEYS.includes(value)) return holdGroupWords(value.toUpperCase() as HoldGroup).title
@@ -407,7 +422,11 @@ export function filtersFromSearch(search: string | URLSearchParams): AttendanceF
   filters.punch = clean(all(URL_KEYS.punch), /^\d{1,3}$/, 10)
   filters.sources = clean(all(URL_KEYS.source), /^[A-Z][A-Z0-9_]{1,39}$/, 10)
   filters.clock = oneOf(CLOCK_OPTIONS, all(URL_KEYS.clock))
-  filters.notify_statuses = NOTIFY_OPTIONS.filter((status) => all(URL_KEYS.notify).includes(status))
+  // In the order of the address, like every other list: read back and written
+  // again, the filters must come out the same, or a tab switch drops what the
+  // address cannot hold (the CNIC).
+  filters.notify_statuses = [...new Set(all(URL_KEYS.notify))]
+    .filter((value): value is CheckinNotificationStatus => (NOTIFY_OPTIONS as string[]).includes(value))
   const manual = params.get(URL_KEYS.manual)
   filters.manual = manual === 'only' || manual === 'exclude' ? manual : ''
   return filters
@@ -525,10 +544,10 @@ export function filterChips(filters: AttendanceFilters, context: ChipContext = {
     key: `identity:${choice}`, label: `Identity: ${optionLabel(IDENTITY_OPTIONS, choice) || choice}`, remove: without('identity', choice),
   }))
   filters.hold.forEach((value) => chips.push({
-    key: `hold:${value}`, label: `Why held: ${holdChoiceLabel(value)}`, remove: without('hold', value),
+    key: `hold:${value}`, label: `${HOLD_CHIP_PREFIX}: ${holdChoiceLabel(value)}`, remove: without('hold', value),
   }))
   if (filters.hold_review) chips.push({
-    key: 'review', label: 'Why held: Stopped after approval', remove: (current) => ({ ...current, hold_review: false }),
+    key: 'review', label: `${HOLD_CHIP_PREFIX}: Stopped after approval`, remove: (current) => ({ ...current, hold_review: false }),
   })
   filters.punch.forEach((value) => chips.push({ key: `punch:${value}`, label: `Punch: ${punchLabel(value)}`, remove: without('punch', value) }))
   filters.sources.forEach((value) => chips.push({ key: `source:${value}`, label: `Capture: ${captureLabel(value)}`, remove: without('sources', value) }))
@@ -569,7 +588,7 @@ export function filterNotes(filters: AttendanceFilters): string[] {
     notes.push('Identity choices are joined with “or”: a punch is shown when it fits any ticked choice.')
   }
   const onlyHeld = filters.hold.length > 0 || filters.hold_review || (identity.size === 1 && identity.has('held_synced'))
-  const what = filters.hold.length > 0 || filters.hold_review ? '“Why held”' : '“Held · CNIC on synced user”'
+  const what = filters.hold.length > 0 || filters.hold_review ? `“${HOLD_FILTER_NAME}”` : '“Held · CNIC on synced user”'
   if (onlyHeld && filters.delivery_groups.length > 0 && !filters.delivery_groups.includes('not_matched')) {
     notes.push(`${what} only fits punches that are still held, but the “Held” status is not ticked. Nothing can match.`)
   } else if (onlyHeld && filters.ords_statuses.length > 0 && !filters.ords_statuses.some((status) => HELD_CODES.includes(status))) {
@@ -577,5 +596,30 @@ export function filterNotes(filters: AttendanceFilters): string[] {
   } else if (filters.delivery_groups.length > 0 && filters.ords_statuses.length > 0) {
     notes.push('A status and a technical status are both ticked: a punch must fit both.')
   }
+  // The automatic release checks only held punches whose machine user has a
+  // CNIC. Most punches that wait for a fix in Users were never checked by it,
+  // although their rows say the same "Why held".
+  const fix = filters.hold.find((value) => holdChoiceGroup(value) === 'FIX')
+  if (fix) {
+    notes.push(`“${holdChoiceLabel(fix)}” lists only the punches the automatic release has checked. To list every held punch of a person with no CNIC, tick Status “${optionLabel(DELIVERY_GROUP_OPTIONS, 'not_matched')}” with Identity “${optionLabel(IDENTITY_OPTIONS, 'not_linked')}” instead.`)
+  }
+  // A person chip stays when new text is searched, and the two are joined with "and".
+  if (filters.people.length > 0 && (filters.q || filters.cnic)) {
+    const who = filters.people.length === 1 ? personLabel(filters.people[0]) : `${filters.people.length} chosen people`
+    notes.push(`The search looks only inside the punches of ${who}. Remove that chip to search everyone.`)
+  }
+  if (filters.people.length > 0 && filters.device_ids.length > 0 && !filters.people.some((person) => filters.device_ids.includes(person.connector_id))) {
+    notes.push(`${filters.people.length === 1 ? personLabel(filters.people[0]) : 'The chosen people'} ${filters.people.length === 1 ? 'is' : 'are'} on another machine than the ${filters.device_ids.length === 1 ? 'one' : 'ones'} chosen. Nothing can match: remove one of the two.`)
+  }
   return notes
 }
+
+/**
+ * True when the filters leave no punch in the list that Oracle has already
+ * confirmed: every match can still be sent, so the number of matches is also
+ * the number "select all" takes.
+ */
+export const onlyUnsent = (filters: AttendanceFilters) =>
+  filters.hold.length > 0 || filters.hold_review ||
+  (filters.identity.length === 1 && filters.identity[0] === 'held_synced') ||
+  (filters.delivery_groups.length > 0 && !filters.delivery_groups.includes('sent'))

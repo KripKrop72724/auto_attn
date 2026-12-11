@@ -3,7 +3,7 @@ import type { Device } from '../../types'
 import { holdGroupWords, holdWords } from '../holdReasons'
 import {
   attendanceTimeBounds, buildAttendanceQuery, customRangeError, deviceDivision, emptyFilters, expandConnectorIds,
-  filterChips, filterNotes, filtersFromSearch, filtersQueryKey, FILTER_URL_KEYS, panelFilterCount, sameAddress,
+  filterChips, filterNotes, filtersFromSearch, filtersQueryKey, FILTER_URL_KEYS, HOLD_FILTER_NAME, onlyUnsent, panelFilterCount, sameAddress,
   searchIntent, searchText, withCustomTimes, withHold, withHoldReview, withPerson, withRange, withSearch,
   writeFiltersToSearch, type AttendanceFilters,
 } from './filters'
@@ -138,6 +138,22 @@ describe('attendance filters: the page address', () => {
     expect(sameAddress(back, everything)).toBe(true)
   })
 
+  it('reads every list back in the order it was chosen, the phone choices included', () => {
+    // Ticked "Failed" first, then "Notified": the fixed order of the choices is the other way round.
+    const chosen = filters({
+      device_ids: ['connector-two', 'connector-one'], delivery_groups: ['waiting', 'sent'], identity: ['unnamed', 'saved'],
+      punch: ['1', '0'], sources: ['LIVE_POLL', 'LIVE'], clock: ['DRIFTED', 'OK'], notify_statuses: ['FAILED', 'NOTIFIED'],
+    })
+    const back = filtersFromSearch(writeFiltersToSearch(chosen))
+    expect(back).toEqual(chosen)
+    expect(back.notify_statuses).toEqual(['FAILED', 'NOTIFIED'])
+    // The page keeps what the address cannot hold (the CNIC) only while the two agree.
+    expect(sameAddress({ ...chosen, cnic: '3520212345671' }, back)).toBe(true)
+    expect(filtersQueryKey(back)).toBe(filtersQueryKey(chosen))
+    // A status the page does not know, or one named twice, is still left out.
+    expect(filtersFromSearch('?phone=FAILED&phone=NOPE&phone=FAILED&phone=PENDING').notify_statuses).toEqual(['FAILED', 'PENDING'])
+  })
+
   it('round-trips the ranges, the stopped approvals and only manual sends', () => {
     for (const range of ['today', 'last24', 'last7'] as const) {
       expect(filtersFromSearch(writeFiltersToSearch(filters({ range }))).range).toBe(range)
@@ -270,9 +286,57 @@ describe('attendance filters: choices that depend on each other', () => {
     expect(filterNotes(filters({ identity: ['saved', 'named'] }))[0]).toMatch(/joined with “or”/)
     expect(filterNotes(filters({ identity: ['held_synced'], delivery_groups: ['sent'] }))[0]).toMatch(/“Held” status is not ticked/)
     expect(filterNotes(filters({ identity: ['held_synced'], delivery_groups: ['sent', 'not_matched'] }))).toEqual([])
-    expect(filterNotes(filters({ hold: ['fix'], ords_statuses: ['ACKED'] }))[0]).toMatch(/“Why held” only fits punches that are still held/)
+    expect(filterNotes(filters({ hold: ['decide'], ords_statuses: ['ACKED'] }))).toEqual([
+      `“${HOLD_FILTER_NAME}” only fits punches that are still held, but the ticked technical status is not a held one. Nothing can match.`,
+    ])
     expect(filterNotes(filters({ hold_review: true, ords_statuses: ['BLOCKED_IDENTITY'] }))).toEqual([])
     expect(filterNotes(filters({ delivery_groups: ['sent'], ords_statuses: ['ACKED'] }))[0]).toMatch(/must fit both/)
+  })
+})
+
+describe('attendance filters: what a filter can and cannot list', () => {
+  it('names the automatic-release filter for what it lists, never with the words of a row\'s own line', () => {
+    const labels = filterChips(filters({ hold: ['fix', 'CNIC_MISSING'], hold_review: false })).map((chip) => chip.label)
+    expect(labels).toEqual([`Automatic release: ${holdGroupWords('FIX').title}`, `Automatic release: ${holdWords('CNIC_MISSING').title}`])
+    expect(labels.join(' ')).not.toMatch(/Why held/)
+    expect(HOLD_FILTER_NAME).not.toMatch(/Why held/i)
+  })
+
+  it('says where every punch that waits for a fix in Users is listed, when the automatic-release filter is asked for them', () => {
+    // The automatic release never checks a punch whose machine user has no CNIC: its filter cannot list them.
+    for (const value of ['fix', 'CNIC_MISSING', 'UNKNOWN_USER']) {
+      const [note] = filterNotes(filters({ hold: [value] }))
+      expect(note).toContain('lists only the punches the automatic release has checked')
+      expect(note).toContain('Status “Held” with Identity “CNIC not linked”')
+    }
+    expect(filterNotes(filters({ hold: ['decide'] }))).toEqual([])
+    expect(filterNotes(filters({ hold: ['any'] }))).toEqual([])
+    expect(filterNotes(filters({ hold_review: true }))).toEqual([])
+  })
+
+  it('says so when a person chip narrows a typed search, or sits on another machine than the ones chosen', () => {
+    const hamza = { connector_id: 'connector-one', user_id: '259', name: 'Hamza Qadir', device_name: 'ZONE-LAHORE-01' }
+    expect(filterNotes(filters({ people: [hamza] }))).toEqual([])
+    expect(filterNotes(filters({ people: [hamza], q: 'sana' }))).toEqual([
+      'The search looks only inside the punches of Hamza Qadir · user 259 · ZONE-LAHORE-01. Remove that chip to search everyone.',
+    ])
+    expect(filterNotes(filters({ people: [hamza], cnic: '3520212345671' }))[0]).toMatch(/Remove that chip to search everyone/)
+    expect(filterNotes(filters({ people: [hamza, { connector_id: 'connector-two', user_id: '7' }], q: 'sana' }))[0]).toContain('of 2 chosen people')
+    expect(filterNotes(filters({ people: [hamza], device_ids: ['connector-two'] }))).toEqual([
+      'Hamza Qadir · user 259 · ZONE-LAHORE-01 is on another machine than the one chosen. Nothing can match: remove one of the two.',
+    ])
+    expect(filterNotes(filters({ people: [hamza], device_ids: ['connector-two', 'connector-one'] }))).toEqual([])
+  })
+
+  it('knows when no sent punch can be in the list, so the count is also what "select all" takes', () => {
+    expect(onlyUnsent(emptyFilters)).toBe(false)
+    expect(onlyUnsent(filters({ q: 'hamza' }))).toBe(false)
+    expect(onlyUnsent(filters({ identity: ['held_synced'] }))).toBe(true)
+    expect(onlyUnsent(filters({ identity: ['held_synced', 'named'] }))).toBe(false)
+    expect(onlyUnsent(filters({ hold: ['decide'] }))).toBe(true)
+    expect(onlyUnsent(filters({ hold_review: true }))).toBe(true)
+    expect(onlyUnsent(filters({ delivery_groups: ['not_matched', 'waiting'] }))).toBe(true)
+    expect(onlyUnsent(filters({ delivery_groups: ['not_matched', 'sent'] }))).toBe(false)
   })
 })
 
@@ -298,8 +362,8 @@ describe('attendance filters: chips', () => {
       'Technical status: Blocked identity',
       'Identity: Held · CNIC on synced user',
       'Identity: Name saved with the punch',
-      `Why held: ${holdGroupWords('DECIDE').title}`,
-      `Why held: ${holdWords('CNIC_CONFLICT').title}`,
+      `Automatic release: ${holdGroupWords('DECIDE').title}`,
+      `Automatic release: ${holdWords('CNIC_CONFLICT').title}`,
       'Punch: Check in',
       'Punch: Check out',
       'Capture: Live capture',
@@ -320,9 +384,9 @@ describe('attendance filters: chips', () => {
     expect(many[0].remove(filters({ device_ids: ['a', 'b', 'c', 'd', 'e'] })).device_ids).toEqual([])
     expect(filterChips(filters({ range: 'today' }))[0].label).toBe('Range: Today (Pakistan time)')
     expect(filterChips(filters({ hold_review: true, manual: 'only', hold: [] })).map((chip) => chip.label)).toEqual([
-      'Why held: Stopped after approval', 'Only manual sends',
+      'Automatic release: Stopped after approval', 'Only manual sends',
     ])
-    expect(filterChips(filters({ hold: ['any'] }))[0].label).toBe('Why held: Any reason')
+    expect(filterChips(filters({ hold: ['any'] }))[0].label).toBe('Automatic release: Any reason')
   })
 
   it('removes exactly its own filter', () => {

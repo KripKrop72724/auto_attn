@@ -28,7 +28,8 @@
 .attendance-suggest [role="listbox"][aria-busy="true"] { opacity: .7; }
 .attendance-suggest-heading { padding: 8px 10px 4px; color: var(--text-tertiary); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
 .attendance-suggest-option { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--radius-sm); cursor: pointer; }
-.attendance-suggest-option.is-active { background: var(--accent-subtle); }
+/* The same ring the app's other pickers use: the tint alone is too faint to see. */
+.attendance-suggest-option.is-active { background: var(--accent-subtle); box-shadow: inset 0 0 0 2px var(--brand); }
 .attendance-suggest-option > svg { width: 16px; height: 16px; color: var(--text-tertiary); }
 .attendance-suggest-option strong, .attendance-suggest-option small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attendance-suggest-option strong { font-size: 14px; font-weight: 500; }
@@ -106,10 +107,19 @@
 .attendance-status-filter label:has(input:checked) { border-color: var(--accent-border); color: var(--accent); background: var(--accent-subtle); }
 .attendance-status-filter input { width: 14px; height: 14px; }
 .attendance-status-filter small { color: var(--text-tertiary); }
+/* What each choice means, in words on the page: a tooltip cannot be read on a phone or with the keyboard. */
+.attendance-choice-hints { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 16px; margin: 8px 0 0; padding: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.45; list-style: none; }
+.attendance-choice-hints strong { color: var(--text); font-weight: 500; }
+.attendance-status-filter.is-compact .attendance-choice-hints { grid-template-columns: minmax(0, 1fr); }
 .attendance-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .attendance-pagination label { display: inline-flex; align-items: center; gap: 8px; margin: 0; color: var(--text-secondary); font-size: 13px; }
 .attendance-pagination select { width: auto; min-width: 80px; }
-.attendance-top-sentinel { height: 1px; }
+/* The bar that follows the scroll covers what is under it. "Show newest" stops the list below the bar, and so
+   does a control the keyboard reaches above the screen: its focus ring is never behind the bar. The page sets the
+   height, and itself moves a control that takes focus while already under the bar (a browser leaves it there). */
+.attendance-top-sentinel { height: 1px; scroll-margin-top: var(--attendance-sticky-height, 0px); }
+.attendance-event-list :is(input, button, a, summary), .attendance-pagination :is(select, button) { scroll-margin-top: calc(var(--attendance-sticky-height, 0px) + 12px); }
+.attendance-search-paused { flex: 1 1 100%; margin: 0; color: var(--text-secondary); font-size: 13px; }
 
 .attendance-direct-send { border-bottom: 1px solid var(--border); background: var(--surface); transition: background-color var(--motion-content) var(--ease-corporate); }
 .attendance-direct-send.has-selection { background: var(--accent-subtle); }
@@ -158,7 +168,9 @@
 .attendance-event { position: relative; min-height: 72px; padding: 10px 18px; border-top: 1px solid var(--border); background: var(--surface); transition: background-color var(--motion-control) var(--ease-corporate); }
 .attendance-event:hover { background: var(--surface-hover); }
 .attendance-event.is-selected { background: var(--accent-subtle); }
-.attendance-rows > .attendance-event:first-child, .attendance-virtual-row:first-child > .attendance-event { border-top: 0; }
+/* In a long list the first row in the page is not the first punch: only punch number one loses its top line,
+   so no row changes height as the list moves. */
+.attendance-rows > .attendance-event:first-child, .attendance-virtual-row[data-index="0"] > .attendance-event { border-top: 0; }
 /* A long list keeps only the rows near the screen: each sits at its own offset inside a box as tall as the whole list. */
 .attendance-rows.is-virtual { position: relative; }
 .attendance-virtual-row { position: absolute; top: 0; left: 0; width: 100%; }
@@ -171,6 +183,7 @@
 .attendance-loaded { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 8px 18px; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: var(--surface); font-size: 12px; }
 .attendance-loaded strong { font-variant-numeric: tabular-nums; }
 .attendance-loaded .attention-copy strong { color: inherit; }
+.attendance-loaded small { color: var(--text-tertiary); font-size: inherit; }
 .attendance-select-controls { display: inline-flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding-right: 16px; border-right: 1px solid var(--border); }
 .attendance-select-controls .attendance-select-all { padding-right: 0; border-right: 0; }
 .attendance-select-controls .text-button { min-height: 28px; font-size: 13px; }
@@ -377,20 +390,21 @@
   .attendance-feed-header { align-items: stretch; }
   .attendance-live-actions { width: 100%; }
   .attendance-live-state { margin-right: auto; }
-  /* A phone has no room for a bar that follows the scroll; only the "new events" pill stays in reach. */
-  .attendance-sticky { position: static; }
-  .attendance-new-events { position: fixed; z-index: 30; top: calc(var(--app-header-height) + 12px); }
   .attendance-filter-bar { padding: 12px; }
   .attendance-search { flex-basis: 100%; }
   .attendance-machines { flex: 1 1 160px; }
   .attendance-range { order: 3; width: 100%; }
-  .attendance-range button { flex: 1 1 auto; padding: 0 8px; font-size: 13px; }
+  /* Five choices share a 360 px screen: equal parts, so "Custom" is never cut off at the edge. */
+  .attendance-range button { flex: 1 1 0; min-width: 0; padding: 0 2px; font-size: 13px; white-space: nowrap; }
+  .attendance-choice-hints { grid-template-columns: minmax(0, 1fr); }
   .attendance-custom-range { order: 4; }
   .attendance-custom-range label { flex: 1 1 100%; }
   .attendance-custom-range input { width: 100%; min-width: 0; }
   .attendance-filter-groups { grid-template-columns: minmax(0, 1fr); }
   .attendance-machines-list { max-height: none; }
-  .attendance-select-controls { padding-right: 0; border-right: 0; }
+  /* The controls take a row of their own and wrap inside it: "Select all matching not yet in Oracle" is long. */
+  .attendance-select-controls { flex: 1 1 100%; min-width: 0; padding-right: 0; border-right: 0; }
+  .attendance-select-controls .text-button { min-width: 0; padding: 0; text-align: left; white-space: normal; }
   .attendance-direct-toolbar { flex-wrap: wrap; gap: 10px; padding: 10px 16px; }
   .attendance-select-all { padding-right: 0; border-right: 0; }
   .attendance-direct-summary { flex-basis: 100%; order: 3; }
@@ -420,6 +434,12 @@
   .release-reuse-proof, .release-detail-metadata { grid-template-columns: minmax(0, 1fr); }
   .release-detail-actions .button { width: 100%; }
 }
+/* A phone has no room for a bar that follows the scroll, upright (narrow) or on its side (low): the bar stays
+   in the page and only the "new events" pill stays in reach. */
+@media (max-width: 760px), (max-height: 560px) {
+  .attendance-sticky { position: static; }
+  .attendance-new-events { position: fixed; z-index: 30; top: calc(var(--app-header-height) + 12px); }
+}
 @media (max-width: 520px) {
   .attendance-event-details > div { grid-template-columns: minmax(0, 1fr); }
   .release-punch-row, .release-outcome-row { grid-template-columns: 24px minmax(0, 1fr); }
@@ -427,8 +447,17 @@
   .release-outcome-row > span:nth-child(4) { grid-column: 2; }
 }
 @media (pointer: coarse) {
-  /* No keyboard, no "/" shortcut to advertise. */
-  .attendance-search-key { display: none; }
+  /* No keyboard: no "/" shortcut and no Shift key to advertise. */
+  .attendance-search-key, .attendance-suggest-shift { display: none; }
+  /* A finger needs more than a mouse pointer does. */
+  .attendance-search-clear { width: 36px; height: 36px; right: 4px; }
+  .attendance-chip { min-height: 36px; padding-left: 12px; }
+  .attendance-chip > button { width: 34px; height: 34px; }
+  .attendance-chip-bar .text-button, .attendance-machines-actions .text-button, .attendance-select-controls .text-button, .attendance-selection-note .text-button { min-height: 36px; }
+  .attendance-hold .text-button { min-height: 36px; display: inline-flex; align-items: center; }
+  .attendance-status-filter label { min-height: 36px; padding: 6px 12px; }
+  .attendance-status-filter input { width: 18px; height: 18px; }
+  .attendance-machines-list label { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .attendance-skeleton i { animation: none; }

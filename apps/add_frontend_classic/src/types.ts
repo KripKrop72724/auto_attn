@@ -2241,6 +2241,8 @@ export interface AttendanceEvent {
   person_name_source?: 'PUNCH' | 'APPROVAL' | 'MACHINE_USER' | null
   /** The latest automatic release attempt on a punch that is still held. */
   auto_release?: { status: 'SKIPPED' | 'NEEDS_REVIEW'; code: string | null; group?: string | null; at?: string | null } | null
+  /** The punch's Status group as the server sorts it: sent, waiting, not_matched, set_aside or problem. */
+  delivery_group?: string | null
 }
 
 export interface DeviceLog {

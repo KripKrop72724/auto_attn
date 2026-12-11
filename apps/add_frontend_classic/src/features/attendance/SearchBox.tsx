@@ -43,6 +43,12 @@ const isPerson = (value: unknown): value is PersonSuggestion => {
   const item = value as PersonSuggestion | null
   return Boolean(item && typeof item.connector_id === 'string' && item.connector_id && typeof item.user_id === 'string' && item.user_id)
 }
+/** Whether every typed word is in the person's name or user ID, or (four digits and more) in their CNIC. */
+const personFits = (person: PersonSuggestion, words: readonly string[]) => {
+  const text = `${person.display_name || ''} ${person.user_id}`.toLowerCase()
+  const cnic = (person.cnic || '').replace(/\D/g, '')
+  return words.every((word) => text.includes(word) || (/^\d{4,}$/.test(word) && cnic.includes(word)))
+}
 const isMachine = (value: unknown): value is MachineSuggestion => {
   const item = value as MachineSuggestion | null
   return Boolean(item && typeof item.connector_id === 'string' && item.connector_id && typeof item.display_name === 'string')
@@ -99,16 +105,20 @@ function useSuggestions(text: string, wanted: boolean, machines: readonly Machin
       const haystack = `${machine.display_name} ${machine.zone_name || ''}`.toLowerCase()
       return words.every((word) => haystack.includes(word))
     })
-    // Until this text's own answer arrives the last answer stays, so the list does not flash empty.
-    const data = answer?.data || { people: [], devices: [] }
+    // The options always belong to the text in the box. Until this text's own
+    // answer arrives, people of the last answer stay only when they fit the new
+    // text too (a name being typed on), so the list neither flashes empty nor
+    // offers somebody the typed text does not match.
+    const own = answer?.key === key ? answer.data : null
+    const people = own ? own.people : (answer?.data.people || []).filter((person) => personFits(person, words))
     const seen = new Set<string>()
-    const devices = [...(answer?.key === key ? data.devices : []), ...local].filter((machine) => {
+    const devices = [...(own ? own.devices : []), ...local].filter((machine) => {
       if (seen.has(machine.connector_id)) return false
       seen.add(machine.connector_id)
       return true
     }).slice(0, MAX_MACHINES)
     const options: Option[] = [
-      ...data.people.map((person) => ({ kind: 'person' as const, key: `p:${person.connector_id}:${person.user_id}`, person })),
+      ...people.map((person) => ({ kind: 'person' as const, key: `p:${person.connector_id}:${person.user_id}`, person })),
       ...devices.map((machine) => ({ kind: 'machine' as const, key: `m:${machine.connector_id}`, machine })),
     ]
     return { options, loading }
@@ -175,7 +185,9 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
     setText('')
   }, [resetKey])
   useEffect(() => cancelPending, [])
-  useEffect(() => { setActive(-1) }, [options.length, text])
+  // The highlight belongs to one option: when the options change, even to as many others, it is dropped.
+  const optionKeys = options.map((option) => option.key).join('|')
+  useEffect(() => { setActive(-1) }, [optionKeys, text])
 
   // "/" jumps to the search box from anywhere on the page, as in most lists.
   useEffect(() => {
@@ -237,6 +249,10 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
       : intent.kind === 'short' ? 'Type one more letter, or press Enter to search.' : ''
   const firstMachine = options.findIndex((option) => option.kind === 'machine')
   const optionId = (index: number) => `${baseId}-option-${index}`
+  // The list scrolls inside its box: the highlighted option is kept in sight, so Enter never picks one that cannot be seen.
+  useEffect(() => {
+    if (active >= 0) document.getElementById(`${baseId}-option-${active}`)?.scrollIntoView?.({ block: 'nearest' })
+  }, [active, baseId])
 
   return (
     <div className="attendance-search">
@@ -300,7 +316,8 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
             {!options.length && <p className="attendance-suggest-empty" role="status">{loading ? 'Looking…' : 'No person or machine matches.'}</p>}
             <p className="attendance-suggest-foot">
               {options.length > 0 ? 'Pick a person or a machine, or press' : 'Press'} Enter to search punches for “{normalized(text)}”.
-              {options.some((option) => option.kind === 'person') && ' Hold Shift to add a person to the ones already chosen.'}
+              {/* A keyboard hint: hidden on a touch screen, which has no Shift key. */}
+              {options.some((option) => option.kind === 'person') && <span className="attendance-suggest-shift"> Hold Shift to add a person to the ones already chosen.</span>}
             </p>
           </div>
         </AnchoredLayer>
