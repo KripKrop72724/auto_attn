@@ -28,6 +28,7 @@ from test_attendance_list import (  # noqa: F401 - fixtures and the cases to run
     listed,
     read_all_pages,
     skipped,
+    steady,
     test_a_count_the_database_cannot_finish_in_time_is_unknown_not_an_error,
     test_a_name_saved_a_moment_ago_is_found_and_a_changed_one_after_the_reload,
     test_a_page_takes_the_same_number_of_queries_whatever_its_size,
@@ -111,7 +112,7 @@ def ledger(schema, monkeypatch):
     monkeypatch.setattr(settings, "admin_username", "StateHealthAdmin")
     monkeypatch.setattr(settings, "admin_password_hash", hash_admin_password("correct-password"))
     monkeypatch.setattr(settings, "admin_cookie_secure", False)
-    monkeypatch.setattr(attendance_list, "utc_now", lambda: NOW)
+    steady(monkeypatch)
     # An engine per test: what the list keeps in process memory is kept per engine.
     engine = create_engine(url, connect_args={
         "options": f"-csearch_path={name} -clock_timeout=5000 -cstatement_timeout=30000"})

@@ -89,7 +89,7 @@ SCAN_WINDOW_MAX = 20_000
 # IDs one window statement may cross: bounds its time when candidates are few.
 SCAN_SPAN = 250_000
 PAGE_SCAN_BUDGET = 120_000
-PAGE_SCAN_SECONDS = 1.5
+PAGE_SCAN_SECONDS = 0.8
 IDS_SCAN_BUDGET = 600_000
 IDS_SCAN_SECONDS = 6.0
 # Resolved values sent to the database as exact lists. Beyond these the search

@@ -142,9 +142,16 @@ def listed(client, *params, **named) -> list[int]:
     return [row["id"] for row in response.json()["rows"]]
 
 
+def steady(monkeypatch) -> None:
+    """A fixed "now" and no time limit on scans, so no test depends on how fast the machine is."""
+    monkeypatch.setattr(attendance_list, "utc_now", lambda: NOW)
+    monkeypatch.setattr(attendance_list, "PAGE_SCAN_SECONDS", 3600.0)
+    monkeypatch.setattr(attendance_list, "IDS_SCAN_SECONDS", 3600.0)
+
+
 @pytest.fixture()
 def ledger(db, monkeypatch):  # noqa: F811 - the fixture
-    monkeypatch.setattr(attendance_list, "utc_now", lambda: NOW)
+    steady(monkeypatch)
     return Ledger(db)
 
 
