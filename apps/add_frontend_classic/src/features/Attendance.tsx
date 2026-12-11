@@ -613,6 +613,8 @@ function AllAttendanceEvents({
   const toggleSelection = useCallback((row: AttendanceEvent) => {
     // While a new query loads, the rows on screen are the old query's.
     if (firstPageLoading.current) return
+    // Changed by hand, the selection is no longer "every matching punch".
+    setSelectAll((current) => (current.status === 'done' ? selectAllIdle : current))
     setSelected((current) => {
       const next = new Set(current)
       if (next.has(row.id)) next.delete(row.id)
@@ -622,14 +624,17 @@ function AllAttendanceEvents({
   }, [])
   const allOnScreen = selectableRows.length > 0 && selectableRows.every((row) => selected.has(row.id))
   const someOnScreen = !allOnScreen && selectableRows.some((row) => selected.has(row.id))
-  const toggleOnScreen = (on: boolean) => setSelected((current) => {
-    const next = new Set(current)
-    selectableRows.forEach((row) => {
-      if (!on) next.delete(row.id)
-      else if (next.size < SELECTION_LIMIT) next.add(row.id)
+  const toggleOnScreen = (on: boolean) => {
+    setSelectAll((current) => (current.status === 'done' ? selectAllIdle : current))
+    setSelected((current) => {
+      const next = new Set(current)
+      selectableRows.forEach((row) => {
+        if (!on) next.delete(row.id)
+        else if (next.size < SELECTION_LIMIT) next.add(row.id)
+      })
+      return next
     })
-    return next
-  })
+  }
   /** Ticks every matching punch Oracle has not confirmed, loaded or not; the send dialog works through them in parts. */
   const selectAllMatching = async () => {
     idsRequest.current?.abort()
@@ -745,6 +750,8 @@ function AllAttendanceEvents({
                 : selectAll.status === 'done' && selectAll.truncated
                   ? `The newest ${punchCount(selected.size)} that match are selected. Send these, then select again for the rest.`
                   : `${punchCount(selected.size)} selected${offScreen > 0 ? `, ${offScreen.toLocaleString()} of them beyond the rows on screen` : ''}.${selectAll.status === 'done' ? ' That is every matching punch Oracle has not confirmed.' : ''}`}
+            {/* Punches beyond the screen cannot be unticked one by one: this lets all of them go. */}
+            {selected.size > 0 && <button className="text-button" type="button" onClick={clearSelection}>Clear selection</button>}
           </p>
         )}
         <div className="sr-only" aria-live="polite">{announcement}</div>

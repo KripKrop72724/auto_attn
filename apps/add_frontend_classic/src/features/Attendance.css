@@ -12,7 +12,7 @@
 /* Filter bar: stays under the app header while the list scrolls. The panel clips (not scrolls), so sticky still works. */
 .attendance-sticky { position: sticky; z-index: 9; top: var(--app-header-height); border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
 .attendance-filter-bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; padding: 12px 16px; }
-.attendance-search { flex: 1 1 280px; min-width: 0; }
+.attendance-search { flex: 1 1 200px; min-width: 0; }
 .attendance-search-field input { padding-right: 40px; }
 .attendance-search-clear, .attendance-search-key { position: absolute; top: 50%; right: 8px; transform: translateY(-50%); }
 .attendance-search-clear { width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 0; border-radius: var(--radius-xs); color: var(--text-tertiary); background: transparent; transition: color var(--motion-control) var(--ease-corporate), background-color var(--motion-control) var(--ease-corporate); }
@@ -37,13 +37,14 @@
 .attendance-suggest-hint { border-bottom: 1px solid var(--border); color: var(--text); background: var(--surface-subtle); }
 .attendance-suggest-foot { border-top: 1px solid var(--border); color: var(--text-tertiary); background: var(--surface-subtle); }
 
-.attendance-machines { flex: 0 1 240px; min-width: 150px; }
+.attendance-machines { flex: 0 1 170px; min-width: 150px; }
 .attendance-machines-trigger { width: 100%; justify-content: flex-start; }
 .attendance-machines-trigger.has-value { border-color: var(--accent-border); color: var(--accent); }
 .attendance-machines-summary { min-width: 0; flex: 1; overflow: hidden; text-align: left; text-overflow: ellipsis; }
 .attendance-caret { transform: rotate(90deg); color: var(--text-tertiary); }
 .attendance-range { flex: none; max-width: 100%; }
-.attendance-filters-trigger { flex: none; }
+/* Pushed to the end of its row, so its panel opens from the same side when the bar wraps. */
+.attendance-filters-trigger { flex: none; margin-left: auto; }
 .attendance-filter-count { min-width: 20px; height: 20px; display: inline-grid; place-items: center; padding: 0 6px; border-radius: var(--radius-full); color: var(--surface); background: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; }
 .attendance-custom-range { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; animation: popover-enter var(--motion-content) var(--ease-corporate); }
 .attendance-custom-range label { display: grid; gap: 4px; margin: 0; color: var(--text-secondary); font-size: 12px; font-weight: 500; }
@@ -56,13 +57,14 @@
 .attendance-popover > header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 12px 12px 16px; border-bottom: 1px solid var(--border); }
 .attendance-popover > header h3 { margin: 0; font-size: 15px; }
 .attendance-popover > footer { flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); background: var(--surface-subtle); }
-.attendance-filter-groups { min-height: 0; flex: 1 1 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; overflow-y: auto; padding: 16px; }
+.attendance-filter-groups { min-height: 0; flex: 1 1 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 12px; overflow: hidden auto; padding: 16px; }
 .attendance-filter-groups > .attendance-filter-note { grid-column: 1 / -1; margin: 0; }
+/* Short groups sit side by side; the pills of a group wrap instead of scrolling inside the panel. */
+.attendance-filter-groups > .attendance-status-filter.is-compact { grid-column: auto; }
+.attendance-filter-groups .attendance-status-filter > div { max-height: none; overflow: visible; }
 .attendance-technical { margin-top: 10px; }
 .attendance-technical > summary { color: var(--accent); font-size: 12px; font-weight: 500; }
 .attendance-technical > div { display: flex; flex-wrap: wrap; gap: 6px; max-height: 150px; overflow: auto; margin-top: 8px; }
-.attendance-status-filter .segmented-control { max-height: none; overflow: visible; flex-wrap: nowrap; gap: 2px; }
-.attendance-status-filter .segmented-control button { font-size: 12px; }
 .attendance-machines-panel > header { display: grid; grid-template-columns: minmax(0, 1fr); align-items: stretch; justify-content: stretch; gap: 8px; padding: 12px; }
 .attendance-machines-panel .segmented-control { width: 100%; }
 .attendance-machines-panel .segmented-control button { flex: 1; justify-content: center; }
@@ -171,13 +173,15 @@
 .attendance-select-controls { display: inline-flex; flex: none; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding-right: 16px; border-right: 1px solid var(--border); }
 .attendance-select-controls .attendance-select-all { padding-right: 0; border-right: 0; }
 .attendance-select-controls .text-button { min-height: 28px; font-size: 13px; }
-.attendance-selection-note { margin: 0; padding: 8px 18px; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: var(--accent-subtle); font-size: 13px; }
+.attendance-selection-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 0; padding: 8px 18px; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: var(--accent-subtle); font-size: 13px; }
+.attendance-selection-note .text-button { min-height: 24px; padding: 0; font-size: 13px; }
 .attendance-name-source { font-style: italic; }
 .attendance-user-id { color: var(--text-tertiary); }
 /* Why a punch is held and what to do, under the row it belongs to. */
-.attendance-hold { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; margin: 0; padding: 8px 12px; border: 1px solid var(--warning-border); border-radius: var(--radius-sm); color: var(--text-secondary); background: var(--warning-subtle); font-size: 13px; line-height: 1.45; }
+.attendance-hold { grid-column: 2 / -1; display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; gap: 4px 10px; margin: 0; padding: 8px 12px; border: 1px solid var(--warning-border); border-radius: var(--radius-sm); color: var(--text-secondary); background: var(--warning-subtle); font-size: 13px; line-height: 1.45; }
 .attendance-hold > svg { width: 16px; height: 16px; margin-top: 1px; color: var(--warning); }
-.attendance-hold > span { min-width: 0; flex: 1 1 320px; }
+.attendance-hold > span { min-width: 0; }
+.attendance-hold > a { grid-column: 2; justify-self: start; }
 .attendance-hold strong { font-weight: 600; }
 .attendance-hold .text-button { min-height: 20px; padding: 0; font-size: 13px; }
 .attendance-hold-never, .attendance-hold-wait { border-color: var(--border); background: var(--surface-subtle); }
@@ -332,7 +336,6 @@
   .attendance-status-stack > small, .attendance-event-cell small { overflow-wrap: anywhere; }
 }
 @media (max-width: 1199px) {
-  .attendance-search { flex-basis: 100%; }
   .release-review-layout.has-detail, .release-history-layout.has-detail { grid-template-columns: 320px minmax(0, 1fr); }
   .release-candidate-filters { grid-template-columns: repeat(3, minmax(120px, 1fr)); }
   .release-punch-row { grid-template-columns: 24px minmax(120px, .8fr) minmax(130px, .8fr) minmax(140px, .9fr) minmax(150px, 1fr); }
@@ -380,6 +383,7 @@
   .attendance-search { flex-basis: 100%; }
   .attendance-machines { flex: 1 1 160px; }
   .attendance-range { order: 3; width: 100%; }
+  .attendance-range button { flex: 1 1 auto; padding: 0 8px; font-size: 13px; }
   .attendance-custom-range { order: 4; }
   .attendance-custom-range label { flex: 1 1 100%; }
   .attendance-custom-range input { width: 100%; min-width: 0; }
@@ -420,6 +424,10 @@
   .release-punch-row, .release-outcome-row { grid-template-columns: 24px minmax(0, 1fr); }
   .release-punch-row > div, .release-punch-eligibility, .release-outcome-row > span { grid-column: 2; }
   .release-outcome-row > span:nth-child(4) { grid-column: 2; }
+}
+@media (pointer: coarse) {
+  /* No keyboard, no "/" shortcut to advertise. */
+  .attendance-search-key { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .attendance-skeleton i { animation: none; }

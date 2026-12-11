@@ -55,15 +55,17 @@ function CustomRange({ from, to, onCommit }: { from: string; to: string; onCommi
   )
 }
 
-function Choices<T extends string>({ legend, hint, options, chosen, onToggle }: {
+function Choices<T extends string>({ legend, hint, compact, options, chosen, onToggle }: {
   legend: string
   hint?: string
+  /** A short group: it shares its row with the next one. */
+  compact?: boolean
   options: Array<{ value: T; label: string; hint?: string }>
   chosen: readonly string[]
   onToggle: (value: T, on: boolean) => void
 }) {
   return (
-    <fieldset className="attendance-status-filter">
+    <fieldset className={`attendance-status-filter ${compact ? 'is-compact' : ''}`}>
       <legend>{legend}</legend>
       <div>{options.map((option) => (
         <label key={option.value} title={option.hint}>
@@ -131,17 +133,18 @@ function FilterPanel({ id, filters, statusOptions, onChange, onClear, onClose }:
           </div>
           <small>Punches the automatic release looked at and left held. “Stopped after approval” is a list of its own.</small>
         </fieldset>
-        <Choices legend="Punch type" hint="Hikvision machines do not say check in or check out: choosing one hides their punches." options={PUNCH_OPTIONS} chosen={filters.punch} onToggle={list('punch')} />
         <Choices legend="Capture source" options={Object.entries(sourceLabels).map(([value, label]) => ({ value, label }))} chosen={filters.sources} onToggle={list('sources')} />
-        <Choices legend="Clock" options={CLOCK_OPTIONS} chosen={filters.clock} onToggle={list('clock')} />
-        <Choices legend="Phone notification" options={NOTIFY_OPTIONS.map((value) => ({ value, label: notifyStatusLabels[value] }))} chosen={filters.notify_statuses} onToggle={list('notify_statuses')} />
-        <fieldset className="attendance-status-filter">
+        <Choices compact legend="Punch type" hint="Hikvision machines do not say check in or check out: choosing one hides their punches." options={PUNCH_OPTIONS} chosen={filters.punch} onToggle={list('punch')} />
+        <Choices compact legend="Clock" options={CLOCK_OPTIONS} chosen={filters.clock} onToggle={list('clock')} />
+        <Choices compact legend="Phone notification" options={NOTIFY_OPTIONS.map((value) => ({ value, label: notifyStatusLabels[value] }))} chosen={filters.notify_statuses} onToggle={list('notify_statuses')} />
+        <fieldset className="attendance-status-filter is-compact">
           <legend>Manual sends</legend>
-          <div className="segmented-control">
-            {MANUAL_OPTIONS.map((option) => (
-              <button key={option.label} type="button" className={filters.manual === option.value ? 'active' : ''} aria-pressed={filters.manual === option.value} onClick={() => onChange((current) => ({ ...current, manual: option.value }))}>{option.label}</button>
-            ))}
-          </div>
+          <div>{MANUAL_OPTIONS.filter((option) => option.value).map((option) => (
+            <label key={option.value}>
+              {/* One or the other: ticking one unticks the other, unticking it shows both again. */}
+              <input type="checkbox" checked={filters.manual === option.value} onChange={(event) => onChange((current) => ({ ...current, manual: event.target.checked ? option.value : '' }))} />{option.label}
+            </label>
+          ))}</div>
           <small>Punches an administrator sent to Oracle by hand.</small>
         </fieldset>
       </div>

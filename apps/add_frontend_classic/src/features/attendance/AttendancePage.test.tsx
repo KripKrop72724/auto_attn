@@ -289,7 +289,7 @@ describe('Attendance page: the list while filters change', () => {
     })
     render(<AttendanceView {...props} />)
     await screen.findByRole('article', { name: /Person 1/ })
-    fireEvent.click(within(filterPanel()).getByRole('button', { name: 'Without manual sends' }))
+    fireEvent.click(within(filterPanel()).getByLabelText('Without manual sends'))
     expect((await screen.findByRole('alert')).textContent).toContain('ADD is restarting.')
     expect(screen.queryByRole('article', { name: /Person 1/ })).toBeNull()
     expect(screen.queryByText(/No punches match/)).toBeNull()
@@ -374,12 +374,22 @@ describe('Attendance page: selection', () => {
     expect(direct().selectedIds).toEqual(ids)
     expect(direct().selected.map((row) => row.id)).toEqual([1200, 1199])
     expect(synced().selectedIds).toEqual(ids)
-    expect(screen.getByText('1,200 punches selected, 1,198 of them beyond the rows on screen. That is every matching punch Oracle has not confirmed.')).toBeTruthy()
+    const note = () => screen.getByText(/punches selected/).textContent
+    expect(note()).toContain('1,200 punches selected, 1,198 of them beyond the rows on screen. That is every matching punch Oracle has not confirmed.')
     expect((screen.getByLabelText('Select all on screen (2)') as HTMLInputElement).checked).toBe(true)
 
-    act(() => direct().clearSelection())
+    // Unticking one by hand: the count follows, and the page no longer claims "every".
+    fireEvent.click(within(screen.getAllByRole('article', { name: /Hamza Qadir/ })[0]).getByRole('checkbox'))
+    expect(direct().selectedIds).toHaveLength(1199)
+    expect(note()).toContain('1,199 punches selected, 1,198 of them beyond the rows on screen.')
+    expect(note()).not.toContain('every matching punch')
+
+    // The punches beyond the screen can be let go from the page itself.
+    fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
     expect(direct().selectedIds).toEqual([])
     expect(screen.queryByText(/punches selected/)).toBeNull()
+    act(() => direct().clearSelection())
+    expect(direct().selectedIds).toEqual([])
   })
 
   it('says so when more match than one selection can hold', async () => {
@@ -392,7 +402,7 @@ describe('Attendance page: selection', () => {
     render(<AttendanceView {...props} />)
     await screen.findAllByRole('article', { name: /Hamza Qadir/ })
     fireEvent.click(await screen.findByRole('button', { name: 'Select all matching' }))
-    expect(await screen.findByText('The newest 5,000 punches that match are selected. Send these, then select again for the rest.')).toBeTruthy()
+    expect((await screen.findByText(/The newest 5,000 punches that match are selected/)).textContent).toContain('Send these, then select again for the rest.')
     expect(direct().selectedIds).toHaveLength(5000)
   })
 
