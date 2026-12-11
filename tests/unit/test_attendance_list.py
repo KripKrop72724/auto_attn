@@ -507,9 +507,16 @@ def test_the_retry_window_and_its_floor_decide_which_attempts_count(skipped, led
     assert listed(client, auto_release_skip="any") == [punches["retried"]]
     # "Check skipped punches again now" moves the floor: earlier attempts no longer count.
     monkeypatch.setattr(settings, "unknown_identity_auto_release_retry_hours", 48)
-    ledger.db.add(State(id=1, enabled=True, stats={}))
+    state = State(id=1, enabled=True, stats={})
+    ledger.db.add(state)
     ledger.db.commit()
-    monkeypatch.setattr(State, "retry_from", NOW - timedelta(minutes=90), raising=False)
+    floor = NOW - timedelta(minutes=90)
+    if "retry_from" in State.__table__.columns:
+        state.retry_from = floor
+        ledger.db.commit()
+    else:
+        # The column arrives with the releaser's own change; until then the list reads it if present.
+        monkeypatch.setattr(State, "retry_from", floor, raising=False)
     assert listed(client, auto_release_skip="any") == [punches["retried"]]
     row = next(row for row in client.get("/api/v1/attendance").json()["rows"] if row["id"] == punches["choice"])
     assert row["auto_release"] is None
