@@ -123,6 +123,9 @@ export const representativeAttendance = {
   status: 'CAPTURED', punch: '0', clock_quality: 'OK', clock_drift_seconds: 2, ords_status: 'ACKNOWLEDGED',
   oracle_confirmed_at: '2026-08-12T08:00:05Z', oracle_confirmation_path: 'ADD_EVENT_UID',
   identity_resolution_id: null, delivery_group: 'sent',
+  // Since the attendance clarity release the list also says where the CNIC and the name come from,
+  // and what automatic sending last decided for a check-in that is still not sent.
+  identity_link: 'SAVED', person_name: 'Ayesha Khan', person_name_source: 'PUNCH', auto_release: null,
 }
 
 /** One check-in's journey (GET /api/v1/attendance/{id}/journey, the check-in sheet). */

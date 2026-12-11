@@ -45,6 +45,9 @@ describe('Fix tools', () => {
     expect(within(recheck).queryByRole('button', { name: /Open/ })).toBeNull()
     expect(within(screen.getByRole('article', { name: 'All-time totals' })).getByText(/Couldn't load this/)).toBeTruthy()
     const auto = screen.getByRole('article', { name: 'Send not-matched check-ins automatically' })
+    // A name saved with the check-in no longer keeps it out of automatic sending, and the card says so.
+    expect(auto.textContent).toMatch(/whether or not a name was saved with the check-in/)
+    expect(auto.textContent).not.toMatch(/arrived without a name/)
     expect(await within(auto).findByText(/Couldn't load this\. Trying again every 10 seconds\./, undefined, { timeout: 5000 })).toBeTruthy()
     fail = false
     fireEvent.click(within(screen.getByRole('article', { name: 'Send by hand' })).getByRole('button', { name: 'Choose check-ins' }))

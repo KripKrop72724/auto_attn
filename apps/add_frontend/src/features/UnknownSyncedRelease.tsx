@@ -35,7 +35,7 @@ const stopText = (failure: unknown) => {
 
 /**
  * One click sends a chosen set of "not matched · CNIC found on the machine"
- * check-ins (the owner's one-click rule, 23 Oct): no reason, no password. The
+ * check-ins, named or not (the owner's one-click rule, 23 Oct): no reason, no password. The
  * server's own checks still run per check-in; anything that needs a person is
  * not sent and stays for "Send by hand". The request body is exactly
  * `{event_ids, idempotency_key}`, and a busy retry reuses the same key.
@@ -84,7 +84,7 @@ export function useQuickRelease({ clearSelection, refresh }: { clearSelection: (
 /** "968 on the way to the HR system · 64 not sent" and why. */
 export function QuickReleaseOutcome({ outcome }: { outcome: QuickOutcome }) {
   return <div className="attendance-direct-progress" role="status" aria-live="polite">
-    <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> on the way to the HR system</span><span><strong>{outcome.skipped.toLocaleString()}</strong> not sent</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> already sent</span>}</div>
+    <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> on the way to the HR system</span><span><strong>{outcome.skipped.toLocaleString()}</strong> not sent</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> already sent or changed</span>}</div>
     {outcome.skipped > 0 && <p>Not sent (still not matched): {Object.entries(outcome.reasons).map(([code, value]) => `${checkins(value)} ${skipWords(code)}`).join('; ')}. Open a check-in to choose what to do.</p>}
     {outcome.failed && <p className="attention-copy">Stopped: {outcome.failed}. Check-ins already on the way will still arrive.</p>}
   </div>

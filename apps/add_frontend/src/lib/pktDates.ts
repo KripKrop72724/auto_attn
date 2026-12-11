@@ -3,7 +3,7 @@
 // whatever the browser's own time zone is.
 import { day, pakistanDay } from './time'
 
-export type WhenPreset = 'today' | 'yesterday' | '7d' | 'custom'
+export type WhenPreset = 'today' | 'yesterday' | '7d' | 'custom' | 'all'
 
 const PKT_OFFSET_MS = 5 * 60 * 60 * 1000
 const DAY_MS = 86_400_000
@@ -32,7 +32,7 @@ export function msUntilNextPktMidnight(now: Date | number = Date.now()): number 
 }
 
 export type PktWindow = {
-  /** Inclusive lower bound (ISO, UTC). */
+  /** Inclusive lower bound (ISO, UTC). Empty for "All dates": no lower bound is sent. */
   from_time: string
   /** Exclusive upper bound, or null for an open window that keeps the live list moving. */
   to_time: string | null
@@ -48,10 +48,13 @@ const keyLabel = (key: string) => shortDay.format(new Date(`${key}T00:00:00Z`))
 /**
  * The request window for a preset. Today and Last 7 days send only the lower
  * bound, worked out now, so new check-ins keep arriving; Yesterday and picked
- * dates end at the next Pakistan midnight (exclusive).
+ * dates end at the next Pakistan midnight (exclusive); All dates has no bounds.
  */
 export function pktPresetRange(preset: WhenPreset, now: Date | number = Date.now(), from = '', to = ''): PktWindow {
   const today = todayKey(now)
+  // Every saved check-in, however old (old check-ins still waiting to be sent).
+  // `days` is over the totals limit on purpose: all-time totals are never asked for.
+  if (preset === 'all') return { from_time: '', to_time: null, label: 'All dates', days: Number.MAX_SAFE_INTEGER }
   if (preset === 'yesterday') {
     const key = addPktDays(today, -1)
     return {

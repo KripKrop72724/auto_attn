@@ -47,10 +47,18 @@ export function evidenceText(row: DirectOrdsPreviewRow) {
   if (row.identity_conflict_code) notes.push('a conflict is recorded for this person')
   if (row.other_cnics_masked?.length) notes.push(`other CNIC on record: ${row.other_cnics_masked.map(formatCnic).join(', ')}`)
   if (row.punch_display_name) notes.push(`name saved with the check-in: ${row.punch_display_name}`)
+  if (row.name_check === 'SHORTER') notes.push("the name saved with the check-in is today's person's name written shorter")
   return notes.join('; ')
 }
+/**
+ * A check-in whose records show someone else on the Employee ID: it goes only
+ * when an admin ticks that HR confirmed today's person made it. Never part of
+ * a group, never ticked by another section's "Select all".
+ */
+const needsHr = (row: DirectOrdsPreviewRow) => row.decision_kind === 'CONFIRM_HR' || row.cnic_choices.includes('HR_CONFIRMED_CURRENT')
 const groupOf = (row: DirectOrdsPreviewRow): [string, 'CHOOSE_CNIC' | 'CONFIRM_TODAY'] => {
-  const kind = row.decision_kind || (row.cnic_choices.includes('PUNCH_TIME') ? 'CHOOSE_CNIC' : 'CONFIRM_TODAY')
+  const kind = row.decision_kind === 'CHOOSE_CNIC' || row.decision_kind === 'CONFIRM_TODAY'
+    ? row.decision_kind : row.cnic_choices.includes('PUNCH_TIME') ? 'CHOOSE_CNIC' : 'CONFIRM_TODAY'
   return [row.decision_group || `row|${row.event_id}`, kind]
 }
 export type DirectSendGroup = { key: string; kind: 'CHOOSE_CNIC' | 'CONFIRM_TODAY'; rows: DirectOrdsPreviewRow[] }
@@ -59,12 +67,14 @@ export type DirectSendGroup = { key: string; kind: 'CHOOSE_CNIC' | 'CONFIRM_TODA
  * Decisions an administrator makes before a direct Oracle send. Punches with
  * identical evidence (one terminal user ID with no record, or the same
  * punch-time CNIC) share one decision; punches whose records disagree are
- * decided one at a time. Every group is shown; nothing is decided unseen.
+ * decided one at a time; punches HR must confirm are ticked one by one
+ * (`hrConfirmed`, by punch). Every group is shown; nothing is decided unseen.
  */
-export function directSendDecisions(rows: DirectOrdsPreviewRow[], choices: Record<string, DirectOrdsCnicChoice>, confirmed: Record<string, boolean>, sendNow: boolean) {
+export function directSendDecisions(rows: DirectOrdsPreviewRow[], choices: Record<string, DirectOrdsCnicChoice>, confirmed: Record<string, boolean>, sendNow: boolean, hrConfirmed: Record<number, boolean> = {}) {
   const sendable = rows.filter((row) => !row.exclusion)
+  const hr = sendable.filter(needsHr)
   const groups = new Map<string, DirectSendGroup>()
-  for (const row of sendable.filter((item) => item.cnic_choice_required && item.cnic_choices.length)) {
+  for (const row of sendable.filter((item) => !needsHr(item) && item.cnic_choice_required && item.cnic_choices.length)) {
     const [key, kind] = groupOf(row)
     const group = groups.get(key) || { key, kind, rows: [] }
     group.rows.push(row)
@@ -85,19 +95,38 @@ export function directSendDecisions(rows: DirectOrdsPreviewRow[], choices: Recor
       return choice ? group.rows.filter((row) => row.cnic_choices.includes(choice)).flatMap((row) => decision(row, choice)) : []
     }),
     ...confirm.filter((group) => confirmed[group.key]).flatMap((group) => group.rows.filter((row) => row.cnic_choices.includes('CURRENT')).flatMap((row) => decision(row, 'CURRENT'))),
+    // Only the tick on that one check-in sends an HR-confirmed choice.
+    ...hr.filter((row) => hrConfirmed[row.event_id] && row.cnic_choices.includes('HR_CONFIRMED_CURRENT')).flatMap((row) => decision(row, 'HR_CONFIRMED_CURRENT')),
   ].sort((left, right) => left.event_id - right.event_id)
   const decided = new Set(cnicChoices.map((item) => item.event_id))
   const autoSoon = sendable.filter((row) => row.auto_release_at_next_snapshot || row.awaiting_next_snapshot)
-  const skipped = new Set([
-    ...rows.filter((row) => row.exclusion).map((row) => row.event_id),
-    ...sendable.filter((row) => row.cnic_choice_required && !decided.has(row.event_id)).map((row) => row.event_id),
-    ...(sendNow ? [] : autoSoon.map((row) => row.event_id)),
-  ])
+  const refused = rows.filter((row) => row.exclusion)
+  const undecided = sendable.filter((row) => (row.cnic_choice_required || needsHr(row)) && !decided.has(row.event_id))
+  const waiting = new Set(undecided.map((row) => row.event_id))
+  const leftForAuto = sendNow ? [] : autoSoon.filter((row) => !waiting.has(row.event_id))
+  const undecidedOf = (kind: 'CHOOSE_CNIC' | 'CONFIRM_TODAY') => undecided.filter((row) => !needsHr(row) && groupOf(row)[1] === kind).length
   return {
-    refused: rows.filter((row) => row.exclusion), choose, confirm, chosen, autoSoon, cnicChoices,
-    sendNowIds: sendNow ? autoSoon.map((row) => row.event_id) : [], skipped: skipped.size,
+    refused, choose, confirm, hr, chosen, autoSoon, cnicChoices,
+    sendNowIds: sendNow ? autoSoon.map((row) => row.event_id) : [],
+    skipped: refused.length + undecided.length + leftForAuto.length,
+    // Each check-in that will not go is counted once, under the first cause that applies.
+    notSent: {
+      refused: refused.length, choose: undecidedOf('CHOOSE_CNIC'), confirm: undecidedOf('CONFIRM_TODAY'),
+      hr: undecided.filter(needsHr).length, auto: leftForAuto.length,
+    },
     replacing: sendable.filter((row) => row.replaces_stopped_approval).length,
   }
+}
+/** "1 can't be sent, 2 need your choice of CNIC, …": why some chosen check-ins will not go. */
+export function notSentWords(notSent: ReturnType<typeof directSendDecisions>['notSent']) {
+  const n = (value: number) => value.toLocaleString()
+  return [
+    notSent.refused ? `${n(notSent.refused)} can't be sent` : '',
+    notSent.choose ? `${n(notSent.choose)} ${notSent.choose === 1 ? 'needs' : 'need'} your choice of CNIC` : '',
+    notSent.confirm ? `${n(notSent.confirm)} not ticked` : '',
+    notSent.hr ? `${n(notSent.hr)} not confirmed by HR` : '',
+    notSent.auto ? `${n(notSent.auto)} left for automatic sending` : '',
+  ].filter(Boolean).join(', ')
 }
 const span = (rows: DirectOrdsPreviewRow[]) => {
   const times = rows.map((row) => row.device_event_time).sort()
@@ -129,6 +158,23 @@ const otherCnicLabel = (row: DirectOrdsPreviewRow) => row.punch_time_cnic_basis 
 const todayLabel = (row: DirectOrdsPreviewRow) => row.punch_time_cnic === 'CHANGED_NEAR_PUNCH' && row.record_after_started_at
   ? `Today's CNIC ${formatCnic(row.current_cnic_masked)} (recorded from ${rowTime(row.record_after_started_at)})`
   : `Today's CNIC ${formatCnic(row.current_cnic_masked)}`
+const people = (rows: DirectOrdsPreviewRow[]) => {
+  const total = new Set(rows.map((row) => `${row.zkt_device_id ?? ''}|${row.device_serial ?? ''}|${row.user_id}`)).size
+  return `${total.toLocaleString()} ${total === 1 ? 'person' : 'people'}`
+}
+/** What the records show for a check-in HR must confirm: who else, which CNICs, and when. */
+const hrEvidence = (row: DirectOrdsPreviewRow) => [
+  row.punch_time_display_name ? `name on the record at that time: ${row.punch_time_display_name}` : '',
+  evidenceText(row),
+  recordEdges(row),
+].filter(Boolean).join('; ')
+/** A "Select all" tick box: mixed while only some are ticked. */
+function TickAll({ label, detail, ticked, total, onChange }: { label: string; detail: string; ticked: number; total: number; onChange: (checked: boolean) => void }) {
+  return <label className="check-field attendance-direct-all">
+    <input type="checkbox" checked={total > 0 && ticked === total} ref={(input) => { if (input) input.indeterminate = ticked > 0 && ticked < total }} onChange={(event) => onChange(event.target.checked)} />
+    <span><strong>{label}</strong><small>{detail}</small></span>
+  </label>
+}
 const ITEM_WORDS: Record<string, string> = {
   CONFIRMED: 'Sent', SKIPPED: 'Not sent', WAITING_ORACLE: 'Waiting for the HR system', READY: 'Getting ready',
   NEEDS_REVIEW: 'Needs checking', ATTENTION: 'Needs checking', CHECKING_COPY: 'Checking HR records', SUPERSEDED: 'Replaced',
@@ -159,17 +205,26 @@ export function DirectOrdsSend({ selected, clearSelection, refresh, openRequest,
   const [checksError, setChecksError] = useState('')
   const [choices, setChoices] = useState<Record<string, DirectOrdsCnicChoice>>({})
   const [confirmed, setConfirmed] = useState<Record<string, boolean>>({})
+  const [hrConfirmed, setHrConfirmed] = useState<Record<number, boolean>>({})
   const [sendNow, setSendNow] = useState(false)
   const approvalKey = useRef(idempotency('direct-ords'))
   const requestSignature = useRef('')
   const activeId = useRef<string | null>(null)
   const selectedIds = useMemo(() => selected.map((row) => row.id), [selected])
   const selectionKey = selectedIds.join(',')
-  const decisions = directSendDecisions(checks || [], choices, confirmed, sendNow)
+  const decisions = directSendDecisions(checks || [], choices, confirmed, sendNow, hrConfirmed)
+  // What the approval will really send. Check-ins the checks did not answer for count as sent, as before.
+  const willSend = Math.max(0, selected.length - decisions.skipped)
+  const checksKnown = checks !== null && !checksError
+  const recommended = decisions.choose.filter((group) => group.rows[0].default_cnic_choice)
+  const noChoice = decisions.choose.filter((group) => !decisions.chosen(group)).reduce((total, group) => total + group.rows.length, 0)
+  const confirmRows = decisions.confirm.flatMap((group) => group.rows)
+  const confirmTicked = decisions.confirm.filter((group) => confirmed[group.key]).length
+  const hrTicked = decisions.hr.filter((row) => hrConfirmed[row.event_id]).length
   useEffect(() => { if (openRequest) { setOpen(true); setError('') } }, [openRequest])
   useEffect(() => {
     // Every open re-reads the server's checks; a decision never carries over to another selection.
-    setChecks(null); setChecksError(''); setChoices({}); setConfirmed({}); setSendNow(false)
+    setChecks(null); setChecksError(''); setChoices({}); setConfirmed({}); setHrConfirmed({}); setSendNow(false)
     const ids = selectionKey ? selectionKey.split(',').map(Number) : []
     if (!open || !ids.length) return
     const controller = new AbortController()
@@ -281,16 +336,17 @@ export function DirectOrdsSend({ selected, clearSelection, refresh, openRequest,
       {checks === null && <p className="message pattern-waiting" role="status">Checking times, CNICs and automatic sending…</p>}
       {checksError && <p className="message pattern-blocked" role="alert">Couldn't load the checks. If you send, every check-in that needs a decision is still not sent.</p>}
       {decisions.refused.length > 0 && <section className="attendance-direct-check pattern-blocked" aria-label="Check-ins that can't be sent"><strong>{count(decisions.refused.length)} can't be sent</strong><ul>{decisions.refused.slice(0, 50).map((row) => <li key={row.event_id}>{rowLabel(row)} · {plainReason('direct', row.exclusion).sentence}{row.exclusion === 'CNIC_CONFLICT' && evidenceText(row) ? ` (${evidenceText(row)})` : ''}</li>)}</ul>{decisions.refused.length > 50 && <small>And {count(decisions.refused.length - 50)} more that can't be sent.</small>}</section>}
-      {decisions.choose.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="CNIC changed since the check-in"><strong>The CNIC changed for {count(decisions.choose.reduce((total, group) => total + group.rows.length, 0))}</strong><small>The machine had a different CNIC for this Employee ID at or near the check-in time. The CNIC from the check-in time is sent unless you choose today's. Today's CNIC is offered only for the same person's record. Where no record covers the check-in, only a record within 30 minutes of it is offered and nothing is chosen for you.</small>{decisions.choose.map((group) => { const row = group.rows[0]; const choice = decisions.chosen(group); const notes = evidenceText(row); return <fieldset key={group.key}><legend>{groupLabel(group)}</legend>{row.punch_time_cnic_held_by_other && <small className="attention-copy">Another person on the machine has the old CNIC today. Choosing it means HR confirmed this person, not that one, checked in.</small>}{row.punch_time_cnic === 'CHANGED_NEAR_PUNCH' && <small>{confirmReason(row)}{notes ? ` Records: ${notes}.` : ''}</small>}{row.cnic_choices.includes('PUNCH_TIME') && <label><input type="radio" name={`cnic-${group.key}`} checked={choice === 'PUNCH_TIME'} onChange={() => setChoices((current) => ({ ...current, [group.key]: 'PUNCH_TIME' }))} /> {otherCnicLabel(row)} {formatCnic(row.punch_time_cnic_masked)}{row.punch_time_display_name ? ` (${row.punch_time_display_name})` : ''}{row.default_cnic_choice === 'PUNCH_TIME' ? ' · recommended' : ''}</label>}{row.cnic_choices.includes('CURRENT') && <label><input type="radio" name={`cnic-${group.key}`} checked={choice === 'CURRENT'} onChange={() => setChoices((current) => ({ ...current, [group.key]: 'CURRENT' }))} /> {todayLabel(row)}</label>}{!choice && <small>No CNIC chosen, so {group.rows.length === 1 ? 'this check-in is' : 'these check-ins are'} not sent.</small>}</fieldset> })}</section>}
-      {decisions.confirm.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="Use the current CNIC?"><strong>Use the current CNIC?</strong><small>Tick only if HR confirmed this person checked in. Unticked check-ins are not sent.</small>{decisions.confirm.map((group) => { const row = group.rows[0]; const notes = evidenceText(row); return <label key={group.key} className="check-field"><input type="checkbox" checked={Boolean(confirmed[group.key])} onChange={(event) => { const checked = event.target.checked; setConfirmed((current) => ({ ...current, [group.key]: checked })) }} /><span><strong>Use today's CNIC {formatCnic(row.current_cnic_masked)} for {groupLabel(group)}</strong><small>{confirmReason(row)}{notes ? ` Records: ${notes}.` : ''}</small></span></label> })}</section>}
+      {decisions.choose.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="CNIC changed since the check-in"><strong>The CNIC changed for {count(decisions.choose.reduce((total, group) => total + group.rows.length, 0))}</strong><small>The machine had a different CNIC for this Employee ID at or near the check-in time. The CNIC from the check-in time is sent unless you choose today's. Today's CNIC is offered only for the same person's record. Where no record covers the check-in, only a record within 30 minutes of it is offered and nothing is chosen for you.</small>{(recommended.length > 0 || noChoice > 0) && <div className="attendance-direct-bulk">{recommended.length > 0 && <button className="button secondary" type="button" onClick={() => setChoices((current) => ({ ...current, ...Object.fromEntries(recommended.map((group) => [group.key, group.rows[0].default_cnic_choice as DirectOrdsCnicChoice])) }))}>Use the recommended CNIC for all</button>}{noChoice > 0 && <small>{count(noChoice)} still {noChoice === 1 ? 'needs' : 'need'} your choice.</small>}</div>}{decisions.choose.map((group) => { const row = group.rows[0]; const choice = decisions.chosen(group); const notes = evidenceText(row); return <fieldset key={group.key}><legend>{groupLabel(group)}</legend>{row.punch_time_cnic_held_by_other && <small className="attention-copy">Another person on the machine has the old CNIC today. Choosing it means HR confirmed this person, not that one, checked in.</small>}{row.punch_time_cnic === 'CHANGED_NEAR_PUNCH' && <small>{confirmReason(row)}{notes ? ` Records: ${notes}.` : ''}</small>}{row.cnic_choices.includes('PUNCH_TIME') && <label><input type="radio" name={`cnic-${group.key}`} checked={choice === 'PUNCH_TIME'} onChange={() => setChoices((current) => ({ ...current, [group.key]: 'PUNCH_TIME' }))} /> {otherCnicLabel(row)} {formatCnic(row.punch_time_cnic_masked)}{row.punch_time_display_name ? ` (${row.punch_time_display_name})` : ''}{row.default_cnic_choice === 'PUNCH_TIME' ? ' · recommended' : ''}</label>}{row.cnic_choices.includes('CURRENT') && <label><input type="radio" name={`cnic-${group.key}`} checked={choice === 'CURRENT'} onChange={() => setChoices((current) => ({ ...current, [group.key]: 'CURRENT' }))} /> {todayLabel(row)}</label>}{!choice && <small>No CNIC chosen, so {group.rows.length === 1 ? 'this check-in is' : 'these check-ins are'} not sent.</small>}</fieldset> })}</section>}
+      {decisions.confirm.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="Use the current CNIC?"><strong>Use the current CNIC?</strong><small>Tick only if HR confirmed this person checked in. Unticked check-ins are not sent.</small>{decisions.confirm.length > 1 && <TickAll label="Select all" detail={`${count(confirmRows.length)} of ${people(confirmRows)}`} ticked={confirmTicked} total={decisions.confirm.length} onChange={(checked) => setConfirmed(Object.fromEntries(decisions.confirm.map((group) => [group.key, checked])))} />}{decisions.confirm.map((group) => { const row = group.rows[0]; const notes = evidenceText(row); return <label key={group.key} className="check-field"><input type="checkbox" checked={Boolean(confirmed[group.key])} onChange={(event) => { const checked = event.target.checked; setConfirmed((current) => ({ ...current, [group.key]: checked })) }} /><span><strong>Use today's CNIC {formatCnic(row.current_cnic_masked)} for {groupLabel(group)}</strong><small>{confirmReason(row)}{notes ? ` Records: ${notes}.` : ''}</small></span></label> })}</section>}
+      {decisions.hr.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="HR must confirm who checked in"><strong>HR must confirm who checked in · {count(decisions.hr.length)}</strong><small>The records show another person or another CNIC on this Employee ID around the check-in time. Tick a check-in only after HR confirmed that today's person made it: it is then sent with today's CNIC and name. Unticked check-ins are not sent and stay saved.</small>{decisions.hr.length > 1 && <TickAll label="Select all · HR confirmed every one" detail={`${count(decisions.hr.length)} of ${people(decisions.hr)}`} ticked={hrTicked} total={decisions.hr.length} onChange={(checked) => setHrConfirmed(Object.fromEntries(decisions.hr.map((row) => [row.event_id, checked])))} />}<div className="attendance-direct-ticks">{decisions.hr.map((row) => { const notes = hrEvidence(row); return <label key={row.event_id} className="check-field"><input type="checkbox" checked={Boolean(hrConfirmed[row.event_id])} onChange={(event) => { const checked = event.target.checked; setHrConfirmed((current) => ({ ...current, [row.event_id]: checked })) }} /><span><strong>HR confirmed: {rowLabel(row)}</strong><small>Sent with today's CNIC {formatCnic(row.current_cnic_masked)}.{notes ? ` Records: ${notes}.` : ''}</small></span></label> })}</div></section>}
       {decisions.autoSoon.length > 0 && <label className="check-field attendance-direct-check"><input type="checkbox" checked={sendNow} onChange={(event) => setSendNow(event.target.checked)} /><span><strong>Send {count(decisions.autoSoon.length)} now anyway</strong><small>The dashboard sends {decisions.autoSoon.filter((row) => row.auto_release_at_next_snapshot).length} by itself at the next read of the machine's list of people, and checks {decisions.autoSoon.filter((row) => !row.auto_release_at_next_snapshot).length} again then (normally within 15 minutes). Unticked check-ins are not sent now and keep waiting for that.</small></span></label>}
       {decisions.replacing > 0 && <p className="message pattern-waiting">{count(decisions.replacing)} replace an earlier approval that stopped before anything was sent.</p>}
-      {checks !== null && decisions.skipped > 0 && <p className="message pattern-waiting">{count(decisions.skipped)} will not be sent; {count(Math.max(0, selected.length - decisions.skipped))} will be sent.</p>}
-      <details className="attendance-direct-review"><summary>Review the chosen check-ins</summary><ul>{selected.slice(0, 20).map((row) => <li key={row.id}>{row.display_name || 'Name not known'} · Employee ID {row.user_id} · {rowTime(row.device_event_time)} · {GROUP_CHIP[rowGroup(row as Parameters<typeof rowGroup>[0])].label}</li>)}</ul>{selected.length > 20 && <p>And {count(selected.length - 20)} more.</p>}</details>
+      {checksKnown && <p className={`message ${decisions.skipped > 0 ? 'pattern-waiting' : 'pattern-confirmed'}`} role="status"><span><strong>{count(willSend)} will be sent.</strong>{decisions.skipped > 0 && ` ${count(decisions.skipped)} will not be sent: ${notSentWords(decisions.notSent)}.`}</span></p>}
+      <details className="attendance-direct-review"><summary>Review the chosen check-ins</summary><ul>{selected.slice(0, 20).map((row) => <li key={row.id}>{row.person_name || row.display_name || 'Name not known'} · Employee ID {row.user_id} · {rowTime(row.device_event_time)} · {GROUP_CHIP[rowGroup(row as Parameters<typeof rowGroup>[0])].label}</li>)}</ul>{selected.length > 20 && <p>And {count(selected.length - 20)} more.</p>}</details>
       <label>{STEP_UP.why}<textarea required minLength={3} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} /></label><small className="step-up-help">{STEP_UP.whyHelp(3)}</small>
       <label>{STEP_UP.password}<input type="password" required autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label><small className="step-up-help">{STEP_UP.passwordHelp}</small>
       {error && <p className="message pattern-blocked" role="alert">{error}</p>}
-      <footer className="dialog-actions"><button className="button secondary" type="button" disabled={busy} onClick={close}>Cancel</button><button className="button primary" disabled={busy || checks === null || !password || reason.trim().length < 3}>{busy ? 'Sending…' : `Send ${count(selected.length)}`}</button></footer>
+      <footer className="dialog-actions"><button className="button secondary" type="button" disabled={busy} onClick={close}>Cancel</button><button className="button primary" disabled={busy || checks === null || !password || reason.trim().length < 3 || (checksKnown && willSend === 0)}>{busy ? 'Sending…' : `Send ${count(willSend)}`}</button></footer>
     </form></Dialog>}
     {recheckOpen && run && <Dialog titleId="direct-ords-recheck-title" title="Check HR records" description="We'll look for these check-ins in the HR system. Nothing new is sent." onClose={() => { if (!rechecking) { setRecheckOpen(false); setRecheckPassword('') } }}><form className="dialog-body" onSubmit={recheck}>
       <p>Check {count(run.legacy_recheckable || 0)} from this sending task. Only an exact match of machine, person, time, CNIC, type and record number counts as sent. Anything else stays for checking.</p>

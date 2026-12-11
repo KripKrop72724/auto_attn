@@ -12,7 +12,7 @@ import { deviceName } from '../../lib/deviceNames'
 import type { DivisionChoice } from '../../lib/prefs'
 import type { Device } from '../../types'
 import type { DeliveryGroup } from '../../words/attendance'
-import { GROUP_CHIP, GROUP_ORDER, PHONE_FILTERS, PHONE_STATUS_WORDS, type PhoneFilter } from './attendanceWords'
+import { GROUP_CHIP, GROUP_ORDER, PHONE_FILTERS, PHONE_STATUS_WORDS, WHY_FILTERS, whyFilterLabel, type PhoneFilter, type WhyFilter } from './attendanceWords'
 import { cnicDigits, CLEARED, MAX_PLACES, moreFiltersCount, type FilterValues } from './useAttendanceFilters'
 import { pktPresetRange, todayKey, type WhenPreset } from '../../lib/pktDates'
 import type { GroupTotals } from './types'
@@ -29,8 +29,10 @@ export function placesFrom(devices: Device[]): Place[] {
 }
 
 const PRESETS: Array<{ id: WhenPreset; label: string }> = [
-  { id: 'today', label: 'Today' }, { id: 'yesterday', label: 'Yesterday' }, { id: '7d', label: 'Last 7 days' }, { id: 'custom', label: 'Pick dates' },
+  { id: 'today', label: 'Today' }, { id: 'yesterday', label: 'Yesterday' }, { id: '7d', label: 'Last 7 days' }, { id: 'all', label: 'All dates' }, { id: 'custom', label: 'Pick dates' },
 ]
+/** The filter for not-matched check-ins whose person has a CNIC on the machine (named or not). */
+export const MACHINE_MATCH_LABEL = 'Not matched · CNIC found on the machine'
 const presetLabel = (when: WhenPreset) => PRESETS.find((item) => item.id === when)?.label || 'Today'
 
 function Popover({ buttonLabel, buttonText, count, title, children }: { buttonLabel?: string; buttonText: string; count?: number; title: string; children: (close: () => void) => ReactNode }) {
@@ -105,7 +107,7 @@ function StatusList({ chosen, counts, onChange }: { chosen: DeliveryGroup[]; cou
   </fieldset>
 }
 
-function MoreFields({ filters, onChange }: { filters: FilterValues; onChange: (change: Partial<FilterValues>) => void }) {
+function MoreFields({ filters, onChange, whyFilter }: { filters: FilterValues; onChange: (change: Partial<FilterValues>) => void; whyFilter: boolean }) {
   const phone = (value: PhoneFilter) => onChange({ phone: filters.phone.includes(value) ? filters.phone.filter((item) => item !== value) : [...filters.phone, value] })
   return <div className="attendance-more-fields">
     <label>Check-in or check-out<select value={filters.type} onChange={(event) => onChange({ type: event.target.value as FilterValues['type'] })}><option value="both">Both</option><option value="in">Check-in</option><option value="out">Check-out</option></select></label>
@@ -116,11 +118,14 @@ function MoreFields({ filters, onChange }: { filters: FilterValues; onChange: (c
     <label className="attendance-switch"><input type="checkbox" role="switch" checked={filters.time === 'wrong'} onChange={(event) => onChange({ time: event.target.checked ? 'wrong' : 'any' })} /> Machine time was wrong</label>
     <label>How it arrived<select value={filters.arrived} onChange={(event) => onChange({ arrived: event.target.value as FilterValues['arrived'] })}><option value="any">Any</option><option value="live">Live</option><option value="later">Collected later</option></select></label>
     <label className="attendance-switch"><input type="checkbox" role="switch" checked={filters.no_id} onChange={(event) => onChange({ no_id: event.target.checked })} /> No CNIC</label>
-    {filters.machine_match && <label className="attendance-switch"><input type="checkbox" role="switch" checked={filters.machine_match} onChange={(event) => onChange({ machine_match: event.target.checked })} /> Matched on the machine</label>}
+    <label className="attendance-switch"><input type="checkbox" role="switch" checked={filters.machine_match} onChange={(event) => onChange({ machine_match: event.target.checked })} /> {MACHINE_MATCH_LABEL}</label>
+    {(whyFilter || filters.why) && <label>Why it was not sent by itself<select value={filters.why} onChange={(event) => onChange({ why: event.target.value as WhyFilter })}><option value="">Any</option>{WHY_FILTERS.map((value) => <option key={value} value={value}>{whyFilterLabel(value)}</option>)}</select></label>}
   </div>
 }
 
-export function AttendanceFilters({ filters, onChange, search, onSearch, devices, division, counts, actions }: {
+export function AttendanceFilters({ filters, onChange, search, onSearch, devices, division, counts, actions, whyFilter = false }: {
+  /** The server can list check-ins by why automatic sending left them (an older server ignores the question). */
+  whyFilter?: boolean
   filters: FilterValues
   onChange: (change: Partial<FilterValues>) => void
   search: string
@@ -146,7 +151,8 @@ export function AttendanceFilters({ filters, onChange, search, onSearch, devices
     ...(filters.time === 'wrong' ? [{ id: 'time', label: 'Machine time was wrong', onRemove: () => onChange({ time: 'any' }) }] : []),
     ...(filters.arrived !== 'any' ? [{ id: 'arrived', label: filters.arrived === 'live' ? 'Live' : 'Collected later', onRemove: () => onChange({ arrived: 'any' }) }] : []),
     ...(filters.no_id ? [{ id: 'no_id', label: 'No CNIC', onRemove: () => onChange({ no_id: false }) }] : []),
-    ...(filters.machine_match ? [{ id: 'machine_match', label: 'Matched on the machine', onRemove: () => onChange({ machine_match: false }) }] : []),
+    ...(filters.machine_match ? [{ id: 'machine_match', label: MACHINE_MATCH_LABEL, onRemove: () => onChange({ machine_match: false }) }] : []),
+    ...(filters.why ? [{ id: 'why', label: `Not sent by itself: ${whyFilterLabel(filters.why)}`, onRemove: () => onChange({ why: '' }) }] : []),
     ...(cnic ? [{ id: 'cnic', label: `CNIC ${formatCnic(cnic)}`, onRemove: () => onSearch('') }] : []),
   ]
   const more = phone
@@ -154,9 +160,9 @@ export function AttendanceFilters({ filters, onChange, search, onSearch, devices
       <h3 className="attendance-sheet-subhead">Place</h3>
       <PlaceList places={places} chosen={filters.device} onChange={(device) => onChange({ device })} />
       <StatusList chosen={filters.status} counts={counts} onChange={(status) => onChange({ status })} />
-      <MoreFields filters={filters} onChange={onChange} />
+      <MoreFields filters={filters} onChange={onChange} whyFilter={whyFilter} />
     </>
-    : <MoreFields filters={filters} onChange={onChange} />
+    : <MoreFields filters={filters} onChange={onChange} whyFilter={whyFilter} />
   const moreCount = moreFiltersCount(filters) + (phone ? filters.device.length + filters.status.length : 0)
 
   return <div className="attendance-filters">

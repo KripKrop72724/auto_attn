@@ -1,8 +1,8 @@
 // Filters live in the page URL, so a link, a reload or Back shows the same list.
 // Rules shared by every page (01-foundation "Filters", plan 3.7):
 // - Shared key names: q, status, division, sort, tab, when (today | yesterday |
-//   7d | custom) with from / to (Pakistan dates YYYY-MM-DD), device, type, city,
-//   page. A page may add its own keys.
+//   7d | custom, and all on Attendance) with from / to (Pakistan dates
+//   YYYY-MM-DD), device, type, city, page. A page may add its own keys.
 // - Forbidden keys: anything matching /cnic|password|reason|confirmation/i. A
 //   schema that declares one throws (tests fail), so a secret never reaches
 //   browser history or server logs. Use `why` for an "offline reason" filter.

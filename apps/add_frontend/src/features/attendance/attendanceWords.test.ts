@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest'
 import groupsFixture from './deliveryGroups.fixture.json'
 import { findPlainWordProblems } from '../../words/glossary'
 import {
-  arrivalWords, checkinKind, clockWords, cnicLabel, explainReleaseLock, GROUP_CHIP, GROUP_ORDER, knownDeliveryCodes, neverSentSentence,
-  PHONE_STATUS_WORDS, plainError, rowCnic, rowGroup, rowTime, SKIP_WORDS, statusNote,
+  arrivalWords, checkinKind, clockWords, cnicLabel, cnicOnMachine, explainReleaseLock, GROUP_CHIP, GROUP_ORDER, knownDeliveryCodes, nameFromMachine,
+  NAME_FROM_MACHINE, neverSentSentence, NOTES, personName, PHONE_STATUS_WORDS, plainError, rowCnic, rowGroup, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS,
+  SKIP_WORDS, skipGroup, skipWords, statusNote, WHY_FILTERS, whyFilterLabel,
 } from './attendanceWords'
 import type { AttendanceRow } from './types'
 
@@ -43,6 +44,8 @@ describe('attendance words', () => {
     for (const quality of ['OK', 'DRIFTED', 'UNKNOWN', 'INVALID', 'OPERATOR_CORRECTED', '']) plain(clockWords(quality, 125))
     Object.values(PHONE_STATUS_WORDS).forEach(plain)
     Object.values(SKIP_WORDS).forEach(plain)
+    Object.values(NOTES).forEach(plain)
+    plain(NAME_FROM_MACHINE)
     for (const code of ['TARGET_CNIC_MISSING', 'CLOCK_NOT_OK', 'SOURCE_RECERTIFICATION_REQUIRED', 'NEW_CODE']) plain(explainReleaseLock(code))
     expect(explainReleaseLock('NEW_CODE')).toBe("Can't be sent (see code)")
   })
@@ -60,6 +63,111 @@ describe('attendance words', () => {
     expect(statusNote(row({ ords_status: 'QUARANTINED_INVALID_DEVICE_TIME' }))).toBe('Wrong time on the machine · not sent until the time is fixed')
     expect(statusNote(row({ ords_status: 'QUARANTINED_ORDS_REJECTED' }))).toBe('The HR system refused it')
     expect(statusNote(row({ ords_status: 'BLOCKED_IDENTITY', device_serial: null }))).toBe('Machine not confirmed')
+  })
+
+  // The server's table (contract 3.4, zk_add/attendance_hold_reasons.py): every code is in exactly one group.
+  const GROUPS: Record<string, string[]> = {
+    DECIDE: ['CNIC_CHOICE_REQUIRED', 'PUNCH_TIME_CNIC_HELD_BY_OTHER'],
+    HR: ['CNIC_CONFLICT'],
+    FIX: ['IDENTITY_CONFLICT_UNRESOLVED', 'CNIC_MISSING', 'UNKNOWN_USER'],
+    WAIT: ['SOURCE_CHANGED', 'CNIC_CHOICE_STALE', 'AUTO_RELEASE_PENDING', 'ALREADY_DELIVERING', 'TERMINAL_NEWEST_RECORD_UNCONFIRMED', 'PUNCH_TIME_CNIC_DIFFERS'],
+    NEVER: ['CLOCK_INVALID', 'TIME_IMPOSSIBLE', 'INVALID_EVENT_UID'],
+    DONE: ['SUPERSEDED', 'AUTO_RELEASED', 'ALREADY_CONFIRMED'],
+    TECH: ['PREVIOUS_POST_UNCERTAIN', 'PUNCH_TIME_RECORDS_TOO_MANY', 'PUNCH_TIME_CNIC_UNREADABLE', 'PUNCH_TIME_NAME_MISSING', 'SOURCE_MISSING'],
+  }
+
+  it('gives every code its own plain words and the same group as the server', () => {
+    for (const [group, codes] of Object.entries(GROUPS)) {
+      for (const code of codes) {
+        expect(skipGroup(code), code).toBe(group)
+        // Its own words, not the catch-all.
+        expect(SKIP_WORDS[code], code).toBeTruthy()
+        expect(skipWords(code)).not.toBe('not sent for safety')
+        plain(`12 check-ins ${skipWords(code)}`)
+      }
+    }
+    // The server's own group wins, in any letter case; one it does not know yet needs a check by IT.
+    expect(skipGroup('CNIC_CONFLICT', 'DECIDE')).toBe('DECIDE')
+    expect(skipGroup('SOMETHING_NEW', 'wait')).toBe('WAIT')
+    expect(skipGroup('SOMETHING_NEW', 'LATER')).toBe('TECH')
+    expect(skipGroup('SOMETHING_NEW')).toBe('TECH')
+    expect(skipGroup(null)).toBe('TECH')
+    expect(skipWords('SOMETHING_NEW')).toBe('not sent for safety')
+    plain(`1 check-in ${skipWords('UNKNOWN')}`)
+  })
+
+  it('says for every group why it was not sent and what to do, in plain words', () => {
+    expect(SKIP_GROUP_ORDER).toEqual(['DECIDE', 'HR', 'FIX', 'TECH', 'NEVER', 'WAIT'])
+    expect(Object.keys(SKIP_GROUP_WORDS).sort()).toEqual(Object.keys(GROUPS).sort())
+    for (const words of Object.values(SKIP_GROUP_WORDS)) {
+      for (const text of [words.title, words.why, words.todo, words.note]) plain(text)
+      // A title is a label; why and what to do are sentences.
+      expect(words.title).not.toMatch(/\.$/)
+      expect(words.why).toMatch(/\.$/)
+      expect(words.todo).toMatch(/\.$/)
+    }
+    expect(SKIP_GROUP_WORDS.DECIDE.todo).toMatch(/select all and send/)
+    expect(SKIP_GROUP_WORDS.HR.todo).toMatch(/^Ask HR who checked in\./)
+    expect(SKIP_GROUP_WORDS.FIX.todo).toMatch(/People page/)
+    // The list filter offers every group a person can look at, and the stopped ones.
+    expect(WHY_FILTERS).toEqual(['decide', 'hr', 'fix', 'tech', 'never', 'wait', 'review'])
+    for (const value of WHY_FILTERS) plain(whyFilterLabel(value))
+    expect(whyFilterLabel('hr')).toBe('Ask HR who checked in')
+    expect(whyFilterLabel('review')).toBe('Automatic sending stopped')
+  })
+
+  it('writes the same note for a named and an unnamed check-in whose CNIC is on the machine', () => {
+    const hint = { eligible: true, cnic_source: 'SYNCED_USER' as const, exclusion: null }
+    const named = row({ display_name: 'Zain Qadir-611017654321', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', direct_ords_identity: hint })
+    const unnamed = row({ display_name: null, cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', direct_ords_identity: hint })
+    for (const value of [named, unnamed]) {
+      expect(cnicOnMachine(value)).toBe(true)
+      expect(statusNote(value, true)).toBe(NOTES.machineMatchAuto)
+      expect(statusNote(value, false)).toBe(NOTES.machineMatchPress)
+      expect(statusNote(value, null)).toBe(NOTES.machineMatchAuto)
+    }
+    // The server's link answer wins over the older hint, both ways.
+    expect(statusNote({ ...named, identity_link: 'SYNCED', direct_ords_identity: { ...hint, cnic_source: null } })).toBe(NOTES.machineMatchAuto)
+    expect(statusNote({ ...named, identity_link: 'SAVED' })).toBe("Waiting for the person's details")
+    expect(statusNote({ ...named, identity_link: 'NOT_LINKED', cnic_not_linked: true, direct_ords_identity: { eligible: false, cnic_source: null, exclusion: 'CNIC_MISSING' } })).toBe(NOTES.noCnic)
+    // A check-in set aside because the Employee ID changed hands is never "sending by itself".
+    expect(statusNote({ ...unnamed, ords_status: 'QUARANTINED_IDENTITY_REUSE' })).toBe('Someone else used this Employee ID then')
+  })
+
+  it('says what automatic sending last decided, before promising to send by itself', () => {
+    const hint = { eligible: true, cnic_source: 'SYNCED_USER' as const, exclusion: null }
+    const left = (auto_release: AttendanceRow['auto_release'], extra: Partial<AttendanceRow> = {}) =>
+      statusNote(row({ cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', identity_link: 'SYNCED', direct_ords_identity: hint, auto_release, ...extra }))
+    const at = '2026-11-06T03:00:00Z'
+    expect(left({ status: 'SKIPPED', code: 'CNIC_CHOICE_REQUIRED', group: 'DECIDE', at })).toBe(SKIP_GROUP_WORDS.DECIDE.note)
+    expect(left({ status: 'SKIPPED', code: 'IDENTITY_CONFLICT_UNRESOLVED', group: 'FIX', at })).toBe(SKIP_GROUP_WORDS.FIX.note)
+    expect(left({ status: 'SKIPPED', code: 'SOURCE_MISSING', group: 'TECH', at })).toBe(SKIP_GROUP_WORDS.TECH.note)
+    expect(left({ status: 'SKIPPED', code: 'SOURCE_CHANGED', group: 'WAIT', at })).toBe(SKIP_GROUP_WORDS.WAIT.note)
+    // No group from the server: the code's own group is used.
+    expect(left({ status: 'SKIPPED', code: 'CNIC_CONFLICT' })).toBe(NOTES.askHr)
+    expect(left({ status: 'NEEDS_REVIEW', code: 'BLOCKED_IDENTITY', group: 'TECH', at })).toBe(NOTES.autoStopped)
+    // Handled another way, or never tried: the usual note.
+    expect(left({ status: 'SKIPPED', code: 'AUTO_RELEASED', group: 'DONE', at })).toBe(NOTES.machineMatchAuto)
+    expect(left(null)).toBe(NOTES.machineMatchAuto)
+    // A more exact note still comes first.
+    expect(left({ status: 'SKIPPED', code: 'CNIC_CHOICE_REQUIRED', group: 'DECIDE', at }, { direct_ords_identity: { ...hint, punch_time_cnic: 'DIFFERS' } })).toBe(NOTES.cnicChanged)
+    // The server lets an admin send it once HR confirmed who checked in.
+    expect(left(null, { direct_ords_identity: { ...hint, hr_confirmation_required: true, cnic_choice_required: true } })).toBe(NOTES.askHr)
+    // An older server refuses the same check-in outright.
+    expect(left(null, { direct_ords_identity: { eligible: false, cnic_source: 'SYNCED_USER', exclusion: 'CNIC_CONFLICT' } })).toBe(NOTES.someoneElse)
+  })
+
+  it("shows the server's name for a check-in, and knows when it is not the saved one", () => {
+    expect(personName(row())).toBe('Ayesha Khan')
+    expect(personName(row({ display_name: null }))).toBe('Name not known')
+    const machine = row({ display_name: null, person_name: 'Hina Baig', person_name_source: 'MACHINE_USER' })
+    expect(personName(machine)).toBe('Hina Baig')
+    expect(nameFromMachine(machine)).toBe(true)
+    expect(nameFromMachine(row({ person_name: 'Ayesha Khan', person_name_source: 'PUNCH' }))).toBe(false)
+    expect(nameFromMachine(row({ display_name: null, person_name: null, person_name_source: 'MACHINE_USER' }))).toBe(false)
+    // An older server sends no name of its own: the saved or approved one is used, as before.
+    const approval = { run_id: 'r', administrator: 'a', approved_at: '2026-11-06T03:03:00Z', reason: 'x', audit_id: 1, snapshot_id: null, sync_command_id: null }
+    expect(personName(row({ display_name: null, force_release: { ...approval, approved_identity: { display_name: 'Approved Employee', cnic_masked: null } } }))).toBe('Approved Employee')
   })
 
   it('picks the CNIC to show: saved with the check-in, approved by an admin, else the one on the machine', () => {

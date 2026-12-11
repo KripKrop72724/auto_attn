@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { readUrlValues, writeUrlValues } from '../../lib/urlState'
 import { msUntilNextPktMidnight, pktPresetRange } from '../../lib/pktDates'
-import { FILTER_SCHEMA, listParams, readView, rewriteLegacySearch, summaryParams, type FilterValues } from './useAttendanceFilters'
+import { CLEARED, FILTER_SCHEMA, listParams, moreFiltersCount, narrowed, readView, rewriteLegacySearch, summaryParams, type FilterValues } from './useAttendanceFilters'
 
 const base = readUrlValues(FILTER_SCHEMA, '') as FilterValues
 // Node's TZ (no @types/node in this project): changing it changes the zone for new Dates.
@@ -14,7 +14,7 @@ describe('attendance filters in the address', () => {
   it('round-trips every filter through the URL and keeps other keys', () => {
     const filters: FilterValues = {
       ...base, when: 'custom', from: '2026-11-01', to: '2026-11-04', device: ['a', 'b'], status: ['not_matched', 'waiting'],
-      type: 'in', by_admin: true, phone: ['failed'], time: 'wrong', arrived: 'later', no_id: true, machine_match: true, event: 12,
+      type: 'in', by_admin: true, phone: ['failed'], time: 'wrong', arrived: 'later', no_id: true, machine_match: true, why: 'hr', event: 12,
     }
     const search = writeUrlValues(FILTER_SCHEMA, '?division=life&force_run=x', filters)
     expect(search).not.toMatch(/cnic|password|reason|confirmation/i)
@@ -25,6 +25,10 @@ describe('attendance filters in the address', () => {
     expect(writeUrlValues(FILTER_SCHEMA, '', base)).toBe('')
     expect(readUrlValues(FILTER_SCHEMA, '?status=bogus,sent&when=24h').status).toEqual(['sent'])
     expect(readUrlValues(FILTER_SCHEMA, '?when=24h').when).toBe('today')
+    // The cause filter takes a group only: never a code, a name or digits.
+    expect(readUrlValues(FILTER_SCHEMA, '?why=review&when=all')).toMatchObject({ why: 'review', when: 'all' })
+    expect(readUrlValues(FILTER_SCHEMA, '?why=CNIC_CONFLICT').why).toBe('')
+    expect(writeUrlValues(FILTER_SCHEMA, '?why=fix', { why: '' })).toBe('')
   })
 
   it('rewrites old links once and reads the tab and tool', () => {
@@ -45,6 +49,52 @@ describe('attendance filters in the address', () => {
     const short = listParams(base, 'all', '1007', now)
     expect(short.get('q')).toBe('1007')
     expect(short.get('cnic')).toBeNull()
+    // Spaces instead of dashes are still a CNIC; 12 digits are not.
+    expect(listParams(base, 'all', ' 35202 1234567 1 ', now).get('cnic')).toBe('3520212345671')
+    const cut = listParams(base, 'all', '352021234567', now)
+    expect(cut.get('cnic')).toBeNull()
+    expect(cut.get('q')).toBe('352021234567')
+  })
+
+  it('sends a name search and the CNIC-on-the-machine flag together, unchanged', () => {
+    const now = Date.parse('2026-11-06T05:00:00Z')
+    const sent = listParams({ ...base, machine_match: true }, 'all', 'Zain Qadir', now)
+    expect(sent.get('q')).toBe('Zain Qadir')
+    expect(sent.get('unknown_synced_cnic')).toBe('true')
+    // The flag alone adds nothing else (no status the server would have to square with it).
+    expect(sent.getAll('ords_status')).toEqual([])
+    expect(sent.getAll('delivery_group')).toEqual([])
+    expect(listParams(base, 'all', 'Zain Qadir', now).has('unknown_synced_cnic')).toBe(false)
+  })
+
+  it('asks for the check-ins of one cause by its group, and the stopped ones by their own flag', () => {
+    const now = Date.parse('2026-11-06T05:00:00Z')
+    const decide = listParams({ ...base, why: 'decide' }, 'all', '', now)
+    expect(decide.getAll('auto_release_skip')).toEqual(['decide'])
+    expect(decide.has('auto_release_review')).toBe(false)
+    const review = listParams({ ...base, why: 'review' }, 'all', '', now)
+    expect(review.get('auto_release_review')).toBe('true')
+    expect(review.has('auto_release_skip')).toBe(false)
+    const none = listParams(base, 'all', '', now)
+    expect(none.has('auto_release_skip') || none.has('auto_release_review')).toBe(false)
+    expect(moreFiltersCount({ ...base, why: 'decide', machine_match: true })).toBe(2)
+    expect(narrowed({ ...base, why: 'wait' }, '')).toBe(true)
+    expect(CLEARED.why).toBe('')
+  })
+
+  it('sends no dates at all for All dates, and never asks for all-time totals', () => {
+    const now = Date.parse('2026-11-06T05:00:00Z')
+    const all = listParams({ ...base, when: 'all' }, 'health', '', now)
+    expect(all.has('from_time')).toBe(false)
+    expect(all.has('to_time')).toBe(false)
+    expect(all.has('to_exclusive')).toBe(false)
+    expect(all.get('division')).toBe('health')
+    expect(all.get('limit')).toBe('100')
+    const range = pktPresetRange('all', now)
+    expect(range.label).toBe('All dates')
+    // Over the 31-day limit, so the page shows its "pick a shorter range" note instead of totals.
+    expect(range.days).toBeGreaterThan(31)
+    expect(summaryParams({ ...base, when: 'all' }, 'all', now).has('from_time')).toBe(false)
   })
 
   it('sends Today with only a start, Yesterday and picked dates with an exclusive end', () => {

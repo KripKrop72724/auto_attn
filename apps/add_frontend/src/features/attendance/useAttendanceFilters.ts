@@ -1,6 +1,7 @@
 // Attendance filters in the page URL (ATT-7). A link, a reload or Back shows
 // the same list. Rules: the date is `when` (+ `from` / `to` for picked dates),
-// places are `device`, statuses `status`; a CNIC typed in the search box goes
+// places are `device`, statuses `status`, `why` is the cause automatic sending
+// left a check-in for (a group name only); a CNIC typed in the search box goes
 // to the server as `cnic=` but never into the page URL; old links
 // (`view=all-events | needs-review | release-history`) are rewritten once.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -8,7 +9,7 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import { flag, integer, oneOf, pktDate, SENSITIVE_DIGITS, TYPING_DEBOUNCE_MS, useUrlState, type UrlField } from '../../lib/urlState'
 import type { DivisionChoice } from '../../lib/prefs'
 import type { DeliveryGroup } from '../../words/attendance'
-import { GROUP_ORDER, PHONE_FILTERS, type PhoneFilter } from './attendanceWords'
+import { GROUP_ORDER, PHONE_FILTERS, WHY_FILTERS, type PhoneFilter, type WhyFilter } from './attendanceWords'
 import { pktPresetRange, type WhenPreset } from '../../lib/pktDates'
 
 export const PAGE_SIZE = 100
@@ -39,7 +40,7 @@ const freeList = (max = MAX_PLACES): UrlField<string[]> => {
 }
 
 export const FILTER_SCHEMA = {
-  when: oneOf(['today', 'yesterday', '7d', 'custom'] as const, 'today'),
+  when: oneOf(['today', 'yesterday', '7d', 'custom', 'all'] as const, 'today'),
   from: pktDate(),
   to: pktDate(),
   device: freeList(),
@@ -51,6 +52,8 @@ export const FILTER_SCHEMA = {
   arrived: oneOf(['any', 'live', 'later'] as const, 'any'),
   no_id: flag(),
   machine_match: flag(),
+  // Why the automatic sending left a check-in (a group, never a code or a CNIC).
+  why: oneOf<WhyFilter>(['', ...WHY_FILTERS], ''),
   event: integer(0, { min: 0 }),
 }
 
@@ -67,11 +70,12 @@ export type FilterValues = {
   arrived: 'any' | 'live' | 'later'
   no_id: boolean
   machine_match: boolean
+  why: WhyFilter
   event: number
 }
 
-/** A 13-digit CNIC, dashes allowed ("35202-1234567-1"). */
-export const CNIC_PATTERN = /^\d{5}-?\d{7}-?\d$/
+/** A 13-digit CNIC, dashes or spaces allowed ("35202-1234567-1", "35202 1234567 1"). */
+export const CNIC_PATTERN = /^\d{5}[-\s]?\d{7}[-\s]?\d$/
 export const cnicDigits = (value: string) => (CNIC_PATTERN.test(value.trim()) ? value.replace(/\D/g, '') : null)
 
 /** Rewrites old Attendance links once; returns null when nothing changes. */
@@ -105,7 +109,8 @@ export function readView(search: string): { view: AttendanceView; tool: FixTool 
 export function listParams(filters: FilterValues, division: DivisionChoice, search: string, now: Date | number = Date.now()): URLSearchParams {
   const params = new URLSearchParams()
   const window = pktPresetRange(filters.when, now, filters.from, filters.to)
-  params.set('from_time', window.from_time)
+  // "All dates" sends no lower bound: old check-ins still waiting are part of the list.
+  if (window.from_time) params.set('from_time', window.from_time)
   if (window.to_time) {
     params.set('to_time', window.to_time)
     params.set('to_exclusive', 'true')
@@ -127,7 +132,11 @@ export function listParams(filters: FilterValues, division: DivisionChoice, sear
   }
   if (filters.arrived !== 'any') params.set('source_group', filters.arrived)
   if (filters.no_id) params.append('ords_status', 'CNIC_NOT_LINKED')
+  // A name in the search box and this flag go together: the server matches the
+  // name saved with the check-in or the person's name on the machine.
   if (filters.machine_match) params.set('unknown_synced_cnic', 'true')
+  if (filters.why === 'review') params.set('auto_release_review', 'true')
+  else if (filters.why) params.set('auto_release_skip', filters.why)
   params.set('limit', String(PAGE_SIZE))
   // The phone-message figures moved to Settings: a list refresh never recomputes them.
   params.set('notify_summary', 'false')
@@ -138,7 +147,7 @@ export function listParams(filters: FilterValues, division: DivisionChoice, sear
 export function summaryParams(filters: FilterValues, division: DivisionChoice, now: Date | number = Date.now()): URLSearchParams {
   const params = new URLSearchParams()
   const window = pktPresetRange(filters.when, now, filters.from, filters.to)
-  params.set('from_time', window.from_time)
+  if (window.from_time) params.set('from_time', window.from_time)
   if (window.to_time) params.set('to_time', window.to_time)
   if (division !== 'all') params.set('division', division)
   filters.device.forEach((id) => params.append('device_id', id))
@@ -148,14 +157,14 @@ export function summaryParams(filters: FilterValues, division: DivisionChoice, n
 /** How many "More filters" are on (date, place, status and search are not counted). */
 export const moreFiltersCount = (filters: FilterValues) =>
   Number(filters.type !== 'both') + Number(filters.by_admin) + filters.phone.length + Number(filters.time === 'wrong') +
-  Number(filters.arrived !== 'any') + Number(filters.no_id) + Number(filters.machine_match)
+  Number(filters.arrived !== 'any') + Number(filters.no_id) + Number(filters.machine_match) + Number(Boolean(filters.why))
 
 /** True when anything narrows the list beyond the date and division. */
 export const narrowed = (filters: FilterValues, search: string) =>
   Boolean(search.trim()) || filters.device.length > 0 || filters.status.length > 0 || moreFiltersCount(filters) > 0
 
 export const CLEARED: Partial<FilterValues> = {
-  device: [], status: [], type: 'both', by_admin: false, phone: [], time: 'any', arrived: 'any', no_id: false, machine_match: false,
+  device: [], status: [], type: 'both', by_admin: false, phone: [], time: 'any', arrived: 'any', no_id: false, machine_match: false, why: '',
 }
 
 /**
