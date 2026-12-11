@@ -397,8 +397,9 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   // The punches the open dialog sends: one row's own punch, or (null) the selection.
   const [target, setTarget] = useState<AttendanceEvent[] | null>(null)
   // The selection by id is the truth; `selected` only has the rows the ledger has loaded.
-  const selectedCount = selectedIds ? selectedIds.length : selected.length
-  const selectionKey = (target ? target.map((row) => row.id) : selectedIds ?? selected.map((row) => row.id)).join(',')
+  // Each punch counts once: ADD refuses a request that names a punch twice.
+  const selectedCount = selectedIds ? new Set(selectedIds).size : selected.length
+  const selectionKey = [...new Set(target ? target.map((row) => row.id) : selectedIds ?? selected.map((row) => row.id))].join(',')
   const ids = useMemo(() => (selectionKey ? selectionKey.split(',').map(Number) : []), [selectionKey])
   const [reason, setReason] = useState('')
   const [password, setPassword] = useState('')

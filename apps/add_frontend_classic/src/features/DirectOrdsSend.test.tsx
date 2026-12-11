@@ -697,11 +697,12 @@ describe('the send dialog', () => {
       check({ event_id: 2, user_id: '777', display_name: 'Zubair Qazi', exclusion: 'CLOCK_INVALID', exclusion_reason: 'Refused.' }),
       check({ event_id: 3, user_id: '778', display_name: 'Maryam Lodhi' }),
     ]
-    stubAdd({ preview: () => rows })
-    // Only punch 1 is a loaded row; 2 and 3 were selected beyond it.
-    render(<DirectOrdsSend {...props()} selected={[event({ id: 1 })]} selectedIds={[1, 2, 3]} />)
+    // Only punch 1 is a loaded row; 2 and 3 were selected beyond it. A punch named twice counts once.
+    const add = stubAdd({ preview: () => rows })
+    render(<DirectOrdsSend {...props()} selected={[event({ id: 1 })]} selectedIds={[1, 2, 3, 2]} />)
     openSend('Send 3 punches')
     await waitFor(() => outcome())
+    expect(add.previews()[0].body.event_ids).toEqual([1, 2, 3])
     const summary = within(dialog()).getByText('All 3 punches in this send')
     expect(within(dialog()).queryByRole('list', { name: 'Selected punches' })).toBeNull()
     fireEvent.click(summary)
