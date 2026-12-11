@@ -18,7 +18,17 @@ type ItemPage = { rows: DirectItem[]; next_cursor: number | null }
 const root = '/api/v2/attendance-direct-ords'
 const finished = new Set(['COMPLETED', 'COMPLETED_WITH_REVIEW'])
 const count = (value: number) => `${value.toLocaleString()} ${value === 1 ? 'punch' : 'punches'}`
-const message = (error: unknown) => error instanceof Error ? error.message : 'ADD could not save this request.'
+// Only ADD's own answer is shown as it came. No connection, or an answer that could not be read, is said in plain words,
+// never in the browser's ("Failed to fetch").
+const message = (error: unknown) => error instanceof ApiError ? error.message : 'ADD did not answer. Check the connection and try again.'
+const checkProblem = (error: unknown) => error instanceof ApiError ? error.message : 'ADD did not answer.'
+/**
+ * Whether a failed approval is known not to be saved. ADD's own refusal is;
+ * no answer at all, or a gateway's 502-504, is not: the request may have
+ * reached ADD, which is why the retry goes under the same key.
+ */
+const outcomeKnown = (failure: unknown) => failure instanceof ApiError &&
+  (failure.code === 'ADD_BUSY' || ![502, 503, 504].includes(failure.status))
 const previewRows = (value: Partial<DirectOrdsPreview> | null | undefined): DirectOrdsPreviewRow[] =>
   Array.isArray(value?.rows) ? value.rows.filter((row) => typeof row?.event_id === 'number') : []
 const rowLabel = (row: DirectOrdsPreviewRow) =>
@@ -113,10 +123,14 @@ export function hrEvidence(row: DirectOrdsPreviewRow): string[] {
     .filter((value) => value && value !== atPunch)
   if (others.length) lines.push(`${others.length === 1 ? 'Another CNIC' : 'Other CNICs'} on this user ID around the punch: ${others.join(', ')}.`)
   if (row.punch_display_name) lines.push(`Name saved with the punch: ${row.punch_display_name}.`)
+  // The record after the punch can be today's CNIC or another one, and ADD does not say which here:
+  // the sentence names the record, never whose it is. ADD's first record of the user ID is that same record.
+  const firstIsNext = Boolean(row.first_observed_at && row.record_after_started_at &&
+    Date.parse(row.first_observed_at) === Date.parse(row.record_after_started_at))
   const dates = [
     row.first_observed_at ? `ADD first saw this user ID on ${dateTime(row.first_observed_at)}` : '',
     row.record_before_ended_at ? `the record before the punch ended ${dateTime(row.record_before_ended_at)}` : '',
-    row.record_after_started_at ? `today's CNIC was first recorded ${dateTime(row.record_after_started_at)}` : '',
+    row.record_after_started_at && !firstIsNext ? `the next record after the punch started ${dateTime(row.record_after_started_at)}` : '',
   ].filter(Boolean)
   if (dates.length) lines.push(`Dates: ${dates.join('; ')}.`)
   const notes = [...signalNotes(row), nameNote(row)].filter(Boolean)
@@ -139,12 +153,20 @@ const groupOf = (row: DirectOrdsPreviewRow): [string, 'CHOOSE_CNIC' | 'CONFIRM_T
   return [row.decision_group || `row|${row.event_id}`, kind]
 }
 
+/**
+ * Words for a punch the send box refuses. Where ADD offers the "HR confirmed"
+ * release it asks for that tick instead of refusing, so a refused punch with
+ * another person or CNIC on record can never be sent from here: its words
+ * must not tell anyone to tick it.
+ */
+const refusedWords = (code: string | null | undefined) => holdWords(code, { hrRelease: false })
+
 // Why a punch in the selection is not sent, in the words of the outcome line.
 const SKIP_NOT_HR = 'HR confirmation not ticked'
 const SKIP_NOT_CHOSEN = 'No CNIC chosen'
 const SKIP_NOT_TICKED = "Today's CNIC not ticked"
 const SKIP_AUTO_SOON = 'ADD is about to send it by itself'
-const SKIP_NEEDS_FRESH_CHECK = 'Needs a fresh check (close this box and open it again)'
+const SKIP_NEEDS_FRESH_CHECK = 'ADD must check it again (close this box and open it again)'
 
 /**
  * Decisions an administrator makes before a direct Oracle send. Punches with
@@ -191,7 +213,7 @@ export function directSendDecisions(
   // Every punch that will not be sent, with the first reason that applies to it.
   const skips = new Map<number, string>()
   const skip = (row: DirectOrdsPreviewRow, why: string) => { if (!skips.has(row.event_id)) skips.set(row.event_id, why) }
-  for (const row of rows) if (row.exclusion) skip(row, holdWords(row.exclusion).title)
+  for (const row of rows) if (row.exclusion) skip(row, refusedWords(row.exclusion).title)
   const undecided = (group: DirectSendGroup, picked: boolean, notPicked: string) => {
     for (const row of group.rows) if (!decided.has(row.event_id)) skip(row, picked ? SKIP_NEEDS_FRESH_CHECK : notPicked)
   }
@@ -244,6 +266,8 @@ export type DirectSendPart = {
   event_ids: number[]
   cnic_choices: DirectOrdsCnicDecision[]
   send_now_event_ids: number[]
+  /** How many selected punches fall in this part, with those that are left out of its request. */
+  selected: number
   /** How many of this part's punches will really be sent. A part with none is not sent at all. */
   sending: number
 }
@@ -262,7 +286,7 @@ export function directSendParts(
     const event_ids = slice.filter((id) => !leftOut.has(id))
     const inPart = new Set(event_ids)
     return {
-      index, event_ids,
+      index, event_ids, selected: slice.length,
       cnic_choices: decisions.cnicChoices.filter((item) => inPart.has(item.event_id)),
       send_now_event_ids: decisions.sendNowIds.filter((id) => inPart.has(id)),
       sending: event_ids.filter((id) => !decisions.skips.has(id)).length,
@@ -316,7 +340,7 @@ const todayLabel = (row: DirectOrdsPreviewRow) => row.punch_time_cnic === 'CHANG
 function refusedByReason(rows: DirectOrdsPreviewRow[]) {
   const reasons = new Map<string, { words: ReturnType<typeof holdWords>; rows: DirectOrdsPreviewRow[]; note: string }>()
   for (const row of rows) {
-    const words = holdWords(row.exclusion)
+    const words = refusedWords(row.exclusion)
     const reason = reasons.get(words.title) || { words, rows: [], note: '' }
     reason.rows.push(row)
     reason.note ||= serverSentence(row.exclusion, row.exclusion_reason)
@@ -343,7 +367,7 @@ function SelectedPunches({ lines }: { lines: PunchLine[] }) {
     </li>
   )
   return (
-    <div ref={scroller} className="direct-send-punches">
+    <div ref={scroller} className="direct-send-punches" role="group" aria-label="All punches in this send" tabIndex={0}>
       {virtual
         ? <ul aria-label="Selected punches" style={{ height: virtualizer.getTotalSize() }}>{virtualizer.getVirtualItems().map((item) => line(lines[item.index], item.index, {
           position: 'absolute', top: 0, left: 0, width: '100%', height: item.size, transform: `translateY(${item.start}px)`,
@@ -375,8 +399,21 @@ type Checks = {
   /** Selected punches whose check failed; they are left out of the send. */
   unchecked: number[]
 }
-type PartFailure = { index: number; punches: number; message: string }
+/** A part ADD saved, as it was saved. Nothing ticked or chosen afterwards can change it. */
+type SavedPart = { run: DirectRun; sending: number; skipped: number; skips: Map<number, string> }
+/** `known` is false when ADD did not answer: the part may or may not be saved. */
+type PartFailure = { index: number; punches: number; message: string; known: boolean }
 const NO_ROWS: DirectOrdsPreviewRow[] = []
+const NOT_KNOWN = 'ADD did not answer, so it is not known whether this approval was saved. Press the button to try again; ADD never saves the same approval twice.'
+/** A later check of the punches that could not be checked, added to what ADD already answered. */
+const mergeChecks = (before: Checks, fresh: Checks): Checks => {
+  const again = new Set(fresh.rows.map((row) => row.event_id))
+  return {
+    rows: [...before.rows.filter((row) => !again.has(row.event_id)), ...fresh.rows],
+    missing: [...new Set([...before.missing, ...fresh.missing])],
+    unchecked: fresh.unchecked,
+  }
+}
 const STILL_BUSY = 'ADD stayed busy with earlier punches, so nothing of this was saved. Wait a minute and try again.'
 /** A refusal every part would get too (wrong password, signed out, no connection): stop instead of repeating it. */
 const stopsEveryPart = (failure: unknown) => !(failure instanceof ApiError) || failure.status === 401 || failure.status === 403 || isAddBusy(failure)
@@ -418,15 +455,20 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   const [rechecking, setRechecking] = useState(false)
   const [checks, setChecks] = useState<Checks | null>(null)
   const [checked, setChecked] = useState(0)
-  const [checkRound, setCheckRound] = useState(0)
   const [checksError, setChecksError] = useState('')
+  // "Check again" asks only for the punches that could not be checked and keeps every decision made so far.
+  const [checkingAgain, setCheckingAgain] = useState(false)
+  const [rechecked, setRechecked] = useState<number | null>(null)
+  const recheckedNote = useRef<HTMLParagraphElement>(null)
+  // The check that is running now: closing the dialog or changing the selection stops it.
+  const checking = useRef<AbortController | null>(null)
   const [choices, setChoices] = useState<Record<string, DirectOrdsCnicChoice>>({})
   const [confirmed, setConfirmed] = useState<Record<string, boolean>>({})
   const [hrConfirmed, setHrConfirmed] = useState<Record<string, boolean>>({})
   const [sendNow, setSendNow] = useState(false)
   const [listOpen, setListOpen] = useState(false)
   // A large approval is saved part by part: what is saved stays saved when a later part fails.
-  const [savedParts, setSavedParts] = useState<Map<number, DirectRun>>(new Map())
+  const [savedParts, setSavedParts] = useState<Map<number, SavedPart>>(new Map())
   const [partFailures, setPartFailures] = useState<PartFailure[]>([])
   const [sendProgress, setSendProgress] = useState<{ part: number; parts: number; waiting: boolean } | null>(null)
   // One request key per part, kept while that part's content is unchanged, so a retry can never save it twice.
@@ -434,49 +476,83 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   // A second click before the button is redrawn as busy must not start a second send.
   const approving = useRef(false)
   const activeId = useRef<string | null>(null)
-  const rows = checks?.rows ?? NO_ROWS
+  // The punches of a part ADD already saved are closed: that part is never sent again, so nothing
+  // on screen may look as if it could still change them. Only what is left can be decided.
+  const closedIds = useMemo(
+    () => new Set(chunkIds(ids).flatMap((slice, index) => (savedParts.has(index) ? slice : []))),
+    [ids, savedParts],
+  )
+  const rows = useMemo(() => {
+    const all = checks?.rows ?? NO_ROWS
+    return closedIds.size ? all.filter((row) => !closedIds.has(row.event_id)) : all
+  }, [checks, closedIds])
   const decisions = useMemo(() => directSendDecisions(rows, choices, confirmed, sendNow, hrConfirmed), [rows, choices, confirmed, sendNow, hrConfirmed])
   const leftOut = useMemo(() => new Set([...(checks?.missing ?? []), ...(checks?.unchecked ?? [])]), [checks])
   const parts = useMemo(() => directSendParts(ids, decisions, leftOut), [ids, decisions, leftOut])
   const pending = parts.filter((part) => part.sending > 0 && !savedParts.has(part.index))
   const willSend = pending.reduce((total, part) => total + part.sending, 0)
-  const alreadySaved = parts.filter((part) => savedParts.has(part.index)).reduce((total, part) => total + part.sending, 0)
-  const willSkip = ids.length - parts.reduce((total, part) => total + part.sending, 0)
+  // What was saved is counted as it was saved, not as the ticks stand now.
+  const alreadySaved = [...savedParts.values()].reduce((total, part) => total + part.sending, 0)
+  const savedSkipped = [...savedParts.values()].reduce((total, part) => total + part.skipped, 0)
+  const willSkip = ids.length - closedIds.size - willSend
   const singleRef = useRef(single)
   singleRef.current = single
   useEffect(() => {
     if (!openRequest) return
     setTarget(singleRef.current ? [singleRef.current] : null); setOpen(true); setError('')
   }, [openRequest])
+  /** ADD's checks for these punches, part by part; null when the dialog closed or the selection changed meanwhile. */
+  const readChecks = useCallback(async (wanted: number[], controller: AbortController) => {
+    const result: Checks = { rows: [], missing: [], unchecked: [] }
+    let failure = ''
+    for (const part of chunkIds(wanted)) {
+      try {
+        const answer = await sendWithBusyRetry(() => api<DirectOrdsPreview>(`${root}/preview`, {
+          method: 'POST', body: JSON.stringify({ event_ids: part }), signal: controller.signal,
+        }), { retries: 2 })
+        result.rows.push(...previewRows(answer))
+        if (Array.isArray(answer?.missing_event_ids)) result.missing.push(...answer.missing_event_ids.filter((id) => typeof id === 'number'))
+      } catch (problem) {
+        if (controller.signal.aborted) return null
+        // The other parts are still checked; this part is left out of the send.
+        result.unchecked.push(...part)
+        failure = checkProblem(problem)
+      }
+      if (controller.signal.aborted) return null
+      setChecked((current) => current + part.length)
+    }
+    return { result, failure }
+  }, [])
   useEffect(() => {
     // Every open re-reads the server's checks; a decision never carries over to another selection.
     setChecks(null); setChecksError(''); setChecked(0); setChoices({}); setConfirmed({}); setHrConfirmed({}); setSendNow(false)
     setSavedParts(new Map()); setPartFailures([]); setListOpen(false); partKeys.current = new Map()
+    setCheckingAgain(false); setRechecked(null)
     if (!open || !ids.length) return
     const controller = new AbortController()
-    void (async () => {
-      const result: Checks = { rows: [], missing: [], unchecked: [] }
-      let failure = ''
-      for (const part of chunkIds(ids)) {
-        try {
-          const answer = await sendWithBusyRetry(() => api<DirectOrdsPreview>(`${root}/preview`, {
-            method: 'POST', body: JSON.stringify({ event_ids: part }), signal: controller.signal,
-          }), { retries: 2 })
-          result.rows.push(...previewRows(answer))
-          if (Array.isArray(answer?.missing_event_ids)) result.missing.push(...answer.missing_event_ids.filter((id) => typeof id === 'number'))
-        } catch (problem) {
-          if (controller.signal.aborted) return
-          // The other parts are still checked; this part is left out of the send.
-          result.unchecked.push(...part)
-          failure = message(problem)
-        }
-        if (controller.signal.aborted) return
-        setChecked((current) => current + part.length)
-      }
-      setChecks(result); setChecksError(failure)
-    })()
-    return () => controller.abort()
-  }, [open, ids, checkRound])
+    checking.current = controller
+    void readChecks(ids, controller).then((answer) => {
+      if (answer) { setChecks(answer.result); setChecksError(answer.failure) }
+    })
+    return () => { controller.abort(); checking.current?.abort() }
+  }, [open, ids, readChecks])
+  // Only the punches that could not be checked are asked again. What ADD already answered stays, and so
+  // does every tick and choice: each is bound to the evidence it was made on, so a stale one is skipped by ADD.
+  const checkAgain = async () => {
+    const unchecked = checks?.unchecked ?? []
+    if (checkingAgain || busy || !unchecked.length) return
+    const controller = new AbortController()
+    checking.current = controller
+    setCheckingAgain(true); setRechecked(null)
+    const answer = await readChecks(unchecked, controller)
+    if (!answer) return
+    setCheckingAgain(false)
+    setChecks((current) => (current ? mergeChecks(current, answer.result) : current))
+    setChecksError(answer.failure)
+    // The message with the button goes away once every punch is checked; the result takes the focus it had.
+    if (!answer.failure) setRechecked(unchecked.length)
+  }
+  useEffect(() => { if (rechecked !== null) recheckedNote.current?.focus() }, [rechecked])
 
   const loadHistory = useCallback(async () => {
     // The automatic releaser saves a run every few seconds; this list is for runs a person approved.
@@ -537,7 +613,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
 
   const approve = async (event: FormEvent) => {
     event.preventDefault()
-    if (busy || approving.current || !ids.length || checks === null || !pending.length) return
+    if (busy || approving.current || checkingAgain || !ids.length || checks === null || !pending.length) return
     approving.current = true
     const sentSelection = target === null
     const saved = new Map(savedParts)
@@ -551,21 +627,33 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
       const progress = { part: part.index + 1, parts: parts.length, waiting: false }
       setSendProgress(progress)
       try {
-        saved.set(part.index, await sendWithBusyRetry(() => api<DirectRun>(root, { method: 'POST', body: JSON.stringify({
+        const run = await sendWithBusyRetry(() => api<DirectRun>(root, { method: 'POST', body: JSON.stringify({
           event_ids: part.event_ids, reason: reason.trim(), password,
           idempotency_key: key,
           cnic_choices: part.cnic_choices, send_now_event_ids: part.send_now_event_ids,
-        }) }), { onBusy: () => setSendProgress({ ...progress, waiting: true }) }))
+        }) }), { onBusy: () => setSendProgress({ ...progress, waiting: true }) })
+        // Kept as it was saved: how many go to Oracle, and why each of the others was skipped.
+        saved.set(part.index, {
+          run, sending: part.sending, skipped: part.selected - part.sending,
+          skips: new Map(part.event_ids.flatMap((id): Array<[number, string]> => {
+            const why = decisions.skips.get(id)
+            return why ? [[id, why]] : []
+          })),
+        })
       } catch (failure) {
         // ADD refuses a key it saved for another selection; the next try gets a new one.
         if (failure instanceof ApiError && failure.code === 'IDEMPOTENCY_CONFLICT') partKeys.current.delete(part.index)
-        failures.push({ index: part.index, punches: part.sending, message: isAddBusy(failure) ? STILL_BUSY : message(failure) })
+        const known = outcomeKnown(failure)
+        failures.push({
+          index: part.index, punches: part.sending, known,
+          message: !known ? NOT_KNOWN : failure instanceof ApiError && failure.code === 'ADD_BUSY' ? STILL_BUSY : message(failure),
+        })
         if (stopsEveryPart(failure)) break
       }
     }
     approving.current = false
     setSendProgress(null); setBusy(false)
-    const savedRuns = parts.flatMap((part) => saved.get(part.index) || [])
+    const savedRuns = parts.flatMap((part) => saved.get(part.index)?.run ?? [])
     try {
       if (!failures.length) {
         showRuns(savedRuns); setOpen(false); setTarget(null); setPassword(''); setReason('')
@@ -609,7 +697,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
     return <>
       {decisions.confirm.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="Confirm today's CNIC">
         <header className="direct-send-head"><strong>Confirm today's CNIC</strong><span>{count(confirmPunches)} · {people(peopleIn(decisions.confirm))} · {confirmTicked.toLocaleString()} of {decisions.confirm.length.toLocaleString()} ticked</span></header>
-        <small>Tick only after HR confirmed that the same employee had this user ID at the time of the punch. Unticked punches are skipped and stay held.</small>
+        <small>Tick only when the same person had this user ID at the time of the punch: check the names, and ask HR when you are not sure. Unticked punches are skipped and stay held.</small>
         <SelectAll
           state={tickState(decisions.confirm, confirmed)}
           onChange={(value) => setConfirmed(tickAll(decisions.confirm, 'CONFIRM_TODAY', value))}
@@ -638,13 +726,13 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
         />
         <div className="direct-send-list">{decisions.hr.map((group) => { const row = group.rows[0]; return <label key={group.key} className="check-field"><input type="checkbox" checked={Boolean(hrConfirmed[group.key])} onChange={(event) => { const value = event.target.checked; setHrConfirmed((current) => ({ ...current, [group.key]: value })) }} /><span><strong>HR confirmed: {row.display_name || `User ${row.user_id}`}, CNIC {formatCnic(row.current_cnic_masked)}, made this punch</strong><small>{rowLabel(row)}</small>{hrEvidence(row).map((line) => <small key={line}>{line}</small>)}</span></label> })}</div>
       </section>}
-      {decisions.autoSoon.length > 0 && <label className="check-field attendance-direct-check"><input type="checkbox" checked={sendNow} onChange={(event) => setSendNow(event.target.checked)} /><span><strong>Send {count(decisions.autoSoon.length)} now anyway</strong><small>ADD releases {decisions.autoSoon.filter((row) => row.auto_release_at_next_snapshot).length} of these by itself at the next user sync from the machine and checks {decisions.autoSoon.filter((row) => !row.auto_release_at_next_snapshot).length} again then (normally within 15 minutes). Unticked punches are skipped and keep waiting for that.</small></span></label>}
+      {decisions.autoSoon.length > 0 && <label className="check-field attendance-direct-check"><input type="checkbox" checked={sendNow} onChange={(event) => setSendNow(event.target.checked)} /><span><strong>Send {count(decisions.autoSoon.length)} now anyway</strong><small>ADD releases {decisions.autoSoon.filter((row) => row.auto_release_at_next_snapshot).length} of these by itself the next time it reads the people from the machine and checks {decisions.autoSoon.filter((row) => !row.auto_release_at_next_snapshot).length} again then (normally within 15 minutes). Unticked punches are skipped and keep waiting for that.</small></span></label>}
       {decisions.refused.length > 0 && <section className="attendance-direct-check pattern-blocked" aria-label="Punches that cannot be sent">
         <header className="direct-send-head"><strong>{count(decisions.refused.length)} cannot be sent</strong><span>They are skipped and stay safe in ADD.</span></header>
         <ul className="direct-send-refused">{refusedByReason(decisions.refused).map(({ rows: list, words, note }) => <li key={words.title}>
           <strong>{count(list.length)} · {words.title}</strong>
           <small>{words.why} {words.todo}{note ? ` ADD's note: ${note}` : ''}</small>
-          <ul>{list.slice(0, 50).map((row) => <li key={row.event_id}>{rowLabel(row)}{row.exclusion === 'CNIC_CONFLICT' && evidenceText(row) ? ` (${evidenceText(row)})` : ''}</li>)}</ul>
+          <ul aria-label={`Punches: ${words.title}`} tabIndex={0}>{list.slice(0, 50).map((row) => <li key={row.event_id}>{rowLabel(row)}{row.exclusion === 'CNIC_CONFLICT' && evidenceText(row) ? ` (${evidenceText(row)})` : ''}</li>)}</ul>
           {list.length > 50 && <small>And {count(list.length - 50)} more.</small>}
         </li>)}</ul>
       </section>}
@@ -655,10 +743,11 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   // Every selected punch with what will happen to it; built only while the list is open.
   const lines = useMemo<PunchLine[]>(() => {
     if (!listOpen) return []
-    const preview = new Map(rows.map((row) => [row.event_id, row]))
+    const preview = new Map((checks?.rows ?? NO_ROWS).map((row) => [row.event_id, row]))
     const loaded = new Map((target ?? selected).map((row) => [row.id, row]))
     const missing = new Set(checks?.missing ?? [])
     const unchecked = new Set(checks?.unchecked ?? [])
+    const savedSkips = new Map([...savedParts.values()].flatMap((part) => [...part.skips]))
     return ids.map((id) => {
       const row = preview.get(id)
       const known = loaded.get(id)
@@ -669,16 +758,22 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
       if (checks === null) return { id, label, note: 'Checking…', sent: null }
       if (missing.has(id)) return { id, label, note: 'Skipped · No longer in ADD', sent: false }
       if (unchecked.has(id)) return { id, label, note: 'Left out · ADD could not check it', sent: false }
+      if (closedIds.has(id)) {
+        const saved = savedSkips.get(id)
+        return saved ? { id, label, note: `Saved as skipped · ${saved}`, sent: false } : { id, label, note: 'Already saved in this send', sent: true }
+      }
       const why = decisions.skips.get(id)
       return why ? { id, label, note: `Skipped · ${why}`, sent: false } : { id, label, note: 'Will be sent', sent: true }
     })
     // `selected` is a new array on every ledger render; its rows only name punches the checks have not named yet.
-  }, [listOpen, ids, rows, checks, decisions, target, selected])
+  }, [listOpen, ids, checks, decisions, target, selected, closedIds, savedParts])
 
+  // Of the punches that can still be decided; what a saved part skipped is counted with that part.
+  const stillOpen = (list: number[] | undefined) => (list ?? []).filter((id) => !closedIds.has(id)).length
   const skippedReasons = [
     ...decisions.skippedReasons,
-    ...(checks?.missing.length ? [{ text: 'No longer in ADD', count: checks.missing.length }] : []),
-    ...(checks?.unchecked.length ? [{ text: 'ADD could not check these; they are left out', count: checks.unchecked.length }] : []),
+    ...(stillOpen(checks?.missing) ? [{ text: 'No longer in ADD', count: stillOpen(checks?.missing) }] : []),
+    ...(stillOpen(checks?.unchecked) ? [{ text: 'ADD could not check these; they are left out', count: stillOpen(checks?.unchecked) }] : []),
   ]
   const totals = runTotals(runs)
   const heading = runs.some((item) => item.status === 'RUNNING') ? 'Preparing delivery'
@@ -712,30 +807,33 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
     {error && !open && <p className="message pattern-blocked" role="alert">{error}</p>}
     <details className="attendance-direct-history" onToggle={(event) => { if (event.currentTarget.open) void loadHistory().catch((failure) => setError(message(failure))) }}><summary>Saved Oracle send runs</summary><ul>{history.map((item) => <li key={item.job_id}><button className="text-button" type="button" onClick={() => openRun(item)}>{dateTime(item.created_at)} · {count(item.selected)} · {item.confirmed} confirmed</button></li>)}</ul>{!history.length && <p>No saved runs yet.</p>}</details>
     {open && <Dialog titleId="direct-ords-title" title={`Send ${count(ids.length)} to Oracle`} description="ADD will submit these saved punches under your administrator decision and show actual Oracle results." className="direct-send-panel" onClose={close}><form className="dialog-body direct-send" onSubmit={approve}>
-      <details className="direct-send-rules"><summary>How ADD decides which CNIC is sent</summary><p>ADD uses a CNIC saved with the punch when available. Otherwise it compares the CNIC the terminal held for this user ID at punch time with today's CNIC, and asks you when they differ or when it has no record: today's CNIC alone does not prove who owned the terminal user ID when an older punch happened. A punch whose records show another CNIC or person is never sent on your choice alone: HR must confirm who punched. Punches with an invalid clock or impossible date are never sent. Unknown current users and missing CNICs are skipped. Older damaged punch IDs are checked against records already in Oracle; they are never sent as new punches. Other ADD delivery holds are overridden. Oracle may still reject or flag a conflicting record; confirmed and in-progress punches are not sent twice.</p></details>
+      <details className="direct-send-rules"><summary>How ADD decides which CNIC is sent</summary><p>ADD uses a CNIC saved with the punch when available. Otherwise it compares the CNIC the terminal held for this user ID at punch time with today's CNIC, and asks you when they differ or when it has no record: today's CNIC alone does not prove who owned the terminal user ID when an older punch happened. A punch whose records show another CNIC or person is never sent on your choice alone: HR must confirm who punched. Punches with a wrong clock or an impossible date are never sent. Punches of a person who is not on the terminal now, or who has no CNIC, are skipped. Older damaged punch IDs are checked against records already in Oracle; they are never sent as new punches. Any other reason ADD was holding a punch for is set aside by your approval. Oracle may still refuse a punch, or flag one that does not match what it has; punches Oracle has confirmed, or that are on their way, are not sent twice.</p></details>
       {checks === null && <p className="message pattern-waiting" role="status">Checking punch times, CNICs and automatic releases…{ids.length > DIRECT_SEND_CHUNK ? ` ${Math.min(checked, ids.length).toLocaleString()} of ${ids.length.toLocaleString()} checked.` : ''}</p>}
-      {checksError && <div className="message pattern-blocked" role="alert"><span>ADD could not check {count(checks?.unchecked.length ?? 0)} ({checksError}). They are left out of this send and stay as they are.</span><button className="button secondary small" type="button" onClick={() => setCheckRound((value) => value + 1)}>Check again</button></div>}
+      {checksError && <div className="message pattern-blocked" role="alert"><span>ADD could not check {count(checks?.unchecked.length ?? 0)} ({checksError}). They are left out of this send and stay as they are. Your ticks and choices are kept.</span><button className="button secondary small" type="button" aria-disabled={checkingAgain || busy} onClick={() => void checkAgain()}>{checkingAgain ? 'Checking again…' : 'Check again'}</button></div>}
+      {rechecked !== null && <p ref={recheckedNote} className="message pattern-confirmed" role="status" tabIndex={-1}>ADD has now checked {rechecked === 1 ? 'that 1 punch' : `those ${count(rechecked)}`}. Your ticks and choices are as you left them.</p>}
       {sections}
       <details className="attendance-direct-review" open={listOpen} onToggle={(event) => setListOpen(event.currentTarget.open)}><summary>All {count(ids.length)} in this send</summary>{listOpen && <SelectedPunches lines={lines} />}</details>
       <label>Reason for sending<textarea required minLength={3} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
       <label>Administrator password<input type="password" required autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
       {error && <p className="message pattern-blocked" role="alert">{error}</p>}
       {parts.length > 1 && partFailures.length > 0 && <div className="message pattern-blocked" role="alert"><div>
-        {partFailures.map((failure) => <p key={failure.index}><strong>Part {failure.index + 1} of {parts.length} was not saved ({count(failure.punches)}).</strong> {failure.message}</p>)}
+        {partFailures.map((failure) => <p key={failure.index}>{failure.known
+          ? <><strong>Part {failure.index + 1} of {parts.length} was not saved ({count(failure.punches)}).</strong> {failure.message}</>
+          : <><strong>ADD did not answer for part {failure.index + 1} of {parts.length} ({count(failure.punches)}).</strong> It may or may not be saved.</>}</p>)}
         <p>{savedParts.size > 0 ? `${count(alreadySaved)} in ${savedParts.size === 1 ? 'the other part' : `${savedParts.size} other parts`} are saved and keep going to Oracle. ` : ''}Press the button below to try again; ADD never saves a part twice.</p>
       </div></div>}
       <footer className="direct-send-footer">
         {checks !== null && <div className="direct-send-outcome" role="status" aria-live="polite">
           <strong>{count(willSend)} will be sent · {count(willSkip)} will be skipped</strong>
-          {alreadySaved > 0 && <small>{count(alreadySaved)} already saved in this send.</small>}
-          {skippedReasons.length > 0 && <ul aria-label="Why punches are skipped">{skippedReasons.map((item) => <li key={item.text}>{count(item.count)}: {item.text}</li>)}</ul>}
+          {alreadySaved > 0 && <small>{count(alreadySaved)} already saved in this send{savedSkipped > 0 ? `, and ${count(savedSkipped)} skipped with them. A tick made now does not change a saved part; select a skipped punch again after this send` : ''}.</small>}
+          {skippedReasons.length > 0 && <ul aria-label="Why punches are skipped" tabIndex={0}>{skippedReasons.map((item) => <li key={item.text}>{count(item.count)}: {item.text}</li>)}</ul>}
           {pending.length > 1 && <small>Sent in {pending.length} parts of up to {DIRECT_SEND_CHUNK} punches, with this one reason and password. ADD saves one run per part.</small>}
         </div>}
-        <div className="dialog-actions"><button className="button secondary" type="button" disabled={busy} onClick={close}>Cancel</button><button className="button primary" disabled={busy || checks === null || willSend === 0 || !password || reason.trim().length < 3}>{approveLabel}</button></div>
+        <div className="dialog-actions"><button className="button secondary" type="button" disabled={busy} onClick={close}>Cancel</button><button className="button primary" disabled={busy || checkingAgain || checks === null || willSend === 0 || !password || reason.trim().length < 3}>{approveLabel}</button></div>
       </footer>
     </form></Dialog>}
     {recheckOpen && run && <Dialog titleId="direct-ords-recheck-title" title="Check saved Oracle punches" description="ADD will compare the approved punches with rows already in Oracle. It will not insert another Oracle punch." onClose={() => { if (!rechecking) { setRecheckOpen(false); setRecheckPassword('') } }}><form className="dialog-body" onSubmit={recheck}>
-      <p>Check {count(run.legacy_recheckable || 0)} from this saved run. Only an exact match of terminal, employee, time, CNIC, punch and original ID can become confirmed. Anything else stays for review.</p>
+      <p>Check {count(run.legacy_recheckable || 0)} from this saved run. Only an exact match of machine, employee, time, CNIC, punch and original ID can become confirmed. Anything else stays for review.</p>
       <label>Administrator password<input type="password" required autoComplete="current-password" value={recheckPassword} onChange={(event) => setRecheckPassword(event.target.value)} /></label>
       {error && <p className="message pattern-blocked" role="alert">{error}</p>}
       <footer className="dialog-actions"><button className="button secondary" type="button" disabled={rechecking} onClick={() => { setRecheckOpen(false); setRecheckPassword('') }}>Cancel</button><button className="button primary" disabled={rechecking || !recheckPassword}>{rechecking ? 'Saving check…' : 'Check Oracle records'}</button></footer>

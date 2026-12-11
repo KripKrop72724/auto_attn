@@ -150,7 +150,7 @@ describe('decisions before a send', () => {
     const noEvidence = hrPunch(20, '301', 'Nadia Farooq', { evidence_digest: null })
     const result = directSendDecisions([noEvidence], {}, {}, false, { 'hr|20': true })
     expect(result.cnicChoices).toEqual([])
-    expect(result.skips.get(20)).toBe('Needs a fresh check (close this box and open it again)')
+    expect(result.skips.get(20)).toBe('ADD must check it again (close this box and open it again)')
     // An ADD without the HR option (or with it switched off) still refuses the punch.
     const refused = check({ event_id: 21, punch_time_cnic: 'CONFLICT', exclusion: 'CNIC_CONFLICT', exclusion_reason: 'Refused.' })
     const older = directSendDecisions([refused], {}, {}, false, { 'hr|21': true })
@@ -208,6 +208,8 @@ describe('decisions before a send', () => {
       [1, 500, 0, 0, 0],
       [2, 200, 0, 1, 200],
     ])
+    // Each part knows how many punches were selected for it, with the one ADD no longer has.
+    expect(parts.map((part) => part.selected)).toEqual([500, 500, 201])
     expect(parts[0].cnic_choices.map((item) => item.event_id).sort((left, right) => right - left)).toEqual(ids.slice(0, 3))
     expect(parts[2].send_now_event_ids).toEqual([ids[1000]])
     expect(parts[2].event_ids).not.toContain(ids[1200])
@@ -281,6 +283,34 @@ describe('decisions before a send', () => {
     for (const line of lines) expect(line).not.toMatch(/terminal|UID|evidence|snapshot|[A-Z]{3,}_[A-Z]/)
     expect(hrEvidence(hrPunch(2, '301', 'Nadia Farooq', { other_cnics_masked: [], evidence_signals: [] })))
       .toEqual(["ADD's records show another person or another CNIC on this user ID around the punch."])
+  })
+
+  it('never says whose record follows the punch: for an HR punch it can be another CNIC', () => {
+    // The record before the punch ended 1 March and another record started 5 March. ADD refused the punch
+    // because a record beside it has another CNIC, so 5 March may be the day the OTHER CNIC was first recorded.
+    const between = hrEvidence(hrPunch(1, '301', 'Nadia Farooq', {
+      record_position: 'BETWEEN_RECORDS', evidence_signals: ['CNIC_CHANGED_NEAR_PUNCH'],
+      record_before_ended_at: '2026-03-01T04:00:00Z', record_after_started_at: '2026-03-05T04:00:00Z',
+    }))
+    const dates = between.find((line) => line.startsWith('Dates: ')) || ''
+    expect(dates).toMatch(/^Dates: the record before the punch ended 01-Mar-2026, .+; the next record after the punch started 05-Mar-2026, .+\.$/)
+    expect(between.join(' ')).not.toMatch(/today's CNIC was first recorded/)
+    expect(between.join(' ')).not.toMatch(/today's CNIC/)
+
+    // A punch older than ADD's first record: that first record is the record after the punch.
+    // One date, said once, and not as the day today's CNIC was recorded (the user ID may have held the other CNIC then).
+    const first = hrEvidence(hrPunch(2, '301', 'Nadia Farooq', {
+      record_position: 'BEFORE_FIRST_RECORD', evidence_signals: ['CNIC_CHANGED_NEAR_PUNCH'],
+      first_observed_at: '2026-03-05T04:00:00Z', record_after_started_at: '2026-03-05T04:00:00.000Z',
+    }))
+    expect(first.find((line) => line.startsWith('Dates: '))).toMatch(/^Dates: ADD first saw this user ID on 05-Mar-2026, [^;]+\.$/)
+    expect(first.join(' ')).not.toMatch(/today's CNIC/)
+  })
+
+  it('words a refused punch with another person or CNIC on record as one that cannot be sent from here', () => {
+    // ADD refuses it only where it does not offer the "HR confirmed" tick; the skip keeps the reason's name.
+    const refused = check({ event_id: 5, punch_time_cnic: 'CONFLICT', exclusion: 'CNIC_CONFLICT', exclusion_reason: 'Refused.' })
+    expect(directSendDecisions([refused], {}, {}, false).skippedReasons).toEqual([{ text: 'Another person or CNIC shows on this user ID', count: 1 }])
   })
 
   it('says how the saved name compares with today\'s when ADD tells it', () => {
@@ -379,6 +409,9 @@ describe('the send dialog', () => {
     openSend('Send 4 punches')
     const confirm = await region("Confirm today's CNIC")
     expect(confirm.textContent).toMatch(/3 punches · 2 people · 0 of 2 ticked/)
+    // The same rule as the panel's card: check the names; HR only when in doubt.
+    expect(confirm.textContent).toMatch(/Tick only when the same person had this user ID at the time of the punch: check the names, and ask HR when you are not sure\./)
+    expect(confirm.textContent).not.toMatch(/Tick only after HR confirmed/)
     const all = within(confirm).getByLabelText(/^Select all/) as HTMLInputElement
     expect(all.checked).toBe(false)
     expect(all.indeterminate).toBe(false)
@@ -511,13 +544,21 @@ describe('the send dialog', () => {
     const reasons = Array.from(refused.querySelectorAll(':scope > ul > li')).map((item) => item.querySelector('strong')?.textContent)
     // Two refusals without words here read the same, so they are one reason.
     expect(reasons).toEqual(['2 punches · Another person or CNIC shows on this user ID', '2 punches · Needs a technical check', '1 punch · Impossible punch time'])
-    expect(refused.textContent).toMatch(/Ask HR who punched/)
+    // ADD refused these, so it offers no "HR confirmed" tick for them: the words must not ask for one.
+    expect(refused.textContent).toMatch(/Ask HR who punched and give the answer to IT; ADD cannot send these punches from here\./)
+    expect(refused.textContent).not.toMatch(/tick|HR confirmed/)
     expect(refused.textContent).toContain(`other CNIC on record: ${OTHER}`)
+    // Each reason's own list scrolls, and can be reached and scrolled with the keyboard.
+    const lists = Array.from(refused.querySelectorAll(':scope > ul > li > ul'))
+    expect(lists.map((list) => [list.getAttribute('tabindex'), list.getAttribute('aria-label')])).toEqual([
+      ['0', 'Punches: Another person or CNIC shows on this user ID'], ['0', 'Punches: Needs a technical check'], ['0', 'Punches: Impossible punch time'],
+    ])
     expect(refused.textContent).toMatch(/ADD's note: ADD has not seen this before\./)
     expect(refused.textContent).not.toMatch(/FRESH_NEW_CODE|Fresh New Code|OLD_STYLE_CODE|Old Style Code/)
 
     expect(outcome().textContent).toMatch(/0 punches will be sent · 6 punches will be skipped/)
     const why = within(outcome()).getByRole('list', { name: 'Why punches are skipped' })
+    expect(why.getAttribute('tabindex')).toBe('0')
     expect(within(why).getAllByRole('listitem').map((item) => item.textContent)).toEqual([
       '2 punches: Another person or CNIC shows on this user ID',
       '2 punches: Needs a technical check',
@@ -691,6 +732,191 @@ describe('the send dialog', () => {
     expect(within(dialog()).queryByRole('alert')).toBeNull()
   })
 
+  it('checks only the unchecked punches again, keeps every tick and choice, and never drops the focus', async () => {
+    const ids = Array.from({ length: 502 }, (_, index) => index + 1)
+    let failSecond = true
+    const add = stubAdd({
+      preview: (asked) => {
+        if (asked.includes(501) && failSecond) return response({ detail: 'The database timed out.' }, 500)
+        return asked.map((id) => (id <= 3 ? hrPunch(id, '301', 'Nadia Farooq') : id === 4 ? changed(4, '203', 'Imran Yousaf', false) : check({ event_id: id })))
+      },
+    })
+    render(<DirectOrdsSend {...props()} selected={[]} selectedIds={ids} />)
+    openSend('Send 502 punches')
+    const hr = await region('HR must confirm who punched')
+    expect(outcome().textContent).toMatch(/496 punches will be sent · 6 punches will be skipped/)
+    // Decisions made on the part that was checked.
+    fireEvent.click(within(hr).getByLabelText(/^Select all/))
+    const imran = within(await region('CNIC changed since the punch')).getByRole('group', { name: /Imran Yousaf/ })
+    fireEvent.click(within(imran).getByLabelText(/Today's CNIC/))
+    expect(outcome().textContent).toMatch(/500 punches will be sent · 2 punches will be skipped/)
+    expect(within(dialog()).getByRole('alert').textContent).toMatch(/Your ticks and choices are kept\./)
+    const sizes = () => add.previews().map((call) => (call.body.event_ids as number[]).length)
+    expect(sizes()).toEqual([500, 2])
+
+    // ADD still cannot check them: the button stays where it is and keeps the keyboard focus.
+    const again = within(dialog()).getByRole('button', { name: 'Check again' })
+    again.focus()
+    fireEvent.click(again)
+    expect(again.textContent).toBe('Checking again…')
+    expect(again.getAttribute('aria-disabled')).toBe('true')
+    expect(approveButton().disabled).toBe(true)
+    // A second press while it is checking asks nothing more.
+    fireEvent.click(again)
+    await waitFor(() => expect(again.textContent).toBe('Check again'))
+    expect(sizes()).toEqual([500, 2, 2])
+    expect(again.isConnected).toBe(true)
+    expect(document.activeElement).toBe(again)
+    expect(outcome().textContent).toMatch(/500 punches will be sent · 2 punches will be skipped/)
+
+    // Now ADD answers: only the two punches were asked again, and nothing that was decided is lost.
+    failSecond = false
+    fireEvent.click(again)
+    await waitFor(() => expect(outcome().textContent).toMatch(/502 punches will be sent · 0 punches will be skipped/))
+    expect(sizes()).toEqual([500, 2, 2, 2])
+    expect(add.previews()[3].body.event_ids).toEqual([501, 502])
+    expect(within(hr).getAllByRole('checkbox').every((box) => (box as HTMLInputElement).checked)).toBe(true)
+    expect((within(imran).getByLabelText(/Today's CNIC/) as HTMLInputElement).checked).toBe(true)
+    // The message with the button is gone; what happened is said where the focus now is, not lost to the page.
+    expect(within(dialog()).queryByRole('alert')).toBeNull()
+    const said = within(dialog()).getByText('ADD has now checked those 2 punches. Your ticks and choices are as you left them.')
+    expect(document.activeElement).toBe(said)
+    expect(dialog().contains(document.activeElement)).toBe(true)
+
+    fillApproval()
+    fireEvent.click(approveButton())
+    expect(await screen.findByText('Saved in 2 parts of up to 500 punches. The numbers are all parts together.')).toBeTruthy()
+    const sent = add.approvals()
+    expect(sent.map((call) => (call.body.event_ids as number[]).length)).toEqual([500, 2])
+    expect((sent[0].body.cnic_choices as Array<{ event_id: number; choice: string }>).map((item) => [item.event_id, item.choice])).toEqual([
+      [1, 'HR_CONFIRMED_CURRENT'], [2, 'HR_CONFIRMED_CURRENT'], [3, 'HR_CONFIRMED_CURRENT'], [4, 'CURRENT'],
+    ])
+  })
+
+  it('closes the punches of a saved part: a tick made afterwards is never counted as saved', async () => {
+    const ids = Array.from({ length: 1201 }, (_, index) => index + 1)
+    let refuseSecond = true
+    const add = stubAdd({
+      // One HR punch and one unconfirmed punch of the same person in the first part, and again in the second.
+      preview: (asked) => asked.map((id) => (id === 1 || id === 501 ? hrPunch(id, '301', 'Nadia Farooq')
+        : id === 2 || id === 502 ? noRecord(id, '101', 'Sana Tariq') : check({ event_id: id }))),
+      approve: (body) => ((body.event_ids as number[])[0] === 501 && refuseSecond
+        ? response({ detail: { code: 'SOURCE_MISSING', message: 'One of the selected punches is no longer saved.' } }, 409)
+        : null),
+    })
+    const page = props()
+    render(<DirectOrdsSend {...page} selected={[]} selectedIds={ids} />)
+    openSend('Send 1,201 punches')
+    await waitFor(() => expect(outcome().textContent).toMatch(/1,197 punches will be sent · 4 punches will be skipped/))
+    fillApproval()
+    fireEvent.click(approveButton())
+    expect((await within(dialog()).findByRole('alert')).textContent).toMatch(/Part 2 of 3 was not saved \(498 punches\)\./)
+    // Parts 1 and 3 are saved as they were approved: 498 + 201 sent, punches 1 and 2 skipped.
+    expect(outcome().textContent).toMatch(/498 punches will be sent · 2 punches will be skipped/)
+    expect(outcome().textContent).toMatch(/699 punches already saved in this send, and 2 punches skipped with them\. A tick made now does not change a saved part; select a skipped punch again after this send\./)
+    // Only what can still be decided is offered. Punch 1 and punch 2 are closed: no tick is left that could look like it sends them.
+    const hr = await region('HR must confirm who punched')
+    expect(hr.textContent).toMatch(/1 punch · 1 person · 0 of 1 ticked/)
+    const confirm = await region("Confirm today's CNIC")
+    expect(confirm.textContent).toMatch(/1 punch · 1 person · 0 of 1 ticked/)
+    expect(confirm.textContent).toMatch(/Use today's CNIC .* for Sana Tariq · user 101 · TEST-3FL · 1 punch/)
+
+    // Ticking everything that is left changes the part still to send, and nothing else.
+    fireEvent.click(within(hr).getByLabelText(/^Select all/))
+    fireEvent.click(within(confirm).getByLabelText(/^Select all/))
+    expect(outcome().textContent).toMatch(/500 punches will be sent · 0 punches will be skipped/)
+    expect(outcome().textContent).toMatch(/699 punches already saved in this send, and 2 punches skipped with them\./)
+    expect(approveButton().textContent).toBe('Try again: approve and send 500 punches')
+
+    // The full list says the same per punch. (The page has no layout in a test: give the list its height so its first lines are drawn.)
+    const height = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('direct-send-punches') ? 288 : 0
+    })
+    try {
+      const summary = within(dialog()).getByText('All 1,201 punches in this send')
+      fireEvent.click(summary)
+      const details = summary.closest('details') as HTMLDetailsElement
+      if (!details.open) { details.open = true; fireEvent(details, new Event('toggle')) }
+      const list = await within(dialog()).findByRole('list', { name: 'Selected punches' })
+      const notes = (await within(list).findAllByRole('listitem')).slice(0, 3).map((item) => item.querySelector('small')?.textContent)
+      expect(notes).toEqual(['Saved as skipped · HR confirmation not ticked', "Saved as skipped · Today's CNIC not ticked", 'Already saved in this send'])
+      details.open = false; fireEvent(details, new Event('toggle'))
+    } finally { height.mockRestore() }
+
+    refuseSecond = false
+    fireEvent.click(approveButton())
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    const sent = add.approvals()
+    // The saved parts are not sent again; the part that failed goes with the two decisions made since.
+    expect(sent.map((call) => (call.body.event_ids as number[])[0])).toEqual([1, 501, 1001, 501])
+    expect(sent[0].body.cnic_choices).toEqual([])
+    expect((sent[3].body.cnic_choices as Array<{ event_id: number; choice: string }>).map((item) => [item.event_id, item.choice]))
+      .toEqual([[501, 'HR_CONFIRMED_CURRENT'], [502, 'CURRENT']])
+    expect(page.clearSelection).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not claim a part was not saved when ADD did not answer, and never shows the browser\'s own words', async () => {
+    const ids = Array.from({ length: 1201 }, (_, index) => index + 1)
+    let lost = true
+    const add = stubAdd({
+      approve: (body) => {
+        // The connection drops during the second part: the request may or may not have reached ADD.
+        if ((body.event_ids as number[])[0] === 501 && lost) throw new TypeError('Failed to fetch')
+        return null
+      },
+    })
+    render(<DirectOrdsSend {...props()} selected={[]} selectedIds={ids} />)
+    openSend('Send 1,201 punches')
+    await waitFor(() => expect(outcome().textContent).toMatch(/1,201 punches will be sent/))
+    fillApproval()
+    fireEvent.click(approveButton())
+    const alert = await within(dialog()).findByRole('alert')
+    expect(alert.textContent).toMatch(/ADD did not answer for part 2 of 3 \(500 punches\)\. It may or may not be saved\./)
+    expect(alert.textContent).toMatch(/500 punches in the other part are saved and keep going to Oracle\. Press the button below to try again; ADD never saves a part twice\./)
+    expect(alert.textContent).not.toMatch(/Failed to fetch|was not saved/)
+    // Without a connection the third part is not tried.
+    expect(add.approvals().map((call) => (call.body.event_ids as number[])[0])).toEqual([1, 501])
+
+    lost = false
+    fireEvent.click(approveButton())
+    expect(await screen.findByText('Saved in 3 parts of up to 500 punches. The numbers are all parts together.')).toBeTruthy()
+    const sent = add.approvals()
+    expect(sent.map((call) => (call.body.event_ids as number[])[0])).toEqual([1, 501, 501, 1001])
+    // The very same request under the same key: if ADD had saved it the first time, it answers with that run.
+    expect(sent[2].body).toEqual(sent[1].body)
+  })
+
+  it('says the same for a send of one part, and for a check ADD did not answer', async () => {
+    let lost = true
+    const add = stubAdd({
+      preview: (asked) => {
+        if (lost) throw new TypeError('Failed to fetch')
+        return asked.map((id) => check({ event_id: id }))
+      },
+      approve: () => { if (lost) throw new TypeError('Failed to fetch'); return null },
+    })
+    render(<DirectOrdsSend {...props()} selected={[]} selectedIds={[1, 2]} />)
+    openSend('Send 2 punches')
+    const unchecked = await within(dialog()).findByRole('alert')
+    expect(unchecked.textContent).toMatch(/ADD could not check 2 punches \(ADD did not answer\.\)\./)
+    expect(unchecked.textContent).not.toMatch(/Failed to fetch/)
+    lost = false
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Check again' }))
+    await waitFor(() => expect(outcome().textContent).toMatch(/2 punches will be sent · 0 punches will be skipped/))
+
+    lost = true
+    fillApproval()
+    fireEvent.click(approveButton())
+    const alert = await within(dialog()).findByRole('alert')
+    expect(alert.textContent).toBe('ADD did not answer, so it is not known whether this approval was saved. Press the button to try again; ADD never saves the same approval twice.')
+    lost = false
+    fireEvent.click(approveButton())
+    await screen.findByText('Preparing delivery')
+    const sent = add.approvals()
+    expect(sent).toHaveLength(2)
+    expect(sent[1].body).toEqual(sent[0].body)
+  })
+
   it('opens the full list of selected punches, naming punches beyond the loaded rows from ADD\'s answer', async () => {
     const rows = [
       noRecord(1, '101', 'Sana Tariq'),
@@ -732,6 +958,10 @@ describe('the send dialog', () => {
     const list = await within(dialog()).findByRole('list', { name: 'Selected punches' })
     const shown = within(list).queryAllByRole('listitem')
     expect(shown.length).toBeLessThan(100)
+    // No line in it can take the focus, so the scrolling box itself does: the keyboard can scroll it.
+    const scroller = within(dialog()).getByRole('group', { name: 'All punches in this send' })
+    expect(scroller.getAttribute('tabindex')).toBe('0')
+    expect(scroller.contains(list)).toBe(true)
     // The list is as tall as all its lines, and each line knows its place among all of them.
     expect(list.style.height).toBe(`${1201 * 36}px`)
     for (const item of shown) expect(item.getAttribute('aria-setsize')).toBe('1201')

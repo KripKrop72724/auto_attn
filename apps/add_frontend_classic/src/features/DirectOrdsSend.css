@@ -50,3 +50,6 @@
   .direct-send-footer { margin: 20px -16px -16px; padding: 10px 16px max(12px, env(safe-area-inset-bottom)); }
   .direct-send-punches li small { max-width: 40%; }
 }
+
+/* The lists that scroll inside the dialog take the keyboard focus, so the arrow keys can scroll them. */
+.direct-send-punches:focus-visible, .direct-send-refused > li > ul:focus-visible, .direct-send-outcome ul:focus-visible, .direct-send [role="status"][tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
