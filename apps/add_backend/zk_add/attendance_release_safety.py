@@ -202,7 +202,10 @@ class PunchTimeIdentity:
     cnic_hash: str | None = None  # the single punch-time CNIC hash (DIFFERS)
     interval: History | None = None  # the retained interval that names it (DIFFERS)
     evidence_hashes: frozenset = frozenset()  # every CNIC hash seen at or near punch time
-    unknown_holder: bool = False  # another person whose CNIC ADD never had
+    # Every other person whose CNIC ADD never had, by terminal user record: an
+    # approval accepts the ones it was shown, and another one found later stops it.
+    unknown_holders: frozenset = frozenset()
+    unknown_sources: tuple = ()  # (terminal user record id, what ADD kept of that person) for display
     signals: frozenset = frozenset()
     continuity: bool = False  # DIFFERS: the same terminal user record, only its CNIC changed
     history_ids: tuple[int, ...] = ()
@@ -217,6 +220,11 @@ class PunchTimeIdentity:
     # Uncovered punch: when the record before it ended and the record after it started.
     record_before_until: object = None
     record_after_from: object = None
+
+    @property
+    def unknown_holder(self) -> bool:
+        """Another person whose CNIC ADD never had is on record for this user ID."""
+        return bool(self.unknown_holders)
 
     @property
     def cnic(self) -> str | None:
@@ -269,6 +277,31 @@ NAME_DIFFERENT = "DIFFERENT"
 # The shorter writing needs this many letters, and so does one of its pieces:
 # "M.Ali" would otherwise match every Muhammad Ali, Mehmood Ali and Mumtaz Ali.
 NAME_MIN_LETTERS = 4
+# Name words that very many unrelated people carry: titles and the commonest
+# words of a name. Letters inside these words of the longer name never count
+# towards NAME_MIN_LETTERS.
+#
+# On a 24-byte terminal ADD itself cuts today's name when it writes the CNIC
+# into the name field (identity.build_machine_name leaves 10 bytes, 8 for a
+# shift worker), and the next user list saves the cut name. "Muhammad Aslam"
+# is then "Muhammad A", a shift worker just "Muhammad": written shorter than
+# every Muhammad's name. A match that rests on such a word alone says nothing
+# about who punched, so a person decides.
+#
+# The list the owner agreed on 11 Dec 2026 (measured on production that day:
+# 8 people, 44 punches move from automatic to "needs your decision"). Every
+# word added here sends more punches to a person instead of releasing them.
+NAME_COMMON_WORDS = frozenset({
+    "muhammad", "mohammad", "muhammed", "mohammed", "mohd", "md", "m",
+    "abdul", "syed", "hafiz", "malik", "sheikh", "shaikh", "ghulam",
+    "chaudhry", "chaudhary", "choudhry", "chaudary",
+    "rana", "raja", "mian", "haji",
+    "khan", "shah", "ali", "ahmed", "ahmad", "hussain",
+})
+# "Muhammad" is also typed run together with the next word ("MuhammadAslam"):
+# at the start of a longer word its letters do not count either, or
+# "MuhammadAsif" would still be ADD's cut "Muhammad A" written longer.
+_NAME_COMMON_STARTS = ("muhammad", "mohammad", "muhammed", "mohammed")
 # Fewer digits than this at the end of a name are not a CNIC being typed.
 NAME_CNIC_MIN_DIGITS = 6
 # No person's name on a terminal comes near these; beyond them only a plain
@@ -314,12 +347,37 @@ def _without_cnic_digits(value: str | None) -> tuple[str, str]:
     return match.group("name"), digits
 
 
+def _common_letters(word: str) -> int:
+    """How many letters at the start of a word of the longer name do not count.
+
+    All of a common name word (``NAME_COMMON_WORDS``); the "Muhammad" of a
+    word that starts with it run together ("muhammadaslam"); else none.
+    """
+    if word in NAME_COMMON_WORDS:
+        return len(word)
+    return next((len(common) for common in _NAME_COMMON_STARTS if word.startswith(common)), 0)
+
+
 def _written_shorter(words: list[str], short: str) -> bool:
-    """``short`` is the longer name cut off, or made of the starts of its words in order."""
+    """``short`` is the longer name cut off, or made of the starts of its words in order.
+
+    Only letters inside words of the longer name that are not common name
+    words count towards ``NAME_MIN_LETTERS``. "Sohail Af" is "Sohail Afzal"
+    cut off; "Muhammad A" is not known to be "Muhammad Aslam" rather than
+    "Muhammad Asif".
+    """
     if len(short) < NAME_MIN_LETTERS:
         return False
+    common = [_common_letters(word) for word in words]
     if "".join(words).startswith(short):
-        return True
+        # A cut-off: count the letters of the short form that fall in the
+        # telling part of each word it covers.
+        telling, position = 0, 0
+        for word, skipped in zip(words, common):
+            covered = max(0, min(len(word), len(short) - position))
+            telling += max(0, covered - skipped)
+            position += len(word)
+        return telling >= NAME_MIN_LETTERS
     if len(words) > NAME_MAX_WORDS or len(short) > NAME_MAX_SHORT_LETTERS:
         return False
     failed: set[tuple[int, int, bool]] = set()
@@ -340,7 +398,7 @@ def _written_shorter(words: list[str], short: str) -> bool:
             ):
                 size += 1
             for length in range(size, 0, -1):
-                if fits(position + length, index + 1, long_piece or length >= NAME_MIN_LETTERS):
+                if fits(position + length, index + 1, long_piece or length - common[index] >= NAME_MIN_LETTERS):
                     return True
         failed.add(state)
         return False
@@ -353,9 +411,13 @@ def name_check(saved: str | None, current: str | None, *, current_cnic: str | No
 
     ``SAME``: the same name (case, spaces, punctuation and a CNIC typed after
     it aside). ``SHORTER``: one is the other written shorter (cut off, a word
-    dropped, an initial for a word). ``DIFFERENT``: anything else, including
-    every spelling variant: a person decides. None: one of the names is
-    missing, so there is nothing to compare.
+    dropped, an initial for a word), by letters that tell people apart (see
+    ``NAME_COMMON_WORDS``). ``DIFFERENT``: anything else, including every
+    spelling variant: a person decides. None: no name was saved with the
+    punch, so the punch carries no name evidence.
+
+    A name saved with the punch while today's user has none cannot be
+    compared at all: that is ``DIFFERENT`` too, never "nothing against it".
 
     ``current_cnic`` is today's CNIC of the user. Digits typed after a name
     must be the start of it: other digits are another person's CNIC, a
@@ -363,8 +425,10 @@ def name_check(saved: str | None, current: str | None, *, current_cnic: str | No
     the letters say. Without it such digits are ignored. The digits are only
     ever compared; they never become anyone's CNIC.
     """
-    if not _name_key(saved) or not _name_key(current):
+    if not _name_key(saved):
         return None
+    if not _name_key(current):
+        return NAME_DIFFERENT
     saved_all, current_all = _name_words(saved or ""), _name_words(current or "")
     if saved_all == current_all:
         return NAME_SAME  # the same as written: nothing was removed to make them match
@@ -399,7 +463,8 @@ def names_differ(saved: str | None, current: str | None, *, current_cnic: str | 
     """Whether the name saved with a punch is another person's than today's user's.
 
     False for the same person written differently (see ``name_check``) and
-    when either name is missing.
+    when no name was saved with the punch. True when a name was saved and
+    today's user has none.
     """
     return name_check(saved, current, current_cnic=current_cnic) == NAME_DIFFERENT
 
@@ -724,7 +789,7 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
     covering = evidence.covering
     signals: set = set()
     hashes: set = set()
-    unknown_holder = False
+    unknown: dict = {}  # other people with no CNIC, by terminal user record
     sources: list = []
     uid_matches = bool(user is None or not event.uid or not user.uid or event.uid == user.uid)
     if not uid_matches:
@@ -754,7 +819,7 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
             hashes.add(row.cnic_lookup_hash)
             sources.append((row.cnic_lookup_hash, row))
         else:
-            unknown_holder = True
+            unknown[row.device_user_id] = row
     prior = evidence.prior_user
     if prior is not None:
         signals.add(PUNCH_LINKED_TO_OTHER_USER)
@@ -762,7 +827,8 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
             hashes.add(prior.cnic_lookup_hash)
             sources.append((prior.cnic_lookup_hash, prior))
         else:
-            unknown_holder = True
+            unknown.setdefault(prior.id, prior)
+    unknown_holder = bool(unknown)
     if user is not None and event.display_name and names_differ(
         event.display_name, user.display_name,
         # Today's CNIC is only compared with digits typed in a name: most
@@ -821,7 +887,8 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
     ids = tuple(row.id for row in covering) + tuple(row.id for row in bridged)
     good = [row for row in covering if not row.revoked and uid_ok(row)] + list(bridged)
     common = dict(
-        evidence_hashes=frozenset(hashes), unknown_holder=unknown_holder,
+        evidence_hashes=frozenset(hashes), unknown_holders=frozenset(unknown),
+        unknown_sources=tuple(sorted(unknown.items(), key=lambda pair: pair[0])),
         history_ids=ids, good_intervals=tuple(good), sources=tuple(sources),
         uid_matches_current=uid_matches, position=position, first_observed_at=first_observed_at,
         record_before_until=before_until, record_after_from=after_from,
@@ -887,8 +954,9 @@ def contradiction_tokens(identity: PunchTimeIdentity, sent_hash: str | None) -> 
     depends on that.
     """
     tokens = {f"CNIC:{value}" for value in identity.evidence_hashes if value and value != sent_hash}
-    if identity.unknown_holder:
-        tokens.add("UNKNOWN_HOLDER")
+    # One token per person: an approval that accepted one such person on
+    # record does not accept a second one found afterwards.
+    tokens.update(f"UNKNOWN_HOLDER:{value}" for value in identity.unknown_holders)
     for signal in (IDENTITY_CONFLICT_UNRESOLVED, RECORDS_TRUNCATED):
         if signal in identity.signals:
             tokens.add(signal)
@@ -910,6 +978,25 @@ def other_cnics_masked(identity: PunchTimeIdentity, current_hash: str | None) ->
         cnic = safe_cnic(row.cnic_encrypted)
         shown[value] = (format_cnic(cnic) if cnic and cnic_lookup(cnic) == value else None) or "unreadable"
     return sorted(shown.values())
+
+
+NAME_NOT_KEPT = "name not kept"
+
+
+def unknown_holder_names(identity: PunchTimeIdentity) -> list[str]:
+    """The names ADD kept of the other people on record whose CNIC it never had.
+
+    Shown to the administrator who must ask HR who punched. One entry per
+    person; a person whose name ADD did not keep is listed as such.
+    """
+    names = []
+    for _holder, row in identity.unknown_sources:
+        name = (
+            safe_text(row.display_name_encrypted) if isinstance(row, IdentityTombstone)
+            else getattr(row, "display_name", None)
+        )
+        names.append(" ".join(str(name or "").split()) or NAME_NOT_KEPT)
+    return sorted(names)
 
 
 def punch_cnics_held_elsewhere(session: Session, pairs) -> set[tuple[str, int]]:

@@ -49,7 +49,9 @@ from zk_add.attendance_release_safety import (
     DIFFERS,
     IDENTITY_CONFLICT_UNRESOLVED,
     MATCHES_CURRENT,
+    NAME_DIFFERENT,
     NAME_DIFFERS,
+    NAME_SHORTER,
     NONE,
     PUNCH_TIME_CNIC_HELD_BY_OTHER,
     RECORDS_TRUNCATED,
@@ -65,6 +67,7 @@ from zk_add.attendance_release_safety import (
     safe_text,
     single_event_identity,
     time_refusal,
+    unknown_holder_names,
 )
 from zk_add.attendance_repair import _immutable_facts
 from zk_add.audit import append_audit
@@ -704,7 +707,10 @@ def evidence_digest(event, resolution: Resolution, held_elsewhere: bool) -> str 
     return _digest([
         "punch-time-evidence-v1", event.id, user.user_key, cnic_lookup(resolution.current_cnic),
         punch.state, sorted(punch.signals), sorted(value for value in punch.evidence_hashes if value),
-        punch.unknown_holder, punch.cnic_hash, punch.interval.id if punch.interval is not None else None,
+        # Each other person without a CNIC, so a second one changes the digest
+        # (False when there is none, as before such people were told apart).
+        sorted(punch.unknown_holders) or False,
+        punch.cnic_hash, punch.interval.id if punch.interval is not None else None,
         punch.basis, punch.position, list(choices_for(punch)), bool(held_elsewhere),
     ])
 
@@ -870,7 +876,9 @@ def _decision(row, punch, held_elsewhere: bool) -> tuple[str | None, str | None]
     Groups never span terminals, serials or user IDs. Punches whose records
     disagree near the punch time, or whose saved name is not today's user's,
     are decided one at a time, and so is every punch that needs HR's
-    confirmation (``CONFIRM_HR``).
+    confirmation (``CONFIRM_HR``). Punches whose saved name is today's name
+    written shorter get a tick of their own per saved name, apart from the
+    punches saved under today's name itself: the dialog shows that name.
     """
     if row["exclusion"] is not None or not row["cnic_choice_required"]:
         return None, None
@@ -890,7 +898,11 @@ def _decision(row, punch, held_elsewhere: bool) -> tuple[str | None, str | None]
         # No record at the punch time: one confirmation per terminal user ID,
         # serial and position in ADD's history (before its first record, in a
         # break, after its last record, or no record at all).
-        return "CONFIRM_TODAY", _group_key("today", row, punch.position, signals)
+        shorter = (
+            ["written-shorter", " ".join((row["punch_display_name"] or "").casefold().split())]
+            if row["name_check"] == NAME_SHORTER else []
+        )
+        return "CONFIRM_TODAY", _group_key("today", row, punch.position, signals, *shorter)
     return "CONFIRM_TODAY", per_row
 
 
@@ -918,6 +930,12 @@ def preview(session, event_ids) -> dict:
         # for this punch: shown as a decision, not as a punch that cannot be sent.
         hr_required = check.error == "CNIC_CONFLICT" and hr_confirmation_offered(resolution)
         shown_error = None if check.error in hidden or hr_required else check.error
+        # How the name saved with the punch compares with today's user's name:
+        # SAME, SHORTER (written shorter), DIFFERENT, or None when no name was
+        # saved with the punch.
+        names = name_check(
+            event.display_name, user.display_name, current_cnic=resolution.current_cnic,
+        ) if user else None
         row = {
             "event_id": event.id,
             "zkt_device_id": event.zkt_device_id,
@@ -940,16 +958,18 @@ def preview(session, event_ids) -> dict:
             # An uncovered punch: when the record before it ended and the one after it started.
             "record_before_ended_at": punch.record_before_until if punch else None,
             "record_after_started_at": punch.record_after_from if punch else None,
+            # The name saved with the punch, whenever it is not simply today's
+            # name: the person deciding must see what the match rests on.
             "punch_display_name": (
-                event.display_name if punch and (NAME_DIFFERS in punch.signals or hr_required) else None
+                event.display_name if punch and (
+                    NAME_DIFFERS in punch.signals or hr_required or names in {NAME_SHORTER, NAME_DIFFERENT}
+                ) else None
             ),
-            # How the name saved with the punch compares with today's user's
-            # name: SAME, SHORTER (written shorter), DIFFERENT, or None when
-            # there is no name to compare.
-            "name_check": name_check(
-                event.display_name, user.display_name, current_cnic=resolution.current_cnic,
-            ) if user else None,
+            "name_check": names,
             "other_cnics_masked": other_cnics_masked(punch, current_hash) if punch else [],
+            # Other people on record for this user ID whose CNIC ADD never
+            # had: the names it kept of them (there is no CNIC to show).
+            "unknown_holder_names": unknown_holder_names(punch) if punch else [],
             "evidence_signals": signals,
             "current_cnic_masked": format_cnic(resolution.current_cnic),
             "uid_matches_current": bool(punch.uid_matches_current) if punch else bool(

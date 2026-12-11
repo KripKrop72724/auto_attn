@@ -126,6 +126,7 @@ def test_a_conflict_is_shown_as_a_decision_only_hr_can_take(store):
         assert row["decision_kind"] == "CONFIRM_HR" and row["decision_group"] == f"row|{event_id}"
         # The evidence a person needs to ask HR: who else the records show, and when.
         assert row["other_cnics_masked"] == sorted([format_cnic(PUNCH_CNIC), format_cnic(THIRD_CNIC)])
+        assert row["unknown_holder_names"] == []  # both other holders have a CNIC on record
         assert row["current_cnic_masked"] == format_cnic(CORRECT_CNIC)
         assert row["display_name"] == "Correct Name" and row["punch_display_name"] == "Former Holder"
         assert row["name_check"] == "DIFFERENT" and "NAME_DIFFERS" in row["evidence_signals"]
@@ -619,7 +620,126 @@ def test_evidence_that_changed_since_the_dialog_was_loaded_is_not_approved(store
         approve_hr(db, event_id, "fresh")
         fresh = db.scalars(select(Item).order_by(Item.id.desc())).first()
         assert fresh.status == "READY" and fresh.result["cnic_choice"] == HR
-        assert "UNKNOWN_HOLDER" in fresh.result["evidence_tokens"]
+        # The person without a CNIC it accepted, by terminal user record: not "some such person".
+        holder = db.get(AttendanceEvent, event_id).device_user_id + 500
+        assert f"UNKNOWN_HOLDER:{holder}" in fresh.result["evidence_tokens"]
+        assert "UNKNOWN_HOLDER" not in fresh.result["evidence_tokens"]
+
+
+# A second person with no CNIC -----------------------------------------------------------
+#
+# 11 Dec 2026 review: every person with no CNIC was one shared token, so an
+# approval that accepted one such person on record also "accepted" a second,
+# different one found later.
+
+
+def _a_second_person_with_no_cnic(db, event):
+    zkt = db.get(Connector, event.connector_id).zkt_device
+    db.add(IdentityTombstone(
+        zkt_device_id=zkt.id, device_user_id=event.device_user_id + 600, device_serial=zkt.serial,
+        uid="98", user_id=event.user_id, display_name_encrypted=encrypt_text("Second holder"),
+        cnic_encrypted=None, cnic_lookup_hash=None,
+    ))
+
+
+def unknown_holder_conflict(sessions) -> int:
+    """A held punch refused because a deleted holder with no CNIC is on record for its user ID."""
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = "Former Holder"
+        _another_person_with_no_cnic(db, event)
+        db.commit()
+    return event_id
+
+
+def test_the_dialog_is_told_the_names_of_holders_whose_cnic_add_never_had(store):
+    sessions, _connector_id, _uid = store
+    event_id = unknown_holder_conflict(sessions)
+    with sessions() as db:
+        row = preview_row(db, event_id)
+        assert row["punch_time_cnic"] == "CONFLICT" and row["decision_kind"] == "CONFIRM_HR"
+        # No CNIC to show for that person, so the name ADD kept is what HR can be asked about.
+        assert row["other_cnics_masked"] == [] and row["unknown_holder_names"] == ["Earlier holder"]
+        _a_second_person_with_no_cnic(db, db.get(AttendanceEvent, event_id))
+        db.commit()
+    with sessions() as db:
+        assert preview_row(db, event_id)["unknown_holder_names"] == ["Earlier holder", "Second holder"]
+
+
+def test_a_second_person_with_no_cnic_changes_what_the_administrator_must_confirm(store):
+    sessions, _connector_id, _uid = store
+    event_id = unknown_holder_conflict(sessions)
+    with sessions() as db:
+        seen = preview_row(db, event_id)["evidence_digest"]
+        _a_second_person_with_no_cnic(db, db.get(AttendanceEvent, event_id))
+        db.commit()
+    with sessions() as db:
+        assert preview_row(db, event_id)["evidence_digest"] != seen
+        # A statement made on the older preview is not applied to the new evidence.
+        direct.create(db, actor="operator", request=start(db, event_id, key="one-unknown", choice=HR, digest=seen))
+        db.commit()
+        item = db.scalar(select(Item))
+        assert (item.status, item.error_code) == ("SKIPPED", "CNIC_CHOICE_STALE")
+
+
+def test_a_second_person_with_no_cnic_stops_an_approval_that_accepted_the_first(store):
+    sessions, _connector_id, _uid = store
+    event_id = unknown_holder_conflict(sessions)
+    with sessions() as db:
+        approve_hr(db, event_id, "second-unknown-before-queue")
+        holder = db.get(AttendanceEvent, event_id).device_user_id + 500
+        assert db.scalar(select(Item)).result["evidence_tokens"] == [f"UNKNOWN_HOLDER:{holder}"]
+        _a_second_person_with_no_cnic(db, db.get(AttendanceEvent, event_id))
+        db.commit()
+    advance(sessions)
+    with sessions() as db:
+        item = db.scalar(select(Item))
+        assert (item.status, item.error_code) == ("SKIPPED", "PUNCH_TIME_CNIC_DIFFERS")
+        assert db.scalar(select(Decision)) is None and db.scalar(select(OrdsOutbox)) is None
+        assert db.get(AttendanceEvent, event_id).ords_status == "BLOCKED_IDENTITY"
+    assert delivery.split_claims(worker.claim_ords_batch(5)) == ([], [])
+
+
+def test_a_second_person_with_no_cnic_found_after_queueing_stops_the_delivery(store):
+    sessions, _connector_id, _uid = store
+    event_id = unknown_holder_conflict(sessions)
+    with sessions() as db:
+        approve_hr(db, event_id, "second-unknown-before-delivery")
+    advance(sessions)
+    with sessions() as db:
+        assert approved(db, event_id)["cnic"] == CORRECT_CNIC
+        _a_second_person_with_no_cnic(db, db.get(AttendanceEvent, event_id))
+        db.commit()
+    with sessions() as db:
+        assert approved(db, event_id) is None
+    assert delivery.split_claims(worker.claim_ords_batch(5)) == ([], [])
+    with sessions() as db:
+        assert db.get(AttendanceEvent, event_id).ords_status == "BLOCKED_IDENTITY"
+        assert db.get(AttendanceEvent, event_id).oracle_confirmed_at is None
+
+
+def test_the_same_person_with_no_cnic_on_record_twice_does_not_stop_the_approval(store):
+    """The accepted holder is still the only one: nothing new is against the send."""
+    sessions, _connector_id, _uid = store
+    event_id = unknown_holder_conflict(sessions)
+    with sessions() as db:
+        approve_hr(db, event_id, "same-unknown", send_now=True)
+        event = db.get(AttendanceEvent, event_id)
+        assert event.uid
+        zkt = db.get(Connector, event.connector_id).zkt_device
+        # The same deleted terminal user record, found again through the punch's UID.
+        db.add(IdentityTombstone(
+            zkt_device_id=zkt.id, device_user_id=event.device_user_id + 500, device_serial=zkt.serial,
+            uid=event.uid, user_id="an-earlier-user-id", display_name_encrypted=encrypt_text("Earlier holder"),
+            cnic_encrypted=None, cnic_lookup_hash=None,
+        ))
+        db.commit()
+    advance(sessions)
+    with sessions() as db:
+        assert db.scalar(select(Item)).status == "WAITING_ORACLE"
+        assert approved(db, event_id)["cnic"] == CORRECT_CNIC
+        assert preview_row(db, event_id)["unknown_holder_names"] == ["Earlier holder"]
 
 
 def test_evidence_going_away_does_not_stop_the_approval(store):

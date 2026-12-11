@@ -61,8 +61,6 @@ SHORTER_NAMES = [
     ("Mumtaz Ahmed", "MumtaAhmed"),  # a word cut short in the middle of the name
     ("Sheikh Muhammad Usman", "S.,.Usman"),
     ("Muhammad Arsalan Aziz", "MArsalanAziz"),
-    ("Muhammad Imran Khan", "M.I.Khan"),
-    ("Muhammad Imran Khan", "Muhammad Khan"),
     ("Muhammad Imran Khan", "Imran Khan"),
     ("Imran Khan", "Imra"),  # exactly four letters
     ("Abdul Rehman Siddiqui", "A R Siddiqui"),
@@ -71,10 +69,20 @@ SHORTER_NAMES = [
     ("عمران خان", "عمران"),
     # Accepted by the rule as agreed, though they may be two names: a name
     # that only starts another cannot be told from one the terminal cut off.
+    # ("Abdullah" and "Shahzad" are not the common words "Abdul" and "Shah".)
     ("Zahida", "Zahid"),
     ("Abdullah", "Abdul"),
     ("Shahzad Ali", "Shah"),
-    ("Muhammad Usman", "Muhammad"),
+    # Common name words are in the name, but four other letters still match.
+    ("Muhammad Aslam", "Muhammad Asla"),
+    ("MuhammadAslam", "MuhammadAsla"),
+    ("Sohail Afzal", "Sohail A"),  # as ADD cuts a shift worker's name on a 24-byte terminal
+    ("Hafiz Muhammad Tariq", "Tariq"),
+    ("Muhammad Aslam Khan", "M Aslam Kh"),
+    ("Rana Javed", "Rana Jave"),
+    ("Shahzad Ali", "Shahz"),  # "Shahzad" is not the common word "Shah"
+    ("Abdullah Khan", "Abdullah"),
+    ("Ahmed Hassan Khan", "Ahmed Hass"),
 ]
 
 # Not the same person as far as ADD can tell: a person decides.
@@ -110,6 +118,35 @@ DIFFERENT_NAMES = [
     ("Ali2Khan", "AliKhan"),
     ("Imran Khan 12345", "Imran Khan"),  # too few digits for a CNIC
     ("Imran Khan 12345", "Imran"),
+    # Only common name words match (see COMMON_WORD_NAMES below).
+    ("Muhammad Usman", "Muhammad"),
+    ("Muhammad Imran Khan", "Muhammad Khan"),
+    ("Muhammad Imran Khan", "M.I.Khan"),
+]
+
+# 11 Dec 2026 review. On a 24-byte terminal ADD cuts today's name to 10 bytes
+# when it writes the CNIC (8 for a shift worker), so the roster says
+# "Muhammad A" or just "Muhammad". Such a name is "written shorter" than every
+# Muhammad's name: the letters of a common name word must not count.
+# (the name saved with the punch, today's name on the roster)
+COMMON_WORD_NAMES = [
+    ("Muhammad Asif", "Muhammad A"),  # today's user is Muhammad Aslam, cut by ADD
+    ("Muhammad Aslam", "Muhammad A"),  # may be the same person: the cut name cannot say, a person decides
+    ("Muhammad Tariq", "Muhammad"),  # a shift worker's name, cut to 8 bytes
+    ("Hafiz Muhammad Tariq", "Hafiz Muha"),
+    ("Chaudhry Mushtaq", "Chaudhry M"),
+    ("Syed Asad Ali", "Syed Asa"),
+    ("Imran Khan", "Khan"),  # the only piece of four letters is a common surname
+    ("Mehmood Khan", "M Khan"),
+    ("Sohail Ahmed", "S Ahmed"),
+    ("Rana Javed", "Rana Jav"),  # three other letters are not four
+    ("Ali Raza", "Ali R"),
+    # Run together on the terminal: still only the common word.
+    ("MuhammadAsif", "Muhammad A"),
+    ("MuhammadAsif", "MuhammadAs"),
+    ("Muhammad Asif", "MuhammadA"),
+    ("Mohammad Asif", "Mohammad A"),  # another spelling of the same word
+    ("Khan Khanzada", "Khan"),  # cut off after a common word: nothing that counts is left
 ]
 
 
@@ -149,6 +186,49 @@ def test_another_name_or_spelling_is_left_to_a_person(saved, current):
         assert name_check(current, saved, current_cnic=cnic) == NAME_DIFFERENT
         assert names_differ(saved, current, current_cnic=cnic) is True
         assert names_differ(current, saved, current_cnic=cnic) is True
+
+
+@pytest.mark.parametrize("saved, current", COMMON_WORD_NAMES, ids=map(pair_id, COMMON_WORD_NAMES))
+def test_a_match_on_common_name_words_alone_is_left_to_a_person(saved, current):
+    for cnic in (CNIC, None):
+        assert name_check(saved, current, current_cnic=cnic) == NAME_DIFFERENT
+        assert name_check(current, saved, current_cnic=cnic) == NAME_DIFFERENT
+        assert names_differ(saved, current, current_cnic=cnic) is True
+
+
+def test_adds_own_cut_of_a_name_is_what_the_common_words_guard_against():
+    """The roster names in the table above are what ADD itself writes to a 24-byte terminal."""
+    from zk_add.identity import build_machine_name, parse_machine_name
+
+    def roster_name(full, **options):
+        return parse_machine_name(build_machine_name(display_name=full, cnic=CNIC, byte_limit=24, **options)).display_name
+
+    assert roster_name("Muhammad Aslam") == "Muhammad A"
+    assert roster_name("Muhammad Aslam", shift_worker=True) == "Muhammad"
+    assert roster_name("Sohail Afzal", shift_worker=True) == "Sohail A"
+    # Every other Muhammad is "written longer" than these: none may pass as the same person.
+    others = ["Muhammad Asif", "Muhammad Akram", "Muhammad Tariq", "Muhammad Usman", "Muhammad Ali"]
+    for today in (roster_name("Muhammad Aslam"), roster_name("Muhammad Aslam", shift_worker=True)):
+        assert [name_check(saved, today, current_cnic=CNIC) for saved in others] == [NAME_DIFFERENT] * 5
+    # A name with nothing common in its first letters is still recognised when cut.
+    assert name_check("Sohail Afzal", roster_name("Sohail Afzal", shift_worker=True)) == NAME_SHORTER
+    assert name_check("Adnan Qureshi", roster_name("Adnan Qureshi")) == NAME_SHORTER
+
+
+def test_the_common_name_words_are_lower_case_words_of_letters():
+    from zk_add.attendance_release_safety import NAME_COMMON_WORDS, _name_words
+
+    # The list the owner agreed on 11 Dec 2026 (its effect was measured on production with
+    # exactly these words): a change here changes which punches ADD releases by itself.
+    assert NAME_COMMON_WORDS == {
+        "muhammad", "mohammad", "muhammed", "mohammed", "mohd", "md", "m", "abdul", "syed", "hafiz",
+        "malik", "sheikh", "shaikh", "ghulam", "chaudhry", "chaudhary", "choudhry", "chaudary", "rana",
+        "raja", "mian", "haji", "khan", "shah", "ali", "ahmed", "ahmad", "hussain",
+    }
+    # Each must be exactly what a name is split into, or it would never match.
+    assert all(_name_words(word) == [word] and word.isalpha() for word in NAME_COMMON_WORDS)
+    # Ordinary given names are not in it: they are what tells people apart.
+    assert not {"imran", "sohail", "adnan", "usman", "tariq", "aslam", "javed"} & NAME_COMMON_WORDS
 
 
 # R2: CNIC digits typed after the name. (saved, today's name, today's CNIC, the answer)
@@ -244,14 +324,23 @@ def test_todays_cnic_may_be_given_with_its_dashes():
 
 @pytest.mark.parametrize("saved, current", [
     (None, "Rana Javed"), ("", "Rana Javed"), ("   ", "Rana Javed"), ("-.,", "Rana Javed"),
-    ("Rana Javed", None), ("Rana Javed", ""), (None, None), ("", ""),
-], ids=["no_saved", "empty_saved", "blank_saved", "punctuation_saved", "no_current", "empty_current",
-        "neither", "both_empty"])
-def test_a_missing_name_never_differs(saved, current):
+    (None, None), ("", ""), (None, ""), ("-.,", "  "),
+], ids=["no_saved", "empty_saved", "blank_saved", "punctuation_saved", "neither", "both_empty",
+        "none_and_empty", "punctuation_and_blank"])
+def test_a_punch_saved_without_a_name_never_differs(saved, current):
     """Unchanged: a punch saved without a name carries no name evidence either way."""
     for cnic in (CNIC, OTHER_CNIC, None):
         assert name_check(saved, current, current_cnic=cnic) is None
         assert names_differ(saved, current, current_cnic=cnic) is False
+
+
+@pytest.mark.parametrize("current", [None, "", "   ", "-.,", "."],
+                         ids=["none", "empty", "blank", "punctuation", "dot"])
+def test_a_saved_name_cannot_be_the_name_of_a_user_who_has_none(current):
+    """A name was saved with the punch and today's user has no name: nothing to compare is not "the same"."""
+    for cnic in (CNIC, OTHER_CNIC, None):
+        assert name_check("Kamran Azam", current, current_cnic=cnic) == NAME_DIFFERENT
+        assert names_differ("Kamran Azam", current, current_cnic=cnic) is True
 
 
 def test_the_limits_are_the_ones_the_owner_agreed():
@@ -262,17 +351,24 @@ def test_the_limits_are_the_ones_the_owner_agreed():
     # Pieces must follow the order of the words and each start a different word.
     assert name_check("Muhammad Imran Khan", "KhanImran") == NAME_DIFFERENT
     assert name_check("Imran Khan", "ImranImran") == NAME_DIFFERENT
-    assert name_check("Imran Khan", "ImKhan") == NAME_SHORTER
-    assert name_check("Imran Khan", "ImKha") == NAME_DIFFERENT  # no piece of four letters
+    assert name_check("Imran Qureshi", "ImQureshi") == NAME_SHORTER
+    assert name_check("Imran Qureshi", "ImQur") == NAME_DIFFERENT  # no piece of four letters
+    assert name_check("Imran Khan", "ImKhan") == NAME_DIFFERENT  # its only long piece is a common word
+    # Letters of common words do not count towards the four; other letters do.
+    assert name_check("Muhammad Aslam", "Muhammad Asl") == NAME_DIFFERENT
+    assert name_check("Muhammad Aslam", "Muhammad Asla") == NAME_SHORTER
 
 
 def test_a_very_long_name_is_compared_without_trouble():
     from time import monotonic
 
-    long_name = " ".join(["Muhammad"] * 30)
-    assert name_check(long_name, "Muhammad" * 30) == NAME_SAME
-    assert name_check(long_name, "M" * 29 + "Muhammad") == NAME_SHORTER
+    long_name = " ".join(["Mehrban"] * 30)
+    assert name_check(long_name, "Mehrban" * 30) == NAME_SAME
+    assert name_check(long_name, "M" * 29 + "Mehrban") == NAME_SHORTER
     assert name_check(long_name, "M" * 31) == NAME_DIFFERENT
+    common = " ".join(["Muhammad"] * 30)
+    assert name_check(common, "Muhammad" * 30) == NAME_SAME
+    assert name_check(common, "M" * 29 + "Muhammad") == NAME_DIFFERENT  # nothing but a common word
     assert name_check("a" * 255, "a" * 254 + "b") == NAME_DIFFERENT
     # Names no terminal holds: a plain cut-off is still seen, nothing else is searched for.
     began = monotonic()
@@ -313,8 +409,13 @@ def test_named_punches_of_the_same_person_are_released_by_one_click(store):
         for row in rows.values():
             assert row["punch_time_cnic"] == "NONE" and "NAME_DIFFERS" not in row["evidence_signals"]
             assert row["decision_kind"] == "CONFIRM_TODAY"
-        # One tick covers all three: no name here is another person's.
-        assert len({row["decision_group"] for row in rows.values()}) == 1
+        # No name here is another person's. A person ticking by hand gets one
+        # tick for the punches saved under today's name and one, showing the
+        # saved name, for the punch whose name is only written shorter.
+        assert rows[event_id]["decision_group"] == rows[compact.id]["decision_group"]
+        assert rows[shorter.id]["decision_group"] not in {rows[event_id]["decision_group"], f"row|{shorter.id}"}
+        assert rows[shorter.id]["decision_group"].startswith("today|")
+        assert [rows[key]["punch_display_name"] for key in ids] == [None, "Correct Na", None]
         job, not_matching = direct.quick_release(
             db, actor="operator", event_ids=ids, idempotency_key="same-person-quick-1",  # gitleaks:allow -- test idempotency key, not a secret
         )
@@ -369,6 +470,83 @@ def test_digits_of_another_cnic_in_the_saved_name_stop_the_one_click_release(sto
         items = db.scalars(select(Item)).all()
         assert {(item.status, item.error_code) for item in items} == {("SKIPPED", "CNIC_CHOICE_REQUIRED")}
         assert {db.get(AttendanceEvent, key).ords_status for key in ids} == {"BLOCKED_IDENTITY"}
+
+
+def test_adds_own_cut_of_a_common_name_does_not_release_another_persons_punches(store):
+    """11 Dec 2026 review. The user ID changed hands on the terminal while the earlier holder had
+    no CNIC, so the name is the only evidence. Today's holder is "Muhammad Aslam"; ADD wrote the
+    CNIC into the 24-byte name field and the roster now says "Muhammad A" (a shift worker:
+    "Muhammad"). The earlier holder's punches were released under today's CNIC."""
+    from zk_add.identity import build_machine_name, parse_machine_name
+
+    sessions, _connector_id, _uid = store
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = "Muhammad Asif"  # who held the user ID when the punch was made
+        user = db.scalar(select(DeviceUser))
+        machine_name = build_machine_name(display_name="Muhammad Aslam", cnic=CORRECT_CNIC, byte_limit=24)
+        user.display_name = parse_machine_name(machine_name).display_name
+        assert user.display_name == "Muhammad A"
+        own = clone_event(  # today's holder's own earlier punch: the cut name cannot tell it apart
+            db, event, display_name="Muhammad Aslam", device_event_time=event.device_event_time + timedelta(hours=1),
+        )
+        db.commit()
+        ids = [event_id, own.id]
+    with sessions() as db:
+        rows = {row["event_id"]: row for row in direct.preview(db, ids)["rows"]}
+        for key, saved in ((event_id, "Muhammad Asif"), (own.id, "Muhammad Aslam")):
+            assert rows[key]["name_check"] == "DIFFERENT" and "NAME_DIFFERS" in rows[key]["evidence_signals"]
+            # A person can still send each one, seeing the name saved with it.
+            assert rows[key]["exclusion"] is None and rows[key]["cnic_choices"] == ["CURRENT"]
+            assert rows[key]["decision_group"] == f"row|{key}" and rows[key]["punch_display_name"] == saved
+        job, _not_matching = direct.quick_release(
+            db, actor="operator", event_ids=ids, idempotency_key="cut-common-name-1",  # gitleaks:allow -- test idempotency key, not a secret
+        )
+        db.commit()
+        assert job.eligible_count == 0
+        assert {(item.status, item.error_code) for item in db.scalars(select(Item)).all()} == {
+            ("SKIPPED", "CNIC_CHOICE_REQUIRED")}
+        assert {db.get(AttendanceEvent, key).ords_status for key in ids} == {"BLOCKED_IDENTITY"}
+        # The same for a shift worker, whose name ADD cuts to "Muhammad".
+        user = db.scalar(select(DeviceUser))
+        user.display_name = parse_machine_name(build_machine_name(
+            display_name="Muhammad Aslam", cnic=CORRECT_CNIC, shift_worker=True, byte_limit=24)).display_name
+        assert user.display_name == "Muhammad"
+        db.commit()
+    with sessions() as db:
+        rows = direct.preview(db, ids)["rows"]
+        assert [row["name_check"] for row in rows] == ["DIFFERENT", "DIFFERENT"]
+        assert direct.quick_decisions(rows) == ([], [])
+
+
+def test_a_named_punch_is_not_released_to_a_user_who_has_no_name(store):
+    """11 Dec 2026 review: nothing to compare the saved name with was taken as "nothing against it",
+    and Oracle got the punch's saved name next to today's CNIC."""
+    sessions, _connector_id, _uid = store
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = "Kamran Azam"
+        db.scalar(select(DeviceUser)).display_name = ""  # the terminal name is only "-<CNIC>"
+        unnamed = clone_event(db, event, display_name=None, device_event_time=event.device_event_time + timedelta(hours=1))
+        db.commit()
+        ids = [event_id, unnamed.id]
+    with sessions() as db:
+        rows = {row["event_id"]: row for row in direct.preview(db, ids)["rows"]}
+        named = rows[event_id]
+        assert named["name_check"] == "DIFFERENT" and "NAME_DIFFERS" in named["evidence_signals"]
+        assert named["decision_group"] == f"row|{event_id}" and named["punch_display_name"] == "Kamran Azam"
+        # A punch saved without a name carries no name evidence, as before.
+        assert rows[unnamed.id]["name_check"] is None and "NAME_DIFFERS" not in rows[unnamed.id]["evidence_signals"]
+        job, _not_matching = direct.quick_release(
+            db, actor="operator", event_ids=ids, idempotency_key="nameless-user-1",  # gitleaks:allow -- test idempotency key, not a secret
+        )
+        db.commit()
+        assert job.eligible_count == 1
+        items = {item.attendance_event_id: (item.status, item.error_code) for item in db.scalars(select(Item)).all()}
+        assert items == {event_id: ("SKIPPED", "CNIC_CHOICE_REQUIRED"), unnamed.id: ("READY", None)}
+        assert db.get(AttendanceEvent, event_id).ords_status == "BLOCKED_IDENTITY"
 
 
 def test_the_name_rule_reads_todays_cnic_of_the_user(store):
