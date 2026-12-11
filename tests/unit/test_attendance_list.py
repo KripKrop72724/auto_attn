@@ -490,7 +490,8 @@ def test_rows_say_what_the_latest_automatic_attempt_decided(skipped):
         "never_tried": None,
         "released": None,
     }
-    assert rows[punches["choice"]]["at"].startswith("2026-12-11T03:00:00")
+    at = datetime.fromisoformat(rows[punches["choice"]]["at"].replace("Z", "+00:00"))
+    assert (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) == NOW - timedelta(hours=3)
 
 
 def test_the_retry_window_and_its_floor_decide_which_attempts_count(skipped, ledger, monkeypatch):
