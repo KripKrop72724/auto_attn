@@ -76,6 +76,7 @@ _CNIC_TEXT = re.compile(r"[0-9]{13}")
 MAX_DEVICES = 50
 MAX_PEOPLE = 50
 MAX_CHOICES = 30
+MAX_SEARCH_WORDS = 12
 # The count answers "10,000+" beyond this, and gives up after a short time.
 COUNT_CAP = 10_000
 COUNT_TIMEOUT_MS = 1_500
@@ -378,13 +379,11 @@ def retry_cutoff(db: Session, now: datetime | None = None) -> datetime:
     return max(cutoff, ensure_utc(retry_from)) if retry_from is not None else cutoff
 
 
-def _auto_jobs(job=Job):
-    # Late import: the releaser imports the send modules, which the list does not need to load.
-    from zk_add import attendance_unknown_auto_release as releaser
+def _releaser():
+    # Imported late: the releaser loads the send modules, which only these filters need.
+    from zk_add import attendance_unknown_auto_release
 
-    if job is Job:
-        return releaser._auto_jobs()
-    return and_(job.action == releaser.direct.ACTION, job.actor == releaser.AUTO_ACTOR)
+    return attendance_unknown_auto_release
 
 
 def _skip_codes(values) -> list:
@@ -393,8 +392,8 @@ def _skip_codes(values) -> list:
     grouped = hold_reasons.GROUP_OF
     for value in values:
         key = value.strip()
-        group = SKIP_GROUPS.get(key.lower())
-        if key.lower() == SKIP_ANY:
+        group = SKIP_GROUPS.get(key)
+        if key == SKIP_ANY:
             done = hold_reasons.codes_in(hold_reasons.DONE)
             conditions.append(or_(Item.error_code.is_(None), Item.error_code.not_in(done)))
         elif group == hold_reasons.TECH:
@@ -412,17 +411,18 @@ def _skip_codes(values) -> list:
 
 def _skipped_event_ids(db: Session, values, now: datetime | None):
     """IDs of punches whose latest automatic attempt of the current pass was skipped for these reasons."""
+    releaser = _releaser()
     cutoff = retry_cutoff(db, now)
     later, later_job = aliased(Item), aliased(Job)
     newer_attempt = (
         select(later.id).join(later_job, later_job.id == later.job_id).where(
             later.attendance_event_id == Item.attendance_event_id, later.id > Item.id,
-            _auto_jobs(later_job), later_job.created_at >= cutoff,
+            later_job.action == releaser.direct.ACTION, later_job.actor == releaser.AUTO_ACTOR,
+            later_job.created_at >= cutoff,
         ).exists()
     )
     return select(Item.attendance_event_id).join(Job, Job.id == Item.job_id).where(
-        _auto_jobs(), Job.created_at >= cutoff, Item.status == "SKIPPED",
-        or_(*_skip_codes(values)), ~newer_attempt,
+        releaser._recent_skips(cutoff), or_(*_skip_codes(values)), ~newer_attempt,
     )
 
 
@@ -476,10 +476,16 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
         raise FilterError("Choose forced sends only, or leave them out.")
     device_ids = _chosen(filters.device_id, limit=MAX_DEVICES, message="Choose 50 places or fewer.")
     people = _chosen(filters.person, limit=MAX_PEOPLE, message="Choose 50 people or fewer.")
+    # "<connector_id>:<user_id>": the user IDs asked for, per machine.
+    people_by_machine: dict[str, list[str]] = {}
     for value in people:
         connector, separator, user_id = value.partition(":")
         if not (connector and separator and user_id):
             raise FilterError("Choose a person from the suggestions.")
+        people_by_machine.setdefault(connector, []).append(user_id)
+    query = (filters.q or "").strip()
+    if len(query.split()) > MAX_SEARCH_WORDS:
+        raise FilterError("Search with 12 words or fewer.")
 
     # "Held, CNIC on synced user", asked for by either spelling, is read as a
     # set of punch IDs of its own (see below); text is then matched per punch.
@@ -502,14 +508,15 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
         if not connector_ids:
             return nothing
         conditions.append(AttendanceEvent.connector_id.in_(connector_ids))
-    if people:
+    if people_by_machine:
+        # That user ID on that machine, its backups and replaced boards
+        # included, as for device_id. People are OR-ed.
         chosen = []
-        for value in people:
-            connector, _separator, user_id = value.partition(":")
-            connector_ids = place_connector_ids(db, [connector], skip_unknown=len(people) > 1)
+        for connector, user_ids in people_by_machine.items():
+            connector_ids = place_connector_ids(db, [connector], skip_unknown=len(people_by_machine) > 1)
             if connector_ids:
                 chosen.append(and_(
-                    AttendanceEvent.user_id == user_id, AttendanceEvent.connector_id.in_(connector_ids),
+                    AttendanceEvent.connector_id.in_(connector_ids), AttendanceEvent.user_id.in_(user_ids),
                 ))
         if not chosen:
             return nothing
@@ -523,7 +530,6 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
     elif filters.source_group == "later":
         conditions.append(AttendanceEvent.source.not_in(attendance_summary.LIVE_SOURCES))
 
-    query = (filters.q or "").strip()
     cnics = []
     if query:
         typed_cnic = cnic_from_text(query)
@@ -591,7 +597,7 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
             raise FilterError("Select valid phone notification statuses.")
         conditions.append(checkin_notify.filter_condition(sorted(set(notify_status))))
     if ords_status:
-        stored = AttendanceEvent.ords_status.in_(set(ords_status) - {"CNIC_NOT_LINKED"})
+        stored = AttendanceEvent.ords_status.in_(sorted(set(ords_status) - {"CNIC_NOT_LINKED"}))
         if "CNIC_NOT_LINKED" not in ords_status:
             conditions.append(stored)
         elif len(set(ords_status)) == 1:
@@ -621,7 +627,7 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
         conditions += [
             AttendanceEvent.id.in_(
                 select(Item.attendance_event_id).join(Job, Job.id == Item.job_id)
-                .where(_auto_jobs(), Item.status == "NEEDS_REVIEW")
+                .where(_releaser()._auto_jobs(), Item.status == "NEEDS_REVIEW")
             ),
             AttendanceEvent.oracle_confirmed_at.is_(None),
         ]
@@ -838,7 +844,7 @@ def _automatic_attempts(db: Session, rows, now: datetime | None) -> dict:
         select(Item.attendance_event_id, Item.status, Item.error_code, Job.created_at)
         .join(Job, Job.id == Item.job_id)
         .where(
-            Item.attendance_event_id.in_(ids), _auto_jobs(),
+            Item.attendance_event_id.in_(ids), _releaser()._auto_jobs(),
             # The current pass, and anything that stopped for a person to look at.
             or_(Job.created_at >= cutoff, Item.status == "NEEDS_REVIEW"),
         ).order_by(Item.attendance_event_id, Item.id.desc())

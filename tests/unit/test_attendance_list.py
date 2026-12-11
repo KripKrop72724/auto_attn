@@ -212,6 +212,9 @@ def test_search_words_match_the_saved_name_or_the_machine_user_but_all_of_them_m
     # The digits the machine cut off are part of the saved name.
     assert listed(client, q="junaid 911010000001") == [punches["named"]]
     assert listed(client, q="nobody-by-this-name") == []
+    assert listed(client, q="junaid " * 12) == listed(client, q="junaid")
+    too_many = client.get("/api/v1/attendance", params={"q": "junaid " * 13})
+    assert (too_many.status_code, too_many.json()["detail"]) == (422, "Search with 12 words or fewer.")
 
 
 def test_wildcard_characters_are_literal(junaid, ledger):
@@ -335,6 +338,7 @@ def test_people_devices_punch_types_and_sources_take_several_values(ledger):
 
     assert listed(client, person(first, "10")) == [a_out, a_in]
     assert listed(client, person(first, "10"), person(second, "11")) == [b_in, a_out, a_in]
+    assert listed(client, person(second, "10"), person(second, "11")) == [b_in, same_id_elsewhere]
     assert listed(client, person(second, "10")) == [same_id_elsewhere]
     assert listed(client, person(first, "10"), ("device_id", second.connector_id)) == []
     # One unknown machine among several is skipped; alone it is an error, as for devices.
@@ -443,7 +447,8 @@ def test_skip_groups_list_the_punches_still_held_by_their_latest_attempt(skipped
     assert group("wait") == {"waiting"}
     assert group("never") == {"clock"}
     assert group("tech") == {"technical", "new_code", "no_code"}
-    assert group("DECIDE") == {"choice", "retried"}
+    # Group keys are lower case; anything else is an exact code.
+    assert group("DECIDE") == set()
     assert group("CNIC_CONFLICT") == {"conflict"}
     assert group("SUPERSEDED") == {"superseded"}
     assert group("hr", "never", "SOURCE_CHANGED") == {"conflict", "clock", "waiting"}
