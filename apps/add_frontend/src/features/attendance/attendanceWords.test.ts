@@ -179,17 +179,17 @@ describe('attendance words', () => {
     expect(rowCnic(row({ cnic_masked: null, force_release: { ...approval, approved_identity: { display_name: 'Ayesha Khan', cnic_masked: '35202-1234123-1' } } })))
       .toEqual({ cnic: '35202-1234123-1', saved: true })
     const hint = { eligible: true, cnic_source: 'SYNCED_USER' as const, exclusion: null }
-    expect(rowCnic(row({ cnic_masked: null, direct_ords_identity: { ...hint, current_cnic: '36602-2369253-9' } })))
-      .toEqual({ cnic: '36602-2369253-9', saved: false })
+    expect(rowCnic(row({ cnic_masked: null, direct_ords_identity: { ...hint, current_cnic: '61101-7654321-9' } })))
+      .toEqual({ cnic: '61101-7654321-9', saved: false })
     // The CNIC saved with the check-in wins over today's.
-    expect(rowCnic(row({ direct_ords_identity: { ...hint, cnic_source: 'SAVED_PUNCH', current_cnic: '36602-2369253-9' } })))
+    expect(rowCnic(row({ direct_ords_identity: { ...hint, cnic_source: 'SAVED_PUNCH', current_cnic: '61101-7654321-9' } })))
       .toEqual({ cnic: '35202-1234567-1', saved: true })
     // An older server sends no current CNIC: nothing to show, nothing invented.
     expect(rowCnic(row({ cnic_masked: null, direct_ords_identity: hint }))).toBeNull()
     expect(rowCnic(row({ cnic_masked: null, direct_ords_identity: { ...hint, current_cnic: null } }))).toBeNull()
     expect(cnicLabel(true)).toBe('CNIC')
     expect(cnicLabel(false)).toBe('CNIC on the machine')
-    plain(`Employee ID 1007 · ${cnicLabel(false)} 36602-2369253-9 (not saved with this check-in)`)
+    plain(`Employee ID 1007 · ${cnicLabel(false)} 61101-7654321-9 (not saved with this check-in)`)
   })
 
   it('writes times and kinds the way people read them', () => {

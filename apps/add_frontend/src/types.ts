@@ -1466,7 +1466,7 @@ export interface DeviceUser {
   uid: string
   user_id: string
   display_name: string
-  /** The full CNIC as shown, "36602-2369253-9" (the field keeps its old name); null when none is saved. */
+  /** The full CNIC as shown, "61101-7654321-9" (the field keeps its old name); null when none is saved. */
   cnic_masked: string | null
   /** The same CNIC as 13 digits, for the name on the machine. Absent from an older server. */
   cnic?: string | null
@@ -2147,7 +2147,7 @@ export interface AttendanceEvent {
   uid: string | null
   user_id: string
   display_name: string | null
-  /** The full CNIC saved with the punch, "36602-2369253-9" (old field name); null when none was saved. */
+  /** The full CNIC saved with the punch, "61101-7654321-9" (old field name); null when none was saved. */
   cnic_masked: string | null
   /** The same CNIC as 13 digits. Absent from an older server. */
   cnic?: string | null

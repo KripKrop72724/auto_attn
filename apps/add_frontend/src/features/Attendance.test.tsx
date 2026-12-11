@@ -479,18 +479,18 @@ describe('Attendance check-ins', () => {
   it("shows the machine's CNIC, and says so, when none was saved with the check-in", async () => {
     // The check-in carries no CNIC of its own; the person on the machine has one today.
     const held = event({
-      display_name: 'Rao Junaid-366022369253', cnic_masked: null, cnic: null, ords_status: 'BLOCKED_IDENTITY',
-      direct_ords_identity: { eligible: true, cnic_source: 'SYNCED_USER', exclusion: null, current_cnic: '36602-2369253-9' },
+      display_name: 'Zain Qadir-611017654321', cnic_masked: null, cnic: null, ords_status: 'BLOCKED_IDENTITY',
+      direct_ords_identity: { eligible: true, cnic_source: 'SYNCED_USER', exclusion: null, current_cnic: '61101-7654321-9' },
     })
     vi.stubGlobal('fetch', stub(async () => response({ rows: [held], next_cursor: null })))
     const { baseElement } = renderView()
-    const row = await screen.findByRole('article', { name: /Rao Junaid/i })
-    expect(cnicLine(row)).toBe('CNIC on the machine 36602-2369253-9')
-    const sheet = await openRow(/Rao Junaid/)
+    const row = await screen.findByRole('article', { name: /Zain Qadir/i })
+    expect(cnicLine(row)).toBe('CNIC on the machine 61101-7654321-9')
+    const sheet = await openRow(/Zain Qadir/)
     expect(sheet.querySelector('.attendance-sheet-facts')!.textContent)
-      .toContain('Employee ID 1007 · CNIC on the machine 36602-2369253-9 (not saved with this check-in)')
+      .toContain('Employee ID 1007 · CNIC on the machine 61101-7654321-9 (not saved with this check-in)')
     expectPlainText(baseElement)
-    expect(window.location.search).not.toMatch(/3660|cnic/i)
+    expect(window.location.search).not.toMatch(/6110|cnic/i)
   })
 
   it('shows no CNIC line for a check-in that has none anywhere, and reads an unformatted one', async () => {
