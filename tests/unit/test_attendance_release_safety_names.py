@@ -267,11 +267,22 @@ def test_the_limits_are_the_ones_the_owner_agreed():
 
 
 def test_a_very_long_name_is_compared_without_trouble():
+    from time import monotonic
+
     long_name = " ".join(["Muhammad"] * 30)
     assert name_check(long_name, "Muhammad" * 30) == NAME_SAME
     assert name_check(long_name, "M" * 29 + "Muhammad") == NAME_SHORTER
     assert name_check(long_name, "M" * 31) == NAME_DIFFERENT
     assert name_check("a" * 255, "a" * 254 + "b") == NAME_DIFFERENT
+    # Names no terminal holds: a plain cut-off is still seen, nothing else is searched for.
+    began = monotonic()
+    many_words = " ".join(["ab"] * 85)  # as long as the saved name can be
+    assert name_check(many_words, "ab" * 84) == NAME_SHORTER
+    assert name_check(many_words, "ab" * 83 + "ax") == NAME_DIFFERENT
+    assert name_check(many_words, "a" * 84 + "abab") == NAME_DIFFERENT
+    assert name_check("1 " * 126 + "x", "y") == NAME_DIFFERENT
+    assert name_check("1-" * 127, "Rana Javed", current_cnic=CNIC) == NAME_DIFFERENT
+    assert monotonic() - began < 5  # generous: each comparison takes a few milliseconds
 
 
 # The rule as the send checks apply it ---------------------------------------------

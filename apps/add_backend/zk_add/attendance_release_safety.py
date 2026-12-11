@@ -271,6 +271,10 @@ NAME_DIFFERENT = "DIFFERENT"
 NAME_MIN_LETTERS = 4
 # Fewer digits than this at the end of a name are not a CNIC being typed.
 NAME_CNIC_MIN_DIGITS = 6
+# No person's name on a terminal comes near these; beyond them only a plain
+# cut-off is looked for, so a freak name cannot make the comparison slow.
+NAME_MAX_WORDS = 40
+NAME_MAX_SHORT_LETTERS = 80
 # A CNIC typed into the name: a run of digits at the end (dashes, dots or
 # spaces inside it as people type them), with or without a separator before
 # it, and ADD's own "-S" shift-worker marker before that.
@@ -316,6 +320,8 @@ def _written_shorter(words: list[str], short: str) -> bool:
         return False
     if "".join(words).startswith(short):
         return True
+    if len(words) > NAME_MAX_WORDS or len(short) > NAME_MAX_SHORT_LETTERS:
+        return False
     failed: set[tuple[int, int, bool]] = set()
 
     def fits(position: int, first_word: int, long_piece: bool) -> bool:
