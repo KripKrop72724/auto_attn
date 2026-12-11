@@ -758,7 +758,14 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
         else:
             unknown_holder = True
     if user is not None and event.display_name and names_differ(
-        event.display_name, user.display_name, current_cnic=safe_cnic(user.cnic_encrypted),
+        event.display_name, user.display_name,
+        # Today's CNIC is only compared with digits typed in a name: most
+        # names have none, and the CNIC is then not read at all.
+        current_cnic=(
+            safe_cnic(user.cnic_encrypted)
+            if any(character.isdigit() for character in event.display_name + (user.display_name or ""))
+            else None
+        ),
     ):
         # Soft evidence: the name saved with the punch is someone else's name.
         signals.add(NAME_DIFFERS)

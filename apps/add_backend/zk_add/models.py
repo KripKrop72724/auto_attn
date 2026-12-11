@@ -2395,7 +2395,8 @@ class UnknownIdentityAutoRelease(Base):
     """The owner's switch for releasing unknown-identity punches automatically.
 
     A singleton (id 1). A missing row means ON. See
-    zk_add/attendance_unknown_auto_release.py; migration 20261105_0062.
+    zk_add/attendance_unknown_auto_release.py; migrations 20261105_0062 and
+    20261211_0066.
     """
 
     __tablename__ = "add_unknown_identity_auto_release"
@@ -2418,6 +2419,10 @@ class UnknownIdentityAutoRelease(Base):
     scan_idle_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # While resting after an empty pass: only punches above this ID are read.
     idle_head_id: Mapped[int | None] = mapped_column(Integer)
+    # "Check skipped punches again now" (and each deploy that changes the
+    # rules): checks made before this moment no longer count as tried.
+    retry_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retry_key: Mapped[str | None] = mapped_column(String(120))
     # Any read of held punches (batch or not); paces scans like batches.
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Computed by the worker at most every count interval, never per request.

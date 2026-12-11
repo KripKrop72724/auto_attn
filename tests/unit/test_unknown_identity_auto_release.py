@@ -27,6 +27,7 @@ from test_attendance_force_release import store as store  # noqa: F401 - fixture
 from test_attendance_repair import repair_store as repair_store  # noqa: F401 - fixture
 from zk_add import attendance_direct_ords as direct
 from zk_add import attendance_force_release as force_release
+from zk_add import attendance_hold_reasons as hold_reasons
 from zk_add import attendance_safe_repair as safe_repair
 from zk_add import attendance_unknown_auto_release as auto
 from zk_add import worker
@@ -48,6 +49,7 @@ from zk_add.web import app, get_db
 ROOT = Path(__file__).resolve().parents[2]
 VERSIONS = ROOT / "apps/add_backend/migrations/versions"
 MIGRATION_FILE = VERSIONS / "20261105_0062_unknown_identity_auto_release.py"
+RETRY_MIGRATION_FILE = VERSIONS / "20261211_0066_auto_release_retry.py"
 PASSWORD = "auto-release-test-password"
 
 
@@ -107,7 +109,11 @@ def backend(request, monkeypatch):
 
 
 def unknown_punches(sessions, count: int) -> list[int]:
-    """The store's punch plus copies: held, no name or CNIC saved, one synced user with a CNIC."""
+    """The store's punch plus copies: held, no CNIC saved, one synced user with a CNIC.
+
+    No name is saved with them either, so the name rule plays no part here
+    (tests/unit/test_unknown_identity_auto_release_retry.py has named punches).
+    """
     with sessions() as db:
         first = db.scalar(select(AttendanceEvent).order_by(AttendanceEvent.id))
         first.cnic_encrypted = first.cnic_lookup_hash = None
@@ -200,10 +206,12 @@ def test_missing_row_means_on_and_status_has_the_panel_shape(backend):
     }
     assert set(body["progress"]) == {
         "ready", "waiting_oracle", "in_flight", "queued_total", "confirmed_total", "confirmed_last_hour",
-        "skipped_total", "skipped_window_hours", "skipped_by_reason", "needs_review", "checked_total",
-        "counted_at",
+        "skipped_total", "skipped_window_hours", "skipped_by_reason", "skipped_groups", "needs_review",
+        "checked_total", "counted_at", "retry_from",
     }
-    assert body["progress"]["skipped_by_reason"] == []
+    assert body["progress"]["skipped_by_reason"] == [] and body["progress"]["skipped_groups"] == []
+    assert body["progress"]["skipped_total"] == 0 and body["progress"]["needs_review"] == 0
+    assert body["progress"]["retry_from"] is None
     assert body["in_flight_limit"] == 1500 and body["batch_size"] == 50
     assert body["rate_per_min"] is None and body["eta_minutes"] is None
     assert body["server_time"].endswith("Z")
@@ -617,7 +625,8 @@ def test_skips_are_counted_once_per_punch_with_reasons(backend, monkeypatch):
     assert body["backlog"]["count"] == 2  # READY items and skipped punches are still held
     assert body["progress"]["skipped_total"] == 1
     assert body["progress"]["skipped_by_reason"] == [{
-        "code": "CNIC_CONFLICT", "reason": direct.REASONS["CNIC_CONFLICT"], "count": 1}]
+        "code": "CNIC_CONFLICT", "reason": hold_reasons.SENTENCES["CNIC_CONFLICT"], "count": 1, "group": "HR"}]
+    assert body["progress"]["skipped_groups"] == [{"group": "HR", "count": 1}]
     assert body["progress"]["ready"] == 1
     assert body["backlog"]["held_by_other_approval"] == 0  # its own queue is not another approval
     assert body["backlog"]["remaining_estimate"] == 1
@@ -906,8 +915,8 @@ def test_settings_defaults_match_the_owner_request():
     assert "# ADD_UNKNOWN_IDENTITY_AUTO_RELEASE_ALLOWED=true" in example
 
 
-def _migration():
-    spec = spec_from_file_location("unknown_auto_release_migration", MIGRATION_FILE)
+def _migration(path=MIGRATION_FILE):
+    spec = spec_from_file_location(f"unknown_auto_release_migration_{path.stem[9:13]}", path)
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -921,22 +930,64 @@ def test_migration_follows_0061_and_fits_alembic_version_column():
     assert migration.TABLE == State.__tablename__
 
 
-def _run(engine, step_name):
-    migration = _migration()
+def test_retry_migration_follows_0065_and_fits_alembic_version_column():
+    migration = _migration(RETRY_MIGRATION_FILE)
+    previous = (VERSIONS / "20261204_0065_cnic_change.py").read_text(encoding="utf-8")
+    assert migration.revision == "20261211_0066_auto_release_retry"
+    assert f'revision = "{migration.down_revision}"' in previous
+    assert len(migration.revision) <= 32
+    assert migration.TABLE == State.__tablename__
+
+
+def _run(engine, step_name, path=MIGRATION_FILE):
+    migration = _migration(path)
     with engine.connect() as connection:
         with Operations.context(MigrationContext.configure(connection)):
             getattr(migration, step_name)()
         connection.commit()
 
 
+def _columns(engine) -> set[str]:
+    return {column["name"] for column in sa_inspect(engine).get_columns(State.__tablename__)}
+
+
 def _check_migration(engine):
     _run(engine, "upgrade")
     _run(engine, "upgrade")  # a retried deploy keeps the seeded row
-    columns = {column["name"] for column in sa_inspect(engine).get_columns(State.__tablename__)}
-    assert columns == set(State.__table__.columns.keys())
+    first = _columns(engine)
+    assert first == set(State.__table__.columns.keys()) - {"retry_from", "retry_key"}
     with engine.connect() as connection:
         rows = connection.execute(text(f"SELECT id, enabled FROM {State.__tablename__}")).all()
     assert [(row[0], bool(row[1])) for row in rows] == [(1, True)]
+
+    # The releaser was resting in the middle of things when the deploy came.
+    with engine.begin() as connection:
+        connection.execute(text(
+            f"UPDATE {State.__tablename__} SET enabled = :enabled, scan_head_id = 900, scan_cursor_id = 400, "
+            "scan_idle_until = CURRENT_TIMESTAMP, idle_head_id = 900, batches_created = 7, "
+            "scan_started_at = CURRENT_TIMESTAMP"
+        ), {"enabled": False})
+    _run(engine, "upgrade", RETRY_MIGRATION_FILE)
+    _run(engine, "upgrade", RETRY_MIGRATION_FILE)  # a retried deploy adds nothing twice
+    assert _columns(engine) == set(State.__table__.columns.keys())
+    with engine.connect() as connection:
+        row = connection.execute(text(
+            "SELECT id, enabled, retry_from, retry_key, scan_head_id, scan_cursor_id, scan_idle_until, "
+            f"idle_head_id, batches_created, scan_started_at FROM {State.__tablename__}"
+        )).one()
+    # Every earlier check stops counting and the next pass starts at once;
+    # the owner's switch and the counters are left alone.
+    assert row.id == 1 and bool(row.enabled) is False and row.batches_created == 7
+    assert row.retry_from is not None and row.retry_key is None
+    assert (row.scan_head_id, row.scan_cursor_id, row.scan_idle_until, row.idle_head_id) == (None,) * 4
+    assert row.scan_started_at is not None
+
+    _run(engine, "downgrade", RETRY_MIGRATION_FILE)
+    _run(engine, "downgrade", RETRY_MIGRATION_FILE)  # nothing left to drop
+    assert _columns(engine) == first
+    with engine.connect() as connection:
+        rows = connection.execute(text(f"SELECT id, enabled, batches_created FROM {State.__tablename__}")).all()
+    assert [(row[0], bool(row[1]), row[2]) for row in rows] == [(1, False, 7)]
     _run(engine, "downgrade")
     assert State.__tablename__ not in sa_inspect(engine).get_table_names()
 

@@ -789,13 +789,16 @@ def list_force_releases(
 @app.get("/api/v2/attendance-direct-ords")
 def list_direct_ords_runs(
     limit: int = Query(default=10, ge=1, le=30),
+    exclude_automatic: bool = Query(default=False),
     auth: tuple[Session, AdminContext] = Depends(require_admin),
 ):
     db, _context = auth
-    rows = db.scalars(
-        select(AttendanceRecoveryJob).where(AttendanceRecoveryJob.action == direct_ords.ACTION)
-        .order_by(AttendanceRecoveryJob.id.desc()).limit(limit)
-    ).all()
+    query = select(AttendanceRecoveryJob).where(AttendanceRecoveryJob.action == direct_ords.ACTION)
+    if exclude_automatic:
+        # The automatic release saves a run every few seconds; a person's own
+        # sends would otherwise never be among the newest runs.
+        query = query.where(AttendanceRecoveryJob.actor != unknown_auto_release.AUTO_ACTOR)
+    rows = db.scalars(query.order_by(AttendanceRecoveryJob.id.desc()).limit(limit)).all()
     return {"rows": [direct_ords.serialize(db, row) for row in rows]}
 
 
@@ -808,7 +811,7 @@ def unknown_synced_summary(
     ids: bool = Query(default=False),
     auth: tuple[Session, AdminContext] = Depends(require_admin),
 ):
-    """Count per device of held "Unknown identity · CNIC on synced user" punches.
+    """Count per device of "Held · CNIC on synced user" punches (named or not).
 
     Releasing all of them is server-side (attendance_unknown_auto_release), so
     the sorted ID list is read only on request: it is a second full pass of
@@ -841,7 +844,7 @@ def quick_release_direct_ords(
     body: DirectOrdsQuickReleaseRequest,
     auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
 ):
-    """One click, no reason or password: send selected unknown-identity punches now."""
+    """One click, no reason or password: send selected "Held · CNIC on synced user" punches now."""
     db, context = auth
     invalidate_dashboard_metrics_after_commit(db)
     try:
@@ -910,6 +913,24 @@ def release_all_unknown_identity(
     return {**unknown_auto_release.status(db), "outcome": outcome}
 
 
+@app.post("/api/v2/unknown-identity-auto-release/retry-skipped", status_code=202)
+def retry_skipped_unknown_identity(
+    request: Request,
+    body: unknown_auto_release.AutoReleaseRetryRequest,
+    auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
+):
+    """One click: the worker checks every skipped punch again now, with the same checks."""
+    db, context = auth
+    try:
+        outcome = unknown_auto_release.request_retry(
+            db, actor=context.username, request=body, ip_address=client_ip(request),
+        )
+        db.flush()
+    except unknown_auto_release.AutoReleaseError as exc:
+        raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
+    return {**unknown_auto_release.status(db), "outcome": outcome}
+
+
 @app.post("/api/v2/attendance-direct-ords/preview")
 def preview_direct_ords_run(
     body: DirectOrdsPreviewRequest,
@@ -934,6 +955,19 @@ def start_direct_ords_run(
         return direct_ords.serialize(db, job)
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
+    except OperationalError as exc:
+        if not database_busy(exc):
+            raise
+        # The worker held the delivery lock longer than this request may wait.
+        # Nothing was saved; the same request key may be sent again.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ADD_BUSY",
+                "message": "ADD is busy delivering earlier punches. Nothing was sent; try again in a few seconds.",
+            },
+            headers={"Retry-After": "5"},
+        ) from exc
 
 
 def _direct_ords_job(db, job_id):

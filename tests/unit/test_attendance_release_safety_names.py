@@ -305,7 +305,7 @@ def test_named_punches_of_the_same_person_are_released_by_one_click(store):
         # One tick covers all three: no name here is another person's.
         assert len({row["decision_group"] for row in rows.values()}) == 1
         job, not_matching = direct.quick_release(
-            db, actor="operator", event_ids=ids, idempotency_key="same-person-quick-1",
+            db, actor="operator", event_ids=ids, idempotency_key="same-person-quick-1",  # gitleaks:allow -- test idempotency key, not a secret
         )
         db.commit()
         assert not_matching == 0 and job.eligible_count == 3
@@ -344,7 +344,7 @@ def test_digits_of_another_cnic_in_the_saved_name_stop_the_one_click_release(sto
             assert rows[key]["exclusion"] is None and rows[key]["decision_group"] == f"row|{key}"
             assert rows[key]["punch_display_name"]
         job, _not_matching = direct.quick_release(
-            db, actor="operator", event_ids=ids, idempotency_key="other-person-quick-1",
+            db, actor="operator", event_ids=ids, idempotency_key="other-person-quick-1",  # gitleaks:allow -- test idempotency key, not a secret
         )
         db.commit()
         assert job.eligible_count == 0
