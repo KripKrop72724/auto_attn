@@ -149,6 +149,9 @@ class Plan:
     branches: list[list] = field(default_factory=list)
     exact: list = field(default_factory=list)
     notify: bool = False
+    # Every statement recomputes a whole set of IDs (the held, synced punches):
+    # read candidates in the largest windows from the start.
+    wide: bool = False
 
     @property
     def empty(self) -> bool:
@@ -204,17 +207,27 @@ def _active_users(*where):
     )
 
 
-def _pairs_condition(db: Session, matching):
+def _pairs_condition(db: Session, matching, *, per_punch: bool = False):
     """Punches of the machine users ``matching`` selects, or None when it selects nobody.
 
-    A few people are sent as an exact list (index lookups per person); many
-    people stay a sub-select, which PostgreSQL hashes once.
+    A few people are sent as an exact list (index lookups per person). Many
+    people stay a sub-select, which PostgreSQL hashes once and probes for
+    every punch it reads: right for a scan of the newest punches. With
+    ``per_punch`` it is a lookup per punch instead: right when another filter
+    already narrowed the punches (PostgreSQL costs the hashed form as if it
+    were rebuilt for each of them and then avoids the good plan).
     """
     pairs = [tuple(row) for row in db.execute(matching.limit(PAIR_LIST_CAP + 1)).all()]
     if not pairs:
         return None
-    punch_user = tuple_(AttendanceEvent.zkt_device_id, AttendanceEvent.user_id)
-    return punch_user.in_(matching if len(pairs) > PAIR_LIST_CAP else pairs)
+    if len(pairs) <= PAIR_LIST_CAP:
+        return tuple_(AttendanceEvent.zkt_device_id, AttendanceEvent.user_id).in_(pairs)
+    if per_punch:
+        return matching.where(
+            DeviceUser.zkt_device_id == AttendanceEvent.zkt_device_id,
+            DeviceUser.user_id == AttendanceEvent.user_id,
+        ).correlate(AttendanceEvent).exists()
+    return tuple_(AttendanceEvent.zkt_device_id, AttendanceEvent.user_id).in_(matching)
 
 
 class _SavedText:
@@ -283,8 +296,8 @@ def saved_text(db: Session) -> tuple[dict[str, str], dict[str, str]]:
         return entry.names, entry.user_ids
 
 
-def _search_condition(db: Session, query: str):
-    """Punches of the person ``query`` names, or None when nobody matches.
+def _search_condition(db: Session, query: str, *, per_punch: bool = False):
+    """Punches of the person ``query`` names.
 
     Every word must match. A punch matches by what was saved with it (name,
     user ID, UID) or by its machine user as listed today (name, user ID): an
@@ -328,13 +341,13 @@ def _search_condition(db: Session, query: str):
             DeviceUser.user_id.ilike(_escape(word) + ("%" if len(word) >= 3 else ""), escape="\\"),
         )
         for word in words
-    ]))
+    ]), per_punch=per_punch)
     if listed is not None:
         arms.append(listed)
     return or_(*arms)
 
 
-def _cnic_alternatives(db: Session, cnic: str) -> list[list]:
+def _cnic_alternatives(db: Session, cnic: str, *, per_punch: bool = False) -> list[list]:
     """Punches of one CNIC, as two disjoint sets of conditions.
 
     The first is served by indexes: the CNIC saved with the punch, or the
@@ -345,7 +358,7 @@ def _cnic_alternatives(db: Session, cnic: str) -> list[list]:
     lookup = cnic_lookup(cnic)
     saved = AttendanceEvent.cnic_lookup_hash == lookup
     not_saved = or_(AttendanceEvent.cnic_lookup_hash.is_(None), AttendanceEvent.cnic_lookup_hash != lookup)
-    holder = _pairs_condition(db, _active_users(DeviceUser.cnic_lookup_hash == lookup))
+    holder = _pairs_condition(db, _active_users(DeviceUser.cnic_lookup_hash == lookup), per_punch=per_punch)
     captured = AttendanceEvent.captured_cnic_lookup_hash == lookup
     if holder is None:
         return [[saved], [captured, not_saved]]
@@ -413,6 +426,22 @@ def _skipped_event_ids(db: Session, values, now: datetime | None):
     )
 
 
+def _held_synced(status: str):
+    """Punches held with ``status`` whose CNIC is known from the synced machine user.
+
+    The shared rule (``held_synced_cnic_expression``), read as a set of IDs
+    of its own. Naming one held status lets PostgreSQL walk the machine users
+    who have a CNIC and reach their held punches through the held-punch
+    index; with both statuses in one statement it read every punch of every
+    such user (26 s on a million punches). OFFSET 0 keeps that plan whatever
+    other filters the request has: they are applied to the IDs it returns.
+    """
+    found = select(AttendanceEvent.id).where(
+        AttendanceEvent.ords_status == status, held_synced_cnic_expression(),
+    ).offset(0).subquery()
+    return AttendanceEvent.id.in_(select(found.c.id))
+
+
 def _held():
     return [
         AttendanceEvent.ords_status.in_(UNKNOWN_SYNCED_HELD_STATUSES),
@@ -451,6 +480,10 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
         connector, separator, user_id = value.partition(":")
         if not (connector and separator and user_id):
             raise FilterError("Choose a person from the suggestions.")
+
+    # "Held, CNIC on synced user", asked for by either spelling, is read as a
+    # set of punch IDs of its own (see below); text is then matched per punch.
+    held_synced = bool(filters.unknown_synced_cnic) or set(identity) == {"held_synced"}
 
     forced = AttendanceEvent.id.in_(select(AttendanceForceReleaseDecision.attendance_event_id))
     if filters.forced or filters.manual == "only":
@@ -497,17 +530,14 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
         if typed_cnic:
             cnics.append(typed_cnic)
         else:
-            found = _search_condition(db, query)
-            if found is None:
-                return nothing
-            conditions.append(found)
+            conditions.append(_search_condition(db, query, per_punch=held_synced))
     if filters.cnic:
         normalized = normalize_cnic(filters.cnic)
         if normalized is None:
             raise FilterError("CNIC must contain exactly 13 digits.")
         cnics.append(normalized)
     for cnic in dict.fromkeys(cnics):
-        splits.append(_cnic_alternatives(db, cnic))
+        splits.append(_cnic_alternatives(db, cnic, per_punch=held_synced))
 
     if filters.cnic_present is True:
         conditions += [
@@ -522,12 +552,9 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
             AttendanceEvent.cnic_encrypted == "",
         ))
 
-    held_synced = bool(filters.unknown_synced_cnic)
     if identity:
         chosen = set(identity)
-        if chosen == {"held_synced"}:
-            held_synced = True
-        else:
+        if chosen != {"held_synced"}:
             if {"synced", "not_linked"} <= chosen:
                 # Together they are every punch without a saved CNIC: no lookup needed.
                 chosen -= {"synced", "not_linked", "held_synced"}
@@ -556,11 +583,7 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
                     # only those are candidates for the lookup.
                     conditions.append(_saved_cnic_missing())
     if held_synced:
-        # One held status per statement: PostgreSQL can then reach the punches
-        # of machine users who have a CNIC through the held-punch index. With
-        # both statuses in one statement it reads every punch of every such user.
-        held = held_synced_cnic_expression()
-        splits.append([[AttendanceEvent.ords_status == status, held] for status in UNKNOWN_SYNCED_HELD_STATUSES])
+        splits.append([[_held_synced(status)] for status in UNKNOWN_SYNCED_HELD_STATUSES])
 
     notify_status = list(filters.notify_status)
     if notify_status:
@@ -622,7 +645,7 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
         [*conditions, *[condition for alternative in combination for condition in alternative]]
         for combination in product(*splits)
     ]
-    return Plan(branches=branches, exact=exact, notify=bool(notify_status))
+    return Plan(branches=branches, exact=exact, notify=bool(notify_status), wide=held_synced)
 
 
 # Reading ----------------------------------------------------------------------
@@ -684,7 +707,7 @@ def read_ids(db: Session, plan: Plan, *, need: int, below=None, above=None,
     found: list[int] = []
     examined = below
     budget = PAGE_SCAN_BUDGET if budget is None else budget
-    size = max(SCAN_WINDOW_MIN, need * 2)
+    size = SCAN_WINDOW_MAX if plan.wide else max(SCAN_WINDOW_MIN, need * 2)
     deadline = time.monotonic() + (PAGE_SCAN_SECONDS if seconds is None else seconds)
     while True:
         size = max(1, min(size, SCAN_WINDOW_MAX, budget))
@@ -777,7 +800,7 @@ def event_ids(db: Session, plan: Plan) -> tuple[list[int], bool]:
     """(IDs of matching punches Oracle has not confirmed, newest first, at most ``IDS_CAP``; whether there are more)."""
     unconfirmed = Plan(
         branches=[[*conditions, *not_confirmed()] for conditions in plan.branches],
-        exact=plan.exact, notify=plan.notify,
+        exact=plan.exact, notify=plan.notify, wide=plan.wide,
     )
     ids, _examined, complete = read_ids(
         db, unconfirmed, need=IDS_CAP + 1, budget=IDS_SCAN_BUDGET, seconds=IDS_SCAN_SECONDS,
