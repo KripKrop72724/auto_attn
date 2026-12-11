@@ -46,7 +46,10 @@ Design (see docs/checkin-notifications.md for the operator view):
   worker never overlaps a reclaim.
 * Old punches are never backfilled: no row means "not sent".
 
-The API key and full CNICs are never logged or stored in plain text.
+The API key is never logged, stored or shown. Full CNICs are never logged
+(log lines and audit rows carry the masked form) and are stored encrypted. A
+signed-in operator sees them in full: the pilot list shows each entry's CNIC,
+and a failure detail is kept as the service wrote it.
 """
 
 from __future__ import annotations
@@ -68,7 +71,7 @@ from sqlalchemy import and_, event as sa_event, func, inspect, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from zk_add.crypto import cnic_lookup, decrypt_cnic, encrypt_cnic, normalize_cnic
+from zk_add.crypto import cnic_lookup, decrypt_cnic, encrypt_cnic, format_cnic, normalize_cnic
 from zk_add.db import session_scope
 from zk_add.models import (
     AttendanceCheckinNotification as Notification,
@@ -117,7 +120,6 @@ CONTENT_VERIFIED_PATHS = frozenset(
 # it, so nothing reached the employee and a retry cannot duplicate a message.
 DECLINED_STATUSES = frozenset({401, 403, 408, 425, 429, 503})
 _HINT_KEY = "checkin_notify_delivered_cnic"
-_DIGITS = re.compile(r"\d{5,}")
 _SAFE_CATEGORY = re.compile(r"[^A-Z0-9_]")
 
 
@@ -135,6 +137,7 @@ def note_delivered_cnic(session: Session, attendance_event_id: int | None, cnic:
 
 
 def masked_last4(last4: str | None) -> str | None:
+    """The masked form, for log lines and audit rows only (no screen shows them)."""
     if not last4 or len(last4) != 4 or not last4.isdigit():
         return None
     return f"*****-****{last4[:3]}-{last4[3]}"
@@ -585,9 +588,14 @@ def claim_batch(limit: int | None = None, *, now: datetime | None = None) -> Cla
 
 
 def _safe_detail(value: object) -> str | None:
+    """What the service answered, for the pill on the punch.
+
+    Numbers stay as the service wrote them (a CNIC it names is not hidden
+    from the operator); only the API key is a secret here.
+    """
     if not isinstance(value, str) or not value.strip():
         return None
-    cleaned = _DIGITS.sub("#####", value.strip())
+    cleaned = value.strip()
     key = settings.checkin_notify_api_key
     if key:
         cleaned = cleaned.replace(key, "***")
@@ -1192,6 +1200,23 @@ def overview(session: Session) -> dict:
     return {**health(session), "last_24h": summary(session)}
 
 
+def _pilot_cnic_shown(item: dict) -> str | None:
+    """A pilot employee's CNIC in full; the stored mask for an older entry.
+
+    Entries saved before CNICs were shown kept only a lookup hash and a mask,
+    so their full CNIC cannot be recovered until they are added again.
+    """
+    encrypted = item.get("encrypted")
+    try:
+        cnic = normalize_cnic(decrypt_cnic(encrypted)) if isinstance(encrypted, str) else None
+    except Exception:
+        # A damaged entry must not fail the settings screen.
+        cnic = None
+    if cnic and cnic_lookup(cnic) == item.get("hash"):
+        return format_cnic(cnic)
+    return item.get("masked")
+
+
 def describe_control(session: Session) -> dict:
     control = ensure_control(session)
     url = settings.resolved_checkin_notify_url
@@ -1201,7 +1226,7 @@ def describe_control(session: Session) -> dict:
         "revision": control.revision,
         "pilot_zone_ids": list(control.pilot_zone_ids or []),
         "pilot_cnics": [
-            {"id": str(item.get("hash", ""))[:16], "masked": item.get("masked")}
+            {"id": str(item.get("hash", ""))[:16], "masked": _pilot_cnic_shown(item)}
             for item in (control.pilot_cnics or [])
             if isinstance(item, dict)
         ],
@@ -1251,6 +1276,7 @@ class CheckinNotifyError(ValueError):
 
 
 def _audit_view(control: CheckinNotifyControl) -> dict:
+    # Audit rows keep the masked form: never the stored ciphertext or a full CNIC.
     return {
         "mode": control.mode,
         "punch_policy": control.punch_policy,
@@ -1276,19 +1302,31 @@ def update_control(
         if zone not in zones:
             zones.append(zone)
     remove = set(body.remove_pilot_cnic_ids)
+    # Copies, so an entry changed below is saved as a change to the list.
     cnics = [
-        item for item in (control.pilot_cnics or [])
+        dict(item) for item in (control.pilot_cnics or [])
         if isinstance(item, dict) and str(item.get("hash", ""))[:16] not in remove
     ]
-    known = {item.get("hash") for item in cnics}
+    known = {item.get("hash"): item for item in cnics}
     for value in body.add_pilot_cnics:
         normalized = normalize_cnic(value)
         if normalized is None:
             raise CheckinNotifyError(422, "Each pilot CNIC must contain exactly 13 digits.")
         hashed = cnic_lookup(normalized)
         if hashed not in known:
-            cnics.append({"hash": hashed, "masked": masked_last4(normalized[-4:])})
-            known.add(hashed)
+            # The ciphertext lets the settings screen show this CNIC in full;
+            # the mask stays for the audit row.
+            entry = {
+                "hash": hashed,
+                "masked": masked_last4(normalized[-4:]),
+                "encrypted": encrypt_cnic(normalized),
+            }
+            cnics.append(entry)
+            known[hashed] = entry
+        elif _pilot_cnic_shown(known[hashed]) != format_cnic(normalized):
+            # An entry saved before CNICs were shown has no readable
+            # ciphertext: typing its CNIC again lets the screen show it in full.
+            known[hashed]["encrypted"] = encrypt_cnic(normalized)
     if len(cnics) > 200:
         raise CheckinNotifyError(422, "The pilot list can contain at most 200 CNICs.")
     before = _audit_view(control)

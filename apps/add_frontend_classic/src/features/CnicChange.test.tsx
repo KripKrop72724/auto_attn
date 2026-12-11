@@ -22,7 +22,7 @@ const response = (body: unknown, status = 200) => new Response(JSON.stringify(bo
 const job = (overrides: Record<string, unknown> = {}) => ({
   job_id: 'job-one', connector_id: 'connector-one', device_name: 'LF-ZONE-SWAT-01', terminal_serial: 'PGB1261300035',
   user: { user_key: 'user-one', user_id: '1034', display_name: 'Hamid Khan' },
-  old_cnic_masked: '*****-****567-8', new_cnic_masked: '*****-****567-1',
+  old_cnic_masked: '35202-1234567-8', new_cnic_masked: '35202-1234567-1',
   source: 'OPERATOR_EDIT', status: 'RUNNING', status_text: 'Correcting past attendance',
   detail_text: '120 of 212 punches corrected in Oracle.',
   decision: 'UPDATE', decided_by: 'StateHealthAdmin', decided_at: '2026-12-04T05:00:00Z', from_date: null,
@@ -49,7 +49,7 @@ const awaitingJob = (overrides: Record<string, unknown> = {}) => job({
   job_id: 'job-await', source: 'TERMINAL', status: 'AWAITING_DECISION', status_text: 'Waiting for your decision', detail_text: '',
   decision: 'PENDING', decided_by: null, decided_at: null, created_by: 'terminal', started_at: null, progress_percent: 0,
   user: { user_key: 'user-two', user_id: '2051', display_name: 'Sana Gul' },
-  old_cnic_masked: '*****-****111-2', new_cnic_masked: '*****-****333-4',
+  old_cnic_masked: '35202-1234111-2', new_cnic_masked: '35202-1234333-4',
   counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 },
   can: { decide: true, pause: false, resume: false, retry: false }, ...overrides,
 })
@@ -203,8 +203,8 @@ describe('CNIC change progress cards', () => {
     expect(listCalls(fetchMock, 'active')[0].searchParams.get('connector_id')).toBe('connector-one')
 
     const card = screen.getByRole('article', { name: 'Hamid Khan' })
-    expect(card.textContent).toContain('*****-****567-8')
-    expect(card.textContent).toContain('*****-****567-1')
+    expect(card.textContent).toContain('35202-1234567-8')
+    expect(card.textContent).toContain('35202-1234567-1')
     const bar = within(card).getByRole('progressbar')
     expect(bar.getAttribute('aria-valuenow')).toBe('58')
     expect(bar.getAttribute('aria-valuemin')).toBe('0')
@@ -449,10 +449,11 @@ describe('CNIC change progress cards', () => {
     expect(screen.queryByRole('article')).toBeNull()
   })
 
-  it('never shows a full CNIC that came back in an answer', async () => {
+  it('shows the full CNICs, and every text as the dashboard sent it', async () => {
     useFakeClock()
     stubApi({
       active: [job({
+        // 13 plain digits or already dashed: both are shown as 5-7-1.
         old_cnic_masked: '3520212345678', new_cnic_masked: '35202-1234567-1',
         detail_text: 'Moving 3520212345678 to 3520212345671.',
         user: { user_key: 'user-one', user_id: '1034', display_name: 'Hamid-3520212345678' },
@@ -461,12 +462,21 @@ describe('CNIC change progress cards', () => {
     })
     render(<CardsHarness />)
     await settle()
-    const shown = document.body.textContent || ''
-    expect(shown).toContain('*****-****567-8')
-    expect(shown).toContain('*****-****567-1')
-    expect(shown).not.toMatch(/\d{13}/)
-    expect(shown).not.toMatch(/\d{5}-\d{7}-\d/)
-    expect(document.body.innerHTML).not.toMatch(/\d{13}/)
+    const card = screen.getByRole('article', { name: 'Hamid-3520212345678' })
+    expect([...card.querySelectorAll('.cnic-change-pair code')].map((code) => code.textContent)).toEqual(['35202-1234567-8', '35202-1234567-1'])
+    expect(within(card).getByText('CNIC changed from 35202-1234567-8 to 35202-1234567-1')).toBeTruthy()
+    // Nothing is starred: not the CNICs, and not a number inside a name or a message.
+    expect(document.body.textContent).not.toContain('*')
+  })
+
+  it('shows stars only when an older dashboard still sends them, and says so when a CNIC is not known', async () => {
+    useFakeClock()
+    stubApi({ active: [job({ old_cnic_masked: '*****-****567-8', new_cnic_masked: '' })] })
+    render(<CardsHarness />)
+    await settle()
+    const card = screen.getByRole('article', { name: 'Hamid Khan' })
+    expect([...card.querySelectorAll('.cnic-change-pair code')].map((code) => code.textContent)).toEqual(['*****-****567-8', 'not known'])
+    expect(within(card).getByText('CNIC changed from *****-****567-8 to one that is not known')).toBeTruthy()
   })
 })
 
@@ -474,7 +484,7 @@ describe('CNIC changes section', () => {
   const older = finishedJob({
     job_id: 'job-old', source: 'MANUAL', created_at: '2026-11-20T06:00:00Z', created_by: 'Asad', finished_at: '2026-11-20T06:05:00Z',
     user: { user_key: 'user-three', user_id: '3077', display_name: 'Bilal Ahmed' },
-    old_cnic_masked: '*****-****222-3', new_cnic_masked: '*****-****444-5',
+    old_cnic_masked: '35202-1234222-3', new_cnic_masked: '35202-1234444-5',
   })
 
   it('lists the changes newest first with where each came from, its status and counts', async () => {
@@ -490,8 +500,8 @@ describe('CNIC changes section', () => {
 
     expect(rows[0].textContent).toContain('Changed on the machine')
     expect(rows[0].textContent).toContain('Needs your decision')
-    expect(rows[0].textContent).toContain('*****-****111-2')
-    expect(rows[0].textContent).toContain('*****-****333-4')
+    expect(rows[0].textContent).toContain('35202-1234111-2')
+    expect(rows[0].textContent).toContain('35202-1234333-4')
     expect(rows[1].textContent).toContain('Changed in the dashboard')
     expect(rows[1].textContent).toContain('StateHealthAdmin')
     expect(rows[1].textContent).toContain('Correcting')
@@ -681,30 +691,31 @@ describe('CNIC changes section', () => {
     await waitFor(() => expect(document.activeElement).toBe(document.querySelector('#cnic-change-row-job-far .cnic-change-row-head')))
   })
 
-  it('never shows a full CNIC that came back in an answer', async () => {
-    const leaky = finishedJob({
+  it('shows a CNIC inside a punch that needs a look exactly as the dashboard sent it', async () => {
+    const full = finishedJob({
       status: 'COMPLETED_WITH_ATTENTION', old_cnic_masked: '3520212345678', created_by: 'op-3520212345678',
       counts: { total: 2, updated: 1, already: 0, not_sent_yet: 0, attention: 1, remaining: 0 },
     })
     stubApi({
-      all: [leaky],
-      details: { 'job-one': { job: leaky, items: [{ event_time: '2026-03-03T04:14:00Z', punch: '3520212345678', state: 'NEEDS_REVIEW', code: 'OTHER_CNIC', text: 'Oracle holds 35202-1234567-9 for this punch.' }] } },
+      all: [full],
+      details: { 'job-one': { job: full, items: [{ event_time: '2026-03-03T04:14:00Z', punch: '3520212345678', state: 'NEEDS_REVIEW', code: 'OTHER_CNIC', text: 'Oracle holds 35202-1234567-9 for this punch.' }] } },
     })
     render(<SectionHarness />)
-    fireEvent.click(await screen.findByRole('button', { name: /Hamid Khan/, expanded: false }))
-    expect(await screen.findByText('Oracle holds *****-****567-9 for this punch.')).toBeTruthy()
-    expect(document.body.innerHTML).not.toMatch(/\d{13}/)
-    expect(document.body.textContent).not.toMatch(/\d{5}-\d{7}-\d/)
+    const row = await screen.findByRole('button', { name: /Hamid Khan.*CNIC changed from 35202-1234567-8 to 35202-1234567-1/, expanded: false })
+    fireEvent.click(row)
+    expect(await screen.findByText('Oracle holds 35202-1234567-9 for this punch.')).toBeTruthy()
+    expect(document.body.textContent).toContain('op-3520212345678')
+    expect(document.body.textContent).not.toContain('*')
   })
 })
 
 describe('Past CNICs dialog', () => {
-  const person = { user_key: 'user-one', user_id: '1034', display_name: 'Hamid Khan', cnic_masked: '*****-****567-1' }
+  const person = { user_key: 'user-one', user_id: '1034', display_name: 'Hamid Khan', cnic_masked: '35202-1234567-1' }
   const groups = {
-    current_cnic_masked: '*****-****567-1',
+    current_cnic_masked: '35202-1234567-1',
     rows: [
-      { group_token: 'token-old-a', cnic_masked: '*****-****567-8', count: 1212, first_at: '2026-03-03T04:10:00Z', last_at: '2026-11-28T11:00:00Z', display_name: 'Hamid Khan' },
-      { group_token: 'token-old-b', cnic_masked: '*****-****900-4', count: 1, first_at: '2025-01-09T04:10:00Z', last_at: '2025-01-09T04:10:00Z', display_name: 'Rashid Ali' },
+      { group_token: 'token-old-a', cnic_masked: '35202-1234567-8', count: 1212, first_at: '2026-03-03T04:10:00Z', last_at: '2026-11-28T11:00:00Z', display_name: 'Hamid Khan' },
+      { group_token: 'token-old-b', cnic_masked: '35202-1234900-4', count: 1, first_at: '2025-01-09T04:10:00Z', last_at: '2025-01-09T04:10:00Z', display_name: 'Rashid Ali' },
     ],
   }
   const pastApi = (list: unknown = groups, start?: () => Response) => stubApi({}, (path, init) => {
@@ -720,17 +731,18 @@ describe('Past CNICs dialog', () => {
     expect(screen.getByText('A CNIC listed here may belong to someone who used this user ID before. Leave those punches as they are.')).toBeTruthy()
     const items = await screen.findAllByRole('listitem')
     expect(items).toHaveLength(2)
-    expect(items[0].textContent).toContain('*****-****567-8')
+    expect(items[0].textContent).toContain('35202-1234567-8')
     expect(items[0].textContent).toContain('1,212 punches')
     expect(items[0].textContent).toContain('03-Mar-2026 to 28-Nov-2026')
     expect(items[0].textContent).toContain('Name on these punches: Hamid Khan')
     expect(items[1].textContent).toContain('1 punch')
     expect(items[1].textContent).toContain('09-Jan-2025')
     expect(items[1].textContent).toContain('Name on these punches: Rashid Ali')
-    // Each button is named by the last digits of its CNIC, never by a row of stars.
-    expect(within(items[1]).getByRole('button').getAttribute('aria-label')).toBe('Correct these punches: 1 punch under the CNIC ending 900-4')
-    expect(spoken(items[0])).toContain('CNIC ending 567-8')
-    expect(spoken(items[0])).not.toContain('*')
+    // Each button is named by its CNIC in full, and the number is read out as a CNIC.
+    expect(within(items[1]).getByRole('button').getAttribute('aria-label')).toBe('Correct these punches: 1 punch under CNIC 35202-1234900-4')
+    expect(spoken(items[0])).toContain('CNIC 35202-1234567-8')
+    expect(items[0].querySelector('code')?.getAttribute('aria-hidden')).toBeNull()
+    expect(items[0].textContent).not.toContain('*')
     expect(fetchMock.mock.calls.some(([input]) => String(input) === '/api/v2/devices/connector-one/users/user-one/past-cnics')).toBe(true)
   })
 
@@ -745,9 +757,10 @@ describe('Past CNICs dialog', () => {
     const dialog = screen.getByRole('dialog', { name: 'Correct 1,212 punches?' })
     // The step that moves a person's punches names the person.
     expect(dialog.textContent).toContain('Hamid Khan · User 1034 on LF-ZONE-SWAT-01')
-    expect(seen(dialog)).toContain('The 1,212 punches saved under *****-****567-8 move to this person’s current CNIC *****-****567-1, in the dashboard and in Oracle.')
-    // Read out by the last digits, not star by star.
-    expect(spoken(dialog)).toContain('The 1,212 punches saved under the CNIC ending 567-8 move to this person’s current CNIC ending 567-1, in the dashboard and in Oracle.')
+    const sentence = 'The 1,212 punches saved under CNIC 35202-1234567-8 move to this person’s current CNIC 35202-1234567-1, in the dashboard and in Oracle.'
+    expect(seen(dialog)).toContain(sentence)
+    // Read out exactly as drawn: both CNICs in full.
+    expect(spoken(dialog)).toContain(sentence)
     expect(dialog.textContent).toContain('HR’s attendance then picks them up for the current CNIC, like punches that arrived late.')
     expect(dialog.textContent).toContain('No punch is deleted, and no punch time is changed.')
     fireEvent.click(within(dialog).getByRole('button', { name: 'Correct 1,212 punches' }))
@@ -770,7 +783,7 @@ describe('Past CNICs dialog', () => {
     fireEvent.change(screen.getByLabelText(/Only punches from/), { target: { value: '2026-06-01' } })
     const dialog = screen.getByRole('dialog', { name: 'Correct punches from 01-Jun-2026?' })
     expect(dialog.textContent).not.toContain('1,212')
-    expect(seen(dialog)).toContain('The punches from 01-Jun-2026 saved under *****-****567-8 move to this person’s current CNIC *****-****567-1, in the dashboard and in Oracle. Older punches are left alone.')
+    expect(seen(dialog)).toContain('The punches from 01-Jun-2026 saved under CNIC 35202-1234567-8 move to this person’s current CNIC 35202-1234567-1, in the dashboard and in Oracle. Older punches are left alone.')
     fireEvent.click(within(dialog).getByRole('button', { name: 'Correct punches from 01-Jun-2026' }))
     await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(1))
     expect(posts(fetchMock, '/users/user-one/cnic-changes')[0].body).toMatchObject({ group_token: 'token-old-a', from_date: '2026-06-01' })
@@ -785,7 +798,7 @@ describe('Past CNICs dialog', () => {
     const dialog = screen.getByRole('dialog', { name: 'Correct 1 punch?' })
     // One punch is spoken of as one punch.
     expect(dialog.textContent).toContain('The name on this punch is Rashid Ali, not Hamid Khan. Go on only if it is the same person.')
-    expect(seen(dialog)).toContain('The 1 punch saved under *****-****900-4 moves to this person’s current CNIC *****-****567-1')
+    expect(seen(dialog)).toContain('The 1 punch saved under CNIC 35202-1234900-4 moves to this person’s current CNIC 35202-1234567-1')
     expect(dialog.textContent).toContain('HR’s attendance then picks it up for the current CNIC, like a punch that arrived late.')
     fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }))
     expect(screen.getByRole('dialog', { name: 'Past CNICs of Hamid Khan' })).toBeTruthy()
@@ -852,18 +865,18 @@ describe('Past CNICs dialog', () => {
   })
 
   it('shows an error, not "No older CNICs", when the list cannot be read', async () => {
-    pastApi({ groups_by_cnic: [{ group_token: 't', cnic_masked: '*****-****567-8', count: 4 }] })
+    pastApi({ groups_by_cnic: [{ group_token: 't', cnic_masked: '35202-1234567-8', count: 4 }] })
     render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={() => {}} />)
     expect((await screen.findByRole('alert')).textContent).toContain('The dashboard is busy right now. Try again in a moment.')
     expect(screen.queryByText('No older CNICs')).toBeNull()
   })
 
   it('reads the list the way the dashboard sends it: a bare list with a total for each CNIC', async () => {
-    pastApi([{ group_token: '1764830000.abc', cnic_masked: '*****-****567-8', total: 40, first_at: '2026-03-03T04:10:00Z', last_at: '2026-11-28T11:00:00Z', display_name: 'Hamid Khan' }])
+    pastApi([{ group_token: '1764830000.abc', cnic_masked: '35202-1234567-8', total: 40, first_at: '2026-03-03T04:10:00Z', last_at: '2026-11-28T11:00:00Z', display_name: 'Hamid Khan' }])
     render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={() => {}} />)
     const item = (await screen.findAllByRole('listitem'))[0]
     expect(item.textContent).toContain('40 punches')
-    expect(item.textContent).toContain('*****-****567-8')
+    expect(item.textContent).toContain('35202-1234567-8')
   })
 
   it('says so when no older CNIC is left, and retries a failed load', async () => {
@@ -879,13 +892,25 @@ describe('Past CNICs dialog', () => {
     expect(screen.getByText('Every punch of this person on this machine carries the current CNIC.')).toBeTruthy()
   })
 
-  it('never shows a full CNIC that came back in an answer', async () => {
+  it('shows an older CNIC in full however the dashboard wrote it, and the name on its punches as it is', async () => {
     pastApi({ rows: [{ group_token: 't', cnic_masked: '3520212345678', count: 4, first_at: '2026-03-03T04:10:00Z', last_at: '2026-03-04T04:10:00Z', display_name: 'Hamid-3520212345678' }] })
     render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={() => {}} />)
     const item = (await screen.findAllByRole('listitem'))[0]
-    expect(item.textContent).toContain('*****-****567-8')
-    fireEvent.click(within(item).getByRole('button', { name: /Correct these punches/ }))
-    expect(document.body.innerHTML).not.toMatch(/\d{13}/)
+    expect(item.querySelector('code')?.textContent).toBe('35202-1234567-8')
+    expect(item.textContent).toContain('Name on these punches: Hamid-3520212345678')
+    fireEvent.click(within(item).getByRole('button', { name: 'Correct these punches: 4 punches under CNIC 35202-1234567-8' }))
+    // No current CNIC came with this list: the person's own row gives it.
+    expect(document.body.textContent).toContain('The 4 punches saved under CNIC 35202-1234567-8 move to this person’s current CNIC 35202-1234567-1, in the dashboard and in Oracle.')
+    expect(document.body.textContent).not.toContain('*')
+  })
+
+  it('says "an older CNIC" when the dashboard could not name it', async () => {
+    pastApi({ rows: [{ group_token: 't', cnic_masked: '', count: 4, first_at: '2026-03-03T04:10:00Z', last_at: '2026-03-04T04:10:00Z', display_name: null }] })
+    render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={person} onClose={() => {}} onStarted={() => {}} />)
+    const item = (await screen.findAllByRole('listitem'))[0]
+    expect(item.querySelector('code')?.textContent).toBe('CNIC not known')
+    fireEvent.click(within(item).getByRole('button', { name: 'Correct these punches: 4 punches under an older CNIC' }))
+    expect(document.body.textContent).toContain('The 4 punches saved under the older CNIC move to this person’s current CNIC 35202-1234567-1, in the dashboard and in Oracle.')
   })
 })
 
@@ -904,15 +929,15 @@ describe('CNIC changes in the Users workspace', () => {
   } as unknown as Device
   const person: DeviceUser = {
     id: 1, user_key: 'user-one', uid: '7', user_id: '1034', display_name: 'Hamid Khan',
-    cnic_masked: '*****-****567-1', cnic_available: true, identity_complete: true,
+    cnic_masked: '35202-1234567-1', cnic_available: true, identity_complete: true,
     identity_conflict_code: null, identity_conflict_members: [], identity_conflict_resolved: false,
     identity_resolution_id: null, shift_worker: false, privilege: 0, present: true, lifecycle_state: 'ACTIVE',
-    row_version: 3, observed_at: '2026-12-04T04:00:00Z', machine_name_preview: 'Hamid Khan-*****-****567-1',
+    row_version: 3, observed_at: '2026-12-04T04:00:00Z', machine_name_preview: 'Hamid Khan-35202-1234567-1',
     current_command_state: null, read_only: false,
   }
   const workspaceRoutes = (rows: DeviceUser[] = [person], onStart?: (started: unknown) => void) => (path: string, init?: RequestInit) => {
     if (path.endsWith('/past-cnics')) {
-      return response({ rows: [{ group_token: 'token-old-a', cnic_masked: '*****-****567-8', count: 212, first_at: '2026-03-03T04:10:00Z', last_at: '2026-11-28T11:00:00Z', display_name: 'Hamid Khan' }] })
+      return response({ rows: [{ group_token: 'token-old-a', cnic_masked: '35202-1234567-8', count: 212, first_at: '2026-03-03T04:10:00Z', last_at: '2026-11-28T11:00:00Z', display_name: 'Hamid Khan' }] })
     }
     if (path.endsWith('/users/user-one/cnic-changes') && init?.method === 'POST') {
       const started = job({ source: 'MANUAL', status: 'QUEUED', status_text: 'Queued', detail_text: '212 punches are waiting to be corrected.', progress_percent: 0, counts: { total: 212, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 212 } })
@@ -1059,7 +1084,7 @@ describe('CNIC change cards: what each one shows', () => {
     expect(within(screen.getByRole('article', { name: 'Hamid Khan' })).getByText('Only punches from 01-Jun-2026')).toBeTruthy()
   })
 
-  it('reads as separate words and says the last digits of a CNIC, not its stars', async () => {
+  it('reads as separate words and says both CNICs in full, once', async () => {
     useFakeClock()
     stubApi({ active: [job()] })
     render(<CardsHarness />)
@@ -1067,9 +1092,10 @@ describe('CNIC change cards: what each one shows', () => {
     const card = screen.getByRole('article', { name: 'Hamid Khan' })
     // What a screen reader speaks and what copy and paste gives.
     expect(card.querySelector('.cnic-change-status')?.textContent).toBe('Correcting past attendance 120 of 212 punches corrected in Oracle.')
-    expect(within(card).getByText('CNIC changed from one ending 567-8 to one ending 567-1')).toBeTruthy()
+    expect(within(card).getByText('CNIC changed from 35202-1234567-8 to 35202-1234567-1')).toBeTruthy()
     const codes = [...card.querySelectorAll('.cnic-change-pair code')]
-    expect(codes.map((code) => code.textContent)).toEqual(['*****-****567-8', '*****-****567-1'])
+    expect(codes.map((code) => code.textContent)).toEqual(['35202-1234567-8', '35202-1234567-1'])
+    // The sentence above already says them; the drawn pair with its arrow is not read a second time.
     expect(codes.every((code) => code.getAttribute('aria-hidden') === 'true')).toBe(true)
   })
 
@@ -1384,10 +1410,10 @@ describe('CNIC changes section: staying true to the dashboard', () => {
     expect([...rows[1].querySelectorAll('.cnic-change-row-origin > *')].map((node) => node.textContent)).toEqual([
       'Changed in the dashboard', expect.any(String), 'StateHealthAdmin',
     ])
-    // The row is named by the last digits of the CNICs, not by their stars.
+    // The row is named by the CNICs in full.
     const name = rows[1].querySelector('.cnic-change-row-head')?.getAttribute('aria-label')
     expect(name).toBeNull()
-    expect(screen.getByRole('button', { name: /Hamid Khan.*CNIC changed from one ending 567-8 to one ending 567-1.*Waiting for Oracle/ })).toBe(rows[1].querySelector('.cnic-change-row-head'))
+    expect(screen.getByRole('button', { name: /Hamid Khan.*CNIC changed from 35202-1234567-8 to 35202-1234567-1.*Waiting for Oracle/ })).toBe(rows[1].querySelector('.cnic-change-row-head'))
     expect(screen.queryByRole('button', { name: /\*{3}/ })).toBeNull()
     fireEvent.click(within(rows[4]).getByRole('button', { expanded: false }))
     expect(within(rows[4]).getByText('A newer CNIC change for this person replaced this one.')).toBeTruthy()
@@ -1808,7 +1834,7 @@ describe('CNIC changes: agreeing with what the dashboard sends', () => {
     const kept = awaitingJob({
       job_id: 'job-kept', source: 'OPERATOR_EDIT', status: 'KEPT', status_text: 'Past attendance left as it is',
       detail_text: 'Past attendance stays under the old CNIC.', decision: 'KEEP', decided_by: 'StateHealthAdmin', decided_at: at,
-      old_cnic_masked: '*****-****333-4', new_cnic_masked: '*****-****555-6',
+      old_cnic_masked: '35202-1234333-4', new_cnic_masked: '35202-1234555-6',
       created_at: at, created_by: 'StateHealthAdmin', finished_at: at, updated_at: at, can: settled,
     })
     state.active = []
@@ -1822,8 +1848,8 @@ describe('CNIC changes: agreeing with what the dashboard sends', () => {
     expect(cards).toHaveLength(1)
     expect(within(cards[0]).getByText('CNIC change finished')).toBeTruthy()
     expect(within(cards[0]).getByText(/^Past attendance was left as it is\./)).toBeTruthy()
-    expect(seen(cards[0])).toContain('*****-****333-4')
-    expect(seen(cards[0])).toContain('*****-****555-6')
+    expect(seen(cards[0])).toContain('35202-1234333-4')
+    expect(seen(cards[0])).toContain('35202-1234555-6')
     expect(screen.queryByText('A newer CNIC change for this person replaced this one.')).toBeNull()
     // Dismissed: the replaced change is not brought up in its place.
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss the finished change for Sana Gul' }))
@@ -1844,7 +1870,7 @@ describe('CNIC changes: agreeing with what the dashboard sends', () => {
     const taking = job({
       job_id: 'job-new', status: 'QUEUED', status_text: 'Waiting to start', detail_text: '', progress_percent: 0,
       user: { user_key: 'user-two', user_id: '2051', display_name: 'Sana Gul' },
-      old_cnic_masked: '*****-****333-4', new_cnic_masked: '*****-****555-6', created_at: at, started_at: null, updated_at: at,
+      old_cnic_masked: '35202-1234333-4', new_cnic_masked: '35202-1234555-6', created_at: at, started_at: null, updated_at: at,
       counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 },
     })
     state.active = [taking]

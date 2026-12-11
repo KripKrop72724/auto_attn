@@ -28,7 +28,7 @@ from zk_add.crypto import (
     decrypt_text,
     encrypt_json,
     encrypt_text,
-    mask_cnic,
+    format_cnic,
     normalize_cnic,
 )
 from zk_add.identity import parse_machine_name
@@ -1508,7 +1508,7 @@ def _decision_metadata(decision, job, item):
                 if cnic:
                     approved_identity = {
                         "display_name": name if isinstance(name, str) else None,
-                        "cnic_masked": mask_cnic(cnic),
+                        "cnic_masked": format_cnic(cnic),
                     }
         except Exception:
             pass

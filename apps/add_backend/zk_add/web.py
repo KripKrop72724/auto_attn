@@ -49,6 +49,7 @@ from zk_add import people_read
 from zk_add import public_status
 from zk_add import source_newest_slot as newest_slot
 from zk_add.attendance_cnic_link import cnic_not_linked_expression, unknown_synced_cnic_expression
+from zk_add.attendance_release_safety import safe_cnic
 # Read-side page helpers (UI/UX revamp): status groups, totals, plain words, names.
 from zk_add import attendance_groups
 from zk_add import attendance_summary
@@ -78,7 +79,7 @@ from zk_add.queue_evidence import (
 )
 from zk_add.models import QueueEvidence
 from zk_add.crypto import decrypt_json
-from zk_add.crypto import cnic_lookup, decrypt_cnic, decrypt_text, mask_cnic, normalize_cnic
+from zk_add.crypto import cnic_lookup, decrypt_cnic, decrypt_text, format_cnic, normalize_cnic
 from zk_add.identity_conflicts import (
     build_identity_conflict_report,
     create_same_employee_resolution,
@@ -438,6 +439,10 @@ async def security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "same-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    # List answers carry full CNICs, so no browser or proxy may keep a copy.
+    # An endpoint that already chose its own caching rule keeps it.
+    if request.url.path.startswith("/api/") and "cache-control" not in response.headers:
+        response.headers["Cache-Control"] = "no-store"
     if settings.admin_cookie_secure:
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
@@ -3263,7 +3268,7 @@ def search_people(
     body: PeopleSearchRequest,
     auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
 ):
-    """Find a person on any device. A CNIC is matched by its lookup hash and never returned."""
+    """Find a person on any device. A CNIC is matched by its lookup hash; rows show it in full."""
     db, _context = auth
     text = body.q.strip()
     digits = re.sub(r"[\s-]", "", text)
@@ -4282,7 +4287,6 @@ def _identity_release_safety(
         auto_release_preview,
         database_guard_state,
         other_cnics_masked,
-        safe_cnic,
         single_event_identity,
         time_refusal,
     )
@@ -4342,8 +4346,8 @@ def _identity_release_safety(
         "punch_time_cnic": {
             "state": punch.state,
             # The single other CNIC at or near the punch (DIFFERS, or today's
-            # own record that ended just before it for CHANGED_NEAR_PUNCH), masked.
-            "cnic_masked": mask_cnic(punch.cnic) if other_cnic and punch.cnic else None,
+            # own record that ended just before it for CHANGED_NEAR_PUNCH), in full.
+            "cnic_masked": format_cnic(punch.cnic) if other_cnic and punch.cnic else None,
             "display_name": punch.display_name if other_cnic else None,
             "basis": punch.basis if other_cnic else None,
             "record_position": punch.position,
@@ -4355,7 +4359,7 @@ def _identity_release_safety(
             "evidence_signals": sorted(punch.signals),
             "uid_matches_current": punch.uid_matches_current,
         },
-        "current_cnic_masked": mask_cnic(current_cnic),
+        "current_cnic_masked": format_cnic(current_cnic),
         "punch_time_cnic_matches_current": punch.state == "MATCHES_CURRENT",
         "hints": [{"code": code, "message": IDENTITY_RELEASE_HINTS[code]} for code in codes],
     }
@@ -5553,7 +5557,7 @@ def persist_device_logs(
     db.commit()
     for item in body.logs[-min(count, 50):]:
         # Browsers only learn that a device logged something; they read the
-        # stored, redacted row through /logs or /activity.
+        # stored row (secrets removed from its context) through /logs or /activity.
         events.append(("log", log_event(connector, item.level, item.code)))
     response = {"ok": True, "accepted": count}
 
@@ -6138,7 +6142,8 @@ def persist_envelope(connector_pk: int, envelope: Envelope) -> EnvelopeOutcome |
                 device_time=envelope.sent_at,
             )
             ingest_logs(db, connector=connector, logs=[log])
-            # Never republish the device's unredacted message or context.
+            # Never republish the device's message or context: the event
+            # names the device and the code only.
             event_payload = log_event(connector, log.level, log.code)
         elif envelope.type == "user_snapshot":
             snapshot = UserSnapshotRequest.model_validate(envelope.payload)
@@ -6732,19 +6737,23 @@ def serialize_user(
 
     from zk_add.identity import suspect_cnic_name
 
-    cnic = decrypt_cnic(row.cnic_encrypted)
+    # A damaged saved CNIC reads as "no CNIC" instead of failing the whole list.
+    cnic = safe_cnic(row.cnic_encrypted)
+    # The name exactly as the terminal holds it, CNIC included.
     machine_name = decrypt_text(row.machine_name_encrypted) or ""
     # Never parsed or used: an operator confirms the CNIC with HR first.
     suspect = None if cnic else suspect_cnic_name(machine_name)
-    if cnic and machine_name:
-        machine_name = machine_name.replace(cnic, mask_cnic(cnic) or "[CNIC]")
     return {
         "id": row.id,
         "user_key": row.user_key,
         "uid": row.uid,
         "user_id": row.user_id,
         "display_name": row.display_name,
-        "cnic_masked": mask_cnic(cnic),
+        # Both are the full CNIC. "cnic_masked" keeps its old name so every
+        # screen that prints it shows the number as written (36602-2369253-9);
+        # "cnic" is the 13 plain digits for the terminal-name preview.
+        "cnic_masked": format_cnic(cnic),
+        "cnic": cnic,
         "cnic_available": bool(cnic),
         "identity_complete": bool(
             cnic
@@ -6801,11 +6810,9 @@ def serialize_attendance(
     *,
     source_connector: Connector | None = None,
 ) -> dict:
-    try:
-        cnic_masked = mask_cnic(decrypt_cnic(row.cnic_encrypted))
-    except Exception:
-        # A damaged saved identity must remain visible for manual review.
-        cnic_masked = None
+    # A damaged saved identity must remain visible for manual review, so an
+    # unreadable CNIC is shown as none instead of failing the row.
+    cnic = safe_cnic(row.cnic_encrypted)
     raw_provenance = (row.raw_event or {}).get("terminal_provenance")
     if row.device_serial and raw_provenance == "VERIFIED_SOURCE_REPLAY":
         provenance_state = "VERIFIED_SOURCE_REPLAY"
@@ -6846,7 +6853,9 @@ def serialize_attendance(
         "uid": row.uid,
         "user_id": row.user_id,
         "display_name": row.display_name,
-        "cnic_masked": cnic_masked,
+        # The CNIC saved with the punch, in full: as written and as 13 digits.
+        "cnic_masked": format_cnic(cnic),
+        "cnic": cnic,
         "device_event_time": row.device_event_time,
         "captured_at": row.captured_at,
         "received_at": row.received_at,

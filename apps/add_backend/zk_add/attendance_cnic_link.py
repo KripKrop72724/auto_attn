@@ -1,4 +1,4 @@
-"""Ledger classification for punches without a saved or unique synced CNIC."""
+"""Ledger classification for punches without a saved CNIC: is one known from the synced user?"""
 
 from sqlalchemy import and_, func, or_, select
 
@@ -55,19 +55,39 @@ def cnic_not_linked_expression():
     return and_(saved_cnic_missing, or_(user_count != 1, ~synced_cnic))
 
 
-def unknown_synced_cnic_expression():
-    """Held punches the ledger shows as "Unknown identity · CNIC on synced user".
+def synced_cnic_available_expression():
+    """Punches the ledger labels "CNIC on synced user", whatever their delivery status.
 
-    No name or CNIC was saved with the punch, Oracle has not confirmed it, and
-    exactly one active terminal user holds this user ID with a CNIC. Whether
-    that CNIC may be sent is still decided per punch by the direct send checks.
+    No CNIC was saved with the punch and exactly one active terminal user holds
+    this user ID with a CNIC. The exact complement of ``cnic_not_linked_expression``
+    among punches without a saved CNIC.
+    """
+    saved_cnic_missing, user_count, synced_cnic = _linkage()
+    return and_(saved_cnic_missing, user_count == 1, synced_cnic)
+
+
+def held_synced_cnic_expression():
+    """Held punches whose CNIC is known only from the synced terminal user.
+
+    Oracle has not confirmed the punch, no CNIC was saved with it, and exactly
+    one active terminal user holds this user ID with a CNIC. A name saved with
+    the punch does not matter: a terminal user whose CNIC was added (or typed
+    correctly) only later leaves named punches held, and they are released the
+    same way as unnamed ones. Whether that CNIC may be sent is still decided
+    per punch by the direct send checks, which compare the saved name with
+    today's user.
     """
     saved_cnic_missing, user_count, synced_cnic = _linkage()
     return and_(
         AttendanceEvent.ords_status.in_(UNKNOWN_SYNCED_HELD_STATUSES),
         AttendanceEvent.oracle_confirmed_at.is_(None),
-        or_(AttendanceEvent.display_name.is_(None), AttendanceEvent.display_name == ""),
         saved_cnic_missing,
         user_count == 1,
         synced_cnic,
     )
+
+
+# The name the list filter (``unknown_synced_cnic``), the one-click release and
+# the automatic release were written against. Until 11 Dec 2026 it also
+# required an empty saved name, which hid every named punch from all three.
+unknown_synced_cnic_expression = held_synced_cnic_expression

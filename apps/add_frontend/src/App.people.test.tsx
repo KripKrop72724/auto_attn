@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import App, {
   buildMachinePreview,
@@ -15,19 +15,26 @@ import { api } from './api'
 import { personProblems } from './words/people'
 import type { Device, DeviceUser, Overview } from './types'
 import {
-  conflictedUser, deliveryAlert, device, fetchStub, fullCnic, maskedCnic, response, selectUserTerminal, useDashboardStubs, user, appReady, openMenuPage,
+  conflictedUser, deliveryAlert, device, fetchStub, fullCnic, response, shownCnic, selectUserTerminal, useDashboardStubs, user, appReady, openMenuPage,
 } from './test/renderApp'
 
 describe('State Life ADD interface · People', () => {
   useDashboardStubs(() => Promise.all([import('./features/Home'), import('./features/UsersWorkspace')]))
 
-  it('renders only masked CNIC in the selected-terminal users workspace', async () => {
+  it('shows the full CNIC of each person on the chosen machine', async () => {
     render(<App />)
     await appReady()
     openMenuPage('People')
     await selectUserTerminal()
-    expect(await screen.findByText(maskedCnic)).toBeTruthy()
-    expect(document.body.textContent).not.toContain(fullCnic)
+    expect(await screen.findByText(shownCnic)).toBeTruthy()
+    // No stars and no "ending in": the whole number is on the page.
+    expect(document.body.textContent).not.toMatch(/\*{3}|CNIC ending/)
+    fireEvent.click(screen.getByRole('button', { name: 'Ayesha Fatima' }))
+    const sheet = await screen.findByRole('dialog', { name: 'Ayesha Fatima' })
+    expect(within(sheet).getByText(`CNIC ${shownCnic}`)).toBeTruthy()
+    // The name on the machine is the exact one: the 13 digits, no dashes.
+    expect(within(sheet).getByText(`Ayesha-${fullCnic}`)).toBeTruthy()
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Close' }))
     expect(screen.getByRole('button', { name: /edit ayesha fatima/i })).toBeTruthy()
     fireEvent.click(screen.getByLabelText(/more for ayesha fatima/i))
     expect(screen.getByRole('button', { name: /remove ayesha fatima/i })).toBeTruthy()
@@ -43,12 +50,15 @@ describe('State Life ADD interface · People', () => {
     expect(warning.closest('article')?.classList.contains('identity-conflict')).toBe(true)
     expect(warning.closest('article')?.getAttribute('data-pattern')).toBe('blocked')
     expect(screen.getByRole('tab', { name: /same cnic/i })).toBeTruthy()
-    expect(document.body.textContent).not.toContain(fullCnic)
+    expect(document.body.textContent).toContain(shownCnic)
     expect(document.body.textContent).not.toMatch(/UID 8/)
     expect(personProblems(conflictedUser).map((chip) => chip.label)).toContain('Same CNIC as 1008')
     fireEvent.click(screen.getByRole('tab', { name: /same cnic/i }))
+    // The group card and the decision dialog both name the shared CNIC in full.
+    expect(await screen.findByText(`CNIC ${shownCnic}`)).toBeTruthy()
     fireEvent.click(await screen.findByRole('button', { name: /yes, same person/i }))
     expect(await screen.findByRole('heading', { name: /are these the same person/i })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: `CNIC ${shownCnic}` })).toBeTruthy()
     expect(screen.getByText(/nothing on the machine changes/i)).toBeTruthy()
     expect(screen.getByLabelText(/to confirm, type exactly: same employee/i)).toBeTruthy()
     expect(screen.getByLabelText(/your password/i)).toBeTruthy()

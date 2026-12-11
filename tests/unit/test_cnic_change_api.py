@@ -41,7 +41,7 @@ from test_cnic_change import (
 from test_device_health import admin_client
 from zk_add import cnic_change as cc
 from zk_add import cnic_change_api
-from zk_add.crypto import cnic_lookup, decrypt_json, mask_cnic
+from zk_add.crypto import cnic_lookup, decrypt_json, format_cnic, mask_cnic
 from zk_add.models import AuditEvent, CnicChangeItem as Item, CnicChangeJob as Job, DeviceCommand
 from zk_add.security import hash_admin_password
 from zk_add.service import apply_command_update
@@ -279,7 +279,9 @@ def test_the_preview_counts_the_punches_and_asks_oracle(api):
     assert response.status_code == 200, response.text
     body = response.json()
     assert set(body) == PREVIEW_KEYS
-    assert body["current_cnic_masked"] == mask_cnic(A) and body["new_cnic_masked"] == mask_cnic(B)
+    # Both CNICs are shown in full, as written.
+    assert body["current_cnic_masked"] == format_cnic(A) == "35202-1111111-1"
+    assert body["new_cnic_masked"] == format_cnic(B)
     assert body["punches"] == {
         "total": 3, "in_oracle": 2,
         "first_at": "2026-10-01T04:00:00+00:00", "last_at": "2026-12-01T04:00:00+00:00",
@@ -296,7 +298,8 @@ def test_the_preview_counts_the_punches_and_asks_oracle(api):
     assert headers["x-api-password"] == PASSWORD
     # Nothing was changed, and nothing was told to the browsers.
     assert job_count(api.db) == 0 and not api.published
-    for secret in (A, B, cnic_lookup(A), cnic_lookup(B), PASSWORD):
+    # Never a lookup hash or the Oracle password.
+    for secret in (cnic_lookup(A), cnic_lookup(B), PASSWORD):
         assert secret not in response.text
 
 
@@ -305,7 +308,7 @@ def test_the_preview_shows_the_change_that_is_still_under_way(api):
     user = user_of(api.db, connector)
     body = preview(api, connector, user, C).json()
     assert set(body["active_job"]) == JOB_KEYS and body["active_job"]["job_id"] == job.job_id
-    assert body["current_cnic_masked"] == mask_cnic(B)
+    assert body["current_cnic_masked"] == format_cnic(B)
     assert body["punches"]["total"] == 0  # The punches are still under the CNIC before this one.
 
 
@@ -379,7 +382,11 @@ def test_the_preview_still_answers_when_oracle_cannot_be_asked(api, monkeypatch,
     assert set(body) == PREVIEW_KEYS and body["punches"]["total"] == 3
     assert body["new_cnic_in_hr"] is None and body["old_cnic_in_hr"] is None
     assert body["oracle_ready"] is ready
-    assert A not in response.text and B not in response.text
+    # The dashboard's own CNICs are shown in full even when Oracle cannot be
+    # asked; Oracle's error text (which names A in plain digits) is not passed on.
+    assert body["current_cnic_masked"] == format_cnic(A)
+    assert body["new_cnic_masked"] == format_cnic(B)
+    assert A not in response.text
     if fault in {"switched-off", "not-configured"}:
         assert not oracle.requests
 
@@ -545,14 +552,16 @@ def test_the_operator_decides_to_correct_past_attendance(api):
     assert set(response.json()) == {"job"} and set(shown) == JOB_KEYS
     assert (shown["status"], shown["decision"], shown["decided_by"]) == ("QUEUED", "UPDATE", ADMIN)
     assert shown["from_date"] == "2026-01-01" and shown["can"]["decide"] is False
-    assert shown["old_cnic_masked"] == mask_cnic(A) and shown["new_cnic_masked"] == mask_cnic(B)
+    assert shown["old_cnic_masked"] == format_cnic(A) and shown["new_cnic_masked"] == format_cnic(B)
     assert api.published == [
         ("cnic_change", {"job_id": job.job_id, "status": "QUEUED", "connector_id": connector.connector_id})
     ]
     audit = audit_rows(api.db, "CNIC_CHANGE_DECIDED")
     assert len(audit) == 1 and audit[0].actor == ADMIN and audit[0].request_id == key("decision")
     assert audit[0].ip_address and audit[0].after["decision"] == "UPDATE"
+    # The audit row keeps the masked form: never the CNIC in digits or as written.
     assert audit[0].after["old_cnic"] == mask_cnic(A) and A not in json.dumps(audit[0].after)
+    assert format_cnic(A) not in json.dumps(audit[0].after)
     # The same request again: the same answer, nothing done twice.
     again = act(api, job, "decision", action="UPDATE", from_date="2026-01-01")
     assert again.status_code == 200 and again.json()["job"]["status"] == "QUEUED"
@@ -800,7 +809,9 @@ def test_the_list_filters_and_pages_newest_first(api):
         assert answer["message"] == "This page is not available."
     assert api.client.get(ROOT, params={"cursor": "2147483647"}).status_code == 200
     text = api.client.get(ROOT).text
-    assert all(secret not in text for secret in (A, B, cnic_lookup(A), cnic_lookup(B)))
+    # The list shows each change's CNICs in full; a lookup hash is never sent.
+    assert format_cnic(A) in text and format_cnic(B) in text and "*****" not in text
+    assert all(secret not in text for secret in (cnic_lookup(A), cnic_lookup(B)))
 
 
 def test_the_summary_counts_and_says_whether_oracle_is_ready(api, monkeypatch):
@@ -876,7 +887,10 @@ def test_one_change_with_its_punches_that_need_a_look(api):
     assert reopened.json()["job"]["status"] == "RUNNING" and reopened.json()["job"]["counts"]["remaining"] == 3
     drain(api.oracle)
     assert api.client.get(f"{ROOT}/{job.job_id}").json()["job"]["status"] == "COMPLETED"
-    for secret in (A, B, D, cnic_lookup(A), cnic_lookup(B)):
+    # The card shows its CNICs in full; a lookup hash is never sent.
+    assert body["job"]["old_cnic_masked"] == format_cnic(A)
+    assert body["job"]["new_cnic_masked"] == format_cnic(B)
+    for secret in (cnic_lookup(A), cnic_lookup(B)):
         assert secret not in response.text
 
 
@@ -914,11 +928,15 @@ def test_past_cnics_and_a_change_started_by_hand(api):
     response = api.client.get(f"{user_url(connector, user)}/past-cnics")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body) == {"current_cnic_masked", "rows"} and body["current_cnic_masked"] == mask_cnic(C)
-    assert [(row["cnic_masked"], row["total"]) for row in body["rows"]] == [(mask_cnic(A), 3), (mask_cnic(B), 1)]
+    assert set(body) == {"current_cnic_masked", "rows"}
+    assert body["current_cnic_masked"] == format_cnic(C)
+    assert [(row["cnic_masked"], row["total"]) for row in body["rows"]] == [
+        (format_cnic(A), 3), (format_cnic(B), 1),
+    ]
     assert set(body["rows"][0]) == {"cnic_masked", "total", "first_at", "last_at", "display_name", "group_token"}
     assert body["rows"][0]["first_at"] == "2026-09-01T04:00:00+00:00"
-    for secret in (A, B, C, cnic_lookup(A), cnic_lookup(B), cnic_lookup(C)):
+    # The CNICs are shown as written; a lookup hash is never sent.
+    for secret in (cnic_lookup(A), cnic_lookup(B), cnic_lookup(C)):
         assert secret not in response.text
     token = body["rows"][0]["group_token"]
     started = start_by_hand(api, connector, user, token, from_date="2026-09-02")
@@ -927,7 +945,7 @@ def test_past_cnics_and_a_change_started_by_hand(api):
     assert set(started.json()) == {"job"} and set(shown) == JOB_KEYS
     assert (shown["source"], shown["status"], shown["decision"]) == ("MANUAL", "QUEUED", "UPDATE")
     assert shown["from_date"] == "2026-09-02" and shown["created_by"] == ADMIN
-    assert shown["old_cnic_masked"] == mask_cnic(A) and shown["new_cnic_masked"] == mask_cnic(C)
+    assert shown["old_cnic_masked"] == format_cnic(A) and shown["new_cnic_masked"] == format_cnic(C)
     assert api.published == [
         ("cnic_change", {"job_id": shown["job_id"], "status": "QUEUED", "connector_id": connector.connector_id})
     ]
@@ -941,7 +959,9 @@ def test_past_cnics_and_a_change_started_by_hand(api):
     done = api.client.get(f"{ROOT}/{shown['job_id']}").json()["job"]
     assert done["status"] == "COMPLETED" and done["counts"]["updated"] == 2  # From 2 Sep (Pakistan) on.
     left = api.client.get(f"{user_url(connector, user)}/past-cnics").json()["rows"]
-    assert [(row["cnic_masked"], row["total"]) for row in left] == [(mask_cnic(A), 1), (mask_cnic(B), 1)]
+    assert [(row["cnic_masked"], row["total"]) for row in left] == [
+        (format_cnic(A), 1), (format_cnic(B), 1),
+    ]
     # A repeat of the first request after the end answers that same change.
     late = start_by_hand(api, connector, user, token, from_date="2026-09-02")
     assert late.json()["job"]["job_id"] == shown["job_id"] and job_count(api.db) == 1
@@ -993,7 +1013,7 @@ def test_an_older_cnic_cannot_be_corrected_by_hand_while_a_change_waits_for_a_de
     rows = api.client.get(f"{user_url(connector, user)}/past-cnics").json()["rows"]
     tokens = {row["cnic_masked"]: row["group_token"] for row in rows}
     answer = refused(
-        start_by_hand(api, connector, user, tokens[mask_cnic(D)], "other-cnic"), 409,
+        start_by_hand(api, connector, user, tokens[format_cnic(D)], "other-cnic"), 409,
         "CNIC_CHANGE_DECIDE_FIRST",
     )
     assert answer["message"] == (
@@ -1001,11 +1021,11 @@ def test_an_older_cnic_cannot_be_corrected_by_hand_while_a_change_waits_for_a_de
     )
     assert job_count(api.db) == 1 and saved(api, job).status == "AWAITING_DECISION"
     # The CNIC of the waiting change itself is its decision, as before.
-    assert start_by_hand(api, connector, user, tokens[mask_cnic(A)], "same-cnic").status_code == 200
+    assert start_by_hand(api, connector, user, tokens[format_cnic(A)], "same-cnic").status_code == 200
     assert job_count(api.db) == 1 and saved(api, job).status == "QUEUED"
     # A start date from long ago is refused in plain words.
     refused(
-        start_by_hand(api, connector, user, tokens[mask_cnic(D)], "long-ago", from_date="0001-01-01"),
+        start_by_hand(api, connector, user, tokens[format_cnic(D)], "long-ago", from_date="0001-01-01"),
         422, "CNIC_CHANGE_INVALID_DATE",
     )
 
@@ -1077,7 +1097,7 @@ def test_a_recorded_change_is_told_to_the_browsers_only_after_it_is_saved(api, m
 # --------------------------------------------------------------------------
 
 
-def test_no_answer_carries_a_full_cnic(api):
+def test_every_answer_shows_cnics_in_full_and_audit_rows_and_events_do_not(api):
     connector, user, _other_user, _old, _older = person_with_older_cnics(api)
     api.oracle.hr.update({A, C})
     texts = [preview(api, connector, user, D).text]
@@ -1097,12 +1117,26 @@ def test_no_answer_carries_a_full_cnic(api):
     ]
     assert api.db.scalar(select(func.count(Item.id))) == 3
     everything = "\n".join(texts)
-    for secret in (A, B, C, D, PASSWORD, cnic_lookup(A), cnic_lookup(B), cnic_lookup(C), cnic_lookup(D)):
+    # Never the Oracle password or a lookup hash.
+    for secret in (PASSWORD, cnic_lookup(A), cnic_lookup(B), cnic_lookup(C), cnic_lookup(D)):
         assert secret not in everything
-    assert mask_cnic(A) in everything and mask_cnic(C) in everything
+    # The answers an operator reads show every CNIC in full, as written.
+    answers = "\n".join(texts[:-1])
+    for cnic in (A, B, C, D):
+        assert format_cnic(cnic) in answers
+    assert "*****" not in answers
+    # The browser events name the change only: no CNIC in any form.
+    events = texts[-1]
+    for cnic in (A, B, C, D):
+        assert cnic not in events and format_cnic(cnic) not in events
+        assert mask_cnic(cnic) not in events
+    # Audit rows keep the masked form.
     audit_text = json.dumps([
         [row.actor, row.action, row.target_id, row.request_id, row.before, row.after]
         for row in api.db.scalars(select(AuditEvent))
     ], default=str)
     for secret in (A, B, C, D, PASSWORD):
         assert secret not in audit_text
+    for cnic in (A, B, C, D):
+        assert format_cnic(cnic) not in audit_text
+    assert mask_cnic(A) in audit_text and mask_cnic(C) in audit_text

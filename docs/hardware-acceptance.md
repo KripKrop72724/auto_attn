@@ -39,7 +39,7 @@ Before any mutation, prove:
 - user-record size is observed consistently and snapshot is complete;
 - user and attendance counts match the machine;
 - ZKT time and sampled-at time update in ADD;
-- filtered attendance and masked user data render correctly;
+- filtered attendance and user data (CNIC shown in full) render correctly;
 - live logs continue without browser refresh;
 - idle connection attempts remain bounded—no rapid connect/disconnect cycle.
 
@@ -50,8 +50,8 @@ or partial profile must remain visibly read-only.
 
 Record attendance count `A0`. Using a synthetic device user ID and valid test CNIC:
 
-1. Create a regular user from ADD and verify exact name preview, UID/user-ID, privilege `0`, CNIC
-   mask, and row version after the ESP reread.
+1. Create a regular user from ADD and verify exact name preview, UID/user-ID, privilege `0`, CNIC,
+   and row version after the ESP reread.
 2. Edit name, CNIC, and shift-worker state; verify the terminal and refreshed ADD snapshot agree.
 3. Repeat the same idempotency key/replay command; verify no duplicate user and one terminal write.
 4. Attempt a stale row-version update; require a safe conflict and zero terminal change.
@@ -118,8 +118,9 @@ that a UID/fingerprint mismatch is quarantined rather than reassigned.
 ## Final evidence and sign-off
 
 Retain commit SHA, firmware version/hash, ESP MAC, eFuse purpose result, ZKT serial/profile,
-provisioning readback result, ADD connector ID, command IDs, pre/post counts, screenshots with masked
-PII, bounded serial logs, outage timeline, and 24-hour observation metrics.
+provisioning readback result, ADD connector ID, command IDs, pre/post counts, screenshots (the
+dashboard shows CNICs in full: use the synthetic test user, or cover a real CNIC before filing),
+bounded serial logs, outage timeline, and 24-hour observation metrics.
 
 The firmware version shown in ADD must exactly match the ESP-IDF boot descriptor. A build that boots
 one version but reports another through heartbeat/onboarding does not pass.

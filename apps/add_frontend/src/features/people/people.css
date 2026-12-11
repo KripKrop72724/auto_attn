@@ -92,6 +92,9 @@
 .people-member-list { margin: var(--space-1) 0; padding-left: var(--space-5); }
 .people-member-list.is-scroll { max-height: 200px; overflow: auto; padding: var(--space-2) var(--space-2) var(--space-2) var(--space-6); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .people-cnic-count { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--text-secondary); }
+.people-current-cnic { color: var(--text-secondary); font-weight: 400; font-variant-numeric: tabular-nums; }
+/* The CNIC box has a line under it; the name box beside it keeps its own height instead of stretching to match. */
+.people-person-dialog .form-grid label { align-content: start; }
 .people-name-preview small { display: inline-flex; align-items: center; gap: var(--space-1); }
 .people-more-options { padding: var(--space-2) 0; }
 .people-more-options summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 600; }

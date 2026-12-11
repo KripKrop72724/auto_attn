@@ -11,7 +11,7 @@ import type {
 import { AttendanceView, attendanceTimeBounds, capNewest, LIVE_REFRESH_MS } from './Attendance'
 import { queryClient } from '../data'
 import { autoReleaseQueryKey } from './unknownAutoRelease'
-import { directSendDecisions } from './DirectOrdsSend'
+import { directSendDecisions, evidenceText } from './DirectOrdsSend'
 import type { DirectOrdsPreviewRow } from '../types'
 
 const device: Device = {
@@ -32,7 +32,7 @@ const device: Device = {
 
 const event = (overrides: Partial<AttendanceEvent> = {}): AttendanceEvent => ({
   id: 1, event_uid: 'event-one', device_serial: 'ADZV211860253', uid: '7', user_id: '1007',
-  display_name: 'Ayesha Khan', cnic_masked: '*****-****567-1', device_event_time: '2026-08-12T08:00:00Z',
+  display_name: 'Ayesha Khan', cnic_masked: '35202-1234567-1', cnic: '3520212345671', device_event_time: '2026-08-12T08:00:00Z',
   captured_at: '2026-08-12T08:00:01Z', received_at: '2026-08-12T08:00:02Z', source: 'LIVE',
   status: 'CAPTURED', punch: '0', clock_quality: 'OK', clock_drift_seconds: 2, ords_status: 'PENDING',
   oracle_confirmed_at: null, oracle_confirmation_path: null, identity_resolution_id: null,
@@ -73,7 +73,7 @@ const queueRow = (
   display_name: 'Dr Farzana',
   user_id: '1007',
   uid: '7',
-  cnic_masked: '*****-****567-1',
+  cnic_masked: '35202-1234567-1',
   eligible: true,
   lock_reason: null,
   lock_reasons: [],
@@ -101,8 +101,8 @@ const releaseCandidate = (
   status: '0',
   source: 'FULL_HISTORY',
   device_serial: 'ADZV211860253',
-  uid: '**',
-  user_id: '10**07',
+  uid: '7',
+  user_id: '1007',
   display_name: 'Dr Farzana',
   clock_quality: 'OK',
   source_ords_status: 'BLOCKED_IDENTITY',
@@ -127,7 +127,7 @@ const releaseCandidates = (
     display_name: 'Dr Farzana',
     user_id: '1007',
     uid: '7',
-    cnic_masked: '*****-****567-1',
+    cnic_masked: '35202-1234567-1',
     eligible: true,
     lock_reason: null,
   },
@@ -195,7 +195,7 @@ const releaseJob = (
   targets: [{
     user_key: '11111111-1111-4111-8111-111111111111',
     display_name: 'Dr Farzana',
-    cnic_masked: '*****-****567-1',
+    cnic_masked: '35202-1234567-1',
     expected_row_version: 3,
     desired_identity_digest: 'e'.repeat(64),
     status: 'FROZEN',
@@ -386,6 +386,8 @@ describe('Live attendance workspace', () => {
     // The chosen To minute is included whole: the bound is the next minute, exclusive.
     expect(sent.searchParams.get('to_time')).toBe('2026-08-12T06:01:00.000Z')
     expect(sent.searchParams.get('to_exclusive')).toBe('true')
+    // The filter chip names the CNIC the way it is shown everywhere else.
+    expect(screen.getByLabelText('Active attendance filters').textContent).toContain('Exact CNIC: 35202-1234567-1')
 
     fireEvent.change(screen.getByLabelText('From (PKT)'), { target: { value: '2026-08-12T12:00' } })
     expect((await screen.findByRole('alert')).textContent).toMatch(/from time must be earlier/i)
@@ -425,7 +427,8 @@ describe('Live attendance workspace', () => {
     vi.stubGlobal('fetch', vi.fn(async () => response({ rows: [held], next_cursor: null })))
     render(<AttendanceView {...attendanceProps} />)
     const row = await screen.findByRole('article', { name: /Ayesha Khan/i })
-    expect(within(row).getByText(/CNIC on synced user/i)).toBeTruthy()
+    // An older dashboard does not say which CNIC that is: the line stays as it was.
+    expect(within(row).getByText('User 1007 · CNIC on synced user')).toBeTruthy()
     expect(within(row).queryByLabelText('Status: CNIC NOT LINKED')).toBeNull()
     fireEvent.click(within(row).getByRole('button', { name: 'Send to ORDS' }))
     const dialog = screen.getByRole('dialog')
@@ -553,14 +556,14 @@ describe('Live attendance workspace', () => {
     const check = (overrides: Record<string, unknown>) => ({
       event_id: 0, user_id: '1', display_name: 'Someone', device_event_time: '2026-10-09T04:00:00Z',
       exclusion: null, exclusion_reason: null, cnic_source: 'SAVED_PUNCH', punch_time_cnic: null,
-      punch_time_cnic_masked: null, punch_time_display_name: null, current_cnic_masked: '*****-****609-2',
+      punch_time_cnic_masked: null, punch_time_display_name: null, current_cnic_masked: '35202-1234609-2',
       uid_matches_current: true, cnic_choice_required: false, cnic_choices: [], default_cnic_choice: null,
       auto_release_at_next_snapshot: false, awaiting_next_snapshot: false, database_guard: 'NOT_CHECKED',
       ...overrides,
     })
     const preview = { rows: [
       check({ event_id: 11, user_id: '48384', display_name: 'Dr Farzana', exclusion: 'TIME_IMPOSSIBLE', exclusion_reason: 'The punch time is impossible. It is never sent to Oracle.' }),
-      check({ event_id: 12, user_id: '3980', display_name: 'Toheed', cnic_source: null, punch_time_cnic: 'DIFFERS', punch_time_cnic_masked: '*****-****609-0', cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'], default_cnic_choice: 'PUNCH_TIME', decision_kind: 'CHOOSE_CNIC', decision_group: 'choose|0f3a', evidence_digest: '1'.repeat(64) }),
+      check({ event_id: 12, user_id: '3980', display_name: 'Toheed', cnic_source: null, punch_time_cnic: 'DIFFERS', punch_time_cnic_masked: '35202-1234609-0', cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'], default_cnic_choice: 'PUNCH_TIME', decision_kind: 'CHOOSE_CNIC', decision_group: 'choose|0f3a', evidence_digest: '1'.repeat(64) }),
       check({ event_id: 13, user_id: '04048', display_name: 'A.Saleem', cnic_source: null, punch_time_cnic: 'NONE', record_position: 'NO_RECORDS', cnic_choice_required: true, cnic_choices: ['CURRENT'], decision_kind: 'CONFIRM_TODAY', decision_group: 'today|5be1', evidence_digest: '2'.repeat(64) }),
       check({ event_id: 14, user_id: '1008', display_name: 'Bilal', auto_release_at_next_snapshot: true, database_guard: 'ACCEPTED' }),
     ], missing_event_ids: [], counts: { selected: 4, refused: 1, cnic_choice_required: 2, auto_release_soon: 1 } }
@@ -584,8 +587,8 @@ describe('Live attendance workspace', () => {
     const refused = await within(dialog).findByRole('region', { name: 'Punches that cannot be sent' })
     expect(refused.textContent).toMatch(/Dr Farzana.*impossible/)
     const changed = within(dialog).getByRole('region', { name: 'CNIC changed since the punch' })
-    const punchTime = within(changed).getByLabelText(/CNIC at punch time \*{5}-\*{4}609-0/) as HTMLInputElement
-    const today = within(changed).getByLabelText(/Today's CNIC \*{5}-\*{4}609-2/) as HTMLInputElement
+    const punchTime = within(changed).getByLabelText(/CNIC at punch time 35202-1234609-0/) as HTMLInputElement
+    const today = within(changed).getByLabelText(/Today's CNIC 35202-1234609-2/) as HTMLInputElement
     expect(punchTime.checked).toBe(true)
     expect(today.checked).toBe(false)
     expect(dialog.textContent).toMatch(/3 punches will be skipped; 1 punch will be approved/)
@@ -598,7 +601,7 @@ describe('Live attendance workspace', () => {
       const call = fetchMock.mock.calls.find(([path, init]) => String(path) === '/api/v2/attendance-direct-ords' && init?.method === 'POST')
       return JSON.parse(String(call?.[1]?.body))
     }
-    fireEvent.click(within(dialog).getByLabelText(/Use today's CNIC \*{5}-\*{4}609-2 for A\.Saleem · user 04048 · 1 punch/))
+    fireEvent.click(within(dialog).getByLabelText(/Use today's CNIC 35202-1234609-2 for A\.Saleem · user 04048 · 1 punch/))
     fireEvent.click(within(dialog).getByLabelText(/Send 1 punch now anyway/))
     fireEvent.click(today)
     const body = await submitted()
@@ -616,7 +619,7 @@ describe('Live attendance workspace', () => {
     const preview = { rows: [{
       event_id: 12, user_id: '3980', display_name: 'Toheed', device_event_time: '2026-10-09T04:00:00Z',
       exclusion: null, exclusion_reason: null, cnic_source: null, punch_time_cnic: 'DIFFERS',
-      punch_time_cnic_masked: '*****-****609-0', punch_time_display_name: 'Toheed', current_cnic_masked: '*****-****609-2',
+      punch_time_cnic_masked: '35202-1234609-0', punch_time_display_name: 'Toheed', current_cnic_masked: '35202-1234609-2',
       uid_matches_current: true, cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'], default_cnic_choice: 'PUNCH_TIME',
       auto_release_at_next_snapshot: false, awaiting_next_snapshot: false, database_guard: 'NOT_CHECKED',
       evidence_digest: '1'.repeat(64),
@@ -652,7 +655,7 @@ describe('Live attendance workspace', () => {
     event_id: 0, zkt_device_id: 1, device_serial: 'KHI-3FL', user_id: '1', display_name: 'Someone',
     device_event_time: '2026-10-09T04:00:00Z', exclusion: null, exclusion_reason: null, cnic_source: null,
     punch_time_cnic: null, punch_time_cnic_masked: null, punch_time_display_name: null, other_cnics_masked: [],
-    evidence_signals: [], current_cnic_masked: '*****-****609-2', uid_matches_current: true,
+    evidence_signals: [], current_cnic_masked: '35202-1234609-2', uid_matches_current: true,
     identity_conflict_code: null, punch_time_cnic_held_by_other: false, cnic_choice_required: false,
     cnic_choices: [], default_cnic_choice: null, decision_kind: null, decision_group: null,
     auto_release_at_next_snapshot: false, awaiting_next_snapshot: false, database_guard: 'NOT_CHECKED',
@@ -662,11 +665,11 @@ describe('Live attendance workspace', () => {
   it('decides per group of identical evidence and never decides a punch unseen', () => {
     const toheed = Array.from({ length: 60 }, (_, index) => previewRow({
       event_id: 100 + index, user_id: '3980', display_name: 'Toheed', punch_time_cnic: 'DIFFERS',
-      punch_time_cnic_masked: '*****-****609-0', cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'],
+      punch_time_cnic_masked: '35202-1234609-0', cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'],
       default_cnic_choice: 'PUNCH_TIME', decision_kind: 'CHOOSE_CNIC', decision_group: 'choose|1|3980|aaaa|0',
     }))
     const colleague = previewRow({
-      event_id: 200, user_id: '4001', punch_time_cnic: 'DIFFERS', punch_time_cnic_masked: '*****-****111-1',
+      event_id: 200, user_id: '4001', punch_time_cnic: 'DIFFERS', punch_time_cnic_masked: '35202-1234111-1',
       punch_time_cnic_held_by_other: true, cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'],
       default_cnic_choice: null, decision_kind: 'CHOOSE_CNIC', decision_group: 'choose|1|4001|bbbb|1',
     })
@@ -676,7 +679,7 @@ describe('Live attendance workspace', () => {
     }))
     const gap = previewRow({
       event_id: 400, user_id: '3980', punch_time_cnic: 'CHANGED_NEAR_PUNCH', cnic_choice_required: true,
-      cnic_choices: ['CURRENT'], other_cnics_masked: ['*****-****609-0'], evidence_signals: ['CNIC_CHANGED_NEAR_PUNCH'],
+      cnic_choices: ['CURRENT'], other_cnics_masked: ['35202-1234609-0'], evidence_signals: ['CNIC_CHANGED_NEAR_PUNCH'],
       decision_kind: 'CONFIRM_TODAY', decision_group: 'row|400',
     })
     const conflict = previewRow({ event_id: 500, punch_time_cnic: 'CONFLICT', exclusion: 'CNIC_CONFLICT', exclusion_reason: 'Another CNIC.' })
@@ -701,9 +704,9 @@ describe('Live attendance workspace', () => {
       event({ id: 23, event_uid: 'gap', display_name: 'Toheed', user_id: '3980', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', direct_ords_identity: hint }),
     ]
     const preview = { rows: [
-      previewRow({ event_id: 21, user_id: '100', display_name: 'Babar', punch_time_cnic: 'CONFLICT', exclusion: 'CNIC_CONFLICT', exclusion_reason: "ADD's records show another CNIC or another person for this terminal user ID at punch time.", other_cnics_masked: ['*****-****777-1'], evidence_signals: ['OTHER_UID_RECORD'] }),
-      previewRow({ event_id: 22, user_id: '3980', display_name: 'Toheed', punch_time_cnic: 'DIFFERS', punch_time_cnic_masked: '*****-****609-0', punch_time_cnic_held_by_other: true, evidence_signals: ['PUNCH_TIME_CNIC_HELD_BY_OTHER'], cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'], default_cnic_choice: null, decision_kind: 'CHOOSE_CNIC', decision_group: 'choose|1|3980|aaaa|1' }),
-      previewRow({ event_id: 23, user_id: '3980', display_name: 'Toheed', punch_time_cnic: 'CHANGED_NEAR_PUNCH', other_cnics_masked: ['*****-****609-0'], evidence_signals: ['CNIC_CHANGED_NEAR_PUNCH'], record_before_ended_at: '2026-09-25T09:00:00Z', record_after_started_at: '2026-10-19T08:01:00Z', cnic_choice_required: true, cnic_choices: ['CURRENT'], decision_kind: 'CONFIRM_TODAY', decision_group: 'row|23' }),
+      previewRow({ event_id: 21, user_id: '100', display_name: 'Babar', punch_time_cnic: 'CONFLICT', exclusion: 'CNIC_CONFLICT', exclusion_reason: "ADD's records show another CNIC or another person for this terminal user ID at punch time.", other_cnics_masked: ['35202-1234777-1'], evidence_signals: ['OTHER_UID_RECORD'] }),
+      previewRow({ event_id: 22, user_id: '3980', display_name: 'Toheed', punch_time_cnic: 'DIFFERS', punch_time_cnic_masked: '35202-1234609-0', punch_time_cnic_held_by_other: true, evidence_signals: ['PUNCH_TIME_CNIC_HELD_BY_OTHER'], cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'], default_cnic_choice: null, decision_kind: 'CHOOSE_CNIC', decision_group: 'choose|1|3980|aaaa|1' }),
+      previewRow({ event_id: 23, user_id: '3980', display_name: 'Toheed', punch_time_cnic: 'CHANGED_NEAR_PUNCH', other_cnics_masked: ['35202-1234609-0'], evidence_signals: ['CNIC_CHANGED_NEAR_PUNCH'], record_before_ended_at: '2026-09-25T09:00:00Z', record_after_started_at: '2026-10-19T08:01:00Z', cnic_choice_required: true, cnic_choices: ['CURRENT'], decision_kind: 'CONFIRM_TODAY', decision_group: 'row|23' }),
     ], missing_event_ids: [], counts: { selected: 3, refused: 1, cnic_choice_required: 2, auto_release_soon: 0 } }
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input)
@@ -722,14 +725,14 @@ describe('Live attendance workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send 3 punches' }))
     const dialog = screen.getByRole('dialog')
     const refused = await within(dialog).findByRole('region', { name: 'Punches that cannot be sent' })
-    expect(refused.textContent).toMatch(/Babar.*another CNIC or another person.*\*{5}-\*{4}777-1/)
+    expect(refused.textContent).toMatch(/Babar.*another CNIC or another person.*35202-1234777-1/)
     const changed = within(dialog).getByRole('region', { name: 'CNIC changed since the punch' })
     expect(changed.textContent).toMatch(/Another active terminal user has the punch-time CNIC today/)
     expect((within(changed).getByLabelText(/CNIC at punch time/) as HTMLInputElement).checked).toBe(false)
     expect((within(changed).getByLabelText(/Today's CNIC/) as HTMLInputElement).checked).toBe(false)
     const confirm = within(dialog).getByRole('region', { name: "Confirm today's CNIC" })
     // The old record ended weeks before the punch: only today's CNIC is offered, with both edges shown.
-    expect(confirm.textContent).toMatch(/CNIC changed around it \(the old CNIC's record ended .+; today's CNIC was first recorded .+\)\. Only a record within 30 minutes of the punch is offered\..*other CNIC on record: \*{5}-\*{4}609-0/)
+    expect(confirm.textContent).toMatch(/CNIC changed around it \(the old CNIC's record ended .+; today's CNIC was first recorded .+\)\. Only a record within 30 minutes of the punch is offered\..*other CNIC on record: 35202-1234609-0/)
     expect(dialog.textContent).not.toMatch(/nearest/i)
     expect(dialog.textContent).toMatch(/3 punches will be skipped; 0 punches will be approved/)
     fireEvent.click(within(changed).getByLabelText(/CNIC at punch time/))
@@ -746,7 +749,7 @@ describe('Live attendance workspace', () => {
   it('asks per punch, with nothing preselected, when the records around a punch disagree', () => {
     const gap = previewRow({
       event_id: 600, user_id: '3980', display_name: 'Toheed', punch_time_cnic: 'CHANGED_NEAR_PUNCH',
-      punch_time_cnic_masked: '*****-****609-0', punch_time_cnic_basis: 'RECORD_BEFORE_PUNCH', record_position: 'BETWEEN_RECORDS',
+      punch_time_cnic_masked: '35202-1234609-0', punch_time_cnic_basis: 'RECORD_BEFORE_PUNCH', record_position: 'BETWEEN_RECORDS',
       cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'], default_cnic_choice: null,
       decision_kind: 'CHOOSE_CNIC', decision_group: 'row|600', evidence_digest: '6'.repeat(64),
     })
@@ -763,9 +766,9 @@ describe('Live attendance workspace', () => {
     const rows = [event({ id: 41, event_uid: 'edited', display_name: 'Toheed', user_id: '3980', cnic_masked: null, ords_status: 'BLOCKED_IDENTITY', direct_ords_identity: hint })]
     const preview = { rows: [previewRow({
       event_id: 41, user_id: '3980', display_name: 'Toheed', device_event_time: '2026-10-19T08:00:00Z',
-      punch_time_cnic: 'CHANGED_NEAR_PUNCH', punch_time_cnic_masked: '*****-****609-0', punch_time_cnic_basis: 'RECORD_BEFORE_PUNCH',
+      punch_time_cnic: 'CHANGED_NEAR_PUNCH', punch_time_cnic_masked: '35202-1234609-0', punch_time_cnic_basis: 'RECORD_BEFORE_PUNCH',
       record_position: 'BETWEEN_RECORDS', record_before_ended_at: '2026-10-19T07:57:00Z', record_after_started_at: '2026-10-19T08:10:00Z',
-      current_cnic_masked: '*****-****609-2', cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'], default_cnic_choice: null,
+      current_cnic_masked: '35202-1234609-2', cnic_choice_required: true, cnic_choices: ['PUNCH_TIME', 'CURRENT'], default_cnic_choice: null,
       decision_kind: 'CHOOSE_CNIC', decision_group: 'row|41',
     })], missing_event_ids: [], counts: { selected: 1, refused: 0, cnic_choice_required: 1, auto_release_soon: 0 } }
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -780,7 +783,7 @@ describe('Live attendance workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send 1 punch' }))
     const changed = await within(screen.getByRole('dialog')).findByRole('region', { name: 'CNIC changed since the punch' })
     const old = within(changed).getByLabelText(/CNIC on today's terminal user record until/) as HTMLInputElement
-    const today = within(changed).getByLabelText(/Today's CNIC \*{5}-\*{4}609-2 \(recorded from /) as HTMLInputElement
+    const today = within(changed).getByLabelText(/Today's CNIC 35202-1234609-2 \(recorded from /) as HTMLInputElement
     expect(old.checked).toBe(false)
     expect(today.checked).toBe(false)
     expect(changed.textContent).toMatch(/the old CNIC's record ended .+; today's CNIC was first recorded .+, punch /)
@@ -887,8 +890,63 @@ describe('Live attendance workspace', () => {
     })
   })
 
+  it('names the synced user\'s CNIC in full on a punch that has no CNIC of its own', async () => {
+    const synced = (id: number, current_cnic: string | null | undefined, user_id: string) => event({
+      id, event_uid: `synced-${id}`, user_id, display_name: null, cnic_masked: null, cnic: null, ords_status: 'BLOCKED_IDENTITY',
+      direct_ords_identity: { eligible: true, cnic_source: 'SYNCED_USER', exclusion: null, current_cnic },
+    })
+    const rows = [
+      synced(1, '36602-2369253-9', '259'),
+      // 13 plain digits are shown the same way.
+      synced(2, '3660223692539', '260'),
+      // No CNIC named (null, or a dashboard that does not send the field): the line without a number.
+      synced(3, null, '261'),
+      synced(4, undefined, '262'),
+      // A CNIC saved with the punch is the one shown; the synced user's is not added to it.
+      event({ id: 5, event_uid: 'saved-5', user_id: '263', direct_ords_identity: { eligible: true, cnic_source: 'SAVED_PUNCH', exclusion: null, current_cnic: '36602-2369253-9' } }),
+      // No synced user at all: today's CNIC is not offered as this punch's.
+      event({ id: 6, event_uid: 'unlinked-6', user_id: '264', display_name: null, cnic_masked: null, cnic: null, direct_ords_identity: { eligible: false, cnic_source: null, exclusion: 'UNKNOWN_USER', current_cnic: null } }),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async () => response({ rows, next_cursor: null })))
+    render(<AttendanceView {...attendanceProps} />)
+    await screen.findAllByRole('article', { name: /Unknown identity, Check in/i })
+    expect(screen.getByText('User 259 · CNIC 36602-2369253-9 on synced user')).toBeTruthy()
+    expect(screen.getByText('User 260 · CNIC 36602-2369253-9 on synced user')).toBeTruthy()
+    expect(screen.getByText('User 261 · CNIC on synced user')).toBeTruthy()
+    expect(screen.getByText('User 262 · CNIC on synced user')).toBeTruthy()
+    const saved = screen.getByRole('article', { name: /Ayesha Khan, Check in/i })
+    expect(within(saved).getByText('35202-1234567-1')).toBeTruthy()
+    expect(saved.textContent).not.toContain('36602-2369253-9')
+    expect(screen.getByText('User 264 · CNIC not linked to punch')).toBeTruthy()
+    // Nothing on the page is starred.
+    expect(document.body.textContent).not.toContain('*')
+  })
+
+  it('shows the CNIC saved with a punch in full, whether it came dashed or as 13 digits', async () => {
+    const rows = [
+      event({ id: 1, event_uid: 'dashed', display_name: 'Dashed Employee', cnic_masked: '36602-2369253-9', cnic: '3660223692539' }),
+      event({ id: 2, event_uid: 'plain', display_name: 'Plain Employee', cnic_masked: '3660223692540' }),
+      // An older dashboard still sends stars: they are shown as they came.
+      event({ id: 3, event_uid: 'starred', display_name: 'Starred Employee', cnic_masked: '*****-****254-1' }),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async () => response({ rows, next_cursor: null })))
+    render(<AttendanceView {...attendanceProps} />)
+    expect(within(await screen.findByRole('article', { name: /Dashed Employee/i })).getByText('36602-2369253-9')).toBeTruthy()
+    expect(within(screen.getByRole('article', { name: /Plain Employee/i })).getByText('36602-2369254-0')).toBeTruthy()
+    expect(within(screen.getByRole('article', { name: /Starred Employee/i })).getByText('*****-****254-1')).toBeTruthy()
+  })
+
+  it('names other CNICs on record in full, and keeps the word for one that cannot be read', () => {
+    const base = { evidence_signals: [], identity_conflict_code: null, punch_display_name: null } as unknown as DirectOrdsPreviewRow
+    expect(evidenceText({ ...base, other_cnics_masked: ['36602-2369253-9', '3660223692540', 'unreadable'] }))
+      .toBe('other CNIC on record: 36602-2369253-9, 36602-2369254-0, unreadable')
+    // An older dashboard still sends stars: they are passed on as they came.
+    expect(evidenceText({ ...base, other_cnics_masked: ['*****-****254-1'] })).toBe('other CNIC on record: *****-****254-1')
+    expect(evidenceText({ ...base, other_cnics_masked: [] })).toBe('')
+  })
+
   it('shows audited approved identity for an unnamed punch without inventing identity for unapproved punches', async () => {
-    const approvedIdentity = { display_name: 'Approved Employee', cnic_masked: '*****-****123-1' }
+    const approvedIdentity = { display_name: 'Approved Employee', cnic_masked: '35202-1234123-1' }
     const approval: NonNullable<AttendanceEvent['force_release']> = {
       run_id: 'approved-send', policy: 'manual-direct-ords-v1', administrator: 'StateHealthAdmin',
       approved_at: '2026-08-12T09:00:00Z', reason: 'Identified this punch', audit_id: 17,
@@ -913,7 +971,7 @@ describe('Live attendance workspace', () => {
     expect(within(unknownRow).getByText('User 1007 · CNIC on synced user')).toBeTruthy()
     expect(within(unknownRow).queryByText('Approved Employee')).toBeNull()
     const capturedRow = screen.getByRole('article', { name: /Ayesha Khan, Check in/i })
-    expect(within(capturedRow).getByText('*****-****567-1')).toBeTruthy()
+    expect(within(capturedRow).getByText('35202-1234567-1')).toBeTruthy()
     expect(within(capturedRow).queryByText(approvedIdentity.cnic_masked)).toBeNull()
     expect(screen.getByText('Data-quality attention').closest('article')?.textContent).toContain('1')
     fireEvent.click(within(approvedRow).getByRole('button', { name: /Forced attendance/i }))
@@ -932,13 +990,13 @@ describe('Live attendance workspace', () => {
         run_id: 'approved-send', policy: 'manual-direct-ords-v1', administrator: 'StateHealthAdmin',
         approved_at: '2026-08-12T09:00:00Z', reason: 'Identified this punch', audit_id: 17,
         snapshot_id: null, sync_command_id: null,
-        approved_identity: { display_name: 'Approved employee', cnic_masked: '*****-****123-1' },
+        approved_identity: { display_name: 'Approved employee', cnic_masked: '35202-1234123-1' },
       },
     })
     vi.stubGlobal('fetch', vi.fn(async () => response({ rows: [approved], next_cursor: null })))
     render(<AttendanceView {...attendanceProps} />)
     const row = await screen.findByRole('article', { name: /Approved employee, Check in/i })
-    expect(within(row).getByText('*****-****123-1')).toBeTruthy()
+    expect(within(row).getByText('35202-1234123-1')).toBeTruthy()
     const missingCnicBadge = within(row).queryByLabelText('Status: CNIC NOT LINKED')
     if (cnicNotLinked) expect(missingCnicBadge).toBeTruthy()
     else expect(missingCnicBadge).toBeNull()

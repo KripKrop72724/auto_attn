@@ -2022,11 +2022,13 @@ def test_duplicate_cnic_snapshot_is_quarantined_then_recovers_without_data_loss(
         tuple(member["user_id"] for member in row["identity_conflict_members"])
         for row in conflicted.json()["rows"]
     } == {("1001",), ("1002",)}
+    # Each row shows the CNIC in full: as written, and as the 13 plain digits.
     assert {row["cnic_masked"] for row in conflicted.json()["rows"]} == {
-        "*****-****567-1"
+        "35202-1234567-1"
     }
+    assert {row["cnic"] for row in conflicted.json()["rows"]} == {CNIC}
     assert all(not row["identity_complete"] for row in conflicted.json()["rows"])
-    assert CNIC not in json.dumps(conflicted.json())
+    assert "*****" not in json.dumps(conflicted.json())
 
     punch = event(
         event_uid="d" * 64,
@@ -2190,7 +2192,8 @@ def test_same_employee_resolution_is_audited_reversible_and_never_mutates_punche
         "terminal_users_are_unchanged": True,
     }
     assert report["groups"][0]["classification"] == "EXACT_NAME_MATCH"
-    assert CNIC not in report_response.text
+    # The review card names the shared CNIC in full.
+    assert report["groups"][0]["cnic_masked"] == "35202-1234567-1"
 
     group = report["groups"][0]
     resolve_response = client.post(
@@ -2212,8 +2215,17 @@ def test_same_employee_resolution_is_audited_reversible_and_never_mutates_punche
         },
     )
     assert resolve_response.status_code == 201, resolve_response.text
-    assert CNIC not in resolve_response.text
-    assert "[CNIC-REDACTED]" in resolve_response.text
+    # The reason is kept as typed: a CNIC written in it is not replaced.
+    assert resolve_response.json()["resolution"]["reason"] == (
+        f"Exact terminal names for CNIC {CNIC} match; retain both terminal IDs."
+    )
+    assert "REDACTED" not in resolve_response.text
+    # The audit row never carried the reason, so it carries no CNIC either.
+    resolve_audit = db.scalar(
+        select(AuditEvent).where(AuditEvent.action == "IDENTITY_CONFLICT_RESOLVE_SAME_EMPLOYEE")
+    )
+    assert resolve_audit is not None
+    assert CNIC not in json.dumps([resolve_audit.before, resolve_audit.after])
     resolution_id = resolve_response.json()["resolution"]["resolution_id"]
     resolution = db.scalar(
         select(IdentityConflictResolution).where(
@@ -2283,13 +2295,17 @@ def test_same_employee_resolution_is_audited_reversible_and_never_mutates_punche
         f"/api/v2/devices/{connector.connector_id}/identity-conflicts/{resolution_id}/revoke",
         headers={"X-CSRF-Token": admin.csrf_token},
         json={
-            "reason": "Exercise the protected rollback path before production use.",
+            "reason": "Exercise the rollback path for 35202-1234567-1 before production use.",
             "typed_confirmation": "REVOKE RESOLUTION",
             "password": "correct-password",
         },
     )
     assert revoke_response.status_code == 200, revoke_response.text
     assert resolution.status == "REVOKED"
+    # The revoke reason is kept as typed too.
+    assert revoke_response.json()["resolution"]["reason"].endswith(
+        "Revoked: Exercise the rollback path for 35202-1234567-1 before production use."
+    )
     revoked_punch = event(
         event_uid="a" * 64,
         user_id="1001",

@@ -65,22 +65,23 @@ legacy ID.
 Users are always scoped to the selected terminal and have a stable ADD UUID independent of mutable
 ZKT UID/user-ID fields. The dashboard supports:
 
-- search by masked CNIC, employee/device ID, or name;
+- search by exact 13-digit CNIC, employee/device ID, or name;
 - create with employee ID, full name, CNIC, and shift-worker flag;
 - edit missing or existing name/CNIC/shift fields;
 - display current role and grant the bounded administrator lease;
 - delete the ZKT identity without deleting punches.
 
 The exact byte-limited ZKT name preview is shown before a write. CNIC is accepted as thirteen digits,
-stored encrypted, indexed with a keyed lookup hash, returned only masked, and never placed in logs.
-The mask exposes only the final four digits. Duplicate detection always compares the keyed digest of
-all thirteen normalized digits; it never compares masks. When a complete terminal snapshot contains
+stored encrypted, indexed with a keyed lookup hash, and shown in full to a signed-in administrator
+(written `35202-1234567-1`). Logs and audit rows carry it only in masked form, which exposes the
+final four digits. Duplicate detection always compares the keyed digest of all thirteen normalized
+digits; it never compares displayed text. When a complete terminal snapshot contains
 an exact duplicate, ADD shows the number of affected groups and the matching ZKT user IDs. Create and
 update requests remain available for other unique CNICs, while reuse of the conflicting CNIC is
 blocked with the exact terminal record that currently claims it.
 
 Some older terminals contain multiple user records for the same employee. ADD handles that case
-without merging or deleting terminal data. The Identity Review view shows the exact group, masked
+without merging or deleting terminal data. The Identity Review view shows the exact group, its
 CNIC, names, UID/user IDs, current ADD punch evidence, and the fraction of terminal history actually
 present in ADD. After independent verification, a password step-up and typed confirmation create an
 audited `SAME_EMPLOYEE_MULTIPLE_TERMINAL_RECORDS` resolution. The user rows, templates, UID/user IDs,
@@ -185,7 +186,7 @@ drawer. It uses the supplied State Life mark and only State Life blue `#0094DA`,
 tones. Error/warning/success meaning is reinforced with labels, icons, and patterns rather than
 red/amber/green theme colors.
 
-The UI includes keyboard focus management, visible focus, reduced-motion handling, masked PII,
+The UI includes keyboard focus management, visible focus, reduced-motion handling,
 mobile layouts, explicit empty/loading/error states, and no registration option. Server-sent browser
 events update fleet status and logs while bounded polling provides recovery if an event stream drops.
 

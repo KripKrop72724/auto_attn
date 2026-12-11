@@ -10,9 +10,13 @@
 
 ## Trust boundaries
 
-The browser is untrusted input and receives masked identity data only. ADD is the authorization and
-audit boundary. Zone Lite is the only principal allowed to speak the ZKT protocol. The branch LAN,
-public internet, and terminal are treated as unreliable. PostgreSQL, Redis, the runner environment,
+The browser is untrusted input. A signed-in administrator's browser receives identity data in full,
+CNICs included: by the owner's rule (December 2026) the dashboard hides no CNIC from a signed-in
+operator. Every `/api/` answer is sent with `Cache-Control: no-store` unless the route sets a stricter
+rule of its own. The public status page needs no sign-in and never receives a CNIC or a person's
+name; neither do the events pushed to open browsers. ADD is the authorization and audit boundary.
+Zone Lite is the only principal allowed to speak the ZKT protocol. The branch LAN, public internet,
+and terminal are treated as unreliable. PostgreSQL, Redis, the runner environment,
 and fleet-root storage remain server-side and are never exposed to the frontend image.
 
 ## Authentication and authorization
@@ -31,13 +35,18 @@ and fleet-root storage remain server-side and are never exposed to the frontend 
 ## Encryption and minimization
 
 - Backend PII and command expected/desired/payload state use Fernet encryption at rest.
-- CNIC lookup uses a separate keyed digest over all thirteen normalized digits; responses expose
-  only the final four digits and non-PII terminal user IDs as duplicate-match evidence.
-- Audit and log payloads use recursive key-based redaction. ORDS payload is generated only at send
-  time and is not retained as plaintext in the outbox.
-- Duplicate-CNIC alias approval stores only the keyed CNIC lookup, internal row IDs, deterministic
-  membership token, classification, and audit reason. It never copies plaintext CNIC into the
-  resolution record and never rewrites historical attendance.
+- CNIC lookup uses a separate keyed digest over all thirteen normalized digits. The digest is never
+  returned. Answers to a signed-in administrator show the CNIC itself in full, written
+  `35202-1234567-1`; the JSON fields keep their older names (`cnic_masked`, `old_cnic_masked`, ...).
+- Audit and log payloads use recursive key-based redaction. Audit rows and server log lines carry a
+  CNIC only in masked form (`*****-****567-1`): no screen shows them, and they would otherwise be
+  the only plaintext copies at rest. A device's own log line is stored as the device wrote it,
+  because the device drawer shows it. ORDS payload is generated only at send time and is not
+  retained as plaintext in the outbox.
+- Duplicate-CNIC alias approval stores the keyed CNIC lookup, internal row IDs, deterministic
+  membership token, classification, and the reason as the administrator typed it. ADD itself never
+  copies a plaintext CNIC into the resolution record (a CNIC written in the reason is kept as typed)
+  and never rewrites historical attendance.
 - Zone Lite uses ESP-IDF encrypted NVS. XTS material is derived through a per-device HMAC key stored
   in read/write-protected ESP32-S3 eFuse BLOCK_KEY0.
 - Persistent command inbox, lease deadline, identity tombstones, connector token, and site secrets

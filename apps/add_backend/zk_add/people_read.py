@@ -1,7 +1,7 @@
 """Read-side helpers for the People pages: sorting, quick-view rules, totals and search.
 
-Nothing here writes. CNICs and their lookup hashes are used only to match and
-are never returned.
+Nothing here writes. CNIC lookup hashes are used only to match and are never
+returned. A search row shows the person's CNIC in full; the totals carry none.
 """
 from __future__ import annotations
 
@@ -181,6 +181,9 @@ def people_summary(db: Session, integrity_for) -> dict:
 def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[dict]:
     """At most 20 people across every device by name, Employee ID or CNIC (hash).
 
+    Each row carries the person's CNIC in full (None when none is saved or it
+    cannot be read).
+
     Removed boards are skipped. A backup ESP reads its main device's terminal,
     so its copy of a person the main device also lists (same user ID) is
     dropped, and its other people rank after the main devices' people.
@@ -212,8 +215,9 @@ def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[
         return (0 if exact else 1, bool(connector.is_spare), _is_backup(connector),
                 (user.display_name or "").casefold(), _natural(user.user_id), user.id)
 
+    from zk_add.attendance_release_safety import safe_cnic
     from zk_add.identity import suspect_cnic_name
-    from zk_add.crypto import decrypt_text
+    from zk_add.crypto import decrypt_text, format_cnic
 
     result = []
     for user in sorted(users, key=rank)[:SEARCH_LIMIT]:
@@ -232,6 +236,7 @@ def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[
             "is_spare": bool(connector.is_spare),
             "user_id": user.user_id,
             "display_name": user.display_name,
+            "cnic": format_cnic(safe_cnic(user.cnic_encrypted)),
             "needs": needs,
         })
     return result

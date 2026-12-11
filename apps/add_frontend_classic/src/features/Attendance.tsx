@@ -15,6 +15,7 @@ import {
   relativeTime, statusPattern,
 } from '../App'
 import { Icon } from '../Icon'
+import { formatCnic } from '../lib/cnic'
 import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
 import { useThrottledRunner } from '../lib/throttle'
 import { humanizeStatus } from '../status'
@@ -79,10 +80,21 @@ const punchLabel = (punch: string | null) => {
 const captureLabel = (source: string) =>
   sourceLabels[source] || source.replaceAll('_', ' ').toLowerCase().replace(/^./, (value) => value.toUpperCase())
 
+// `cnic_masked` keeps its name but is the full CNIC; '' when the punch has none.
 const displayIdentity = (row: AttendanceEvent) => ({
   display_name: row.display_name || row.force_release?.approved_identity?.display_name,
-  cnic_masked: row.cnic_masked || row.force_release?.approved_identity?.cnic_masked,
+  cnic_masked: formatCnic(row.cnic_masked || row.force_release?.approved_identity?.cnic_masked),
 })
+
+/**
+ * The line for a punch with no CNIC of its own whose CNIC is on the synced
+ * terminal user. It names that CNIC when the dashboard sent it
+ * (`direct_ords_identity.current_cnic`; an older server does not).
+ */
+const syncedUserCnicLine = (row: AttendanceEvent) => {
+  const cnic = formatCnic(row.direct_ords_identity?.current_cnic)
+  return cnic ? `User ${row.user_id} · CNIC ${cnic} on synced user` : `User ${row.user_id} · CNIC on synced user`
+}
 
 /** Pakistan has no daylight saving time: it is always UTC+5. */
 const PKT_OFFSET_MS = 5 * 60 * 60 * 1000
@@ -669,7 +681,7 @@ function AllAttendanceEvents({
           <div className="active-filter-bar" aria-label="Active attendance filters">
             <span>{activeFilterCount} active</span>
             {rangeLabel && <button type="button" onClick={() => setRangePreset('latest')}>Range: {rangeLabel}<Icon name="x" /></button>}
-            {filtered.map(([key, value]) => <button type="button" key={key} onClick={() => removeFilter(key)}>{filterLabels[key]}: {key === 'device_id' ? `${devices.find((device) => device.connector_id === value)?.display_name || value}${replacedBoards ? ` and ${replacedBoards} replaced board${replacedBoards === 1 ? '' : 's'}` : ''}` : key === 'source' ? captureLabel(value) : key === 'punch' ? punchLabel(value) : key === 'cnic_presence' ? value === 'missing' ? 'Missing' : 'Present' : key === 'unknown_synced' ? 'CNIC on synced user' : value}<Icon name="x" /></button>)}
+            {filtered.map(([key, value]) => <button type="button" key={key} onClick={() => removeFilter(key)}>{filterLabels[key]}: {key === 'device_id' ? `${devices.find((device) => device.connector_id === value)?.display_name || value}${replacedBoards ? ` and ${replacedBoards} replaced board${replacedBoards === 1 ? '' : 's'}` : ''}` : key === 'source' ? captureLabel(value) : key === 'punch' ? punchLabel(value) : key === 'cnic_presence' ? value === 'missing' ? 'Missing' : 'Present' : key === 'unknown_synced' ? 'CNIC on synced user' : key === 'cnic' ? formatCnic(value) : value}<Icon name="x" /></button>)}
             {filters.ords_statuses.map((status) => <button type="button" key={status} onClick={() => setFilters({ ...filters, ords_statuses: filters.ords_statuses.filter((item) => item !== status) })}>Oracle: {humanizeStatus(status)}<Icon name="x" /></button>)}
             {filters.notify_statuses.map((status) => <button type="button" key={`notify-${status}`} onClick={() => setFilters({ ...filters, notify_statuses: filters.notify_statuses.filter((item) => item !== status) })}>Phone: {notifyStatusLabels[status]}<Icon name="x" /></button>)}
             <button className="text-button" type="button" onClick={resetFilters}>Clear all</button>
@@ -694,7 +706,7 @@ function AllAttendanceEvents({
             return (
               <article className={`attendance-event ${rowAttention ? 'attendance-event-attention' : ''}`} key={row.event_uid} aria-label={`${identity.display_name || 'Unknown identity'}, ${punchLabel(row.punch)}, ${dateTime(row.device_event_time)}`}>
                 <label className="attendance-row-select"><input type="checkbox" aria-label={`Select punch for user ${row.user_id} at ${dateTime(row.device_event_time)}`} checked={selected.has(row.id)} disabled={!canSelect(row) || selected.size >= 500 && !selected.has(row.id)} onChange={() => toggleSelection(row)} /></label>
-                <div className="attendance-event-cell attendance-person" data-label="Employee"><span className="avatar">{(identity.display_name || '?').slice(0, 2).toUpperCase()}</span><span><strong>{identity.display_name || 'Unknown identity'}</strong><small>{identity.cnic_masked || (row.direct_ords_identity?.cnic_source === 'SYNCED_USER' ? `User ${row.user_id} · CNIC on synced user` : `User ${row.user_id} · CNIC not linked to punch`)}</small></span></div>
+                <div className="attendance-event-cell attendance-person" data-label="Employee"><span className="avatar">{(identity.display_name || '?').slice(0, 2).toUpperCase()}</span><span><strong>{identity.display_name || 'Unknown identity'}</strong><small>{identity.cnic_masked || (row.direct_ords_identity?.cnic_source === 'SYNCED_USER' ? syncedUserCnicLine(row) : `User ${row.user_id} · CNIC not linked to punch`)}</small></span></div>
                 <div className="attendance-event-cell" data-label="Event"><strong>{punchLabel(row.punch)}</strong><small>{dateTime(row.device_event_time)}<span className="attendance-received"> · received {relativeTime(row.received_at)}</span></small></div>
                 <div className="attendance-event-cell" data-label="Terminal">
                   <strong>{terminal?.display_name || row.device_serial || (row.source_connector ? `Source connector: ${row.source_connector.display_name}` : 'Source connector unavailable')}</strong>

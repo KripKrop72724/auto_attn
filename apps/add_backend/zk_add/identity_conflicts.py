@@ -8,7 +8,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from zk_add.audit import append_audit
-from zk_add.crypto import decrypt_cnic, mask_cnic
+from zk_add.crypto import decrypt_cnic, format_cnic
 from zk_add.models import (
     AttendanceEvent,
     DeviceUser,
@@ -157,10 +157,6 @@ def _normalized_name(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.casefold())
 
 
-def _redact_reason(value: str) -> str:
-    return re.sub(r"\b\d{5}-?\d{7}-?\d\b", "[CNIC-REDACTED]", value.strip())
-
-
 def classify_identity_group(rows: list[DeviceUser]) -> str:
     names = [_normalized_name(row.display_name) for row in rows]
     if names and len(set(names)) == 1:
@@ -245,7 +241,7 @@ def build_identity_conflict_report(session: Session, *, zkt: ZKTDevice) -> dict:
         report_groups.append(
             {
                 "group_token": identity_group_token(zkt.id, lookup, ordered),
-                "cnic_masked": mask_cnic(cnic),
+                "cnic_masked": format_cnic(cnic),
                 "classification": classification,
                 "status": "RESOLVED_SAME_EMPLOYEE" if resolution else "UNRESOLVED",
                 "resolution_id": resolution.resolution_id if resolution else None,
@@ -367,7 +363,8 @@ def create_same_employee_resolution(
         resolution_type=RESOLUTION_SAME_EMPLOYEE,
         classification=classification,
         status="ACTIVE",
-        reason=_redact_reason(reason),
+        # Kept as typed: a CNIC the operator wrote in the reason stays readable.
+        reason=reason.strip(),
         idempotency_key=idempotency_key,
         created_by=actor,
         created_at=now,
@@ -422,7 +419,7 @@ def revoke_identity_resolution(
         raise ValueError(f"Identity resolution is already {resolution.status.lower()}.")
     now = utc_now()
     resolution.status = "REVOKED"
-    resolution.reason = f"{resolution.reason}\nRevoked: {_redact_reason(reason)}"
+    resolution.reason = f"{resolution.reason}\nRevoked: {reason.strip()}"
     resolution.revoked_by = actor
     resolution.revoked_at = now
     resolution.updated_at = now

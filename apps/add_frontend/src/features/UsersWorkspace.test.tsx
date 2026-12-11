@@ -27,10 +27,10 @@ const device: Device = {
 
 const user = (overrides: Partial<DeviceUser> & Record<string, unknown> = {}): DeviceUser => ({
   id: 1, user_key: 'user-one', uid: '7', user_id: '1007', display_name: 'Ayesha Khan',
-  cnic_masked: '*****-****567-1', cnic_available: true, identity_complete: true,
+  cnic_masked: '35202-1234567-1', cnic: '3520212345671', cnic_available: true, identity_complete: true,
   identity_conflict_code: null, identity_conflict_members: [], identity_conflict_resolved: false,
   identity_resolution_id: null, shift_worker: false, privilege: 0, present: true, lifecycle_state: 'ACTIVE',
-  row_version: 3, observed_at: '2026-08-12T08:00:00Z', machine_name_preview: 'Ayesha-*****-****567-1',
+  row_version: 3, observed_at: '2026-08-12T08:00:00Z', machine_name_preview: 'Ayesha Kha-3520212345671',
   current_command_state: null, read_only: false, ...overrides,
 } as DeviceUser)
 
@@ -222,6 +222,69 @@ describe('People on one machine', () => {
     expect(body.shift_worker).toBe(true)
   })
 
+  it('shows the saved CNIC in Edit, leaves the CNIC box empty and previews the exact name on the machine', async () => {
+    const fetchMock = vi.fn(async () => response({ command, user: user() }))
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<DialogHarness state={{ mode: 'edit', user: user() }} />)
+    const box = screen.getByLabelText(/New CNIC \(leave empty to keep the current one\)/) as HTMLInputElement
+    // A filled box would mean "replace the CNIC": the saved one is shown as text instead.
+    expect(box.value).toBe('')
+    expect(screen.getByText('Current CNIC 35202-1234567-1')).toBeTruthy()
+    // The name on the machine ends in the 13 digits with no dashes; 24 bytes shorten "Ayesha Khan".
+    expect(screen.getByText('Ayesha Kha-3520212345671')).toBeTruthy()
+    expect(screen.getByText('Shortened to fit')).toBeTruthy()
+    expect(document.body.textContent).not.toMatch(/hidden|privacy|\*{3}/i)
+
+    fireEvent.change(screen.getByLabelText('Your password'), { target: { value: 'test-password' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    expect(await screen.findByText('Nothing changed yet.')).toBeTruthy()
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Ayesha' } })
+    expect(screen.getByText('Ayesha-3520212345671')).toBeTruthy()
+    expect(screen.getByText('Fits')).toBeTruthy()
+    fireEvent.click(screen.getByLabelText(/Works in shifts/))
+    expect(screen.getByText('Ayesha-S-3520212345671')).toBeTruthy()
+    expectPlainText(view.baseElement, { skip: '[data-typed-phrase]' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body))
+    expect(body).toMatchObject({ display_name: 'Ayesha', shift_worker: true })
+    // The saved CNIC is kept by leaving it out, never by sending it back.
+    expect(body).not.toHaveProperty('cnic')
+  })
+
+  it('asks for all 13 digits before previewing a replacement CNIC', () => {
+    render(<DialogHarness state={{ mode: 'edit', user: user() }} />)
+    const box = screen.getByLabelText(/New CNIC \(leave empty to keep the current one\)/)
+    fireEvent.change(box, { target: { value: '42301' } })
+    expect(screen.getByText('Type the CNIC to see the name on the machine.')).toBeTruthy()
+    expect(screen.queryByText('Ayesha Kha-3520212345671')).toBeNull()
+    fireEvent.change(box, { target: { value: '4230111028815' } })
+    expect(screen.getByText('Ayesha Kha-4230111028815')).toBeTruthy()
+    expect(screen.getByText('Current CNIC 35202-1234567-1')).toBeTruthy()
+  })
+
+  it('shows the shared CNIC but asks for the correct one when two people have the same CNIC', () => {
+    const shared = user({ identity_complete: false, identity_conflict_code: 'DUPLICATE_CNIC', identity_conflict_members: [{ user_id: '1008', uid: '8' }] })
+    render(<DialogHarness state={{ mode: 'edit', user: shared }} />)
+    expect((screen.getByLabelText(/Correct CNIC \(needed — same CNIC as someone else\)/) as HTMLInputElement).value).toBe('')
+    expect(screen.getByText('Current CNIC 35202-1234567-1')).toBeTruthy()
+    // The shared CNIC is the one being replaced, so no name is previewed from it.
+    expect(screen.getByText('Type the CNIC to see the name on the machine.')).toBeTruthy()
+    expect(screen.getByText('Type the CNIC to continue.')).toBeTruthy()
+  })
+
+  it('still works with an older server that sends a starred CNIC', () => {
+    const older = user({ cnic: undefined, cnic_masked: '*****-****567-1', machine_name_preview: 'Ayesha-*****-****567-1' })
+    render(<DialogHarness state={{ mode: 'edit', user: older }} />)
+    // Nothing to build the name from, so the server's own preview is shown as it came.
+    expect(screen.getByText('Ayesha-*****-****567-1')).toBeTruthy()
+    expect(screen.getByText('Current CNIC *****-****567-1')).toBeTruthy()
+    expect(screen.queryByText('Fits')).toBeNull()
+  })
+
   it('shows field errors on press instead of a grey button, and sends nothing', async () => {
     const fetchMock = vi.fn(async () => response({ command, user: user() }))
     vi.stubGlobal('fetch', fetchMock)
@@ -259,7 +322,13 @@ describe('People on one machine', () => {
     vi.stubGlobal('fetch', workspaceFetch())
     window.history.replaceState(null, '', '/people/connector-one?q=1007')
     render(<UsersHarness />)
-    expect(await screen.findByRole('dialog', { name: 'Ayesha Khan' })).toBeTruthy()
+    const sheet = await screen.findByRole('dialog', { name: 'Ayesha Khan' })
+    // The whole CNIC and the exact name on the machine, nothing starred.
+    expect(within(sheet).getByText('CNIC 35202-1234567-1')).toBeTruthy()
+    expect(within(sheet).getByText('Ayesha Kha-3520212345671')).toBeTruthy()
+    expect(sheet.textContent).not.toContain('*')
+    // The search stays the Employee ID from the link; the CNIC on the page never reaches the address.
+    expect(window.location.search).not.toMatch(/3520212345671|35202-1234567|cnic/i)
   })
 
   it('shows one summary line, counted tabs, the row change and the reasons for each action', async () => {
@@ -268,7 +337,8 @@ describe('People on one machine', () => {
     vi.stubGlobal('fetch', workspaceFetch({ selectedDevice: limitedDevice, rows: [user(), busyUser] }))
     const view = render(<UsersHarness selectedDevice={limitedDevice} />)
 
-    await screen.findByRole('article', { name: /Ayesha Khan, Employee ID 1007/i })
+    const row = await screen.findByRole('article', { name: /Ayesha Khan, Employee ID 1007/i })
+    expect(within(row).getByText('35202-1234567-1')).toBeTruthy()
     const summary = document.querySelector('.people-summary-line')!
     expect(summary.textContent).toContain('1 need fixing')
     expect(summary.textContent).toContain('1 of 2 have a CNIC')
@@ -314,9 +384,11 @@ describe('People on one machine', () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => params(input).get('q') === 'Ayesha')).toBe(true))
     fireEvent.change(search, { target: { value: '35202-1234567-1' } })
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => params(input).get('cnic') === '3520212345671')).toBe(true))
-    expect(screen.getByRole('button', { name: /CNIC ending 5671/ })).toBeTruthy()
+    // The chip shows the CNIC that was typed, in full.
+    expect(screen.getByRole('button', { name: /CNIC 35202-1234567-1/ })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /CNIC ending/ })).toBeNull()
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 400)) })
-    expect(window.location.search).not.toMatch(/3520212345671|cnic/i)
+    expect(window.location.search).not.toMatch(/3520212345671|35202-1234567|cnic/i)
     fireEvent.click(screen.getByRole('button', { name: 'Clear all' }))
     expect((search as HTMLInputElement).value).toBe('')
   })

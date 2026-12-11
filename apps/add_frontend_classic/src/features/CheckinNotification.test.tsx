@@ -19,7 +19,7 @@ const pill = (overrides: Partial<CheckinNotification> = {}): CheckinNotification
 
 const event = (id: number, name: string, notification: CheckinNotification | null): AttendanceEvent => ({
   id, event_uid: `event-${id}`, device_serial: 'ADZV211860253', uid: String(id), user_id: String(1000 + id),
-  display_name: name, cnic_masked: '*****-****567-1', device_event_time: '2026-10-22T03:00:00Z',
+  display_name: name, cnic_masked: '35202-1234567-1', cnic: '3520212345671', device_event_time: '2026-10-22T03:00:00Z',
   captured_at: '2026-10-22T03:00:01Z', received_at: '2026-10-22T03:00:02Z', source: 'LIVE',
   status: '0', punch: '0', clock_quality: 'OK', clock_drift_seconds: 0, ords_status: 'ACKED',
   oracle_confirmed_at: '2026-10-22T03:00:05Z', oracle_confirmation_path: 'ADD_DELIVERY',
@@ -168,7 +168,15 @@ describe('Phone notification pills on the Attendance page', () => {
   it('switches the mode at runtime with an audited, password-confirmed change', async () => {
     const settings = {
       ...summary, mode: 'PILOT', revision: 4, pilot_zone_ids: ['ZONE-ONE'],
-      pilot_cnics: [{ id: 'abcd1234abcd1234', masked: '*****-****567-1' }], updated_by: 'StateHealthAdmin',
+      // A pilot employee is listed by the full CNIC. One added before CNICs were
+      // shown in full was saved with stars only, and keeps them until re-added.
+      pilot_cnics: [
+        { id: 'abcd1234abcd1234', masked: '36602-2369253-9' },
+        { id: 'eeee5678eeee5678', masked: '3660223692540' },
+        { id: 'ffff9012ffff9012', masked: '*****-****890-2' },
+        { id: '0000345600003456', masked: null },
+      ],
+      updated_by: 'StateHealthAdmin',
       updated_at: null, endpoint_host: 'local.slichealth.com', fallback_host: 'eclaim2.slichealth.com',
       cnic_json_type: 'number', stale_window_hours: 12, coalesce_seconds: 120, retry_window_hours: 6,
       modes: ['OFF', 'PILOT', 'ALL'], punch_policies: ['ALL_PUNCHES', 'FIRST_PER_DAY'],
@@ -189,7 +197,10 @@ describe('Phone notification pills on the Attendance page', () => {
     expect((within(dialog).getByRole('radio', { name: /^Pilot/ }) as HTMLInputElement).checked).toBe(true)
     expect((within(dialog).getByLabelText('Pilot zone IDs') as HTMLInputElement).value).toBe('ZONE-ONE')
     fireEvent.click(within(dialog).getByRole('radio', { name: /^All zones/ }))
-    fireEvent.click(within(dialog).getByLabelText('Remove *****-****567-1'))
+    expect(within(dialog).getByLabelText('Remove 36602-2369254-0')).toBeTruthy()
+    expect(within(dialog).getByLabelText('Remove *****-****890-2')).toBeTruthy()
+    expect(within(dialog).getByLabelText('Remove employee')).toBeTruthy()
+    fireEvent.click(within(dialog).getByLabelText('Remove 36602-2369253-9'))
     fireEvent.change(within(dialog).getByLabelText('Add employee CNIC'), { target: { value: '35202-1234567-1' } })
     fireEvent.change(within(dialog).getByLabelText('Audited reason'), { target: { value: 'Owner approved rollout to every zone' } })
     fireEvent.change(within(dialog).getByLabelText('Administrator password'), { target: { value: 'secret-password' } })

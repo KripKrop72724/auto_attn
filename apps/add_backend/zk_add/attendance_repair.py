@@ -26,8 +26,9 @@ import httpx
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
+from zk_add.attendance_release_safety import safe_cnic
 from zk_add.audit import append_audit
-from zk_add.crypto import decrypt_cnic, decrypt_text, encrypt_text, normalize_cnic
+from zk_add.crypto import decrypt_cnic, decrypt_text, encrypt_text, format_cnic, normalize_cnic
 from zk_add.identity_conflicts import valid_identity_resolutions
 from zk_add.models import (
     AttendanceEvent,
@@ -316,34 +317,25 @@ def _date_scope(
     return start, end
 
 
-def _mask_source_identifier(value: str | None) -> str | None:
-    if not value:
-        return None
-    digits = "".join(character for character in value if character.isdigit())
-    if len(digits) == 13:
-        return f"*****-****{digits[-4:-1]}-{digits[-1]}"
-    if len(value) <= 4:
-        return "*" * len(value)
-    return f"{value[:2]}{'*' * min(8, len(value) - 4)}{value[-2:]}"
-
-
 def _mask_cnic_last4(value: str | None) -> str | None:
     if not value or len(value) != 4:
         return None
     return f"*****-****{value[:-1]}-{value[-1]}"
 
 
-def _mask_display_name(value: str | None) -> str | None:
-    words = (value or "").strip().split()
-    if not words:
-        return None
-    return " ".join(
-        "*" if len(word) == 1 else f"{word[0]}{'*' * min(len(word) - 1, 8)}"
-        for word in words
-    )
+def _shown_cnic(encrypted: str | None, last4: str | None) -> str | None:
+    """The CNIC as an operator reads it on the repair and release screens, in full.
+
+    The owner's rule is that the dashboard hides no CNIC. The old mask of the
+    last four digits is the fallback only when the saved CNIC cannot be read,
+    so one damaged row never fails a whole list.
+    """
+    return format_cnic(safe_cnic(encrypted)) or _mask_cnic_last4(last4)
 
 
 def _masked_identity_evidence(events: list[AttendanceEvent]) -> dict[str, Any]:
+    # The names and CNICs saved on the punches, as they are. The keys keep the
+    # word "masked" because the screens already read them by that name.
     variant_keys: set[str] = set()
     visible_variants: dict[str, dict[str, str | None]] = {}
     for event in events:
@@ -358,8 +350,8 @@ def _masked_identity_evidence(events: list[AttendanceEvent]) -> dict[str, Any]:
         variant_keys.add(key)
         if len(visible_variants) < 20:
             visible_variants[key] = {
-                "display_name_masked": _mask_display_name(event.display_name),
-                "cnic_masked": _mask_cnic_last4(event.cnic_last4),
+                "display_name_masked": (event.display_name or "").strip() or None,
+                "cnic_masked": _shown_cnic(event.cnic_encrypted, event.cnic_last4),
             }
     ordered = [visible_variants[key] for key in sorted(visible_variants)]
     return {
@@ -1003,8 +995,8 @@ def build_attendance_release_candidates(
                 "status": event.status,
                 "source": event.source,
                 "device_serial": event.device_serial,
-                "uid": _mask_source_identifier(event.uid),
-                "user_id": _mask_source_identifier(event.user_id),
+                "uid": event.uid or None,
+                "user_id": event.user_id or None,
                 "display_name": event.display_name,
                 "clock_quality": event.clock_quality,
                 "source_ords_status": event.ords_status,
@@ -1029,7 +1021,7 @@ def build_attendance_release_candidates(
             "display_name": target.display_name,
             "user_id": target.user_id,
             "uid": target.uid,
-            "cnic_masked": _mask_cnic_last4(target.cnic_last4),
+            "cnic_masked": _shown_cnic(target.cnic_encrypted, target.cnic_last4),
             "eligible": bool(target_eligible and review_ready),
             "lock_reason": review_lock_reason or target_lock_reason,
         },
@@ -1133,7 +1125,6 @@ def build_attendance_release_queue(
                 "display_name": target.display_name if target else event.display_name or "Unknown employee",
                 "user_id": target.user_id if target else event.user_id,
                 "uid": target.uid if target else event.uid,
-                "cnic_masked": _mask_cnic_last4(target.cnic_last4) if target else None,
                 "ordinary_blocked": 0,
                 "identity_reuse": 0,
                 "eligible_count": 0,
@@ -1230,7 +1221,10 @@ def build_attendance_release_queue(
                 "display_name": row["display_name"],
                 "user_id": row["user_id"],
                 "uid": row["uid"],
-                "cnic_masked": row["cnic_masked"],
+                # Read once per employee here, not once per punch in the loop above.
+                "cnic_masked": (
+                    _shown_cnic(target.cnic_encrypted, target.cnic_last4) if target else None
+                ),
                 "eligible": eligible_count > 0,
                 "lock_reason": lock_reasons[0] if lock_reasons else None,
                 "lock_reasons": lock_reasons,
@@ -1865,8 +1859,8 @@ def build_repair_candidates(
                         "source_device_user_key": (
                             target.user_key if is_current else _protected_digest(group_key[0])[:16]
                         ),
-                        "source_uid": _mask_source_identifier(group_key[1]),
-                        "source_user_id": _mask_source_identifier(group_key[2]),
+                        "source_uid": group_key[1] or None,
+                        "source_user_id": group_key[2] or None,
                         "first_event_at": rows[0].device_event_time,
                         "last_event_at": rows[-1].device_event_time,
                         "event_count": len(rows),
@@ -1895,7 +1889,7 @@ def build_repair_candidates(
                 "user_key": target.user_key,
                 "row_version": target.row_version,
                 "display_name": target.display_name,
-                "cnic_masked": _mask_cnic_last4(target.cnic_last4),
+                "cnic_masked": _shown_cnic(target.cnic_encrypted, target.cnic_last4),
                 "eligible": eligible,
                 "exclusion_code": exclusion,
                 "cohorts": sorted(
@@ -4839,7 +4833,7 @@ def _serialize_target(target: AttendanceRepairTarget) -> dict[str, Any]:
     return {
         "user_key": target.user_key,
         "display_name": decrypt_text(target.desired_display_name_encrypted),
-        "cnic_masked": _mask_cnic_last4(target.desired_cnic_last4),
+        "cnic_masked": _shown_cnic(target.desired_cnic_encrypted, target.desired_cnic_last4),
         "expected_row_version": target.expected_row_version,
         "desired_identity_digest": target.desired_identity_digest,
         "status": target.status,

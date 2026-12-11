@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../api'
 import {
-  decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, hideCnic, listCnicChanges,
+  decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, listCnicChanges,
   listPastCnics, normalizeCnicChangeJob, normalizeCnicChangeList, normalizeCnicChangePreview, normalizeCnicChangeSummary,
   normalizePastCnics, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, PAST_ATTENDANCE_NOT_NOW_TEXT, PAST_ATTENDANCE_OFF_TEXT, pauseCnicChange,
   previewCnicChange, resumeCnicChange, retryCnicChange, startManualCnicChange,
@@ -24,12 +24,28 @@ const call = (fetchMock: ReturnType<typeof stubFetch>, index = 0) => {
 describe('CNIC change API', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  it('hides a full CNIC that slips into an answer, keeping the last four digits', () => {
-    expect(hideCnic('3520212345678')).toBe('*****-****567-8')
-    expect(hideCnic('Hamid-35202-1234567-8 (old)')).toBe('Hamid-*****-****567-8 (old)')
-    expect(hideCnic('id 35202123456789012')).toBe('id *************9012')
-    expect(hideCnic('*****-****567-8')).toBe('*****-****567-8')
-    expect(hideCnic('120 of 212 punches')).toBe('120 of 212 punches')
+  it('reads every text exactly as the dashboard sent it: a CNIC is never starred here', () => {
+    const job = normalizeCnicChangeJob({
+      job_id: 'job-one', status: 'RUNNING', device_name: 'LF-ZONE-SWAT-01', terminal_serial: 'CQZ7230760001',
+      old_cnic_masked: '35202-1234567-8', new_cnic_masked: '35202-1234567-1',
+      status_text: 'Moving the punches of 35202-1234567-8', detail_text: 'Hamid-3520212345678 (old)',
+      decided_by: 'admin', created_by: 'admin',
+      user: { user_key: 'user-1', user_id: '1034', display_name: 'Hamid-3520212345678' },
+      waiting: { code: 'ORDS_BUSY', text: 'Oracle is busy with 3520212345678.' },
+    })
+    expect(job).toMatchObject({
+      terminal_serial: 'CQZ7230760001',
+      old_cnic_masked: '35202-1234567-8', new_cnic_masked: '35202-1234567-1',
+      status_text: 'Moving the punches of 35202-1234567-8', detail_text: 'Hamid-3520212345678 (old)',
+      user: { user_id: '1034', display_name: 'Hamid-3520212345678' },
+      waiting: { code: 'ORDS_BUSY', text: 'Oracle is busy with 3520212345678.' },
+    })
+    expect(JSON.stringify(job)).not.toContain('*')
+    // An older server still sends stars: they are passed on as they came, too.
+    expect(normalizeCnicChangeJob({ job_id: 'job-two', old_cnic_masked: '*****-****567-8' })?.old_cnic_masked).toBe('*****-****567-8')
+    // A machine named as a bare text in the preview keeps its digits.
+    expect(normalizeCnicChangePreview({ total: 1, other_devices: ['BLD9-3520212345678'] }).other_devices)
+      .toEqual([{ connector_id: null, device_name: 'BLD9-3520212345678' }])
   })
 
   it('reads a job that has only its id, and works out what it can do from the status', () => {
@@ -44,17 +60,18 @@ describe('CNIC change API', () => {
     expect(normalizeCnicChangeJob(null)).toBeNull()
   })
 
-  it('keeps the server\'s own permissions, bounds the progress and masks every text', () => {
+  it('keeps the server\'s own permissions, bounds the progress and keeps the full CNIC in every text', () => {
     const job = normalizeCnicChangeJob({
-      job_id: 'job-one', status: 'RUNNING', progress_percent: 140, old_cnic_masked: '3520212345678',
+      job_id: 'job-one', status: 'RUNNING', progress_percent: 140, old_cnic_masked: '35202-1234567-8',
       detail_text: 'Moving 3520212345678', user: { user_key: 'user-1', user_id: '1034', display_name: 'Hamid 3520212345678' },
       counts: { total: 10, updated: 4 }, can: { pause: false },
     })
     expect(job?.progress_percent).toBe(100)
     expect(job?.can).toEqual({ decide: false, pause: false, resume: false, retry: false })
     expect(job?.counts.remaining).toBe(6)
-    expect(JSON.stringify(job)).not.toMatch(/\d{13}/)
-    expect(job?.old_cnic_masked).toBe('*****-****567-8')
+    expect(job?.old_cnic_masked).toBe('35202-1234567-8')
+    expect(job?.detail_text).toBe('Moving 3520212345678')
+    expect(job?.user.display_name).toBe('Hamid 3520212345678')
   })
 
   it('reads the preview whether its numbers are flat or grouped', () => {
@@ -111,18 +128,18 @@ describe('CNIC change API', () => {
   it('reads the unfinished earlier change the preview carries (active_job)', () => {
     // The preview answer of zk_add/cnic_change_api.py.
     const answer = {
-      current_cnic_masked: '*****-****567-8', new_cnic_masked: '*****-****567-1',
+      current_cnic_masked: '35202-1234567-8', new_cnic_masked: '35202-1234567-1',
       punches: { total: 0, in_oracle: 0, first_at: null, last_at: null },
       oracle_ready: true, new_cnic_in_hr: true, old_cnic_in_hr: false, other_devices: [],
       active_job: {
-        job_id: 'job-early', status: 'PAUSED', old_cnic_masked: '*****-****111-2', new_cnic_masked: '*****-****567-8',
+        job_id: 'job-early', status: 'PAUSED', old_cnic_masked: '35202-1234111-2', new_cnic_masked: '35202-1234567-8',
         counts: { total: 212, updated: 120, already: 2, not_sent_yet: 2, attention: 0, remaining: 88 },
       },
     }
     const preview = normalizeCnicChangePreview(answer)
     expect(preview.total).toBe(0)
     expect(preview.active_job).toMatchObject({
-      job_id: 'job-early', status: 'PAUSED', old_cnic_masked: '*****-****111-2', new_cnic_masked: '*****-****567-8',
+      job_id: 'job-early', status: 'PAUSED', old_cnic_masked: '35202-1234111-2', new_cnic_masked: '35202-1234567-8',
       counts: { total: 212, remaining: 88 },
     })
     expect(normalizeCnicChangePreview({ ...answer, active_job: null }).active_job).toBeNull()
@@ -147,7 +164,7 @@ describe('CNIC change API', () => {
   it('reads every answered preview as "not the CNIC already saved": the dashboard refuses that one before it counts', async () => {
     // The preview answer of zk_add/cnic_change_api.py: no `same_cnic` in it.
     const answer = {
-      current_cnic_masked: '*****-****567-8', new_cnic_masked: '*****-****567-8',
+      current_cnic_masked: '35202-1234567-8', new_cnic_masked: '35202-1234567-8',
       punches: { total: 0, in_oracle: 0, first_at: null, last_at: null },
       oracle_ready: true, new_cnic_in_hr: true, old_cnic_in_hr: false, other_devices: [], active_job: null,
     }
@@ -276,9 +293,9 @@ describe('CNIC change API', () => {
 
   it('lists past CNICs and starts a change by hand for one of them', async () => {
     const fetchMock = stubFetch({
-      current_cnic_masked: '*****-****567-1',
+      current_cnic_masked: '35202-1234567-1',
       rows: [
-        { group_token: 'signed-token-1764830000000', cnic_masked: '*****-****567-8', count: 212, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan' },
+        { group_token: 'signed-token-1764830000000', cnic_masked: '35202-1234567-8', count: 212, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan' },
         { cnic_masked: 'no token' },
       ],
     })
@@ -286,20 +303,20 @@ describe('CNIC change API', () => {
     expect(call(fetchMock).path).toBe('/api/v2/devices/connector-one/users/user-one/past-cnics')
     // The signed token goes back exactly as it came.
     expect(past.rows).toEqual([{
-      group_token: 'signed-token-1764830000000', cnic_masked: '*****-****567-8', count: 212,
+      group_token: 'signed-token-1764830000000', cnic_masked: '35202-1234567-8', count: 212,
       first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan',
     }])
-    expect(past.current_cnic_masked).toBe('*****-****567-1')
+    expect(past.current_cnic_masked).toBe('35202-1234567-1')
 
     // What the dashboard sends today: a bare list, with the number of punches as `total`.
     const bare = normalizePastCnics([
-      { group_token: '1764830000.abc', cnic_masked: '*****-****567-8', total: 40, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: null },
+      { group_token: '1764830000.abc', cnic_masked: '35202-1234567-8', total: 40, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: null },
     ])
     expect(bare).toEqual({
       current_cnic_masked: null,
-      rows: [{ group_token: '1764830000.abc', cnic_masked: '*****-****567-8', count: 40, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: null }],
+      rows: [{ group_token: '1764830000.abc', cnic_masked: '35202-1234567-8', count: 40, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: null }],
     })
-    expect(normalizePastCnics({ items: [{ group_token: 't', cnic_masked: '*****-****567-8', count: 2 }] }).rows).toHaveLength(1)
+    expect(normalizePastCnics({ items: [{ group_token: 't', cnic_masked: '35202-1234567-8', count: 2 }] }).rows).toHaveLength(1)
     expect(normalizePastCnics([])).toEqual({ current_cnic_masked: null, rows: [] })
 
     await startManualCnicChange('connector-one', 'user-one', { group_token: 'signed-token-1764830000000', from_date: null, idempotency_key: 'key-5' })
@@ -320,7 +337,9 @@ describe('CNIC change API', () => {
     expect(explainCnicChangeError(refusal(404, 'Not Found'))).toBe('This is no longer in the dashboard. Refresh and try again.')
     expect(explainCnicChangeError(refusal(503, 'Request failed (503)'))).toBe('The dashboard is busy right now. Try again in a moment.')
     expect(explainCnicChangeError(new TypeError('Failed to fetch'))).toBe('The dashboard could not be reached. Check the connection and try again.')
-    expect(explainCnicChangeError(refusal(400, 'CNIC 3520212345678 is not valid.'))).toBe('CNIC *****-****567-8 is not valid.')
+    // The dashboard's own sentence is shown as it came, a CNIC in it included.
+    expect(explainCnicChangeError(refusal(400, 'CNIC 3520212345678 is not valid.'))).toBe('CNIC 3520212345678 is not valid.')
+    expect(explainCnicChangeError(new Error('CNIC 35202-1234567-8 could not be saved.'))).toBe('CNIC 35202-1234567-8 could not be saved.')
   })
 
   it('has plain words for every refusal code the dashboard sends, even as a bare code', () => {

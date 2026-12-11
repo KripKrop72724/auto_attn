@@ -3,6 +3,7 @@
 import { useEffect, useRef } from 'react'
 import type { IdentityConflictGroup, IdentityConflictReport } from '../../types'
 import { EmptyState, ErrorState, Skeleton, StatusChip, TechnicalDetails } from '../../ui'
+import { formatCnic } from '../../lib/cnic'
 import { day } from '../../lib/time'
 import { personInitials, SAME_CNIC } from '../../words/people'
 
@@ -52,7 +53,7 @@ export function SameCnicTab({ report, loading, error, onRetry, decision, onDecis
           return (
             <article key={group.group_token} ref={highlighted ? highlightRef : undefined} className={`people-cnic-card ${unresolved ? 'is-open' : 'is-done'} ${highlighted ? 'is-highlighted' : ''}`} data-pattern={unresolved ? 'blocked' : 'confirmed'}>
               <header>
-                <div><strong>{SAME_CNIC.cnic} {group.cnic_masked}</strong><small>{SAME_CNIC.classification[group.classification] || SAME_CNIC.classification.MIXED_NAMES_HIGH_RISK}</small></div>
+                <div><strong>{SAME_CNIC.cnic} {formatCnic(group.cnic_masked)}</strong><small>{SAME_CNIC.classification[group.classification] || SAME_CNIC.classification.MIXED_NAMES_HIGH_RISK}</small></div>
                 <StatusChip tone={unresolved ? 'attention' : 'working'} label={unresolved ? SAME_CNIC.needsDecision : SAME_CNIC.confirmed} labelPrefix={null} size="sm" code={group.status} />
               </header>
               <ul className="people-cnic-members">

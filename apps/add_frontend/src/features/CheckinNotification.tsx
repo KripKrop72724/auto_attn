@@ -3,6 +3,7 @@ import { api } from '../api'
 import { Dialog } from '../App'
 import { Icon } from '../Icon'
 import { Disclosure, Skeleton, StatusChip, TechnicalDetails } from '../ui'
+import { formatCnic } from '../lib/cnic'
 import { ago, clock } from '../lib/time'
 import { deviceDivision } from '../lib/division'
 import { deviceName } from '../lib/deviceNames'
@@ -419,7 +420,7 @@ export function CheckinNotifySettingsDialog({
               <span>Trial people</span>
               {current.pilot_cnics.length === 0 && <small>Nobody listed.</small>}
               {current.pilot_cnics.map((item) => (
-                <label key={item.id}><input type="checkbox" checked={removeIds.includes(item.id)} onChange={(event) => setRemoveIds(event.target.checked ? [...removeIds, item.id] : removeIds.filter((id) => id !== item.id))} />Remove {item.masked || 'person'}</label>
+                <label key={item.id}><input type="checkbox" checked={removeIds.includes(item.id)} onChange={(event) => setRemoveIds(event.target.checked ? [...removeIds, item.id] : removeIds.filter((id) => id !== item.id))} />Remove {formatCnic(item.masked) || 'person'}</label>
               ))}
               <label>Add a person's CNIC<input inputMode="numeric" autoComplete="off" value={addCnic} placeholder="13 digits" onChange={(event) => setAddCnic(event.target.value.replace(/\D/g, '').slice(0, 13))} /></label>
               {!cnicValid && <small className="attention-copy">Enter all 13 digits of the CNIC.</small>}

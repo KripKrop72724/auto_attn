@@ -23,7 +23,9 @@ from sqlalchemy.pool import StaticPool
 
 from zk_add import cnic_change as cc
 from zk_add import service
-from zk_add.crypto import cnic_lookup, decrypt_cnic, decrypt_json, encrypt_cnic, mask_cnic
+from zk_add.crypto import (
+    cnic_lookup, decrypt_cnic, decrypt_json, encrypt_cnic, format_cnic, mask_cnic,
+)
 from zk_add.db import Base
 from zk_add.models import (
     AttendanceEvent,
@@ -1665,8 +1667,9 @@ def test_the_job_json_matches_the_contract(store):
         assert shown["job_id"] == job.job_id and shown["connector_id"] == connector.connector_id
         assert shown["device_name"] == "LF-ZONE-SWAT-01" and shown["terminal_serial"] == SERIAL
         assert shown["user"] == {"user_key": user.user_key, "user_id": "1034", "display_name": "Hamid"}
-        assert shown["old_cnic_masked"] == mask_cnic(A) == "*****-****111-1"
-        assert shown["new_cnic_masked"] == mask_cnic(B)
+        # Both CNICs in full, as written; the field names are older than that rule.
+        assert shown["old_cnic_masked"] == format_cnic(A) == "35202-1111111-1"
+        assert shown["new_cnic_masked"] == format_cnic(B)
         assert shown["source"] == "OPERATOR_EDIT" and shown["status"] == "QUEUED"
         assert shown["status_text"] == "Waiting to start" and shown["decision"] == "UPDATE"
         assert shown["decided_by"] == ADMIN and shown["from_date"] is None and shown["waiting"] is None
@@ -1799,6 +1802,22 @@ def test_the_edit_dialog_preview_counts_from_the_dashboards_own_records(store):
         "new_cnic_in_hr": None, "old_cnic_in_hr": None, "oracle_ready": False}
 
 
+def test_a_cnic_that_cannot_be_read_falls_back_to_its_last_four_digits(store):
+    """One damaged row never fails a list: it shows the old mask instead of the full CNIC."""
+    assert cc.shown_cnic(encrypt_cnic(A), A[-4:], cnic_lookup(A)) == "35202-1111111-1"
+    assert cc.shown_cnic(encrypt_cnic(A), A[-4:]) == format_cnic(A)
+    assert cc.shown_cnic("damaged-protected-value", A[-4:], cnic_lookup(A)) == mask_cnic(A)
+    # A ciphertext that is not the CNIC its lookup hash names is not shown.
+    assert cc.shown_cnic(encrypt_cnic(B), A[-4:], cnic_lookup(A)) == mask_cnic(A)
+    assert cc.shown_cnic(None, None) is None and cc.shown_cnic("damaged", None) is None
+    with store() as db:
+        _connector, _user, job, _events = start(db, punches=1, in_oracle=FakeOracle())
+        job.old_cnic_encrypted = "damaged-protected-value"
+        shown = cc.serialize(job)
+        assert shown["old_cnic_masked"] == mask_cnic(A)
+        assert shown["new_cnic_masked"] == format_cnic(B)
+
+
 def test_past_cnics_and_a_manual_change(store):
     oracle = FakeOracle()
     with store() as db:
@@ -1813,7 +1832,9 @@ def test_past_cnics_and_a_manual_change(store):
             oracle.hold(event, A if event is not older else B)
         db.commit()
         groups = cc.past_cnics(db, user)
-        assert [(group["cnic_masked"], group["total"]) for group in groups] == [(mask_cnic(A), 3), (mask_cnic(B), 1)]
+        assert [(group["cnic_masked"], group["total"]) for group in groups] == [
+            (format_cnic(A), 3), (format_cnic(B), 1),
+        ]
         assert set(groups[0]) == {"cnic_masked", "total", "first_at", "last_at", "display_name", "group_token"}
         assert groups[0]["first_at"] == "2026-09-01T04:00:00+00:00" and groups[0]["display_name"] == "Hamid Khan"
         token = groups[0]["group_token"]
@@ -1971,7 +1992,7 @@ def test_a_recorded_change_is_kept_for_the_browsers_from_its_commit(store):
 # --------------------------------------------------------------------------
 
 
-def test_no_full_cnic_or_password_reaches_a_log_an_audit_row_or_the_api(store, caplog):
+def test_logs_and_audit_rows_carry_no_full_cnic_and_the_api_shows_cnics(store, caplog):
     caplog.set_level(logging.DEBUG)
     oracle = FakeOracle()
     with store() as db:
@@ -2021,7 +2042,15 @@ def test_no_full_cnic_or_password_reaches_a_log_an_audit_row_or_the_api(store, c
         assert secret not in caplog.text
         assert secret not in audit_text
         assert secret not in stored
+    # Logs and audit rows never carry a CNIC as written either; audit rows keep the mask.
+    for cnic in (A, B, C, D):
+        assert format_cnic(cnic) not in caplog.text and format_cnic(cnic) not in audit_text
+    assert mask_cnic(A) in audit_text
+    # The answers an operator reads show the CNICs in full, as written. The
+    # plain 13 digits here could only come from Oracle's own error text, which
+    # is never passed on; neither is the password or a lookup hash.
     for secret in secrets:
         assert secret not in output
-    assert mask_cnic(A) in output and mask_cnic(A) in audit_text
+    assert format_cnic(A) in output and format_cnic(B) in output
+    assert "*****" not in output
     assert "CNIC change" in caplog.text

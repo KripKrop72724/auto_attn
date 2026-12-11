@@ -1466,7 +1466,10 @@ export interface DeviceUser {
   uid: string
   user_id: string
   display_name: string
+  /** The full CNIC as shown, "36602-2369253-9" (the field keeps its old name); null when none is saved. */
   cnic_masked: string | null
+  /** The same CNIC as 13 digits, for the name on the machine. Absent from an older server. */
+  cnic?: string | null
   cnic_available: boolean
   identity_complete: boolean
   identity_conflict_code: string | null
@@ -1479,6 +1482,7 @@ export interface DeviceUser {
   lifecycle_state: string
   row_version: number
   observed_at: string
+  /** The exact name written on the machine, with the CNIC in full. */
   machine_name_preview: string | null
   current_command_state: string | null
   read_only: boolean
@@ -1502,6 +1506,7 @@ export interface AttendanceRepairCohortCandidate {
   last_event_at: string
   event_count: number
   membership_digest: string
+  /** Old field names; the values are the real name and the full CNIC. */
   masked_identity: {
     variants: Array<{
       display_name_masked: string | null
@@ -1994,7 +1999,10 @@ export interface DirectOrdsPreviewRow {
   record_after_started_at?: string | null
   /** NAME_DIFFERS: the name saved with the punch. */
   punch_display_name?: string | null
-  /** Masked CNICs of anyone else ADD's records show at or near the punch time. */
+  /**
+   * Full CNICs of anyone else ADD's records show at or near the punch time (old field name).
+   * An entry is the word "unreadable" when a saved record cannot be read.
+   */
   other_cnics_masked?: string[]
   evidence_signals?: PunchTimeEvidenceSignal[]
   current_cnic_masked: string | null
@@ -2071,6 +2079,7 @@ export interface CheckinNotificationOverview {
 export interface CheckinNotificationSettings extends CheckinNotificationOverview {
   revision: number
   pilot_zone_ids: string[]
+  /** `masked` is the full CNIC for people added since CNICs are shown; older entries keep stars. */
   pilot_cnics: Array<{ id: string; masked: string | null }>
   updated_by: string | null
   updated_at: string | null
@@ -2098,6 +2107,8 @@ export interface AttendanceEvent {
     punch_time_cnic?: PunchTimeCnicState | null
     /** The send dialog must ask which CNIC to use; ADD never picks today's by user ID alone. */
     cnic_choice_required?: boolean
+    /** The full CNIC the machine's person with this user ID has today; null when there is none. */
+    current_cnic?: string | null
   } | null
   id: number
   event_uid: string
@@ -2117,7 +2128,10 @@ export interface AttendanceEvent {
   uid: string | null
   user_id: string
   display_name: string | null
+  /** The full CNIC saved with the punch, "36602-2369253-9" (old field name); null when none was saved. */
   cnic_masked: string | null
+  /** The same CNIC as 13 digits. Absent from an older server. */
+  cnic?: string | null
   device_event_time: string
   captured_at: string
   received_at: string

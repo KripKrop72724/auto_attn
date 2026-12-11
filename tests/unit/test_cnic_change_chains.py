@@ -43,7 +43,7 @@ from test_cnic_change import (
     user_of,
 )
 from zk_add import cnic_change as cc
-from zk_add.crypto import cnic_lookup, mask_cnic
+from zk_add.crypto import cnic_lookup, format_cnic
 from zk_add.models import (
     AttendanceEvent,
     CnicChangeItem as Item,
@@ -117,7 +117,7 @@ def test_a_change_nobody_decided_is_not_moved_when_the_next_one_is_corrected(sto
     assert audits(store, "CNIC_CHANGE_RECORDED")[-1].after["carries_on"] == []
     with store() as db:  # Ali's punches are still there to be corrected by hand.
         groups = cc.past_cnics(db, db.get(DeviceUser, second.device_user_id))
-        assert [(group["cnic_masked"], group["total"]) for group in groups] == [(mask_cnic(A), 3)]
+        assert [(group["cnic_masked"], group["total"]) for group in groups] == [(format_cnic(A), 3)]
 
 
 def test_an_operator_edit_does_not_move_a_change_that_still_waits_for_a_decision(store):
@@ -159,14 +159,14 @@ def test_correcting_another_old_cnic_by_hand_waits_until_the_open_question_is_an
         user = user_of(db, connector)
         tokens = {group["cnic_masked"]: group["group_token"] for group in cc.past_cnics(db, user)}
         assert refusal(
-            lambda: cc.start_manual(db, user, tokens[mask_cnic(D)], None, ADMIN)
+            lambda: cc.start_manual(db, user, tokens[format_cnic(D)], None, ADMIN)
         ) == "CNIC_CHANGE_DECIDE_FIRST"
         [waiting] = jobs_of(db)
         assert waiting.status == "AWAITING_DECISION"
         # Once it is answered (here: a different person), the older CNIC can be corrected.
         cc.decide(db, waiting, "KEEP", None, ADMIN)
         db.commit()
-        manual = cc.start_manual(db, user, tokens[mask_cnic(D)], None, ADMIN)
+        manual = cc.start_manual(db, user, tokens[format_cnic(D)], None, ADMIN)
         db.commit()
         assert manual.source == "MANUAL" and manual.from_hashes == [cnic_lookup(D)]
     drain(oracle)
@@ -298,7 +298,7 @@ def test_a_start_date_given_to_a_newer_change_does_not_narrow_what_it_takes_over
         db.commit()
         token = {
             group["cnic_masked"]: group["group_token"] for group in cc.past_cnics(db, user)
-        }[mask_cnic(D)]
+        }[format_cnic(D)]
         second = cc.start_manual(db, user, token, date(2026, 9, 1), ADMIN)  # D from 1 September.
         db.commit()
         assert db.get(Job, first.id).status == "SUPERSEDED"
@@ -437,7 +437,7 @@ def test_a_punch_only_the_dashboard_failed_to_save_is_found_again_from_past_cnic
     with store() as db:
         user = db.get(DeviceUser, user.id)
         [group] = cc.past_cnics(db, user)
-        assert (group["cnic_masked"], group["total"]) == (mask_cnic(A), 1)
+        assert (group["cnic_masked"], group["total"]) == (format_cnic(A), 1)
         third = cc.start_manual(db, user, group["group_token"], None, ADMIN)
         db.commit()
     drain(oracle)

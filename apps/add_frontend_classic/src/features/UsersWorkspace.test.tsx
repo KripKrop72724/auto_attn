@@ -1,9 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useToast } from '../App'
-import type { Device, DeviceUser } from '../types'
+import type { Device, DeviceUser, IdentityConflictGroup } from '../types'
 import { UsersView } from './UsersWorkspace'
-import { UserOperationDialog } from './Users'
+import { IdentityResolutionDialog, UserOperationDialog } from './Users'
 
 const device: Device = {
   connector_id: 'connector-one', hardware_id: 'hw-one', zone_id: 'ZONE-ONE', zone_name: 'Islamabad',
@@ -24,10 +24,10 @@ const device: Device = {
 
 const user = (overrides: Partial<DeviceUser> = {}): DeviceUser => ({
   id: 1, user_key: 'user-one', uid: '7', user_id: '1007', display_name: 'Ayesha Khan',
-  cnic_masked: '*****-****567-1', cnic_available: true, identity_complete: true,
+  cnic_masked: '35202-1234567-1', cnic: '3520212345671', cnic_available: true, identity_complete: true,
   identity_conflict_code: null, identity_conflict_members: [], identity_conflict_resolved: false,
   identity_resolution_id: null, shift_worker: false, privilege: 0, present: true, lifecycle_state: 'ACTIVE',
-  row_version: 3, observed_at: '2026-08-12T08:00:00Z', machine_name_preview: 'Ayesha-*****-****567-1',
+  row_version: 3, observed_at: '2026-08-12T08:00:00Z', machine_name_preview: 'Ayesha-3520212345671',
   current_command_state: null, read_only: false, ...overrides,
 })
 
@@ -299,7 +299,7 @@ describe('Selected-terminal users workspace', () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => new URL(String(input), 'https://add.test').searchParams.get('q') === '1007')).toBe(true))
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes('3520212345671'))).toBe(false)
     expect(screen.getByLabelText('Active user filters').textContent).toMatch(/Search: Ayesha/i)
-    expect(screen.getByLabelText('Active user filters').textContent).toMatch(/Exact CNIC: 3520212345671/i)
+    expect(screen.getByLabelText('Active user filters').textContent).toMatch(/Exact CNIC: 35202-1234567-1/i)
     fireEvent.click(within(screen.getByLabelText('Active user filters')).getByRole('button', { name: 'Clear all' }))
     expect((screen.getByLabelText(/Exact CNIC search/i) as HTMLInputElement).value).toBe('')
   })
@@ -886,18 +886,60 @@ describe('Users workspace regressions', () => {
     await waitFor(() => expect(screen.queryByText(/This CNIC is on many devices/)).toBeNull())
   })
 
-  it('rebuilds the terminal-name preview from the new name and shift choice (users-6)', () => {
-    function DialogHarness() {
-      const toast = useToast()
-      return <UserOperationDialog state={{ mode: 'edit', user: user({ display_name: 'ALI KHAN', cnic_masked: '*****-****567-1', machine_name_preview: 'ALI KHAN-*****-****567-1' }) }} device={device} onClose={() => {}} onCommand={() => {}} toast={toast} />
-    }
-    render(<DialogHarness />)
+  function EditDialogHarness({ target }: { target: DeviceUser }) {
+    const toast = useToast()
+    return <UserOperationDialog state={{ mode: 'edit', user: target }} device={device} onClose={() => {}} onCommand={() => {}} toast={toast} />
+  }
+
+  it('rebuilds the terminal-name preview from the new name and shift choice, with the saved CNIC in full (users-6)', () => {
+    render(<EditDialogHarness target={user({ display_name: 'ALI KHAN', cnic_masked: '35202-1234567-1', cnic: '3520212345671', machine_name_preview: 'ALI KHAN-3520212345671' })} />)
+    // Before anything is typed: the exact name the terminal holds, and the saved CNIC beside the empty field.
+    expect(screen.getByText('ALI KHAN-3520212345671')).toBeTruthy()
+    expect(screen.getByText(/^22 \/ 24 UTF-8 bytes · stored CNIC kept$/)).toBeTruthy()
+    const cnicField = screen.getByLabelText(/^Replacement CNIC \(leave blank to preserve\)/) as HTMLInputElement
+    expect(cnicField.value).toBe('')
+    expect(cnicField.closest('label')?.textContent).toContain('Current CNIC 35202-1234567-1')
     fireEvent.change(screen.getByLabelText('Full canonical name'), { target: { value: 'MUHAMMAD ALI KHAN NIAZI' } })
     fireEvent.click(screen.getByLabelText(/Shift worker/))
-    // 24 bytes: 8 for the name, "-S-" and a 13-character masked CNIC.
-    expect(screen.getByText('MUHAMMAD-S-*********5671')).toBeTruthy()
-    expect(screen.getByText(/24 \/ 24 UTF-8 bytes · stored CNIC kept \(shown masked\) · the name is shortened/)).toBeTruthy()
-    expect(screen.queryByText('ALI KHAN-*****-****567-1')).toBeNull()
+    // 24 bytes: 8 for the name, "-S-" and the 13 digits of the CNIC (never its dashes).
+    expect(screen.getByText('MUHAMMAD-S-3520212345671')).toBeTruthy()
+    expect(screen.getByText(/24 \/ 24 UTF-8 bytes · stored CNIC kept · the name is shortened/)).toBeTruthy()
+    expect(screen.queryByText('ALI KHAN-3520212345671')).toBeNull()
+    // Nothing says the CNIC is hidden, and nothing is starred.
+    expect(document.body.textContent).not.toMatch(/masked|write-only|never returned|\*/i)
+  })
+
+  it('builds the preview from the dashed CNIC when the plain digits are not sent', () => {
+    render(<EditDialogHarness target={user({ display_name: 'ALI KHAN', cnic_masked: '35202-1234567-1', cnic: undefined, machine_name_preview: 'ALI KHAN-3520212345671' })} />)
+    fireEvent.click(screen.getByLabelText(/Shift worker/))
+    expect(screen.getByText('ALI KHAN-S-3520212345671')).toBeTruthy()
+    expect(screen.getByText(/^24 \/ 24 UTF-8 bytes · stored CNIC kept$/)).toBeTruthy()
+  })
+
+  it('keeps the name an older dashboard sent when the saved CNIC still comes behind stars', () => {
+    render(<EditDialogHarness target={user({ display_name: 'ALI KHAN', cnic_masked: '*****-****567-1', cnic: undefined, machine_name_preview: 'ALI KHAN-*****-****567-1' })} />)
+    fireEvent.change(screen.getByLabelText('Full canonical name'), { target: { value: 'MUHAMMAD ALI KHAN NIAZI' } })
+    // The four visible digits are never taken for the whole CNIC.
+    expect(screen.getByText('ALI KHAN-*****-****567-1')).toBeTruthy()
+    expect(screen.getByText('Stored CNIC kept.')).toBeTruthy()
+    expect(document.body.textContent).not.toContain('-5671')
+  })
+
+  it('names a same-CNIC group by its CNIC in full', () => {
+    const group = {
+      group_token: 'group-one', cnic_masked: '3520212345671', classification: 'EXACT_NAME_MATCH', status: 'UNRESOLVED',
+      recommended_action: 'CONFIRM_SAME_EMPLOYEE', resolution_id: null, resolution_created_at: null, resolution_reason: null,
+      members: [{ user_key: 'user-one', user_id: '1007', uid: '7', display_name: 'Ayesha Khan', row_version: 3 }],
+    } as unknown as IdentityConflictGroup
+    function ResolutionHarness({ target }: { target: IdentityConflictGroup }) {
+      const toast = useToast()
+      return <IdentityResolutionDialog state={{ mode: 'resolve', group: target }} device={device} onClose={() => {}} onComplete={() => {}} toast={toast} />
+    }
+    const view = render(<ResolutionHarness target={group} />)
+    expect(screen.getByRole('heading', { name: 'CNIC 35202-1234567-1' })).toBeTruthy()
+    view.unmount()
+    render(<ResolutionHarness target={{ ...group, cnic_masked: null }} />)
+    expect(screen.getByRole('heading', { name: 'Same-CNIC group' })).toBeTruthy()
   })
 })
 

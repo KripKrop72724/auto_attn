@@ -66,8 +66,9 @@ the feature has run, the Settings dialog is the only switch.
 
 Optional smoke test with your own CNIC before or after going ALL:
 
-1. Settings → Mode **Pilot**, add your own 13-digit CNIC (stored hashed, shown
-   masked), reason "Pilot with my own CNIC", password → Save.
+1. Settings → Mode **Pilot**, add your own 13-digit CNIC (stored encrypted, shown
+   in full; an entry added before CNICs were shown keeps only its last four
+   digits until it is added again), reason "Pilot with my own CNIC", password → Save.
 2. Punch on any terminal. Within seconds of Oracle's confirmation the pill on
    that punch turns **Notified hh:mm** and your phone receives the message.
 3. Settings → Mode **All zones**, reason "Owner approved all zones" → Save.

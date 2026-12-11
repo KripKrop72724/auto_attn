@@ -270,7 +270,8 @@ Job states: `AWAITING_DECISION`, `QUEUED`, `RUNNING`, `WAITING_ORACLE`,
 `PAUSED`, `COMPLETED`, `COMPLETED_WITH_ATTENTION`, `KEPT`, `SUPERSEDED`.
 
 Every decision and outcome is audited (`CNIC_CHANGE_*`, masked CNICs only) and
-published to the browser as the `cnic_change` event (topic `users`).
+published to the browser as the `cnic_change` event (topic `users`), which names
+the job, its status and the device, never a CNIC.
 
 ### API (administrator session; mutations need CSRF, no password)
 
@@ -296,8 +297,8 @@ published to the browser as the `cnic_change` event (topic `users`).
 - `POST /api/v2/cnic-changes/{job_id}/pause`, `/resume`, `/retry` body
   `{"idempotency_key": ...}`.
 - `GET /api/v2/devices/{connector_id}/users/{user_key}/past-cnics`: older
-  CNICs still on this user's punches (masked, counts, date range, name on
-  those punches), each with a server-signed `group_token`.
+  CNICs still on this user's punches (each in full, with counts, date range
+  and the name on those punches), each with a server-signed `group_token`.
 - `POST /api/v2/devices/{connector_id}/users/{user_key}/cnic-changes` body
   `{"group_token": ..., "from_date": null, "idempotency_key": ...}`: start a
   `MANUAL` change.
@@ -307,7 +308,7 @@ Answers:
 - Preview (it changes nothing; like every POST it needs the CSRF token):
 
   ```json
-  {"current_cnic_masked": "*****-****567-8", "new_cnic_masked": "*****-****567-1",
+  {"current_cnic_masked": "35202-1234567-8", "new_cnic_masked": "35202-1234567-1",
    "punches": {"total": 212, "in_oracle": 209, "first_at": "...", "last_at": "..."},
    "oracle_ready": true, "new_cnic_in_hr": true, "old_cnic_in_hr": false,
    "other_devices": [{"connector_id": "uuid", "device_name": "LF-ZONE-DIR-05"}],
@@ -362,7 +363,7 @@ Job JSON:
 {"job_id": "uuid", "connector_id": "uuid", "device_name": "LF-ZONE-SWAT-01",
  "terminal_serial": "PGB1261300035",
  "user": {"user_key": "uuid", "user_id": "1034", "display_name": "Hamid Khan"},
- "old_cnic_masked": "•••••-•••••67-8", "new_cnic_masked": "•••••-•••••67-1",
+ "old_cnic_masked": "35202-1234567-8", "new_cnic_masked": "35202-1234567-1",
  "source": "OPERATOR_EDIT", "status": "RUNNING",
  "status_text": "Correcting past attendance",
  "detail_text": "120 of 212 punches corrected in Oracle.",
@@ -379,7 +380,10 @@ Job JSON:
  "can": {"decide": false, "pause": true, "resume": false, "retry": false}}
 ```
 
-`waiting` is null unless the job is waiting. Masked CNICs use
+`waiting` is null unless the job is waiting. The `*_cnic_masked` fields keep
+their older names but hold the full CNIC as written (`crypto.format_cnic`,
+read from the saved ciphertext); only when a saved CNIC cannot be read does a
+field fall back to the masked last four digits. Audit rows use
 `crypto.mask_cnic`. Attention item JSON:
 `{"event_time": "...", "punch": "...", "state": "NEEDS_REVIEW",
 "code": "OTHER_CNIC", "text": "Oracle holds a different CNIC for this punch."}`.
@@ -394,7 +398,7 @@ Job JSON:
   attendance as it is". A new CNIC HR does not know shows a warning, not a
   block.
 - **Progress card** in the Users workspace for every unfinished change on this
-  machine: name, old and new masked CNIC, a progress bar, plain status, Pause /
+  machine: name, old and new CNIC, a progress bar, plain status, Pause /
   Resume / Try again now. It is loaded from the API, so it survives a reload,
   and refreshes on the `users` realtime topic plus a 3 s poll while active.
 - **"CNIC changes" section** in the Users workspace (next to Directory,

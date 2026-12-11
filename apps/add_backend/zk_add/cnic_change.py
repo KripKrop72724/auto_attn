@@ -42,8 +42,10 @@ docs/cnic-change.md is the design contract; this module is the dashboard side.
   fails, no job is touched. ``oracle_status`` gives the one shared reason, and
   Oracle is asked again after ``cnic_change_capability_seconds``.
 
-Full CNICs and the Oracle password are never logged, audited or returned:
-logs carry job IDs and counts, audit rows carry masked CNICs.
+The Oracle password is never logged, audited or returned. Full CNICs are
+never logged or audited: logs carry job IDs and counts, audit rows carry
+masked CNICs. The answers an operator reads on a screen show CNICs in full
+(the owner's rule: the dashboard hides no CNIC from a signed-in operator).
 """
 
 from __future__ import annotations
@@ -76,6 +78,7 @@ from zk_add.crypto import (
     decrypt_cnic,
     decrypt_json,
     encrypt_cnic,
+    format_cnic,
     mask_cnic,
     normalize_cnic,
 )
@@ -278,10 +281,28 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def masked(last4: str | None) -> str | None:
-    """A masked CNIC from its saved last four digits, as crypto.mask_cnic writes it."""
+    """A masked CNIC from its saved last four digits, as crypto.mask_cnic writes it.
+
+    For audit rows, and for a screen only when the saved CNIC cannot be read.
+    """
     if not last4 or len(last4) != 4 or not last4.isdigit():
         return None
     return mask_cnic("0" * 9 + last4)
+
+
+def shown_cnic(
+    encrypted: str | None, last4: str | None, lookup_hash: str | None = None,
+) -> str | None:
+    """The CNIC as an operator reads it, in full: 36602-2369253-9.
+
+    Read from the saved ciphertext. Only when that cannot be read (or is not
+    the CNIC its lookup hash names) does the answer fall back to the old mask
+    of the last four digits, so one damaged row never fails a whole list.
+    """
+    cnic = _readable(encrypted)
+    if cnic and (lookup_hash is None or cnic_lookup(cnic) == lookup_hash):
+        return format_cnic(cnic)
+    return masked(last4)
 
 
 def _count(value: int, word: str = "punch") -> str:
@@ -3341,8 +3362,13 @@ def serialize(job: Job, session: Session | None = None, *, can_reopen: bool | No
             "user_id": job.user_id,
             "display_name": (user.display_name if user is not None else None) or job.display_name,
         },
-        "old_cnic_masked": masked(job.old_cnic_last4),
-        "new_cnic_masked": masked(job.new_cnic_last4),
+        # Full CNICs; the field names are older than the rule that shows them.
+        "old_cnic_masked": shown_cnic(
+            job.old_cnic_encrypted, job.old_cnic_last4, job.old_cnic_lookup_hash
+        ),
+        "new_cnic_masked": shown_cnic(
+            job.new_cnic_encrypted, job.new_cnic_last4, job.new_cnic_lookup_hash
+        ),
         "source": job.source,
         "status": status,
         "status_text": status_text,
@@ -3639,6 +3665,9 @@ def _past_groups(session: Session, user: DeviceUser) -> list[dict]:
             func.max(AttendanceEvent.cnic_last4),
             func.max(AttendanceEvent.display_name),
             func.max(AttendanceEvent.id),
+            # Any ciphertext of the group reads as the same CNIC: the group
+            # key is its lookup hash. The list shows that CNIC in full.
+            func.max(AttendanceEvent.cnic_encrypted),
         )
         .where(*conditions)
         .group_by(AttendanceEvent.cnic_lookup_hash)
@@ -3647,8 +3676,9 @@ def _past_groups(session: Session, user: DeviceUser) -> list[dict]:
         {
             "hash": cnic_hash, "total": int(total), "first_at": first_at, "last_at": last_at,
             "last4": last4, "display_name": name, "sample_event_id": sample,
+            "encrypted": encrypted,
         }
-        for cnic_hash, total, first_at, last_at, last4, name, sample in rows
+        for cnic_hash, total, first_at, last_at, last4, name, sample, encrypted in rows
     ]
     return sorted(groups, key=lambda group: ensure_utc(group["last_at"]), reverse=True)
 
@@ -3656,15 +3686,15 @@ def _past_groups(session: Session, user: DeviceUser) -> list[dict]:
 def past_cnics(session: Session, user: DeviceUser, *, now: datetime | None = None) -> list[dict]:
     """Older CNICs still on this user's punches, each with a signed group_token.
 
-    The token binds the terminal user, that older CNIC, the CNIC the person
-    has now (where the punches would go) and an expiry. It carries no CNIC and
-    no lookup hash. When the person's CNIC changes, the tokens of the list the
-    operator was looking at stop working.
+    Each row shows its CNIC in full. The token binds the terminal user, that
+    older CNIC, the CNIC the person has now (where the punches would go) and
+    an expiry. It carries no CNIC and no lookup hash. When the person's CNIC
+    changes, the tokens of the list the operator was looking at stop working.
     """
     expires = int(ensure_utc(now or utc_now()).timestamp()) + GROUP_TOKEN_SECONDS
     return [
         {
-            "cnic_masked": masked(group["last4"]),
+            "cnic_masked": shown_cnic(group["encrypted"], group["last4"], group["hash"]),
             "total": group["total"],
             "first_at": _iso(group["first_at"]),
             "last_at": _iso(group["last_at"]),

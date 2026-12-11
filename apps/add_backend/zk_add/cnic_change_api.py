@@ -5,8 +5,9 @@ The routes are thin; zk_add/cnic_change.py does the work.
 * Every route needs an administrator session. Every route that changes
   something also needs the CSRF token and an idempotency key, and is audited.
   There is no password step (one click, by the owner's rule).
-* A full CNIC only ever arrives in a POST body. It is never put in a URL and
-  never sent back: answers carry masked CNICs only.
+* A full CNIC only ever arrives in a POST body and is never put in a URL.
+  Answers show CNICs in full (the owner's rule: nothing is hidden from a
+  signed-in operator); audit rows and logs still carry masked CNICs only.
 * A refusal answers {"detail": {"code", "message"}} with a plain sentence.
 * Oracle is asked with a short wait. When it cannot be asked, the answer says
   "not known" (null); a screen never fails because Oracle is down.
@@ -32,7 +33,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from zk_add import cnic_change as cc
-from zk_add.crypto import cnic_lookup, mask_cnic, normalize_cnic
+from zk_add.crypto import cnic_lookup, format_cnic, normalize_cnic
 from zk_add.db import database_busy
 from zk_add.models import CnicChangeJob, Connector, DeviceUser
 from zk_add.realtime import browser_events
@@ -261,8 +262,10 @@ def build_router(
                 counted = cc.user_preview(db, user, new_cnic)
                 active = cc.unfinished_job(db, user)
                 answer = {
-                    "current_cnic_masked": cc.masked(user.cnic_last4),
-                    "new_cnic_masked": mask_cnic(new_cnic),
+                    "current_cnic_masked": cc.shown_cnic(
+                        user.cnic_encrypted, user.cnic_last4, user.cnic_lookup_hash
+                    ),
+                    "new_cnic_masked": format_cnic(new_cnic),
                     "punches": {
                         key: counted[key] for key in ("total", "in_oracle", "first_at", "last_at")
                     },
@@ -393,12 +396,14 @@ def build_router(
         user_key: str,
         auth: Auth = Depends(require_admin),
     ):
-        """Older CNICs still on this person's punches (masked), each with a signed token."""
+        """Older CNICs still on this person's punches (in full), each with a signed token."""
         db, _context = auth
         with _refusals(db):
             user = _user(db, connector_id, user_key)
             return {
-                "current_cnic_masked": cc.masked(user.cnic_last4),
+                "current_cnic_masked": cc.shown_cnic(
+                    user.cnic_encrypted, user.cnic_last4, user.cnic_lookup_hash
+                ),
                 "rows": cc.past_cnics(db, user),
             }
 

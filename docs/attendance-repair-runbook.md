@@ -117,7 +117,7 @@ Use one certified terminal with a complete stable user snapshot.
 
 1. Confirm **All events** remains chronological and keeps `ords_status` unchanged while showing a separate effective release state.
 2. Confirm only `BLOCKED_IDENTITY` and `QUARANTINED_IDENTITY_REUSE` appear in **Needs review**. Invalid-time, invalid-event-UID, ambiguous, non-OK-clock, and ORDS-rejected punches must stay locked.
-3. Query a known active employee and confirm the UI shows only masked CNIC and masked source identifiers. A missing-CNIC employee must remain visible and disabled, with **Add CNIC** linking to Users.
+3. Query a known active employee and confirm the UI shows the employee's CNIC in full and each punch's own terminal user ID and UID. A missing-CNIC employee must remain visible and disabled, with **Add CNIC** linking to Users.
 4. Confirm the punch table starts with nothing selected. Exercise explicit selection and all-filtered selection with exclusions across multiple pages; newly arriving punches must not enter either frozen selection.
 5. Compare the candidate membership, selected and omitted manifests, source certificate, full-cohort certificate, event count, affected employee-days, and Oracle classifications with independent read-only queries.
 6. Confirm unsafe Oracle classifications are explained and excluded while safe `MATCH`, `MISSING`, and `MISMATCH` items can proceed. A fully unsafe job must end **Completed with attention** without an Oracle mutation.

@@ -3,6 +3,7 @@ import { api, ApiError } from '../api'
 import { idempotency } from '../App'
 import { humanizeStatus } from '../status'
 import { UnknownIdentityAutoRelease } from './UnknownIdentityAutoRelease'
+import type { HoldListTarget } from './holdReasons'
 
 export type UnknownSyncedSummary = {
   count: number
@@ -54,6 +55,8 @@ const skipLabel = (code: string) => SKIP_TEXT[code] || humanizeStatus(code).toLo
 export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelection, refresh, toast }: {
   active: boolean; onToggle: () => void; selectedIds: number[]; clearSelection: () => void; refresh: () => void;
   toast?: { notice: (message: string) => void; error: (message: string) => void };
+  /** A panel button asks the ledger to list the punches of one reason. */
+  onShowPunches?: (target: HoldListTarget) => void;
 }) {
   const [summary, setSummary] = useState<UnknownSyncedSummary | null>(null)
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)

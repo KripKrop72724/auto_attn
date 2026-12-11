@@ -102,7 +102,7 @@ const job: AttendanceRepairJob = {
     {
       user_key: testUserKey,
       display_name: 'Ayesha Khan',
-      cnic_masked: '*****-****567-1',
+      cnic_masked: '35202-1234567-1',
       expected_row_version: 7,
       desired_identity_digest: '3'.repeat(64),
       status: 'FROZEN',
@@ -192,7 +192,7 @@ describe('Employee repair workspace', () => {
               uid: '7',
               user_id: '1007',
               display_name: 'Ayesha Khan',
-              cnic_masked: '*****-****567-1',
+              cnic_masked: '35202-1234567-1',
               cnic_available: true,
               identity_complete: true,
               identity_conflict_code: null,
@@ -228,7 +228,7 @@ describe('Employee repair workspace', () => {
               user_key: testUserKey,
               row_version: 7,
               display_name: 'Ayesha Khan',
-              cnic_masked: '*****-****567-1',
+              cnic_masked: '35202-1234567-1',
               eligible: true,
               exclusion_code: null,
               cohorts: [
@@ -238,8 +238,8 @@ describe('Employee repair workspace', () => {
                   selectable: true,
                   exclusion_code: null,
                   source_device_user_key: testUserKey,
-                  source_uid: '*',
-                  source_user_id: '****',
+                  source_uid: '7',
+                  source_user_id: '1007',
                   first_event_at: '2026-08-20T03:15:00Z',
                   last_event_at: '2026-08-20T03:15:00Z',
                   event_count: 1,
@@ -247,8 +247,8 @@ describe('Employee repair workspace', () => {
                   masked_identity: {
                     variants: [
                       {
-                        display_name_masked: 'W**** N***',
-                        cnic_masked: '*****-****999-1',
+                        display_name_masked: 'Wajid Noor',
+                        cnic_masked: '35202-1234999-1',
                       },
                     ],
                     variant_count: 1,
@@ -257,6 +257,33 @@ describe('Employee repair workspace', () => {
                   source_evidence: {
                     terminal_manifest_events: 1,
                     exact_tombstone: false,
+                    source_types: ['FULL_HISTORY'],
+                  },
+                },
+                {
+                  // An older record of the same user ID: its earlier name and CNIC are shown in full.
+                  cohort_token: '8'.repeat(64),
+                  evidence_classification: 'EXACT_TOMBSTONE',
+                  selectable: true,
+                  exclusion_code: null,
+                  source_device_user_key: 'older-user-key',
+                  source_uid: '7',
+                  source_user_id: '1007',
+                  first_event_at: '2026-07-01T03:15:00Z',
+                  last_event_at: '2026-07-02T03:15:00Z',
+                  event_count: 2,
+                  membership_digest: '9'.repeat(64),
+                  masked_identity: {
+                    variants: [
+                      { display_name_masked: 'Wajid Noor', cnic_masked: '3520212349991' },
+                      { display_name_masked: null, cnic_masked: null },
+                    ],
+                    variant_count: 2,
+                    truncated: false,
+                  },
+                  source_evidence: {
+                    terminal_manifest_events: 2,
+                    exact_tombstone: true,
                     source_types: ['FULL_HISTORY'],
                   },
                 },
@@ -300,11 +327,25 @@ describe('Employee repair workspace', () => {
     const employee = await screen.findByRole('checkbox', {
       name: 'Select Ayesha Khan',
     })
-    expect(document.body.textContent).not.toContain('3520212345671')
-    fireEvent.click(employee)
+    // The employee's CNIC is shown in full, and typing it finds the employee:
+    // dashed, as 13 digits, or only a part of it.
+    expect(screen.getByText('35202-1234567-1 · Employee ID 1007')).toBeTruthy()
+    const search = screen.getByLabelText('Search employees')
+    for (const typed of ['35202-1234567-1', '3520212345671', '1234567', 'ayesha', '1007']) {
+      fireEvent.change(search, { target: { value: typed } })
+      expect(screen.queryByRole('checkbox', { name: 'Select Ayesha Khan' }), typed).toBeTruthy()
+    }
+    fireEvent.change(search, { target: { value: '3520299999991' } })
+    expect(screen.queryByRole('checkbox', { name: 'Select Ayesha Khan' })).toBeNull()
+    fireEvent.change(search, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Ayesha Khan' }))
     fireEvent.click(screen.getByRole('button', { name: /Review past punches/i }))
     await screen.findByRole('heading', { name: 'Review the past punches we found' })
     expect(screen.getByText('Only the employee name and CNIC can be fixed')).toBeTruthy()
+    expect(screen.getByText('Current CNIC 35202-1234567-1')).toBeTruthy()
+    // An older record names the earlier person and CNIC in full; what the dashboard could not read is said so.
+    expect(screen.getByText('Previous details Wajid Noor · 35202-1234999-1 / name unavailable · CNIC unavailable')).toBeTruthy()
+    expect(document.body.textContent).not.toContain('*')
     fireEvent.click(screen.getByRole('button', { name: 'Prepare final check' }))
     await screen.findByRole('heading', { name: 'Waiting for approval' })
     expect(
@@ -324,7 +365,16 @@ describe('Employee repair workspace', () => {
       },
     ])
     expect(String(prepareCall?.[1]?.body)).not.toContain('Ayesha Khan')
+    // The request still carries keys only: no name and no CNIC is sent back.
     expect(String(prepareCall?.[1]?.body)).not.toContain('3520212345671')
+    expect(String(prepareCall?.[1]?.body)).not.toContain('35202-1234567-1')
+    // The repair that was prepared lists its employee with the CNIC in full.
+    expect(screen.getAllByText('35202-1234567-1').length).toBeGreaterThan(0)
+    // Nothing tells the operator to keep a CNIC out of the reason.
+    const reason = screen.getByLabelText(/^Why is this repair needed\?/) as HTMLTextAreaElement
+    expect(reason.placeholder).toBe('Example: The employee’s name and CNIC were corrected on the machine.')
+    expect(reason.closest('label')?.textContent).toBe('Why is this repair needed?Write at least 10 characters.')
+    expect(document.body.innerHTML).not.toMatch(/Do not (type|include)/)
     expect(
       (screen.getByRole('button', { name: /Start the repair/i }) as HTMLButtonElement)
         .disabled,

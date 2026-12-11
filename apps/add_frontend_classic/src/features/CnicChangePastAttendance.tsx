@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Icon } from '../Icon'
+import { cnicDigitsOf, formatCnic } from '../lib/cnic'
 import {
   explainCnicChangeError, fetchCnicChangeSummary, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, previewCnicChange,
 } from '../lib/cnicChangeApi'
 import type { CnicChangeJob, CnicChangePreview, CnicChangeSummary, PastAttendanceChoice } from '../types'
-import { cnicTail, formatCount, formatDay, punchCount, stillToCorrect } from './cnicChangeText'
+import { formatCount, formatDay, punchCount, stillToCorrect } from './cnicChangeText'
 import './CnicChange.css'
 
 /** Typing pauses this long before the dashboard is asked about the new CNIC. */
@@ -34,10 +35,9 @@ export function OracleNotReadyBanner({ text = ORACLE_NOT_READY_TEXT }: { text?: 
   )
 }
 
-/** One masked CNIC: drawn with its stars, read out as its last digits. */
+/** One CNIC of an earlier change, in full. */
 function EarlierCnic({ value }: { value: string }) {
-  if (!cnicTail(value)) return <code>{value || 'not known'}</code>
-  return <><code aria-hidden="true">{value}</code><span className="sr-only">{`the CNIC ending ${cnicTail(value)}`}</span></>
+  return <code>{formatCnic(value) || 'not known'}</code>
 }
 
 /**
@@ -141,7 +141,7 @@ export function PastAttendanceBlock({
   connectorId,
   userKey,
   cnic,
-  savedCnicMasked,
+  savedCnic,
   value,
   onChange,
   onUnchanged,
@@ -150,7 +150,8 @@ export function PastAttendanceBlock({
   userKey: string
   /** What is typed in the replacement CNIC field. */
   cnic: string
-  savedCnicMasked?: string | null
+  /** The CNIC this person has now, in full. */
+  savedCnic?: string | null
   value: PastAttendanceChoice
   onChange: (value: PastAttendanceChoice) => void
   /** The dashboard said this typed CNIC is the one already saved: there is no past attendance to choose about. */
@@ -251,11 +252,10 @@ export function PastAttendanceBlock({
   const facts = noneCounted ? null : known
   const machines = facts ? facts.other_devices : preview ? preview.other_devices : []
   const oracleWords = oracleNotReadyWords(summary, (preview ?? known)?.oracle_ready === false)
-  const savedTail = (savedCnicMasked || '').replace(/\D/g, '').slice(-4)
   // Every answer says whether the typed CNIC is the one already saved (the
   // dashboard refuses that one). Only when the dashboard could not be asked is
-  // it left open, and then only for a CNIC with the saved one's last four digits.
-  const maybeSame = state.status === 'failed' && savedTail.length === 4 && typed.endsWith(savedTail)
+  // it worked out here, by comparing with the saved CNIC itself.
+  const isSaved = state.status === 'failed' && typed === cnicDigitsOf(savedCnic)
   const sentence = facts ? savedPunchesSentence(facts) : null
   const choiceName = `${baseId}-choice`
 
@@ -368,8 +368,8 @@ export function PastAttendanceBlock({
                   <p className="cnic-change-fact"><Icon name="info" /><span>{state.message} You can still save. Past attendance is corrected unless you choose otherwise above.</span></p>
                 )}
                 {preview && <NewCnicInHr known={preview.new_cnic_in_hr} waiting="The punches will wait in Oracle until HR adds this CNIC." />}
-                {maybeSame && (
-                  <p className="cnic-change-fact"><Icon name="info" /><span>The last four digits match the CNIC already saved. If you typed the same CNIC again, nothing changes.</span></p>
+                {isSaved && (
+                  <p className="cnic-change-fact"><Icon name="info" /><span>This is the CNIC already saved for this person, so nothing changes.</span></p>
                 )}
               </div>
 

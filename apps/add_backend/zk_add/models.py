@@ -2357,7 +2357,9 @@ class CheckinNotifyControl(Base):
     mode: Mapped[str] = mapped_column(String(10), nullable=False)
     punch_policy: Mapped[str] = mapped_column(String(20), nullable=False)
     pilot_zone_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    # [{"hash": keyed CNIC lookup hash, "masked": "*****-****123-4"}]
+    # [{"hash": keyed CNIC lookup hash, "masked": "*****-****123-4",
+    #   "encrypted": Fernet ciphertext of the CNIC}]. "encrypted" is absent on
+    # entries saved before the settings screen showed CNICs in full.
     pilot_cnics: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     updated_by: Mapped[str | None] = mapped_column(String(120))
