@@ -317,11 +317,36 @@ _NAME_CNIC_DIGITS_RE = re.compile(
 )
 
 
-def _name_words(value: str) -> list[str]:
-    """Lower-case words of letters and digits; anything else separates words."""
+def _split_case(value: str) -> str:
+    """A space where a name typed run together changes case: "SheikhAli" is "Sheikh Ali".
+
+    Between a small and a capital letter, and before the last capital of a
+    run of capitals followed by a small letter ("MIrfan" is "M Irfan").
+    """
+    characters = list(value)
+    out: list[str] = []
+    for index, character in enumerate(characters):
+        if index and character.isupper():
+            before = characters[index - 1]
+            after = characters[index + 1] if index + 1 < len(characters) else ""
+            if before.islower() or (before.isupper() and after.islower()):
+                out.append(" ")
+        out.append(character)
+    return "".join(out)
+
+
+def _name_words(value: str, *, split_case: bool = False) -> list[str]:
+    """Lower-case words of letters and digits; anything else separates words.
+
+    With ``split_case`` a change from small to capital letters separates words
+    too, so a name typed run together keeps the word boundaries its writer showed.
+    """
     words: list[str] = []
     word: list[str] = []
-    for character in unicodedata.normalize("NFKC", value).casefold():
+    value = unicodedata.normalize("NFKC", value)
+    if split_case:
+        value = _split_case(value)
+    for character in value.casefold():
         if character.isalnum():
             word.append(character)
         elif unicodedata.category(character).startswith("M"):
@@ -368,8 +393,11 @@ def _written_shorter(words: list[str], short_words: list[str]) -> bool:
 
     A piece never runs across a space or mark between two words of the
     shorter name: "Sheikh Ali" run together is "shei" + "khali", the start of
-    "Sheikh Khalid", but "Ali" is not the start of "Khalid". Inside one written
-    word pieces may still be cut ("MIrfan" is "m" + "irfan").
+    "Sheikh Khalid", but "Ali" is not the start of "Khalid". A change from
+    small to capital letters counts as such a boundary ("SheikhAli",
+    "MumtaAhmed"). Inside one written word a piece may end only after a whole
+    word of the longer name or a single initial: "mirfan" is "m" + "irfan" and
+    "imtiazakbar" is "imtiaz" + "akbar", but "sheikhali" is not "shei" + "khali".
     """
     short = "".join(short_words)
     if len(short) < NAME_MIN_LETTERS:
@@ -409,6 +437,10 @@ def _written_shorter(words: list[str], short_words: list[str]) -> bool:
             ):
                 size += 1
             for length in range(size, 0, -1):
+                if position + length < end and length not in (1, len(word)):
+                    # Ends inside a word typed run together: only after a whole
+                    # word or an initial, never part-way through a word.
+                    continue
                 if fits(position + length, index + 1, long_piece or length - common[index] >= NAME_MIN_LETTERS):
                     return True
         failed.add(state)
@@ -463,10 +495,12 @@ def name_check(saved: str | None, current: str | None, *, current_cnic: str | No
     if not (saved_compact.isalpha() and current_compact.isalpha()):
         # A digit that is not a CNIC at the end ("Ali Khan 2") tells two people apart.
         return NAME_DIFFERENT
-    longer, shorter = (
-        (saved_words, current_words) if len(saved_compact) >= len(current_compact)
-        else (current_words, saved_words)
+    longer, shorter_name = (
+        (saved_words, current_name) if len(saved_compact) >= len(current_compact)
+        else (current_words, saved_name)
     )
+    # The shorter name keeps the word boundaries its writer showed, capitals included.
+    shorter = _name_words(shorter_name, split_case=True)
     return NAME_SHORTER if _written_shorter(longer, shorter) else NAME_DIFFERENT
 
 

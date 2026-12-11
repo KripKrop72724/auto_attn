@@ -113,9 +113,13 @@ same day; details in `docs/attendance-release-rules.md` section 1):
   "M.I.Khan". Measured on production on 11 Dec 2026: 8 people (44 punches)
   move from automatic to "needs your decision" (group `DECIDE`).
 * R3: a piece never runs across a space or punctuation of the shorter name. Every
-  boundary between two words of the shorter name (as `_name_words` splits it) is also a
-  boundary between two pieces; inside one written word pieces may still be cut ("MIrfan" is
-  "m" + "irfan", "MumtaAhmed" is "mumta" + "ahmed"). The plain cut-off (`compact(T)` starts
+  boundary between two words of the shorter name (as `_name_words` splits it, a change from
+  small to capital letters included) is also a boundary between two pieces ("MIrfan" is
+  "m" + "irfan", "MumtaAhmed" is "mumta" + "ahmed"). Inside a word typed all in small or all
+  in capital letters a piece may end only after a whole word of the longer name or a single
+  initial ("mirfan", "imtiazakbar"), so "SheikhAli", "sheikhali", "AbdulAtif" and "HajiSha"
+  are different from "Sheikh Khalid", "Abdul Latif" and "Haji Ishaq", and "mumtaahmed" is
+  left to a person. The plain cut-off (`compact(T)` starts
   with `s`) is unchanged. Reason (safety check of 11 Dec 2026): run together, "Sheikh Ali"
   is "shei" + "khali", the start of "Sheikh Khalid", so a different person with the same
   first word was "written shorter" and released automatically. Every example above keeps its

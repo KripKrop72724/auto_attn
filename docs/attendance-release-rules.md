@@ -107,10 +107,13 @@ Known limits of step 7, accepted with the rule: a name that only starts
 another one cannot be told from a name the terminal cut off, so `Zahida` /
 `Zahid`, `Abdullah` / `Abdul`, `Shahzad Ali` / `Shah` and `Imran Ali` /
 `Imran` are `SHORTER` (`Abdullah` and `Shahzad` are not common words, so all
-their letters count). Inside one written word pieces may still be cut
-anywhere (that is how `MIrfan` and `MumtaAhmed` are recognised), so a shorter
-name typed with no space at all is still matched piece by piece: `SheikhAli`
-is `SHORTER` than `Sheikh Khalid`, while `Sheikh Ali` is not. The list of
+their letters count). A name typed with no space keeps the word boundaries
+its writer showed with capitals (`SheikhAli` is `Sheikh Ali`, `MumtaAhmed` is
+`Mumta Ahmed`); inside a word typed all in small or all in capital letters a
+piece may end only after a whole word of the longer name or a single initial
+(`mirfan`, `imtiazakbar`). So `SheikhAli` and `sheikhali` are `DIFFERENT`
+from `Sheikh Khalid`, and `mumtaahmed` is `DIFFERENT` from `Mumtaz Ahmed`
+(nothing shows where "Mumta" ends): a person decides. The list of
 common words is a judgement: a word not in
 it (a common given name) still counts. The name is soft evidence only: any
 record of another CNIC or person at or near the punch time still refuses the

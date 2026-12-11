@@ -83,10 +83,24 @@ SHORTER_NAMES = [
     ("Shahzad Ali", "Shahz"),  # "Shahzad" is not the common word "Shah"
     ("Abdullah Khan", "Abdullah"),
     ("Ahmed Hassan Khan", "Ahmed Hass"),
+    # Typed run together: pieces end at a capital, a whole word or an initial.
+    ("Muhammad Imtiaz Akbar", "imtiazakbar"),
+    ("Muhammad Irfan", "mirfan"),
+    ("Muhammad Sajid Shareef", "sajidshareef"),
+    ("Muhammad Sajid Shareef", "SajidShareef"),
 ]
 
 # Not the same person as far as ADD can tell: a person decides.
 DIFFERENT_NAMES = [
+    # Typed run together, the other person's name: a piece may not end part-way
+    # through a written word ("shei" + "khali" is not "Sheikh" + "Ali").
+    ("Sheikh Khalid", "SheikhAli"),
+    ("Sheikh Khalid", "sheikhali"),
+    ("Abdul Latif", "AbdulAtif"),
+    ("Abdul Latif", "abdulatif"),
+    ("Haji Ishaq", "HajiSha"),
+    ("Haji Ishaq", "hajisha"),
+    ("Mumtaz Ahmed", "mumtaahmed"),  # no capital shows where "Mumta" ends
     ("Faisal Hayat", "Kamran Azam"),  # a reused user ID
     ("FaisalHayat", "KamranAzam"),
     ("Muhammad Ahmed", "Afzal"),
