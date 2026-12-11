@@ -48,12 +48,25 @@ def mask_cnic(value: str | None) -> str | None:
     normalized = normalize_cnic(value)
     if normalized is None:
         return None
-    # An authenticated operator needs enough information to distinguish two
-    # terminal identities without receiving the full CNIC.  Showing only the
-    # check digit produced ten visually identical values and made unrelated
-    # users look duplicated.  Keep nine digits hidden and expose the final
-    # four in the familiar 5-7-1 CNIC layout.
+    # For audit rows and server log lines only: no screen shows them, and they
+    # would otherwise be the only plaintext copies of a CNIC at rest.  Anything
+    # an operator reads on a screen uses format_cnic below.  Nine digits stay
+    # hidden and the final four are kept in the familiar 5-7-1 CNIC layout, so
+    # two identities can still be told apart in an audit row.
     return f"*****-****{normalized[-4:-1]}-{normalized[-1]}"
+
+
+def format_cnic(value: str | None) -> str | None:
+    """The full CNIC as an operator reads it: 36602-2369253-9.
+
+    The owner's rule is that the dashboard hides no CNIC from a signed-in
+    operator.  None still means "no CNIC": never an empty string, because the
+    screens test the value for truth.
+    """
+    normalized = normalize_cnic(value)
+    if normalized is None:
+        return None
+    return f"{normalized[:5]}-{normalized[5:12]}-{normalized[12]}"
 
 
 def encrypt_text(value: str | None) -> str | None:

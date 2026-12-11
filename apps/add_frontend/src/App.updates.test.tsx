@@ -15,7 +15,7 @@ import App, {
 import { api } from './api'
 import type { Device, DeviceUser, Overview } from './types'
 import {
-  conflictedUser, deliveryAlert, device, fetchStub, fullCnic, maskedCnic, response, selectUserTerminal, useDashboardStubs, user, appReady, openMenuPage,
+  conflictedUser, deliveryAlert, device, fetchStub, fullCnic, response, shownCnic, selectUserTerminal, useDashboardStubs, user, appReady, openMenuPage,
 } from './test/renderApp'
 
 describe('State Life ADD interface · Software updates', () => {

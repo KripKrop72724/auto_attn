@@ -1521,7 +1521,10 @@ export interface DeviceUser {
   uid: string
   user_id: string
   display_name: string
+  /** The saved CNIC in full, as written (36602-2369253-9). The field keeps its old name. */
   cnic_masked: string | null
+  /** The same CNIC as 13 plain digits, the way a terminal name ends. Absent from an older server. */
+  cnic?: string | null
   cnic_available: boolean
   identity_complete: boolean
   identity_conflict_code: string | null
@@ -1534,6 +1537,7 @@ export interface DeviceUser {
   lifecycle_state: string
   row_version: number
   observed_at: string
+  /** The name exactly as the terminal holds it, CNIC included. */
   machine_name_preview: string | null
   current_command_state: string | null
   read_only: boolean
@@ -1543,6 +1547,24 @@ export interface DeviceUser {
   suggested_display_name?: string | null
   /** The unparsed name carried the "-S" shift-worker marker; the edit dialog keeps it. */
   suggested_shift_worker?: boolean
+}
+
+/** One person found by POST /api/v2/people/search (the search text travels in the body, never in a URL). */
+export interface PeopleSearchRow {
+  connector_id: string
+  user_id: string
+  friendly_name?: string | null
+  division?: string | null
+  is_spare?: boolean
+  display_name?: string | null
+  /** The person's CNIC in full (36602-2369253-9); null when none is saved. Absent from an older server. */
+  cnic?: string | null
+  needs?: string[]
+}
+
+export interface PeopleSearchResponse {
+  rows: PeopleSearchRow[]
+  limit?: number | null
 }
 
 export interface AttendanceRepairCohortCandidate {
@@ -1557,6 +1579,7 @@ export interface AttendanceRepairCohortCandidate {
   last_event_at: string
   event_count: number
   membership_digest: string
+  /** Earlier names and CNICs on these punches, in full; the field names are kept from when they were starred. */
   masked_identity: {
     variants: Array<{
       display_name_masked: string | null
@@ -2012,7 +2035,7 @@ export interface DirectOrdsCnicDecision {
   /** Required to send a punch-time CNIC another active terminal user holds today. */
   held_by_other_confirmed: boolean
 }
-/** Evidence notes about who held the terminal user ID at punch time; they never carry a CNIC. */
+/** Evidence notes about who held the terminal user ID at punch time. They are codes, not CNICs. */
 export type PunchTimeEvidenceSignal =
   | 'REVOKED_RECORD' | 'OTHER_UID_RECORD' | 'CAPTURED_CNIC_DIFFERS' | 'CAPTURED_CNIC_MATCHES'
   | 'PREVIOUS_HOLDER_DELETED' | 'PUNCH_LINKED_TO_OTHER_USER' | 'UID_DIFFERS' | 'IDENTITY_CONFLICT_UNRESOLVED'
@@ -2049,7 +2072,7 @@ export interface DirectOrdsPreviewRow {
   record_after_started_at?: string | null
   /** NAME_DIFFERS: the name saved with the punch. */
   punch_display_name?: string | null
-  /** Masked CNICs of anyone else ADD's records show at or near the punch time. */
+  /** Full CNICs of anyone else ADD's records show at or near the punch time; "unreadable" for a damaged record. */
   other_cnics_masked?: string[]
   evidence_signals?: PunchTimeEvidenceSignal[]
   current_cnic_masked: string | null
@@ -2126,6 +2149,7 @@ export interface CheckinNotificationOverview {
 export interface CheckinNotificationSettings extends CheckinNotificationOverview {
   revision: number
   pilot_zone_ids: string[]
+  /** `masked` is the full CNIC; an entry saved before CNICs were shown in full keeps its stars. */
   pilot_cnics: Array<{ id: string; masked: string | null }>
   updated_by: string | null
   updated_at: string | null
@@ -2146,6 +2170,12 @@ export interface AttendanceEvent {
   direct_ords_identity?: {
     eligible: boolean
     cnic_source: 'SAVED_PUNCH' | 'SYNCED_USER' | null
+    /**
+     * Today's CNIC of the one active synced terminal user, in full
+     * (36602-2369253-9), so a punch with no CNIC of its own can show it.
+     * Null when there is no such user or CNIC; absent from an older server.
+     */
+    current_cnic?: string | null
     exclusion:
       | 'UNKNOWN_USER' | 'CNIC_MISSING' | 'INVALID_EVENT_UID' | 'CLOCK_INVALID' | 'TIME_IMPOSSIBLE' | 'CNIC_CONFLICT'
       | 'IDENTITY_CONFLICT_UNRESOLVED' | 'PUNCH_TIME_RECORDS_TOO_MANY' | 'ALREADY_CONFIRMED' | null
@@ -2172,7 +2202,10 @@ export interface AttendanceEvent {
   uid: string | null
   user_id: string
   display_name: string | null
+  /** The CNIC saved with the punch, in full, as written (36602-2369253-9). The field keeps its old name. */
   cnic_masked: string | null
+  /** The same CNIC as 13 plain digits. Absent from an older server. */
+  cnic?: string | null
   device_event_time: string
   captured_at: string
   received_at: string
@@ -2272,7 +2305,8 @@ export interface UserCommandResponse {
 }
 
 // CNIC change: correcting past attendance after a person's CNIC is changed.
-// The contract is docs/cnic-change.md. Every CNIC here is masked by the server.
+// The contract is docs/cnic-change.md. Every CNIC here is sent in full: the
+// `*_cnic_masked` fields keep their names from when they carried stars.
 export type CnicChangeStatus =
   | 'AWAITING_DECISION' | 'QUEUED' | 'RUNNING' | 'WAITING_ORACLE' | 'PAUSED'
   | 'COMPLETED' | 'COMPLETED_WITH_ATTENTION' | 'KEPT' | 'SUPERSEDED'

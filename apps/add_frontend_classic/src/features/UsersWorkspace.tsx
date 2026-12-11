@@ -12,11 +12,12 @@ import {
 import { Icon } from '../Icon'
 import { AnchoredLayer } from '../AnchoredLayer'
 import { humanizeStatus } from '../status'
+import { formatCnic } from '../lib/cnic'
 import { isSpareDevice, pickerDevices, spareDeviceCount } from '../lib/devicePickers'
 import { useThrottledRunner } from '../lib/throttle'
 import type {
   Command, Device, DeviceUser, HistoricalIdentityReport, IdentityConflictReport,
-  IdentityIntegrity, UserDeletionJob,
+  IdentityIntegrity, PeopleSearchResponse, UserDeletionJob,
 } from '../types'
 import {
   BulkDeletionDialog, BulkDeletionProgress, HistoricalIdentityResolutionDialog,
@@ -63,7 +64,6 @@ const bulkLimitText = `One deletion job can remove at most ${MAX_BULK_DELETE} us
 // A background directory refresh runs at most this often.
 const BACKGROUND_REFRESH_MS = 10_000
 
-type PeopleSearchResponse = { rows: Array<{ connector_id: string; user_id: string }>; limit?: number | null }
 const CNIC_SEARCH_INCOMPLETE = 'This CNIC is on many devices and the search may be incomplete. Search by name or user ID instead.'
 
 // A backup (-DUP) ESP reads the same terminal as its main device but may not
@@ -1008,7 +1008,7 @@ export function UsersView({
   const identityCount = conflictReport?.unresolved_groups ?? 0
   const activeFilters = [
     query && { key: 'query', label: `Search: ${query}` },
-    cnicQuery && { key: 'cnic', label: `Exact CNIC: ${cnicQuery}` },
+    cnicQuery && { key: 'cnic', label: `Exact CNIC: ${formatCnic(cnicQuery)}` },
     identity !== 'ALL' && { key: 'identity', label: `Identity: ${identity.replaceAll('_', ' ').toLowerCase()}` },
     role !== 'ALL' && { key: 'role', label: role === '14' ? 'Administrators' : 'Regular users' },
   ].filter(Boolean) as Array<{ key: string; label: string }>
@@ -1149,7 +1149,7 @@ export function UsersView({
         <div className="user-directory-cell user-person" data-label="Identity">
           <label className="user-select-hit"><input className="user-select" type="checkbox" aria-label={`Select ${user.display_name} for bulk deletion`} checked={selectedUserKeys.has(user.user_key)} disabled={!rowCanDelete || validatingSelection} onChange={(event) => toggleUser(user.user_key, event.target.checked)} /><span className="sr-only">Select user</span></label>
           <span className="avatar">{user.display_name.slice(0, 2).toUpperCase()}</span>
-          <span><strong>{user.display_name}</strong><small>{user.identity_conflict_code ? identityConflictText(user) : user.cnic_masked || (user.cnic_format_suspect ? 'CNIC typed in an unsupported format · confirm with HR, then edit' : 'CNIC missing · punches blocked until enriched')}</small></span>
+          <span><strong>{user.display_name}</strong><small>{user.identity_conflict_code ? identityConflictText(user) : formatCnic(user.cnic_masked) || (user.cnic_format_suspect ? 'CNIC typed in an unsupported format · confirm with HR, then edit' : 'CNIC missing · punches blocked until enriched')}</small></span>
         </div>
         <div className="user-directory-cell" data-label="Terminal record"><strong>User {user.user_id}</strong><small>UID {user.uid} · version {user.row_version}</small><code>{user.machine_name_preview || 'No machine preview'}</code></div>
         <div className="user-directory-cell user-state-stack" data-label="Role and state">{user.privilege === 14 ? <StatusBadge state="ADMINISTRATOR" /> : <strong>Regular user</strong>}{user.current_command_state ? <StatusBadge state={user.current_command_state} /> : <small>{user.shift_worker ? 'Shift worker' : 'Standard worker'}</small>}</div>
@@ -1192,7 +1192,7 @@ export function UsersView({
       <header className="panel-header"><div><h2>Exact-CNIC identity review</h2><p>Review duplicate terminal identities without merging users, fingerprints, UIDs, or attendance.</p></div><StatusBadge state={identityCount ? 'REVIEW REQUIRED' : 'RESOLVED'} /></header>
       {diagnosticErrors.identity && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{diagnosticErrors.identity}</span><button className="button secondary" type="button" onClick={() => void loadDiagnostics()}>Retry review</button></div>}
       {loadingDiagnostics && !conflictReport && <div className="empty-state compact"><Icon name="refresh" /><p>Loading identity evidence…</p></div>}
-      {conflictReport?.groups.map((group) => <article key={group.group_token} className={`identity-review-card pattern-${group.status === 'UNRESOLVED' ? 'blocked' : 'confirmed'}`}><header><div><strong>{group.cnic_masked || 'Masked CNIC'}</strong><small>{group.classification.replaceAll('_', ' ')}</small></div><StatusBadge state={group.status} /></header><div className="identity-review-members">{group.members.map((member) => <div key={member.user_key}><span className="avatar">{member.display_name.slice(0, 2).toUpperCase()}</span><span><strong>{member.display_name}</strong><small>User {member.user_id} · UID {member.uid}</small></span><span><strong>{member.punch_evidence.captured_count.toLocaleString()} captured</strong><small>{member.punch_evidence.last_captured_at ? `Last ${dateTime(member.punch_evidence.last_captured_at)}` : 'No punches in ADD evidence'}</small></span></div>)}</div><footer><small>{group.status === 'UNRESOLVED' ? group.recommended_action.replaceAll('_', ' ') : group.resolution_reason}</small><button className={`button ${group.status === 'UNRESOLVED' ? 'secondary' : 'text-button'}`} type="button" onClick={() => setResolutionDialog({ mode: group.status === 'UNRESOLVED' ? 'resolve' : 'revoke', group })}><Icon name={group.status === 'UNRESOLVED' ? 'shield' : 'alert'} />{group.status === 'UNRESOLVED' ? 'Review same-employee alias' : 'Revoke resolution'}</button></footer></article>)}
+      {conflictReport?.groups.map((group) => <article key={group.group_token} className={`identity-review-card pattern-${group.status === 'UNRESOLVED' ? 'blocked' : 'confirmed'}`}><header><div><strong>{formatCnic(group.cnic_masked) || 'CNIC not readable'}</strong><small>{group.classification.replaceAll('_', ' ')}</small></div><StatusBadge state={group.status} /></header><div className="identity-review-members">{group.members.map((member) => <div key={member.user_key}><span className="avatar">{member.display_name.slice(0, 2).toUpperCase()}</span><span><strong>{member.display_name}</strong><small>User {member.user_id} · UID {member.uid}</small></span><span><strong>{member.punch_evidence.captured_count.toLocaleString()} captured</strong><small>{member.punch_evidence.last_captured_at ? `Last ${dateTime(member.punch_evidence.last_captured_at)}` : 'No punches in ADD evidence'}</small></span></div>)}</div><footer><small>{group.status === 'UNRESOLVED' ? group.recommended_action.replaceAll('_', ' ') : group.resolution_reason}</small><button className={`button ${group.status === 'UNRESOLVED' ? 'secondary' : 'text-button'}`} type="button" onClick={() => setResolutionDialog({ mode: group.status === 'UNRESOLVED' ? 'resolve' : 'revoke', group })}><Icon name={group.status === 'UNRESOLVED' ? 'shield' : 'alert'} />{group.status === 'UNRESOLVED' ? 'Review same-employee alias' : 'Revoke resolution'}</button></footer></article>)}
       {!loadingDiagnostics && !diagnosticErrors.identity && !conflictReport?.groups.length && <div className="empty-state"><Icon name="shield" /><h3>No exact-CNIC groups need review.</h3><p>The selected terminal’s current identity snapshot is clear.</p></div>}
     </section>
   )

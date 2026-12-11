@@ -20,23 +20,13 @@ const root = '/api/v2/cnic-changes'
 const userPath = (connectorId: string, userKey: string) =>
   `/api/v2/devices/${encodeURIComponent(connectorId)}/users/${encodeURIComponent(userKey)}`
 
-/**
- * The server only sends masked CNICs. If a full one ever slips into an answer
- * (a name, a message), hide all but its last four digits before it is shown.
- */
-export function hideCnic(value: string): string {
-  return value
-    .replace(/\d{5}-\d{7}-\d(?!\d)/g, (match) => `*****-****${match.slice(-5, -2)}-${match.slice(-1)}`)
-    .replace(/\d{13,}/g, (match) => (match.length === 13
-      ? `*****-****${match.slice(9, 12)}-${match.slice(12)}`
-      : `${'*'.repeat(match.length - 4)}${match.slice(-4)}`))
-}
-
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+// Texts are shown exactly as the dashboard sent them, CNICs included: the
+// `*_cnic_masked` fields keep their names but carry the full CNIC.
 const text = (value: unknown, fallback = '') =>
-  typeof value === 'string' ? hideCnic(value) : typeof value === 'number' ? String(value) : fallback
-const textOrNull = (value: unknown) => (typeof value === 'string' && value.trim() ? hideCnic(value) : null)
+  typeof value === 'string' ? value : typeof value === 'number' ? String(value) : fallback
+const textOrNull = (value: unknown) => (typeof value === 'string' && value.trim() ? value : null)
 // Identifiers are sent back to the server, so they are kept exactly as received.
 const id = (value: unknown) => (typeof value === 'string' ? value : '')
 const flag = (value: unknown): boolean | null => (typeof value === 'boolean' ? value : null)
@@ -216,7 +206,7 @@ export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
     old_cnic_in_hr: flag(firstDefined(body.old_cnic_in_hr, oracle.old_cnic_in_hr)),
     other_devices: others
       .map((item) => {
-        if (typeof item === 'string') return { connector_id: null, device_name: hideCnic(item) }
+        if (typeof item === 'string') return { connector_id: null, device_name: item }
         const row = record(item)
         return {
           connector_id: id(row.connector_id) || null,
@@ -410,7 +400,7 @@ export function explainCnicChangeError(error: unknown, fallback = 'The dashboard
     // fetch() itself failed: no answer reached the browser.
     return error instanceof TypeError || !(error instanceof Error) || !error.message
       ? 'The dashboard could not be reached. Check the connection and try again.'
-      : hideCnic(error.message)
+      : error.message
   }
   const code = cnicChangeErrorCode(error)
   if (code && refusals[code]) return refusals[code]
@@ -419,5 +409,5 @@ export function explainCnicChangeError(error: unknown, fallback = 'The dashboard
   if (error.status === 404) return 'This is no longer in the dashboard. Refresh and try again.'
   if (error.retryable) return 'The dashboard is busy right now. Try again in a moment.'
   const said = error.message && error.message !== code && !/^Request failed \(\d+\)$/.test(error.message)
-  return said ? hideCnic(error.message) : fallback
+  return said ? error.message : fallback
 }

@@ -13,6 +13,7 @@ import { Icon } from '../Icon'
 import { flag, oneOf, text, useUrlState } from '../lib/urlState'
 import { useDivision } from '../lib/useDivision'
 import { parseDivision } from '../lib/division'
+import { formatCnic } from '../lib/cnic'
 import { idempotency } from '../lib/idempotency'
 import { clock } from '../lib/time'
 import type { UserDialogState } from '../lib/dashboardTypes'
@@ -614,7 +615,7 @@ function PeopleWorkspace({ devices, devicesLoaded, devicesError, deviceId, switc
   ]
 
   const activeFilters = [
-    searchText.trim() && { id: 'q', label: isCnicSearch(searchText) ? LIST.cnicEnding(cnicDigits(searchText).slice(-4)) : LIST.quoted(searchText.trim()), onRemove: () => { setSearchText(''); setFilters({ q: '' }) } },
+    searchText.trim() && { id: 'q', label: isCnicSearch(searchText) ? LIST.cnicChip(formatCnic(cnicDigits(searchText))) : LIST.quoted(searchText.trim()), onRemove: () => { setSearchText(''); setFilters({ q: '' }) } },
     filters.show && { id: 'show', label: filters.show === 'fixing' ? LIST.needsFixing : filters.show === 'admins' ? LIST.admins : LIST.addedThisWeek, onRemove: () => setFilters({ show: '' }) },
     filters.problem && { id: 'problem', label: LIST.problems[filters.problem as keyof typeof LIST.problems], onRemove: () => setFilters({ problem: '' }) },
     filters.role && { id: 'role', label: filters.role === 'admin' ? LIST.admins : LIST.regular, onRemove: () => setFilters({ role: '' }) },

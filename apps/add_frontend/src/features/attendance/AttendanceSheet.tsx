@@ -8,8 +8,8 @@ import type { AttendanceEvent } from '../../types'
 import { AdminSendFacts } from './AdminSendFacts'
 import { CheckinNotifyRow } from '../CheckinNotification'
 import {
-  arrivalWords, checkinKind, clockWords, explainReleaseLock, GROUP_CHIP, journeyTime, longTime, neverSentSentence,
-  NOTES, personName, placeDivision, placeLine, rowGroup, rowTime, statusNote,
+  arrivalWords, checkinKind, clockWords, cnicLabel, explainReleaseLock, GROUP_CHIP, journeyTime, longTime, neverSentSentence,
+  NOTES, personName, placeDivision, placeLine, rowCnic, rowGroup, rowTime, statusNote,
 } from './attendanceWords'
 import { canSelect } from './AttendanceList'
 import type { AttendanceJourney, AttendanceRow } from './types'
@@ -108,6 +108,7 @@ export function AttendanceSheet({ row, missing, onClose, onSend, onChanged, toas
   const exclusion = row.direct_ords_identity?.exclusion
   const peopleLink = `/people/${encodeURIComponent(row.source_connector?.connector_id || '')}?q=${encodeURIComponent(row.user_id)}`
   const never = neverSentSentence(row)
+  const cnic = rowCnic(row)
   const action = canSelect(row)
     ? <div className="attendance-sheet-action"><button type="button" className="button primary" onClick={() => onSend(row)}>Send to HR system</button><p>You'll confirm with your password.</p></div>
     : exclusion === 'IDENTITY_CONFLICT_UNRESOLVED' && row.source_connector
@@ -126,6 +127,7 @@ export function AttendanceSheet({ row, missing, onClose, onSend, onChanged, toas
       className="attendance-sheet"
       headerExtra={<div className="attendance-sheet-facts">
         <p>{checkinKind(row.punch)} · {longTime(row.device_event_time, now)}</p>
+        <p>Employee ID {row.user_id}{cnic && <> · {cnicLabel(cnic.saved)} <span className="attendance-cnic">{cnic.cnic}</span>{!cnic.saved && ' (not saved with this check-in)'}</>}</p>
         <p className="attendance-sheet-place"><span data-user-text>{placeLine(row)}</span>{division && <DivisionTag division={division} />}</p>
         <p className="attendance-sheet-status"><StatusChip tone={chip.tone} label={chip.label} icon={chip.icon} code={row.ords_status} /><span>{group === 'sent' ? SENT_SENTENCE : note}</span></p>
       </div>}

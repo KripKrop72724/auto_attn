@@ -15,6 +15,7 @@ import {
   useToast,
 } from '../App'
 import { Icon } from '../Icon'
+import { cnicDigitsOf, formatCnic } from '../lib/cnic'
 import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
 import type {
   AttendanceRepairCandidates,
@@ -447,7 +448,7 @@ function JobProgress({
             <span className="employee-repair-person-icon"><Icon name="users" /></span>
             <div className="employee-repair-target-name">
               <strong>{target.display_name}</strong>
-              <small>{target.cnic_masked}</small>
+              <small>{formatCnic(target.cnic_masked)}</small>
             </div>
             <div className="employee-repair-target-count">
               <strong>{target.completed_event_count.toLocaleString()} / {target.event_count.toLocaleString()}</strong>
@@ -695,11 +696,13 @@ export function EmployeeRepair({
   const shownUsers = useMemo(() => {
     const term = query.trim().toLowerCase()
     if (!term) return users
-    return users.filter((user) =>
-      `${user.display_name} ${user.user_id} ${user.uid} ${user.cnic_masked || ''}`
-        .toLowerCase()
-        .includes(term),
-    )
+    // A CNIC is found however it is typed: with its dashes, without them, or in part.
+    const digits = /^[\d\s-]+$/.test(term) ? cnicDigitsOf(term) : ''
+    return users.filter((user) => {
+      const cnic = formatCnic(user.cnic_masked)
+      return `${user.display_name} ${user.user_id} ${user.uid} ${cnic}`.toLowerCase().includes(term)
+        || (Boolean(digits) && cnicDigitsOf(cnic).includes(digits))
+    })
   }, [query, users])
 
   const toggleUser = (userKey: string) => {
@@ -1055,7 +1058,7 @@ export function EmployeeRepair({
                     <span className="employee-repair-avatar" aria-hidden="true">{user.display_name.trim().slice(0, 1).toUpperCase()}</span>
                     <span>
                       <strong>{user.display_name}</strong>
-                      <small>{user.cnic_masked || 'CNIC unavailable'} · Employee ID {user.user_id}</small>
+                      <small>{formatCnic(user.cnic_masked) || 'CNIC unavailable'} · Employee ID {user.user_id}</small>
                     </span>
                     <span className="employee-repair-row-action">{selected.has(user.user_key) ? 'Selected' : 'Choose'}</span>
                   </label>
@@ -1140,7 +1143,7 @@ export function EmployeeRepair({
                     <article key={target.user_key}>
                       <header>
                         <span className="employee-repair-avatar" aria-hidden="true">{target.display_name.trim().slice(0, 1).toUpperCase()}</span>
-                        <div><strong>{target.display_name}</strong><small>Current CNIC {target.cnic_masked || 'unavailable'}</small></div>
+                        <div><strong>{target.display_name}</strong><small>Current CNIC {formatCnic(target.cnic_masked) || 'unavailable'}</small></div>
                         <span className={`employee-repair-friendly-state is-${target.eligible ? 'complete' : 'attention'}`}>{target.eligible ? 'Ready' : 'Cannot include'}</span>
                       </header>
 
@@ -1175,7 +1178,7 @@ export function EmployeeRepair({
                               <span>
                                 <strong>{formatPunchDates(cohort.first_event_at, cohort.last_event_at)}</strong>
                                 <small>
-                                  Previous details {cohort.masked_identity.variants.map((identity) => `${identity.display_name_masked || 'name unavailable'} · ${identity.cnic_masked || 'CNIC unavailable'}`).join(' / ') || 'unavailable'}
+                                  Previous details {cohort.masked_identity.variants.map((identity) => `${identity.display_name_masked || 'name unavailable'} · ${formatCnic(identity.cnic_masked) || 'CNIC unavailable'}`).join(' / ') || 'unavailable'}
                                 </small>
                                 {!cohort.selectable && <em>Not safe to include automatically</em>}
                               </span>
@@ -1269,9 +1272,9 @@ export function EmployeeRepair({
                   value={reason}
                   maxLength={500}
                   onChange={(event) => setReason(event.target.value)}
-                  placeholder="Example: The employee’s name and CNIC were corrected on the machine. Do not type the CNIC here."
+                  placeholder="Example: The employee’s name and CNIC were corrected on the machine."
                 />
-                <small>Write at least 10 characters. Do not include the employee’s CNIC.</small>
+                <small>Write at least 10 characters.</small>
               </label>
               <label>
                 Type this confirmation phrase
@@ -1381,7 +1384,7 @@ export function EmployeeRepair({
                 value={controlReason}
                 maxLength={500}
                 onChange={(event) => setControlReason(event.target.value)}
-                placeholder="At least 10 characters. Do not include a CNIC."
+                placeholder="At least 10 characters."
               />
             </label>
             <label>

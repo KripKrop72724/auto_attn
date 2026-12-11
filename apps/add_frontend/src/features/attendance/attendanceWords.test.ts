@@ -2,13 +2,13 @@ import { describe, expect, it } from 'vitest'
 import groupsFixture from './deliveryGroups.fixture.json'
 import { findPlainWordProblems } from '../../words/glossary'
 import {
-  arrivalWords, checkinKind, clockWords, explainReleaseLock, GROUP_CHIP, GROUP_ORDER, knownDeliveryCodes, neverSentSentence,
-  PHONE_STATUS_WORDS, plainError, rowGroup, rowTime, SKIP_WORDS, statusNote,
+  arrivalWords, checkinKind, clockWords, cnicLabel, explainReleaseLock, GROUP_CHIP, GROUP_ORDER, knownDeliveryCodes, neverSentSentence,
+  PHONE_STATUS_WORDS, plainError, rowCnic, rowGroup, rowTime, SKIP_WORDS, statusNote,
 } from './attendanceWords'
 import type { AttendanceRow } from './types'
 
 const row = (overrides: Partial<AttendanceRow> = {}): AttendanceRow => ({
-  id: 1, event_uid: 'e', device_serial: 'S1', uid: '7', user_id: '1007', display_name: 'Ayesha Khan', cnic_masked: '*****-****567-1',
+  id: 1, event_uid: 'e', device_serial: 'S1', uid: '7', user_id: '1007', display_name: 'Ayesha Khan', cnic_masked: '35202-1234567-1',
   device_event_time: '2026-11-06T03:02:00Z', captured_at: '2026-11-06T03:02:01Z', received_at: '2026-11-06T03:02:02Z',
   source: 'LIVE', status: '0', punch: '0', clock_quality: 'OK', clock_drift_seconds: 0, ords_status: 'PENDING',
   oracle_confirmed_at: null, oracle_confirmation_path: null, identity_resolution_id: null, ...overrides,
@@ -60,6 +60,28 @@ describe('attendance words', () => {
     expect(statusNote(row({ ords_status: 'QUARANTINED_INVALID_DEVICE_TIME' }))).toBe('Wrong time on the machine · not sent until the time is fixed')
     expect(statusNote(row({ ords_status: 'QUARANTINED_ORDS_REJECTED' }))).toBe('The HR system refused it')
     expect(statusNote(row({ ords_status: 'BLOCKED_IDENTITY', device_serial: null }))).toBe('Machine not confirmed')
+  })
+
+  it('picks the CNIC to show: saved with the check-in, approved by an admin, else the one on the machine', () => {
+    expect(rowCnic(row())).toEqual({ cnic: '35202-1234567-1', saved: true })
+    // 13 plain digits are shown with dashes; stars from an older server are left as they came.
+    expect(rowCnic(row({ cnic_masked: '3520212345671' }))?.cnic).toBe('35202-1234567-1')
+    expect(rowCnic(row({ cnic_masked: '*****-****567-1' }))?.cnic).toBe('*****-****567-1')
+    const approval = { run_id: 'r', administrator: 'a', approved_at: '2026-11-06T03:03:00Z', reason: 'x', audit_id: 1, snapshot_id: null, sync_command_id: null }
+    expect(rowCnic(row({ cnic_masked: null, force_release: { ...approval, approved_identity: { display_name: 'Ayesha Khan', cnic_masked: '35202-1234123-1' } } })))
+      .toEqual({ cnic: '35202-1234123-1', saved: true })
+    const hint = { eligible: true, cnic_source: 'SYNCED_USER' as const, exclusion: null }
+    expect(rowCnic(row({ cnic_masked: null, direct_ords_identity: { ...hint, current_cnic: '36602-2369253-9' } })))
+      .toEqual({ cnic: '36602-2369253-9', saved: false })
+    // The CNIC saved with the check-in wins over today's.
+    expect(rowCnic(row({ direct_ords_identity: { ...hint, cnic_source: 'SAVED_PUNCH', current_cnic: '36602-2369253-9' } })))
+      .toEqual({ cnic: '35202-1234567-1', saved: true })
+    // An older server sends no current CNIC: nothing to show, nothing invented.
+    expect(rowCnic(row({ cnic_masked: null, direct_ords_identity: hint }))).toBeNull()
+    expect(rowCnic(row({ cnic_masked: null, direct_ords_identity: { ...hint, current_cnic: null } }))).toBeNull()
+    expect(cnicLabel(true)).toBe('CNIC')
+    expect(cnicLabel(false)).toBe('CNIC on the machine')
+    plain(`Employee ID 1007 · ${cnicLabel(false)} 36602-2369253-9 (not saved with this check-in)`)
   })
 
   it('writes times and kinds the way people read them', () => {

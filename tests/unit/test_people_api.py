@@ -49,6 +49,11 @@ def _machine(db, *, code="ZONE-MULTAN-01", hardware="e0:72:a1:d6:f5:01", serial=
     return connector
 
 
+def _written(cnic: str) -> str:
+    """A CNIC as the screens show it: 35202-1234567-1."""
+    return f"{cnic[:5]}-{cnic[5:12]}-{cnic[12]}"
+
+
 def _rows(client, connector, query=""):
     response = client.get(f"/api/v2/devices/{connector.connector_id}/users{query}")
     assert response.status_code == 200, response.text
@@ -171,7 +176,7 @@ def test_lease_names_the_person(db):
     assert (lease["user_id"], lease["user_display_name"]) == ("1004", user.display_name)
 
 
-def test_people_summary_matches_each_list_and_hides_cnics(db):
+def test_people_summary_matches_each_list_and_carries_no_cnic(db):
     connector = _machine(db)
     user = db.scalar(select(DeviceUser).where(DeviceUser.uid == "4"))
     db.add(TemporaryAdminLease(lease_id="lease-people-2", zkt_device_id=connector.zkt_device.id,
@@ -180,7 +185,9 @@ def test_people_summary_matches_each_list_and_hides_cnics(db):
     client, _headers = admin_client(db)
     body = client.get("/api/v2/people/summary").json()
     text = json.dumps(body)
+    # Totals only: the summary has no place for a CNIC, plain or as written.
     assert CNIC not in text and OTHER_CNIC not in text and "cnic_lookup_hash" not in text
+    assert _written(CNIC) not in text and _written(OTHER_CNIC) not in text
     row = next(row for row in body["rows"] if row["connector_id"] == connector.connector_id)
     integrity = _rows(client, connector)["identity_integrity"]
     assert row["people"] == integrity["total_users"] == 7
@@ -232,21 +239,27 @@ def test_people_search_across_devices(db):
     life = next(row for row in rows if row["connector_id"] == second.connector_id)
     assert (life["division"], life["friendly_name"]) == ("life", "Building 9 · Device 3")
     assert set(life) == {"connector_id", "friendly_name", "division", "is_spare", "user_id", "display_name",
-                         "needs"}
+                         "cnic", "needs"}
+    assert life["cnic"] is None  # no CNIC saved: null, never an empty string
+
+    zara = client.post("/api/v2/people/search", json={"q": "zara"}, headers=headers).json()["rows"]
+    assert {row["cnic"] for row in zara} == {_written(CNIC)}
 
     by_id = client.post("/api/v2/people/search", json={"q": "1003"}, headers=headers).json()["rows"]
     assert {tuple(row["needs"]) for row in by_id} == {("cnic_typed_wrongly",)}
 
 
-def test_people_search_by_cnic_never_returns_it(db):
+def test_people_search_by_cnic_shows_it_in_full(db):
     _machine(db)
     client, headers = admin_client(db)
-    dashed = f"{CNIC[:5]}-{CNIC[5:12]}-{CNIC[12]}"
-    response = client.post("/api/v2/people/search", json={"q": dashed}, headers=headers)
-    assert response.status_code == 200
-    rows = response.json()["rows"]
-    assert [row["user_id"] for row in rows] == ["1001"]
-    assert CNIC not in response.text and CNIC[-4:] not in json.dumps(rows)
+    dashed = _written(CNIC)
+    for typed in (dashed, CNIC):
+        response = client.post("/api/v2/people/search", json={"q": typed}, headers=headers)
+        assert response.status_code == 200
+        rows = response.json()["rows"]
+        assert [(row["user_id"], row["cnic"]) for row in rows] == [("1001", dashed)]
+        # The lookup hash that found the person is still never sent.
+        assert "cnic_lookup_hash" not in response.text and "*" not in json.dumps(rows)
 
 
 def test_people_search_is_bounded_and_needs_the_csrf_token(db):

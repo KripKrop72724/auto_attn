@@ -18,7 +18,7 @@ from zk_add import worker
 from zk_add.attendance_legacy_uid import matches_original, potentially_recoverable
 from zk_add.attendance_direct_ords_schemas import DirectOrdsStartRequest
 from zk_add.attendance_recovery import RecoveryError
-from zk_add.crypto import decrypt_json, encrypt_cnic, mask_cnic
+from zk_add.crypto import decrypt_json, encrypt_cnic, format_cnic
 from zk_add.models import (
     AttendanceEvent,
     AttendanceForceReleaseDecision as Decision,
@@ -226,10 +226,14 @@ def test_held_punch_without_saved_cnic_uses_synced_user_and_keeps_source_unchang
         hint = direct.identity_hints_for_page(db, [event])[event_id]
         # No retained identity interval covers this older punch, so today's
         # CNIC is never used by user ID alone: the administrator must choose it.
+        # The row has no CNIC of its own, so the hint carries the synced
+        # user's CNIC in full for the "CNIC on synced user" line.
         assert hint == {
             "eligible": True, "cnic_source": "SYNCED_USER", "exclusion": None,
             "punch_time_cnic": "NONE", "cnic_choice_required": True,
+            "current_cnic": "35202-1234567-1",
         }
+        assert hint["current_cnic"] == format_cnic(CORRECT_CNIC)
         direct.create(db, actor="operator", request=request(event_id, choice="CURRENT", db=db))
         db.commit()
         item = db.scalar(select(Item))
@@ -251,11 +255,12 @@ def test_held_punch_without_saved_cnic_uses_synced_user_and_keeps_source_unchang
         assert event.ords_status == "PENDING"
         assert db.scalar(select(Item)).status == "WAITING_ORACLE"
         approved = force.metadata_for_page(db, [event])[event_id]["approved_identity"]
+        # The approved CNIC is shown in full, as written.
         assert approved == {
             "display_name": payload["employee_name"],
-            "cnic_masked": mask_cnic(CORRECT_CNIC),
+            "cnic_masked": format_cnic(CORRECT_CNIC),
         }
-        assert CORRECT_CNIC not in str(approved)
+        assert approved["cnic_masked"] == "35202-1234567-1"
         decision.payload_digest = "0" * 64
         assert force.metadata_for_page(db, [event])[event_id]["approved_identity"] is None
 
@@ -436,8 +441,11 @@ def test_unreadable_saved_cnic_stays_visible_and_uses_synced_user(store):
         event.cnic_encrypted = "damaged-protected-value"
         event.ords_status = "BLOCKED_IDENTITY"
         db.commit()
-        assert serialize_attendance(event)["cnic_masked"] is None
-        assert direct.identity_hints_for_page(db, [event])[event.id]["cnic_source"] == "SYNCED_USER"
+        shown = serialize_attendance(event)
+        assert shown["cnic_masked"] is None and shown["cnic"] is None
+        hint = direct.identity_hints_for_page(db, [event])[event.id]
+        assert hint["cnic_source"] == "SYNCED_USER"
+        assert hint["current_cnic"] == format_cnic(CORRECT_CNIC)
 
 
 def test_duplicate_request_conflict_and_changed_source_cannot_send(store):
@@ -478,6 +486,7 @@ def test_invalid_uid_is_excluded_before_new_approval(store):
         assert direct.identity_hints_for_page(db, [event])[event_id] == {
             "eligible": False, "cnic_source": "SAVED_PUNCH", "exclusion": "INVALID_EVENT_UID",
             "punch_time_cnic": None, "cnic_choice_required": False,
+            "current_cnic": format_cnic(CORRECT_CNIC),
         }
         direct.create(db, actor="operator", request=request(event_id))
         db.commit()

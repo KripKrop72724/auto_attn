@@ -24,7 +24,8 @@ accounted for. Resume refreshes terminals again. Stop never deletes attendance.
 **ACKED_CHECK** means Oracle content verification matched the approved identity
 and source facts. Sending a request, HTTP success, a duplicate response or UID
 membership alone never produces confirmation. The Forced pill opens the decision,
-reason, sync evidence and saved run. Lists do not expose unmasked CNICs.
+reason, sync evidence and saved run. Lists show the approved CNIC in full to a
+signed-in administrator.
 
 ## Custody and identity boundaries
 

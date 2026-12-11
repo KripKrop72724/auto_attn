@@ -1,5 +1,6 @@
 // Rules for adding, editing and removing people on a machine (moved from App.tsx).
 import type { DeviceUser } from '../types'
+import { formatCnic } from './cnic'
 
 export const utf8Length = (value: string) => new TextEncoder().encode(value).length
 
@@ -17,14 +18,15 @@ export function identityConflictText(user: DeviceUser) {
   const matches = user.identity_conflict_members
     .map((member) => `${member.user_id} (UID ${member.uid})`)
     .join(', ')
+  const cnic = formatCnic(user.cnic_masked) || 'CNIC not readable'
   if (user.identity_conflict_resolved) {
     return matches
-      ? `${user.cnic_masked || 'Masked CNIC'} · Verified same employee across user ${matches}`
-      : `${user.cnic_masked || 'Masked CNIC'} · Verified same-employee terminal alias`
+      ? `${cnic} · Verified same employee across user ${matches}`
+      : `${cnic} · Verified same-employee terminal alias`
   }
   return matches
-    ? `${user.cnic_masked || 'Masked CNIC'} · Exact CNIC also encoded on user ${matches} · correction required`
-    : `${user.cnic_masked || 'Masked CNIC'} · Exact duplicate reported by terminal · correction required`
+    ? `${cnic} · Exact CNIC also encoded on user ${matches} · correction required`
+    : `${cnic} · Exact duplicate reported by terminal · correction required`
 }
 
 export function buildMachinePreview(

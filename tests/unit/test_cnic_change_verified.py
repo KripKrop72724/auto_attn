@@ -43,7 +43,7 @@ from test_cnic_change import (
 )
 from test_cnic_change_chains import in_oracle, jobs_of, lost_answer, refusal
 from zk_add import cnic_change as cc
-from zk_add.crypto import cnic_lookup, mask_cnic
+from zk_add.crypto import cnic_lookup, format_cnic
 from zk_add.models import (
     CnicChangeJob as Job,
     Connector,
@@ -398,11 +398,11 @@ def test_correct_these_punches_on_a_waiting_change_that_covers_more_is_answered_
         waiting = jobs_of(db)[-1]
         assert waiting.status == "AWAITING_DECISION" and len(cc._coverage(waiting)) == 2
         listed = {group["cnic_masked"]: group["total"] for group in cc.past_cnics(db, user)}
-        assert listed == {mask_cnic(D): 2, mask_cnic(A): 1}
+        assert listed == {format_cnic(D): 2, format_cnic(A): 1}
         # The A row says one punch. Starting it would decide the waiting
         # change, which moves the D punches too: that is answered on its card.
         assert refusal(
-            lambda: cc.start_manual(db, user, tokens(db, user)[mask_cnic(A)], None, ADMIN)
+            lambda: cc.start_manual(db, user, tokens(db, user)[format_cnic(A)], None, ADMIN)
         ) == "CNIC_CHANGE_DECIDE_FIRST"
         assert db.get(Job, waiting.id).status == "AWAITING_DECISION"
     drain(oracle)
@@ -428,14 +428,14 @@ def test_a_manual_start_does_not_close_a_question_raised_on_the_backup_board(sto
         user = user_of(db, main)
         assert waiting.device_user_id != user.id  # The question belongs to the other board's row.
         assert refusal(
-            lambda: cc.start_manual(db, user, tokens(db, user)[mask_cnic(D)], None, ADMIN)
+            lambda: cc.start_manual(db, user, tokens(db, user)[format_cnic(D)], None, ADMIN)
         ) == "CNIC_CHANGE_DECIDE_FIRST"
         [still] = jobs_of(db)
         assert still.status == "AWAITING_DECISION"
         # Once it is answered, the older CNIC can be corrected from either row.
         cc.decide(db, still, "KEEP", None, ADMIN)
         db.commit()
-        manual = cc.start_manual(db, user, tokens(db, user)[mask_cnic(D)], None, ADMIN)
+        manual = cc.start_manual(db, user, tokens(db, user)[format_cnic(D)], None, ADMIN)
         db.commit()
     drain(oracle)
     assert assert_counters(store, manual).status == "COMPLETED"
@@ -453,20 +453,20 @@ def test_the_same_key_for_another_older_cnic_is_refused_not_answered(store):
         user = user_of(db, connector)
         mine = tokens(db, user)
         key = "manual-key-0001"
-        first = cc.start_manual(db, user, mine[mask_cnic(A)], None, ADMIN, idempotency_key=key)
+        first = cc.start_manual(db, user, mine[format_cnic(A)], None, ADMIN, idempotency_key=key)
         db.commit()
         # The same request again (a double click): the same change, nothing new.
-        again = cc.start_manual(db, user, mine[mask_cnic(A)], None, ADMIN, idempotency_key=key)
+        again = cc.start_manual(db, user, mine[format_cnic(A)], None, ADMIN, idempotency_key=key)
         assert again.id == first.id
         # A list opened a minute later signs the same CNICs with another
         # expiry: still the same request.
         later = cc.past_cnics(db, user, now=utc_now() + timedelta(minutes=1))
         fresh = {group["cnic_masked"]: group["group_token"] for group in later}
-        assert fresh[mask_cnic(A)] != mine[mask_cnic(A)]
+        assert fresh[format_cnic(A)] != mine[format_cnic(A)]
         assert cc.start_manual(
-            db, user, fresh[mask_cnic(A)], None, ADMIN, idempotency_key=key).id == first.id
+            db, user, fresh[format_cnic(A)], None, ADMIN, idempotency_key=key).id == first.id
         # The same key for the other older CNIC, or with something that is no token.
-        for other in (mine[mask_cnic(B)], "not-a-token", f"12.{'0' * 64}"):
+        for other in (mine[format_cnic(B)], "not-a-token", f"12.{'0' * 64}"):
             assert refusal(
                 lambda other=other: cc.start_manual(db, user, other, None, ADMIN, idempotency_key=key)
             ) == "IDEMPOTENCY_KEY_REUSED"
@@ -518,7 +518,7 @@ def test_a_paused_correction_is_not_carried_on_by_the_next_change(store, monkeyp
     # They are still there to be corrected by hand, and then nothing is left to look at.
     with store() as db:
         user = user_of(db, db.get(Connector, connector.id))
-        manual = cc.start_manual(db, user, tokens(db, user)[mask_cnic(A)], None, ADMIN)
+        manual = cc.start_manual(db, user, tokens(db, user)[format_cnic(A)], None, ADMIN)
         db.commit()
     for _ in range(4):
         drain(oracle)
@@ -641,7 +641,7 @@ def test_a_correction_dropped_by_changes_nobody_decided_says_so_and_is_listed(st
         assert attention(db) == [first.job_id]
         # Following the card: Past CNICs, "Correct these punches".
         user = user_of(db, db.get(Connector, connector.id))
-        manual = cc.start_manual(db, user, tokens(db, user)[mask_cnic(A)], None, ADMIN)
+        manual = cc.start_manual(db, user, tokens(db, user)[format_cnic(A)], None, ADMIN)
         db.commit()
     for _ in range(4):
         drain(oracle)

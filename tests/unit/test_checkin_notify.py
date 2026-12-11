@@ -888,13 +888,16 @@ def test_other_client_errors_fail_without_retry_or_pausing(store):
     sessions, _ = store
     event_id = punch(sessions)
     confirm(sessions, event_id)
-    recorder = Recorder(httpx.Response(404, json={"message": f"No employee {CNIC}"}))
+    recorder = Recorder(httpx.Response(
+        404, json={"message": f"No employee {CNIC} for key {SYNTHETIC_KEY}"}
+    ))
     deliver(recorder)
     row = row_for(sessions, event_id)
     assert (row.status, row.reason, row.can_retry if hasattr(row, "can_retry") else None) == (
         "FAILED", "HTTP_404", None
     )
-    assert CNIC not in (row.detail or "") and "#####" in row.detail
+    # The service's own words are kept, CNIC included; only the API key is a secret.
+    assert row.detail == f"No employee {CNIC} for key ***"
     with sessions() as db:
         assert db.get(CheckinNotifyControl, 1).consecutive_failures == 0
     move_back(sessions, event_id, next_attempt_at=utc_now() - timedelta(seconds=1))
@@ -1183,7 +1186,9 @@ def test_logs_never_contain_the_key_or_a_full_cnic(store, caplog):
             db.commit()
     rendered = caplog.text
     assert "Check-in notification" in rendered
+    # Log lines keep the masked form: never the CNIC in digits or as written.
     assert SYNTHETIC_KEY not in rendered and CNIC not in rendered
+    assert "35202-1234567-1" not in rendered
     assert "*****-****567-1" in rendered
 
 
@@ -1280,7 +1285,11 @@ def test_attendance_api_serializes_pills_for_old_and_new_rows_and_filters(store,
     assert client.get("/api/v1/attendance", params={"notify_status": "BOGUS"}).status_code == 422
     older_page = client.get("/api/v1/attendance", params={"cursor": sent}).json()
     assert older_page["checkin_notifications"] is None
-    assert CNIC not in response.text and SYNTHETIC_KEY not in response.text
+    # Each row shows the CNIC saved with the punch in full; the API key is never sent.
+    shown = {row["id"]: (row["cnic_masked"], row["cnic"]) for row in payload["rows"]}
+    assert shown[sent] == ("35202-1234567-1", CNIC)
+    assert shown[waiting] == ("35202-9999999-1", OTHER_CNIC)
+    assert SYNTHETIC_KEY not in response.text
     overview = client.get("/api/v1/overview").json()["checkin_notifications"]
     assert overview["mode"] == "ALL" and overview["configured"] is True
 
@@ -1305,8 +1314,16 @@ def test_runtime_mode_switch_requires_step_up_and_is_audited(store, admin):
     assert (result["mode"], result["punch_policy"], result["pilot_zone_ids"]) == (
         "PILOT", "FIRST_PER_DAY", ["ZONE-PILOT"]
     )
-    assert [item["masked"] for item in result["pilot_cnics"]] == ["*****-****567-1"]
-    assert CNIC not in accepted.text
+    # A new pilot entry is shown in full; its CNIC is stored encrypted, never plain.
+    assert [item["masked"] for item in result["pilot_cnics"]] == ["35202-1234567-1"]
+    assert set(result["pilot_cnics"][0]) == {"id", "masked"}
+    with sessions() as db:
+        stored = db.get(CheckinNotifyControl, 1).pilot_cnics
+        assert [set(item) for item in stored] == [{"hash", "masked", "encrypted"}]
+        assert stored[0]["masked"] == "*****-****567-1" and CNIC not in json.dumps(stored)
+        assert decrypt_cnic(stored[0]["encrypted"]) == CNIC
+    reloaded = client.get("/api/v1/checkin-notifications").json()
+    assert reloaded["pilot_cnics"] == result["pilot_cnics"]
     stale = client.put("/api/v1/checkin-notifications/settings", json=body, headers=headers)
     assert stale.status_code == 409
     body.update(
@@ -1319,8 +1336,51 @@ def test_runtime_mode_switch_requires_step_up_and_is_audited(store, admin):
         audits = db.scalars(select(AuditEvent).where(
             AuditEvent.action == "CHECKIN_NOTIFY_SETTINGS_UPDATED").order_by(AuditEvent.id)).all()
         assert [(a.before["mode"], a.after["mode"]) for a in audits] == [("ALL", "PILOT"), ("PILOT", "ALL")]
-        assert CNIC not in json.dumps([a.after for a in audits] + [a.before for a in audits])
+        # Audit rows keep the masked form: no CNIC in digits or as written, no ciphertext.
+        audit_text = json.dumps([a.after for a in audits] + [a.before for a in audits])
+        assert CNIC not in audit_text and "35202-1234567-1" not in audit_text
+        assert audits[0].after["pilot_cnics"] == ["*****-****567-1"]
+        assert "encrypted" not in audit_text
         assert db.get(CheckinNotifyControl, 1).mode == "ALL"
+
+
+def test_an_older_pilot_entry_keeps_its_stored_mask_until_its_cnic_is_typed_again(store, admin):
+    """Entries saved before CNICs were shown hold only a hash and a mask."""
+    sessions, _ = store
+    client, headers = admin
+    with sessions() as db:
+        control = db.get(CheckinNotifyControl, 1)
+        control.pilot_cnics = [
+            {"hash": cnic_lookup(OTHER_CNIC), "masked": "*****-****999-1"},
+            {"hash": cnic_lookup(CNIC), "masked": "*****-****567-1", "encrypted": "damaged"},
+            # A ciphertext of another CNIC than the entry's hash is not shown.
+            {"hash": cnic_lookup(CNIC), "masked": "*****-****567-1",
+             "encrypted": encrypt_cnic(OTHER_CNIC)},
+            {"hash": cnic_lookup(OTHER_CNIC), "masked": "*****-****999-1",
+             "encrypted": encrypt_cnic(OTHER_CNIC)},
+        ]
+        db.commit()
+    current = client.get("/api/v1/checkin-notifications").json()
+    assert [item["masked"] for item in current["pilot_cnics"]] == [
+        "*****-****999-1", "*****-****567-1", "*****-****567-1", "35202-9999999-1",
+    ]
+    # Typing an older entry's CNIC again adds no second entry: it lets the
+    # screen show that entry in full from now on.
+    with sessions() as db:
+        control = db.get(CheckinNotifyControl, 1)
+        control.pilot_cnics = [{"hash": cnic_lookup(OTHER_CNIC), "masked": "*****-****999-1"}]
+        db.commit()
+    saved = client.put("/api/v1/checkin-notifications/settings", headers=headers, json={
+        "mode": current["mode"], "punch_policy": current["punch_policy"], "pilot_zone_ids": [],
+        "add_pilot_cnics": [OTHER_CNIC], "reason": "Show the older pilot entry in full",
+        "password": "correct-password",
+    })
+    assert saved.status_code == 200, saved.text
+    assert [item["masked"] for item in saved.json()["pilot_cnics"]] == ["35202-9999999-1"]
+    with sessions() as db:
+        stored = db.get(CheckinNotifyControl, 1).pilot_cnics
+        assert len(stored) == 1 and decrypt_cnic(stored[0]["encrypted"]) == OTHER_CNIC
+        assert stored[0]["masked"] == "*****-****999-1"
 
 
 def test_admin_can_retry_only_a_failed_notification(store, admin):

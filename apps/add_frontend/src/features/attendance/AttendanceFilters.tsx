@@ -6,6 +6,7 @@ import { useMemo, useRef, useState, type ReactNode } from 'react'
 import { AnchoredLayer } from '../../AnchoredLayer'
 import { Icon } from '../../Icon'
 import { FilterBar, useIsPhone, type ActiveFilter } from '../../ui'
+import { formatCnic } from '../../lib/cnic'
 import { deviceDivision } from '../../lib/division'
 import { deviceName } from '../../lib/deviceNames'
 import type { DivisionChoice } from '../../lib/prefs'
@@ -146,7 +147,7 @@ export function AttendanceFilters({ filters, onChange, search, onSearch, devices
     ...(filters.arrived !== 'any' ? [{ id: 'arrived', label: filters.arrived === 'live' ? 'Live' : 'Collected later', onRemove: () => onChange({ arrived: 'any' }) }] : []),
     ...(filters.no_id ? [{ id: 'no_id', label: 'No CNIC', onRemove: () => onChange({ no_id: false }) }] : []),
     ...(filters.machine_match ? [{ id: 'machine_match', label: 'Matched on the machine', onRemove: () => onChange({ machine_match: false }) }] : []),
-    ...(cnic ? [{ id: 'cnic', label: `CNIC ending …${cnic.slice(-3)}`, onRemove: () => onSearch('') }] : []),
+    ...(cnic ? [{ id: 'cnic', label: `CNIC ${formatCnic(cnic)}`, onRemove: () => onSearch('') }] : []),
   ]
   const more = phone
     ? <>

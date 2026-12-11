@@ -5374,7 +5374,6 @@ def ingest_logs(session: Session, *, connector: Connector, logs: list) -> int:
         ):
             continue
         context = redact_context(incoming.context)
-        message = redact_text(incoming.message)
         session.add(
             DeviceLog(
                 connector_id=connector.id,
@@ -5383,7 +5382,9 @@ def ingest_logs(session: Session, *, connector: Connector, logs: list) -> int:
                 level=incoming.level,
                 subsystem=incoming.subsystem[:80],
                 code=(incoming.code or "")[:120] or None,
-                message=message[:4000],
+                # Kept as the device wrote it: the device drawer shows this
+                # line to a signed-in operator, who is no longer denied a CNIC.
+                message=incoming.message[:4000],
                 context=context,
                 device_time=incoming.device_time,
             )
@@ -5428,13 +5429,6 @@ def redact_context(value: dict, *, extra_blocked: set[str] | None = None) -> dic
         return item
 
     return {str(key): redact(item, str(key)) for key, item in value.items()}
-
-
-def redact_text(value: str) -> str:
-    import re
-
-    value = re.sub(r"\b\d{5}-?\d{7}-?\d\b", "[CNIC-REDACTED]", value)
-    return value
 
 
 def user_refresh_timeout_seconds(connector: Connector) -> int:

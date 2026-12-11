@@ -47,7 +47,7 @@ from types import SimpleNamespace
 from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.orm import Session, aliased
 
-from zk_add.crypto import decrypt_cnic, decrypt_text, mask_cnic, normalize_cnic
+from zk_add.crypto import decrypt_cnic, decrypt_text, format_cnic, normalize_cnic
 from zk_add.models import (
     AttendanceIdentityHistory as History,
     Connector,
@@ -204,7 +204,7 @@ class PunchTimeIdentity:
     continuity: bool = False  # DIFFERS: the same terminal user record, only its CNIC changed
     history_ids: tuple[int, ...] = ()
     good_intervals: tuple = ()  # non-revoked intervals for the punch's UID at punch time
-    sources: tuple = ()  # (cnic hash, object with cnic_encrypted) for masked display
+    sources: tuple = ()  # (cnic hash, object with cnic_encrypted) for display
     uid_matches_current: bool = True
     position: str | None = None  # where an uncovered punch sits among the retained records
     first_observed_at: object = None  # BEFORE_FIRST_RECORD: when ADD first recorded the user ID
@@ -737,7 +737,11 @@ def contradiction_tokens(identity: PunchTimeIdentity, sent_hash: str | None) -> 
 
 
 def other_cnics_masked(identity: PunchTimeIdentity, current_hash: str | None) -> list[str]:
-    """Masked CNICs (never full) of every other identity in the punch-time evidence."""
+    """CNICs of every other identity in the punch-time evidence, in full.
+
+    The name still says "masked" because the answer field does; the operator
+    is shown each CNIC as it is, or "unreadable" when its record cannot be read.
+    """
     from zk_add.crypto import cnic_lookup
 
     shown: dict[str, str] = {}
@@ -745,7 +749,7 @@ def other_cnics_masked(identity: PunchTimeIdentity, current_hash: str | None) ->
         if not value or value == current_hash or value in shown:
             continue
         cnic = safe_cnic(row.cnic_encrypted)
-        shown[value] = (mask_cnic(cnic) if cnic and cnic_lookup(cnic) == value else None) or "unreadable"
+        shown[value] = (format_cnic(cnic) if cnic and cnic_lookup(cnic) == value else None) or "unreadable"
     return sorted(shown.values())
 
 

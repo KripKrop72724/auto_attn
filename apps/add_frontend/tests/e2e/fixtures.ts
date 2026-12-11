@@ -108,16 +108,17 @@ export const attendanceSummary = {
 
 export const representativeUser = {
   id: 1, user_key: 'user-one', uid: '7', user_id: '1007', display_name: 'Ayesha Khan',
-  cnic_masked: '*****-****567-1', cnic_available: true, identity_complete: true,
+  // The API's "masked" names are old: the values are the full CNIC, the real name, the exact machine name.
+  cnic_masked: '35202-1234567-1', cnic: '3520212345671', cnic_available: true, identity_complete: true,
   identity_conflict_code: null, identity_conflict_members: [], identity_conflict_resolved: false,
   identity_resolution_id: null, shift_worker: false, privilege: 0, present: true, lifecycle_state: 'ACTIVE',
-  row_version: 3, observed_at: '2026-08-12T08:00:00Z', machine_name_preview: 'Ayesha-*****-****567-1',
+  row_version: 3, observed_at: '2026-08-12T08:00:00Z', machine_name_preview: 'Ayesha Kha-3520212345671',
   current_command_state: null, read_only: false,
 }
 
 export const representativeAttendance = {
   id: 1, event_uid: 'event-one', device_serial: device.zkt.serial, uid: '7', user_id: '1007',
-  display_name: 'Ayesha Khan', cnic_masked: '*****-****567-1', device_event_time: '2026-08-12T08:00:00Z',
+  display_name: 'Ayesha Khan', cnic_masked: '35202-1234567-1', cnic: '3520212345671', device_event_time: '2026-08-12T08:00:00Z',
   captured_at: '2026-08-12T08:00:01Z', received_at: '2026-08-12T08:00:02Z', source: 'LIVE',
   status: 'CAPTURED', punch: '0', clock_quality: 'OK', clock_drift_seconds: 2, ords_status: 'ACKNOWLEDGED',
   oracle_confirmed_at: '2026-08-12T08:00:05Z', oracle_confirmation_path: 'ADD_EVENT_UID',
@@ -233,7 +234,7 @@ export const attendanceRepairCandidates = {
       last_event_at: '2026-08-20T12:15:00Z',
       event_count: 42,
       membership_digest: '7'.repeat(64),
-      masked_identity: { variants: [{ display_name_masked: 'A***** K***', cnic_masked: '*****-****567-1' }], variant_count: 1, truncated: false },
+      masked_identity: { variants: [{ display_name_masked: 'Ayesha Khan', cnic_masked: '35202-1234567-1' }], variant_count: 1, truncated: false },
       source_evidence: { terminal_manifest_events: 42, exact_tombstone: false, source_types: ['FULL_HISTORY'] },
     }, {
       cohort_token: '8'.repeat(64),
@@ -247,7 +248,7 @@ export const attendanceRepairCandidates = {
       last_event_at: '2026-03-18T12:15:00Z',
       event_count: 6,
       membership_digest: '9'.repeat(64),
-      masked_identity: { variants: [{ display_name_masked: 'O** N***', cnic_masked: '*****-****999-1' }], variant_count: 1, truncated: false },
+      masked_identity: { variants: [{ display_name_masked: 'Old Name', cnic_masked: '35202-1234999-1' }], variant_count: 1, truncated: false },
       source_evidence: { terminal_manifest_events: 6, exact_tombstone: true, source_types: ['TOMBSTONE'] },
     }],
   }],

@@ -4,6 +4,7 @@
 import { useState } from 'react'
 import { Sheet, Steps, TechnicalDetails } from '../../ui'
 import { Icon } from '../../Icon'
+import { formatCnic } from '../../lib/cnic'
 import type { CommandStep } from '../../lib/useCommandTracker'
 import { dayTime } from '../../lib/time'
 import { LIST, PROBLEM_HELP, SHEET, employeeIdList, personProblems } from '../../words/people'
@@ -50,7 +51,7 @@ export function PersonSheet({ user, actions, step, oldCount, onClose, onEdit, on
           <button type="button" className="text-button" onClick={() => void copyId()}><Icon name={copied ? 'check' : 'copy'} size="sm" /> {copied ? SHEET.copied : SHEET.copy}</button>
           {' · '}{user.privilege === 14 ? SHEET.machineAdmin : SHEET.regular}
         </p>
-        <p>{user.cnic_masked ? `CNIC ${user.cnic_masked}` : SHEET.noCnic}</p>
+        <p>{user.cnic_masked ? `CNIC ${formatCnic(user.cnic_masked)}` : SHEET.noCnic}</p>
         <p>{SHEET.worksInShifts(Boolean(user.shift_worker))}</p>
         {user.machine_name_preview && <p>{SHEET.nameOnMachine} <span data-user-text>{user.machine_name_preview}</span></p>}
       </div>

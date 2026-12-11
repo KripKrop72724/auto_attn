@@ -22,7 +22,7 @@ from zk_add import attendance_force_delivery as delivery
 from zk_add import worker
 from zk_add.attendance_direct_ords_schemas import DirectOrdsStartRequest
 from zk_add.attendance_release_safety import time_refusal
-from zk_add.crypto import cnic_lookup, encrypt_cnic, encrypt_text, mask_cnic
+from zk_add.crypto import cnic_lookup, encrypt_cnic, encrypt_text, format_cnic
 from zk_add.identity import (
     build_machine_name,
     clean_display_name,
@@ -231,9 +231,12 @@ def test_cnic_changed_since_punch_requires_choice_and_defaults_to_punch_time(sto
         assert row["exclusion"] is None and row["cnic_choice_required"] is True
         assert row["cnic_choices"] == ["PUNCH_TIME", "CURRENT"]
         assert row["default_cnic_choice"] == "PUNCH_TIME"
-        assert row["punch_time_cnic_masked"] == mask_cnic(PUNCH_CNIC)
-        assert row["current_cnic_masked"] == mask_cnic(CORRECT_CNIC)
-        assert PUNCH_CNIC not in str(row) and CORRECT_CNIC not in str(row)
+        assert row["punch_time_cnic_masked"] == format_cnic(PUNCH_CNIC)
+        assert row["current_cnic_masked"] == format_cnic(CORRECT_CNIC)
+        # Both CNICs are shown in full, as written; nothing is starred out.
+        assert (row["punch_time_cnic_masked"], row["current_cnic_masked"]) == (
+            "35202-9999999-1", "35202-1234567-1",
+        ) and "*****" not in str(row)
 
         # Never silently today's CNIC: an older dashboard sending no choice is skipped.
         direct.create(db, actor="operator", request=start(db, event_id, key="no-choice"))
@@ -348,8 +351,8 @@ def test_another_cnic_at_punch_time_is_refused_never_sent_as_today(store, interv
         assert row["exclusion"] == "CNIC_CONFLICT" and "another CNIC" in row["exclusion_reason"]
         assert row["cnic_choices"] == [] and row["default_cnic_choice"] is None
         assert row["decision_kind"] is None
-        assert mask_cnic(PUNCH_CNIC) in row["other_cnics_masked"]
-        assert PUNCH_CNIC not in str(row)
+        assert format_cnic(PUNCH_CNIC) in row["other_cnics_masked"]
+        assert "*****" not in str(row)  # the other CNIC is shown in full
         if interval == "other_uid":
             assert "OTHER_UID_RECORD" in row["evidence_signals"]
         for choice in ("CURRENT", "PUNCH_TIME"):
@@ -527,8 +530,8 @@ def test_punch_in_a_gap_between_different_cnics_is_chosen_per_punch_without_a_de
         # The dialog shows when each record ended and started, never "nearest".
         assert ensure_utc(row["record_before_ended_at"]) == ensure_utc(event.device_event_time - timedelta(minutes=1))
         assert ensure_utc(row["record_after_started_at"]) == ensure_utc(event.device_event_time + timedelta(minutes=2))
-        assert row["punch_time_cnic_masked"] == mask_cnic(PUNCH_CNIC)
-        assert row["other_cnics_masked"] == [mask_cnic(PUNCH_CNIC)]
+        assert row["punch_time_cnic_masked"] == format_cnic(PUNCH_CNIC)
+        assert row["other_cnics_masked"] == [format_cnic(PUNCH_CNIC)]
         assert row["decision_kind"] == "CHOOSE_CNIC" and row["decision_group"] == f"row|{event_id}"
         direct.create(db, actor="operator", request=start(db, event_id, key="gap-none"))
         db.commit()
@@ -596,7 +599,7 @@ def test_another_terminal_users_record_just_before_the_punch_refuses_the_send(st
         row = direct.preview(db, [event_id])["rows"][0]
         assert row["punch_time_cnic"] == "CONFLICT" and row["exclusion"] == "CNIC_CONFLICT"
         assert row["cnic_choices"] == []
-        assert row["other_cnics_masked"] == [mask_cnic(PUNCH_CNIC)]
+        assert row["other_cnics_masked"] == [format_cnic(PUNCH_CNIC)]
 
 
 @pytest.mark.parametrize("ended", [timedelta(minutes=10), timedelta(hours=1)])
@@ -883,7 +886,7 @@ def test_punch_in_a_break_between_records_of_the_old_cnic_takes_that_cnic(store)
         assert "GAP_BRIDGED_SAME_CNIC" in row["evidence_signals"]
         assert row["cnic_choices"] == ["PUNCH_TIME", "CURRENT"]
         assert row["default_cnic_choice"] == "PUNCH_TIME"
-        assert row["punch_time_cnic_masked"] == mask_cnic(PUNCH_CNIC)
+        assert row["punch_time_cnic_masked"] == format_cnic(PUNCH_CNIC)
         assert row["decision_kind"] == "CHOOSE_CNIC"
         direct.create(db, actor="operator", request=start(db, event_id, key="bridged", choice="PUNCH_TIME"))
         db.commit()
@@ -1161,13 +1164,15 @@ def test_identity_evidence_reports_guard_cnics_record_and_auto_release(store):
         assert report["database_guard"] == "NOT_APPLICABLE"
         assert report["saved_terminal_record"] is False
         assert report["punch_time_cnic"]["state"] == "DIFFERS"
-        assert report["punch_time_cnic"]["cnic_masked"] == mask_cnic(PUNCH_CNIC)
-        assert report["current_cnic_masked"] == mask_cnic(CORRECT_CNIC)
+        assert report["punch_time_cnic"]["cnic_masked"] == format_cnic(PUNCH_CNIC)
+        assert report["current_cnic_masked"] == format_cnic(CORRECT_CNIC)
         assert report["punch_time_cnic_matches_current"] is False
         assert report["auto_release_at_next_snapshot"] is False
         codes = [hint["code"] for hint in report["hints"]]
         assert "NO_SAVED_TERMINAL_RECORD" in codes and "PUNCH_TIME_CNIC_DIFFERS" in codes
-        assert PUNCH_CNIC not in str(report) and CORRECT_CNIC not in str(report)
+        # The read-only report shows both CNICs in full.
+        assert format_cnic(PUNCH_CNIC) in str(report) and format_cnic(CORRECT_CNIC) in str(report)
+        assert "*****" not in str(report)
 
         event = db.get(AttendanceEvent, event_id)
         event.captured_cnic_lookup_hash = db.scalar(select(DeviceUser)).cnic_lookup_hash

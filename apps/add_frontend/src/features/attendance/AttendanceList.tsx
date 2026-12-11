@@ -1,12 +1,12 @@
-// The check-in list (ATT-9): one row per check-in with who, when, Check-in or
-// Check-out, the place with its Life / Health tag, one status chip and one
-// short note. The whole row opens the check-in sheet. Select mode adds 44 px
+// The check-in list (ATT-9): one row per check-in with who (name, Employee ID
+// and CNIC), when, Check-in or Check-out, the place with its Life / Health
+// tag, one status chip and one short note. The whole row opens the check-in sheet. Select mode adds 44 px
 // checkboxes. A table from 900 px of list width, cards below (container query).
 import { memo } from 'react'
 import { Icon } from '../../Icon'
 import { DivisionTag, StatusChip } from '../../ui'
 import { CheckinNotifyFailedMark } from '../CheckinNotification'
-import { checkinKind, GROUP_CHIP, personName, placeDivision, placeLine, rowGroup, rowTime, statusNote } from './attendanceWords'
+import { checkinKind, cnicLabel, GROUP_CHIP, personName, placeDivision, placeLine, rowCnic, rowGroup, rowTime, statusNote } from './attendanceWords'
 import type { AttendanceRow as Row } from './types'
 
 /** The `canSelect` rule (unchanged): a check-in that can be sent by hand. */
@@ -37,6 +37,7 @@ export const AttendanceRowItem = memo(function AttendanceRowItem({ row, now, aut
   const time = rowTime(row.device_event_time, now)
   const name = rowName(row)
   const division = placeDivision(row)
+  const cnic = rowCnic(row)
   return (
     <li className="attendance-row" data-group={group} data-new={isNew || undefined} data-changed={changed || undefined}>
       <article aria-label={`${name}, ${kind}, ${time}, ${chip.label}`} className="attendance-row-body">
@@ -49,6 +50,7 @@ export const AttendanceRowItem = memo(function AttendanceRowItem({ row, now, aut
           <span className="attendance-cell attendance-person">
             <strong data-user-text>{name}</strong>
             <small>Employee ID {row.user_id} · {kind}</small>
+            {cnic && <small>{cnicLabel(cnic.saved)} <span className="attendance-cnic">{cnic.cnic}</span></small>}
           </span>
           <span className="attendance-cell attendance-time"><strong>{time}</strong><small>{kind}</small></span>
           <span className="attendance-cell attendance-place">

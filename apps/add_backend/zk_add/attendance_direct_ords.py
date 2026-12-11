@@ -61,7 +61,7 @@ from zk_add.attendance_release_safety import (
 from zk_add.attendance_repair import _immutable_facts
 from zk_add.audit import append_audit
 from zk_add.crypto import (
-    cnic_lookup, decrypt_cnic, decrypt_json, encrypt_json, encrypt_text, mask_cnic, normalize_cnic,
+    cnic_lookup, decrypt_cnic, decrypt_json, encrypt_json, encrypt_text, format_cnic, normalize_cnic,
 )
 from zk_add.db import session_scope, wait_longer_for_locks
 from zk_add.models import (
@@ -384,6 +384,11 @@ def identity_hints_for_page(session, events):
     Punch-time records are read only for rows a manual send could still
     decide (not confirmed, no CNIC saved with the punch); the send dialog
     polls this list during a run.
+
+    ``current_cnic`` is today's CNIC of the one active synced terminal user,
+    in full, so a row with no CNIC saved on the punch ("CNIC on synced user")
+    can still show which CNIC that is. None when there is no such single user
+    or the user has no readable CNIC.
     """
     from zk_add.worker import event_uid_is_valid
 
@@ -402,6 +407,7 @@ def identity_hints_for_page(session, events):
                 "exclusion": "ALREADY_CONFIRMED",
                 "punch_time_cnic": None,
                 "cnic_choice_required": False,
+                "current_cnic": format_cnic(current_cnic),
             }
             continue
         resolution = _resolve(event, users_by_event[event.id], finders.get(event.id) or _no_identity)
@@ -421,6 +427,7 @@ def identity_hints_for_page(session, events):
             "exclusion": error,
             "punch_time_cnic": punch.state if punch else None,
             "cnic_choice_required": resolution.error == "CNIC_CHOICE_REQUIRED",
+            "current_cnic": format_cnic(resolution.current_cnic),
         }
     return hints
 
@@ -867,7 +874,7 @@ def preview(session, event_ids) -> dict:
             "exclusion_reason": None if check.error in hidden else _shown_reason(check.error),
             "cnic_source": resolution.source,
             "punch_time_cnic": punch.state if punch else None,
-            "punch_time_cnic_masked": mask_cnic(punch.cnic) if other_cnic else None,
+            "punch_time_cnic_masked": format_cnic(punch.cnic) if other_cnic else None,
             "punch_time_display_name": punch.display_name if other_cnic else None,
             # COVERING_RECORD, BRIDGED_GAP (a break between two identical
             # records) or RECORD_BEFORE_PUNCH (today's own record of the old
@@ -881,7 +888,7 @@ def preview(session, event_ids) -> dict:
             "punch_display_name": event.display_name if punch and NAME_DIFFERS in punch.signals else None,
             "other_cnics_masked": other_cnics_masked(punch, current_hash) if punch else [],
             "evidence_signals": signals,
-            "current_cnic_masked": mask_cnic(resolution.current_cnic),
+            "current_cnic_masked": format_cnic(resolution.current_cnic),
             "uid_matches_current": bool(punch.uid_matches_current) if punch else bool(
                 user and (not event.uid or not user.uid or user.uid == event.uid)
             ),

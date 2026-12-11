@@ -56,8 +56,9 @@ selection is re-checked before the dialog opens and again before sending); typed
 for a permanent machine admin; typed `SAME EMPLOYEE` / `REVOKE RESOLUTION` for Same CNIC; the typed HR-details phrase;
 typed `REVOKE ACCESS` to end temporary admin access; the password to stop a removal. Machine admins, people with a
 change being sent and damaged entries (`looks_damaged`) can't be ticked or removed. The preferred way to add
-fingerprints is temporary admin access (10 minutes, ends by itself). CNIC remains write-only and masked in every
-response.
+fingerprints is temporary admin access (10 minutes, ends by itself). A saved CNIC is shown in full in every
+response; the CNIC input of the edit dialog still starts empty (typing there means replacing the CNIC), with the
+current CNIC shown as text beside it.
 
 ### Attendance
 

@@ -230,9 +230,15 @@ def _freeze_approved_job(sessions: sessionmaker[Session], connector_id: str, use
         current = candidates["targets"][0]["cohorts"][0]
         assert current["evidence_classification"] == "CURRENT_USER_LINEAGE"
         assert current["masked_identity"]["variant_count"] == 1
-        encoded_current = json.dumps(current, default=str)
-        assert "Wrong Name" not in encoded_current
-        assert WRONG_CNIC not in encoded_current
+        # The review shows the name and CNIC saved on the punches as they
+        # are, and the terminal's own IDs without stars.
+        assert current["masked_identity"]["variants"] == [
+            {"display_name_masked": "Wrong Name", "cnic_masked": "35202-9999999-1"}
+        ]
+        assert candidates["targets"][0]["cnic_masked"] == "35202-1234567-1"
+        assert current["source_uid"] == (user.uid or None)
+        assert current["source_user_id"] == user.user_id
+        assert "*" not in json.dumps(candidates["targets"], default=str)
         job = repair.create_repair_job(
             session,
             connector=connector,
@@ -473,6 +479,9 @@ def test_repair_activation_preserves_physical_facts_and_verifies_downstream(
         assert streamed_evidence == json.loads(encoded_evidence)
         assert streamed_evidence["export_digest"] == evidence["export_digest"]
         detail = repair.serialize_repair_job(session, job, include_items=True)
+        # The job on screen shows the employee's CNIC in full; the evidence
+        # download above still carries no CNIC and no name.
+        assert [target["cnic_masked"] for target in detail["targets"]] == ["35202-1234567-1"]
         assert detail["downstream_impact"] == {
             "timezone": "Asia/Karachi",
             "calendar_days": 1,
@@ -573,7 +582,7 @@ def test_v2_release_queue_and_explicit_selection_freeze_only_the_chosen_punch(
         }
         assert queue["rows"][0]["display_name"] == "Dr Farzana"
         assert queue["rows"][0]["counts"]["ordinary_blocked"] == 1
-        assert queue["rows"][0]["cnic_masked"] == "*****-****567-1"
+        assert queue["rows"][0]["cnic_masked"] == "35202-1234567-1"
         effective = repair.attendance_release_states(session, [event])[event.id]
         assert effective["release_state"] == "ELIGIBLE"
         assert effective["release_connector_id"] == connector_id
@@ -599,6 +608,16 @@ def test_v2_release_queue_and_explicit_selection_freeze_only_the_chosen_punch(
             "identity_reuse": 0,
         }
         assert candidates["rows"][0]["event_token"]
+        # The review shows the employee's CNIC in full and the punch's own
+        # terminal IDs without stars.
+        target = session.scalar(select(DeviceUser).where(DeviceUser.user_key == user_key))
+        assert candidates["target"]["cnic_masked"] == "35202-1234567-1"
+        assert candidates["rows"][0]["user_id"] == target.user_id
+        assert candidates["rows"][0]["uid"] == (target.uid or None)
+        # A saved CNIC that cannot be read falls back to the old mask of its
+        # last four digits instead of failing the whole review.
+        assert repair._shown_cnic("damaged-protected-value", target.cnic_last4) == "*****-****567-1"
+        assert repair._shown_cnic(None, None) is None
         job = repair.create_exact_release_job(
             session,
             connector=connector,

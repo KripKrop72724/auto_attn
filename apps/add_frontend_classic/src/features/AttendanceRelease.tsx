@@ -16,6 +16,7 @@ import {
   relativeTime,
 } from '../App'
 import { Icon } from '../Icon'
+import { formatCnic } from '../lib/cnic'
 import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
 import { useThrottledRunner } from '../lib/throttle'
 import type {
@@ -67,7 +68,7 @@ const lockCopy: Record<string, string> = {
   TARGET_NOT_ACTIVE: 'The employee is not active in the latest terminal directory.',
   TARGET_CNIC_MISSING: 'Add a valid CNIC before releasing punches.',
   TARGET_CNIC_INVALID: 'The saved CNIC is invalid.',
-  TARGET_CNIC_UNREADABLE: 'The protected CNIC cannot be verified.',
+  TARGET_CNIC_UNREADABLE: 'The saved CNIC cannot be read.',
   TARGET_NAME_MISSING: 'The current employee name is missing.',
   TARGET_NOT_IN_CURRENT_SNAPSHOT: 'The employee is not in the latest complete snapshot.',
   TARGET_SNAPSHOT_UNSTABLE: 'The latest terminal employee snapshot is not stable.',
@@ -483,7 +484,7 @@ export function AttendanceReleaseReview({
           <div className="release-queue-list" aria-busy={loading && !group}>
             {queueRows.map((row) => (
               <article className={`release-queue-row ${row.eligible ? '' : 'is-locked'} ${group?.user_key === row.user_key && group.connector_id === row.connector_id ? 'is-selected' : ''}`} key={`${row.connector_id}:${row.user_key || `${row.user_id}:${row.uid}`}`}>
-                <div className="release-queue-person"><span className="avatar">{(row.display_name || '?').slice(0, 2).toUpperCase()}</span><span><strong>{row.display_name}</strong><small>User {row.user_id} · UID {row.uid || '—'} · {row.cnic_masked || 'CNIC missing'}</small></span></div>
+                <div className="release-queue-person"><span className="avatar">{(row.display_name || '?').slice(0, 2).toUpperCase()}</span><span><strong>{row.display_name}</strong><small>User {row.user_id} · UID {row.uid || '—'} · {formatCnic(row.cnic_masked) || 'CNIC missing'}</small></span></div>
                 <div className="release-queue-terminal"><strong>{row.device_name}</strong><small>{row.device_id || 'Connector unavailable'}</small></div>
                 <div className="release-queue-counts"><span><strong>{row.counts.ordinary_blocked}</strong><small>ordinary</small></span><span><strong>{row.counts.identity_reuse}</strong><small>reuse</small></span><span><strong>{row.counts.eligible}</strong><small>eligible</small></span></div>
                 <div className="release-queue-window"><small>{dateTime(row.first_event_at)}</small><span aria-hidden="true">→</span><small>{dateTime(row.last_event_at)}</small></div>
@@ -508,7 +509,7 @@ export function AttendanceReleaseReview({
         {group && candidates && (
           <section className="panel release-candidate-panel">
             <header className="panel-header release-candidate-header">
-              <div><p className="eyebrow">EXACT EVENT SELECTION</p><h2>{candidates.target.display_name}</h2><p>User {candidates.target.user_id} · UID {candidates.target.uid || '—'} · {candidates.target.cnic_masked || 'CNIC missing'} · {group.device_name}</p></div>
+              <div><p className="eyebrow">EXACT EVENT SELECTION</p><h2>{candidates.target.display_name}</h2><p>User {candidates.target.user_id} · UID {candidates.target.uid || '—'} · {formatCnic(candidates.target.cnic_masked) || 'CNIC missing'} · {group.device_name}</p></div>
               <button className="icon-button" type="button" aria-label="Close employee review" onClick={() => { setGroup(null); setCandidates(null); setJob(null) }}><Icon name="x" /></button>
             </header>
 

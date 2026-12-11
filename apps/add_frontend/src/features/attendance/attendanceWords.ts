@@ -2,6 +2,7 @@
 // short note per check-in, how it arrived, the machine clock, phone messages,
 // the place name and the old release lock reasons. Codes never reach the
 // screen: they stay for Technical details.
+import { formatCnic } from '../../lib/cnic'
 import { clock, day, dayTime } from '../../lib/time'
 import { deviceName } from '../../lib/deviceNames'
 import type { IconName } from '../../Icon'
@@ -68,6 +69,21 @@ export const displayIdentity = (row: AttendanceRow) => ({
 })
 
 export const personName = (row: AttendanceRow) => displayIdentity(row).display_name || 'Name not known'
+
+/**
+ * The CNIC shown for a check-in: the one saved with it (or approved by an
+ * admin), else the one this Employee ID has on the machine today. `saved` is
+ * false for the second kind, so the words say where it comes from.
+ */
+export function rowCnic(row: AttendanceRow): { cnic: string; saved: boolean } | null {
+  const saved = displayIdentity(row).cnic_masked
+  if (saved) return { cnic: formatCnic(saved), saved: true }
+  const current = row.direct_ords_identity?.current_cnic
+  return current ? { cnic: formatCnic(current), saved: false } : null
+}
+
+/** "CNIC" for one saved with the check-in, "CNIC on the machine" for today's. */
+export const cnicLabel = (saved: boolean) => (saved ? 'CNIC' : 'CNIC on the machine')
 
 /** "Building 9 · Device 3" from the link box that delivered the check-in. */
 export function placeName(row: AttendanceRow): string | null {

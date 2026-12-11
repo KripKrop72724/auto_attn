@@ -74,6 +74,8 @@
 .attendance-cell strong { font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
 .attendance-cell small { color: var(--text-secondary); font-size: 12px; line-height: 1.4; }
 .attendance-person strong { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+/* A CNIC wraps as one piece, never at its dashes. */
+.attendance-cnic { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .attendance-place { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 13px; }
 .attendance-status { justify-items: start; }
 .attendance-time small { display: none; }

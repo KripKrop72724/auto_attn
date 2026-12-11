@@ -14,7 +14,7 @@ import App, {
 import { api } from './api'
 import type { Device, DeviceUser } from './types'
 import {
-  appReady, conflictedUser, deliveryAlert, device, fetchStub, fullCnic, maskedCnic, response, selectUserTerminal, useDashboardStubs, user,
+  appReady, conflictedUser, deliveryAlert, device, fetchStub, fullCnic, response, shownCnic, selectUserTerminal, useDashboardStubs, user,
   CapturingEventSource,
 } from './test/renderApp'
 import { queryClient } from './data'

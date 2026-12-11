@@ -24,7 +24,7 @@ const pill = (overrides: Partial<CheckinNotification> = {}): CheckinNotification
 
 const event = (id: number, name: string, notification: CheckinNotification | null): AttendanceEvent => ({
   id, event_uid: `event-${id}`, device_serial: 'ADZV211860253', uid: String(id), user_id: String(1000 + id),
-  display_name: name, cnic_masked: '*****-****567-1', device_event_time: '2026-10-22T03:00:00Z',
+  display_name: name, cnic_masked: '35202-1234567-1', device_event_time: '2026-10-22T03:00:00Z',
   captured_at: '2026-10-22T03:00:01Z', received_at: '2026-10-22T03:00:02Z', source: 'LIVE',
   status: '0', punch: '0', clock_quality: 'OK', clock_drift_seconds: 0, ords_status: 'ACKED',
   oracle_confirmed_at: '2026-10-22T03:00:05Z', oracle_confirmation_path: 'ADD_DELIVERY',
@@ -168,7 +168,9 @@ describe('Phone messages on the Attendance page', () => {
 describe('Settings › Check-in phone messages', () => {
   const settings = {
     ...summary, mode: 'PILOT', revision: 4, pilot_zone_ids: ['ZONE-ONE'],
-    pilot_cnics: [{ id: 'abcd1234abcd1234', masked: '*****-****567-1' }], updated_by: 'StateHealthAdmin',
+    // A person added since CNICs are shown, and one saved earlier whose CNIC the server only has starred.
+    pilot_cnics: [{ id: 'abcd1234abcd1234', masked: '35202-1234567-1' }, { id: 'ffff0000ffff0000', masked: '*****-****999-1' }],
+    updated_by: 'StateHealthAdmin',
     updated_at: null, endpoint_host: 'local.slichealth.com', fallback_host: 'eclaim2.slichealth.com',
     cnic_json_type: 'number', stale_window_hours: 12, coalesce_seconds: 120, retry_window_hours: 6,
     modes: ['OFF', 'PILOT', 'ALL'], punch_policies: ['ALL_PUNCHES', 'FIRST_PER_DAY'],
@@ -217,7 +219,9 @@ describe('Settings › Check-in phone messages', () => {
     expect((within(dialog).getByRole('radio', { name: /^Trial/ }) as HTMLInputElement).checked).toBe(true)
     expect((within(dialog).getByLabelText('Trial areas') as HTMLInputElement).value).toBe('ZONE-ONE')
     fireEvent.click(within(dialog).getByRole('radio', { name: /^Everyone/ }))
-    fireEvent.click(within(dialog).getByLabelText('Remove *****-****567-1'))
+    // Each trial person is listed by the CNIC the server has: in full, or starred for an old entry.
+    expect(within(dialog).getByLabelText('Remove *****-****999-1')).toBeTruthy()
+    fireEvent.click(within(dialog).getByLabelText('Remove 35202-1234567-1'))
     fireEvent.change(within(dialog).getByLabelText("Add a person's CNIC"), { target: { value: '35202-1234567-1' } })
     fireEvent.change(within(dialog).getByLabelText('Why?'), { target: { value: 'Owner approved rollout to every zone' } })
     fireEvent.change(within(dialog).getByLabelText('Your password'), { target: { value: 'secret-password' } })

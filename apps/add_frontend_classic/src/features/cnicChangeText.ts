@@ -112,9 +112,6 @@ export const sourceLabel = (source: string) => sourceWords[source] || 'Changed'
 /** The server's own status line, or our words for the state it is shown in when it sent none. */
 export const statusLine = (job: CnicChangeJob) => job.status_text || statusLabel(shownStatus(job))
 
-/** The digits a masked CNIC still shows ("*****-****567-8" -> "567-8"), for a screen reader. */
-export const cnicTail = (masked: string) => masked.replace(/[^0-9-]/g, '').replace(/^-+|-+$/g, '')
-
 /** How much an unfinished change still has to do. Empty when its punches were not counted yet. */
 export function stillToCorrect(job: CnicChangeJob) {
   const { total, remaining } = job.counts

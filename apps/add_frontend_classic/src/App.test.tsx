@@ -17,7 +17,8 @@ import { api } from './api'
 import { queryClient } from './data'
 import type { Device, DeviceUser, Overview } from './types'
 
-const maskedCnic = '*****-****567-1'
+// A CNIC as it is shown (5-7-1 with dashes), and its 13 plain digits.
+const shownCnic = '35202-1234567-1'
 const fullCnic = '3520212345671'
 
 const device: Device = {
@@ -74,7 +75,8 @@ const user: DeviceUser = {
   uid: '7',
   user_id: '1007',
   display_name: 'Ayesha Fatima',
-  cnic_masked: maskedCnic,
+  cnic_masked: shownCnic,
+  cnic: fullCnic,
   cnic_available: true,
   identity_complete: true,
   identity_conflict_code: null,
@@ -87,7 +89,7 @@ const user: DeviceUser = {
   lifecycle_state: 'ACTIVE',
   row_version: 3,
   observed_at: '2026-07-13T12:00:00Z',
-  machine_name_preview: 'Ayesha-*****-****567-1',
+  machine_name_preview: `Ayesha-${fullCnic}`,
   current_command_state: null,
   read_only: false,
 }
@@ -300,7 +302,7 @@ const fetchStub = (
         groups: hasConflict
           ? [{
               group_token: 'a'.repeat(64),
-              cnic_masked: maskedCnic,
+              cnic_masked: shownCnic,
               classification: 'POSSIBLE_NAME_VARIANT',
               status: 'UNRESOLVED',
               resolution_id: null,
@@ -698,13 +700,16 @@ describe('State Life ADD interface', () => {
     expect(screen.queryByRole('button', { name: 'Inspect Multan 01' })).toBeNull()
   })
 
-  it('renders only masked CNIC in the selected-terminal users workspace', async () => {
+  it('shows the full CNIC and the exact terminal name in the selected-terminal users workspace', async () => {
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
     fireEvent.click(screen.getByRole('button', { name: 'Users' }))
     await selectUserTerminal()
-    expect(await screen.findByText(maskedCnic)).toBeTruthy()
-    expect(document.body.textContent).not.toContain(fullCnic)
+    expect(await screen.findByText(shownCnic)).toBeTruthy()
+    // The terminal name ends in the 13 digits, exactly as the terminal holds it.
+    expect(screen.getByText(`Ayesha-${fullCnic}`)).toBeTruthy()
+    expect(document.body.textContent).not.toContain('*****')
+    expect(document.body.textContent).not.toMatch(/masked cnic/i)
     expect(screen.getByRole('button', { name: /edit ayesha fatima/i })).toBeTruthy()
     fireEvent.click(screen.getByLabelText(/more actions for ayesha fatima/i))
     expect(screen.getByRole('button', { name: /delete ayesha fatima/i })).toBeTruthy()
@@ -720,11 +725,19 @@ describe('State Life ADD interface', () => {
     expect(warning.closest('article')?.classList.contains('identity-conflict')).toBe(true)
     expect(screen.getByRole('tab', { name: /identity review/i })).toBeTruthy()
     expect(screen.getByRole('option', { name: 'CNIC conflict' })).toBeTruthy()
-    expect(document.body.textContent).not.toContain(fullCnic)
+    // The duplicated CNIC is named in full, on the row and in the sentence.
+    expect(warning.textContent).toBe(`${shownCnic} · Exact CNIC also encoded on user 1008 (UID 8) · correction required`)
     expect(identityConflictText(conflictedUser)).toContain('1008 (UID 8)')
+    expect(identityConflictText({ ...conflictedUser, cnic_masked: fullCnic })).toContain(`${shownCnic} · `)
+    expect(identityConflictText({ ...conflictedUser, identity_conflict_resolved: true })).toBe(`${shownCnic} · Verified same employee across user 1008 (UID 8)`)
+    // A CNIC that cannot be read is said to be so; it is never called "masked".
+    expect(identityConflictText({ ...conflictedUser, cnic_masked: null })).toBe('CNIC not readable · Exact CNIC also encoded on user 1008 (UID 8) · correction required')
+    expect(identityConflictText({ ...conflictedUser, cnic_masked: null, identity_conflict_members: [] })).toBe('CNIC not readable · Exact duplicate reported by terminal · correction required')
     fireEvent.click(screen.getByRole('tab', { name: /identity review/i }))
+    expect(screen.getByRole('tabpanel').querySelector('.identity-review-card strong')?.textContent).toBe(shownCnic)
     fireEvent.click(screen.getByRole('button', { name: /review same-employee alias/i }))
     expect(screen.getByRole('heading', { name: /verify same employee/i })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: `CNIC ${shownCnic}` })).toBeTruthy()
     expect(screen.getByText(/no zkt user, fingerprint template, uid, or attendance event is merged/i)).toBeTruthy()
     expect(screen.getByLabelText(/type “same employee”/i)).toBeTruthy()
     expect(screen.getByLabelText(/confirm administrator password/i)).toBeTruthy()

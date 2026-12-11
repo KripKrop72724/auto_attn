@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { ApiError } from '../api'
 import { dateTime, Dialog, idempotency } from '../App'
 import { Icon } from '../Icon'
+import { formatCnic } from '../lib/cnic'
 import {
   decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, isMovingCnicChange,
   isUnfinishedCnicChange, listCnicChanges, listPastCnics, oracleNotReadyWords, pauseCnicChange, resumeCnicChange,
@@ -14,7 +15,7 @@ import type {
 } from '../types'
 import { OracleNotReadyBanner } from './CnicChangePastAttendance'
 import {
-  attentionReason, checkedSoFar, cnicTail, countsInWords, countsSummary, formatCalendarDay, formatCount, formatDay,
+  attentionReason, checkedSoFar, countsInWords, countsSummary, formatCalendarDay, formatCount, formatDay,
   formatWhen, hrNote, nextTryWords, outcomeDetail, outcomeWords, pakistanToday, punchCount, punchLabel, shownStatus,
   sourceLabel, statusIcon, statusLabel, statusLine, statusTone, type CnicChangeTone,
 } from './cnicChangeText'
@@ -467,21 +468,26 @@ export function useCnicChanges(connectorId: string, revision: number) {
 
 export type CnicChanges = ReturnType<typeof useCnicChanges>
 
-/** One masked CNIC: drawn with its stars, read out as its last digits. */
-function MaskedCnic({ value, spoken = 'CNIC ending', unknown }: { value: string; spoken?: string; unknown: string }) {
-  if (!cnicTail(value)) return <code>{value || unknown}</code>
-  return <><code aria-hidden="true">{value}</code><span className="sr-only">{`${spoken} ${cnicTail(value)}`}</span></>
+/**
+ * One CNIC, in full. `spoken` is read out before it where the number stands
+ * alone on screen; `unknown` is shown when the dashboard sent no CNIC.
+ */
+function Cnic({ value, spoken = '', unknown }: { value: string | null; spoken?: string; unknown: string }) {
+  const cnic = formatCnic(value)
+  if (!cnic) return <code>{unknown}</code>
+  return <>{spoken && <span className="sr-only">{`${spoken} `}</span>}<code>{cnic}</code></>
 }
 
 function CnicPair({ job }: { job: Pick<CnicChangeJob, 'old_cnic_masked' | 'new_cnic_masked'> }) {
-  const spoken = (masked: string) => (cnicTail(masked) ? `one ending ${cnicTail(masked)}` : 'one that is not known')
+  const oldCnic = formatCnic(job.old_cnic_masked)
+  const newCnic = formatCnic(job.new_cnic_masked)
   return (
     <span className="cnic-change-pair">
-      {/* Read out as the last digits, not star by star. */}
-      <span className="sr-only">{`CNIC changed from ${spoken(job.old_cnic_masked)} to ${spoken(job.new_cnic_masked)}`}</span>
-      <code aria-hidden="true">{job.old_cnic_masked || 'not known'}</code>
+      {/* Read out as one sentence, so the arrow is not read as a symbol. */}
+      <span className="sr-only">{`CNIC changed from ${oldCnic || 'one that is not known'} to ${newCnic || 'one that is not known'}`}</span>
+      <code aria-hidden="true">{oldCnic || 'not known'}</code>
       <span className="cnic-change-arrow" aria-hidden="true">→</span>
-      <code aria-hidden="true">{job.new_cnic_masked || 'not known'}</code>
+      <code aria-hidden="true">{newCnic || 'not known'}</code>
     </span>
   )
 }
@@ -1408,7 +1414,7 @@ export function PastCnicsDialog({
               {list.rows.map((group) => (
                 <li key={group.group_token} className="cnic-change-past-item">
                   <div>
-                    <MaskedCnic value={group.cnic_masked} unknown="CNIC not known" />
+                    <Cnic value={group.cnic_masked} spoken="CNIC" unknown="CNIC not known" />
                     <strong>{punchCount(group.count)}</strong>
                     <small>{range(group)}</small>
                     <small>{group.display_name ? `Name on these punches: ${group.display_name}` : 'No name on these punches'}</small>
@@ -1420,7 +1426,7 @@ export function PastCnicsDialog({
                     }}
                     className="button secondary small"
                     type="button"
-                    aria-label={`Correct these punches: ${punchCount(group.count)} under ${cnicTail(group.cnic_masked) ? `the CNIC ending ${cnicTail(group.cnic_masked)}` : 'an older CNIC'}`}
+                    aria-label={`Correct these punches: ${punchCount(group.count)} under ${formatCnic(group.cnic_masked) ? `CNIC ${formatCnic(group.cnic_masked)}` : 'an older CNIC'}`}
                     onClick={() => choose(group)}
                   >
                     Correct these punches
@@ -1442,7 +1448,7 @@ export function PastCnicsDialog({
               <h3>What happens</h3>
               <ul className="cnic-change-plain-list">
                 <li>
-                  {fromDay ? `The punches from ${fromDay}` : `The ${punchCount(chosen.count)}`} saved under <MaskedCnic value={chosen.cnic_masked} spoken="the CNIC ending" unknown="the older CNIC" /> {single ? 'moves' : 'move'} to this person’s current CNIC{currentCnic && <>{' '}<MaskedCnic value={currentCnic} spoken="ending" unknown="" /></>}, in the dashboard and in Oracle.{fromDay ? ' Older punches are left alone.' : ''}
+                  {fromDay ? `The punches from ${fromDay}` : `The ${punchCount(chosen.count)}`} saved under {formatCnic(chosen.cnic_masked) && 'CNIC '}<Cnic value={chosen.cnic_masked} unknown="the older CNIC" /> {single ? 'moves' : 'move'} to this person’s current CNIC{currentCnic && <>{' '}<Cnic value={currentCnic} unknown="" /></>}, in the dashboard and in Oracle.{fromDay ? ' Older punches are left alone.' : ''}
                 </li>
                 <li>{single
                   ? 'HR’s attendance then picks it up for the current CNIC, like a punch that arrived late.'

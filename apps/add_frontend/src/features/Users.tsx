@@ -8,6 +8,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError } from '../api'
 import { Dialog, DivisionTag, TechnicalDetails } from '../ui'
 import { Icon } from '../Icon'
+import { cnicDigitsOf, formatCnic } from '../lib/cnic'
 import { idempotency } from '../lib/idempotency'
 import { buildMachinePreview, bulkDeletionConfirmation, confirmationMatches, utf8Length } from '../lib/people'
 import { day } from '../lib/time'
@@ -97,13 +98,19 @@ export function UserOperationDialog({
   const nameByteLimit = Number(device.zkt?.capabilities.name_bytes || 24)
   const roleLocked = device.firmware_family === 'hikvision' && device.zkt?.capabilities.user_role_write === false
   const fullCnic = /^\d{13}$/.test(cnic)
-  const preview = fullCnic
-    ? buildMachinePreview(displayName, cnic, shiftWorker, nameByteLimit)
-    : editRequiresCnic || state.mode === 'create'
+  // The saved CNIC is shown as text and used for the preview, so a name or
+  // shift edit shows the exact name the machine gets. The CNIC box stays
+  // empty: anything typed there means "replace the CNIC".
+  const savedCnic = state.mode === 'edit' && user?.cnic_available ? user.cnic || user.cnic_masked : null
+  const savedCnicDigits = cnicDigitsOf(savedCnic)
+  const previewCnic = fullCnic ? cnic : !cnic && !editRequiresCnic && savedCnicDigits.length === 13 ? savedCnicDigits : ''
+  const preview = previewCnic
+    ? buildMachinePreview(displayName, previewCnic, shiftWorker, nameByteLimit)
+    : cnic || editRequiresCnic || state.mode === 'create'
       ? PERSON_DIALOG.needCnicPreview
-      : user?.machine_name_preview || PERSON_DIALOG.cnicHidden
+      : user?.machine_name_preview || PERSON_DIALOG.needCnicPreview
   const canonical = displayName.trim().replace(/\s+/g, ' ')
-  const shortened = fullCnic && !preview.startsWith(`${canonical}-`)
+  const shortened = Boolean(previewCnic) && !preview.startsWith(`${canonical}-`)
   const hasEditChange = Boolean(user && (
     displayName.trim() !== user.display_name || shiftWorker !== user.shift_worker || privilege !== user.privilege || Boolean(cnic)
   ))
@@ -265,6 +272,7 @@ export function UserOperationDialog({
               <label>{PERSON_DIALOG.fullName}<input value={displayName} onChange={(event) => setDisplayName(event.target.value)} maxLength={255} autoComplete="off" {...invalid('display_name')} />{fieldError('display_name')}</label>
               <label>{cnicLabel}
                 <input inputMode="numeric" autoComplete="off" value={formatCnicTyping(cnic)} onChange={(event) => setCnic(cnicDigitsOnly(event.target.value))} placeholder={PERSON_DIALOG.cnicPlaceholder} required={editRequiresCnic} {...invalid('cnic')} />
+                {savedCnic && <small className="people-current-cnic">{PERSON_DIALOG.currentCnic(formatCnic(savedCnic))}</small>}
                 <small className="people-cnic-count" aria-live="polite">{cnic ? <>{PERSON_DIALOG.cnicCount(cnic.length)}{fullCnic && <Icon name="check" size="sm" />}</> : null}</small>
                 {fieldError('cnic')}
               </label>
@@ -273,8 +281,8 @@ export function UserOperationDialog({
             <div className="preview-box people-name-preview">
               <span>{PERSON_DIALOG.machineName}</span>
               <code data-user-text>{preview}</code>
-              <small>{fullCnic ? <>{shortened ? PERSON_DIALOG.shortened : PERSON_DIALOG.fits}{!shortened && <Icon name="check" size="sm" />}</> : editRequiresCnic ? PERSON_DIALOG.needCnic : state.mode === 'edit' ? PERSON_DIALOG.cnicHidden : null}</small>
-              {fullCnic && <TechnicalDetails>{`${utf8Length(preview)} / ${nameByteLimit} bytes`}</TechnicalDetails>}
+              <small>{previewCnic ? <>{shortened ? PERSON_DIALOG.shortened : PERSON_DIALOG.fits}{!shortened && <Icon name="check" size="sm" />}</> : editRequiresCnic ? PERSON_DIALOG.needCnic : null}</small>
+              {previewCnic && <TechnicalDetails>{`${utf8Length(preview)} / ${nameByteLimit} bytes`}</TechnicalDetails>}
             </div>
             <details ref={moreRef} className="people-more-options" open={Boolean(fieldErrors.user_id_override) || permanentElevation || undefined}>
               <summary>{PERSON_DIALOG.moreOptions}</summary>
@@ -379,7 +387,7 @@ export function IdentityResolutionDialog({
         <div className={resolving ? 'info-copy pattern-waiting' : 'destructive-copy pattern-blocked'}>
           <Icon name={resolving ? 'shield' : 'alert'} />
           <div>
-            <h3>{SAME_CNIC.cnic} {state.group.cnic_masked}</h3>
+            <h3>{SAME_CNIC.cnic} {formatCnic(state.group.cnic_masked)}</h3>
             <ul className="people-member-list">{state.group.members.map((member) => <li key={member.user_key} data-user-text>{SAME_CNIC.member(member.display_name, member.user_id)}</li>)}</ul>
             <p>{SAME_CNIC.nothingChanges}</p>
           </div>

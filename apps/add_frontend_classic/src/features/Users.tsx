@@ -7,15 +7,17 @@ import {
   type UserDialogState,
 } from '../App'
 import { Icon } from '../Icon'
+import { cnicDigitsOf, formatCnic } from '../lib/cnic'
 import type {
   Command, Device, DeviceUser, IdentityConflictReport, PastAttendanceChoice, UserCommandResponse, UserDeletionJob,
 } from '../types'
 import { PastAttendanceBlock } from './CnicChangePastAttendance'
 
-// "*****-****567-1" -> "*********5671": 13 ASCII characters like a real CNIC.
-function storedCnicPlaceholder(masked: string | null | undefined) {
-  const compact = (masked || '').replace(/[^0-9*]/g, '')
-  return compact.length === 13 ? compact : '*'.repeat(13)
+// The 13 digits of the CNIC a person has now, or '' when the dashboard did not
+// send them (an older server sends stars in their place).
+function storedCnicDigits(user: Pick<DeviceUser, 'cnic' | 'cnic_masked'>) {
+  const digits = cnicDigitsOf(user.cnic || user.cnic_masked)
+  return digits.length === 13 ? digits : ''
 }
 
 export function UserOperationDialog({
@@ -64,18 +66,22 @@ export function UserOperationDialog({
   const permanentElevation = state.mode === 'edit' && user?.privilege !== 14 && privilege === 14
   const elevationConfirmation = user ? `ELEVATE ${user.user_id} ON ${device.device_id}` : ''
   const nameByteLimit = Number(device.zkt?.capabilities.name_bytes || 24)
-  // A kept CNIC is never sent to the browser. Build the preview from the
-  // current name and shift choice with a 13-character mask in its place: the
-  // same byte length, so the name is shortened exactly as the server will.
-  const storedCnicMask = user?.cnic_available ? storedCnicPlaceholder(user.cnic_masked) : ''
+  // While no new CNIC is typed the saved one is kept. Build the preview from
+  // the current name and shift choice with its 13 digits (never the dashed
+  // form: the terminal name holds the digits only), so it is the exact name
+  // the terminal will get, shortened exactly as the server will.
+  const storedCnic = user?.cnic_available ? storedCnicDigits(user) : ''
+  // Shown as text beside the CNIC field. The field itself stays empty:
+  // anything typed in it replaces the CNIC.
+  const currentCnic = state.mode === 'edit' && user?.cnic_available ? formatCnic(user.cnic_masked || user.cnic) : ''
   const preview = cnic
     ? buildMachinePreview(displayName, cnic, shiftWorker, nameByteLimit)
     : editRequiresCnic
       ? 'Enter the verified CNIC to generate a safe terminal preview.'
-      : storedCnicMask
-        ? buildMachinePreview(displayName, storedCnicMask, shiftWorker, nameByteLimit)
-        : user?.machine_name_preview || 'CNIC is preserved and never returned to the browser.'
-  const previewBuilt = Boolean(cnic || (!editRequiresCnic && storedCnicMask))
+      : storedCnic
+        ? buildMachinePreview(displayName, storedCnic, shiftWorker, nameByteLimit)
+        : user?.machine_name_preview || (user ? 'The stored CNIC is kept.' : 'Enter the 13-digit CNIC to see the terminal name.')
+  const previewBuilt = Boolean(cnic || (!editRequiresCnic && storedCnic))
   const nameShortened = previewBuilt && !preview.startsWith(`${displayName.trim().replace(/\s+/g, ' ')}-`)
   const hasEditChange = Boolean(
     user && (
@@ -212,13 +218,13 @@ export function UserOperationDialog({
             {suspectName && user && <div className="message pattern-waiting" role="note"><Icon name="alert" /><span>The terminal name “{user.display_name}” contains a CNIC in a format ADD cannot use, so this employee's punches are held. ADD never uses those digits. Confirm the CNIC with HR and enter it below; the name is kept as “{user.suggested_display_name || user.display_name}” so the terminal's {nameByteLimit}-byte name holds the full CNIC.</span></div>}
             <div className="form-grid">
               <label>Full canonical name<input value={displayName} onChange={(event) => setDisplayName(event.target.value)} maxLength={255} aria-invalid={Boolean(fieldErrors.display_name)} />{fieldErrors.display_name?.[0] && <small className="field-error">{fieldErrors.display_name[0]}</small>}</label>
-              <label>{state.mode === 'edit' ? conflictRequiresCnic ? 'Replacement CNIC (required to resolve conflict)' : missingCnicRequiresCnic ? 'Replacement CNIC (required for missing CNIC)' : 'Replacement CNIC (leave blank to preserve)' : 'CNIC'}<input inputMode="numeric" autoComplete="off" value={cnic} onChange={(event) => setCnic(event.target.value.replace(/\D/g, '').slice(0, 13))} placeholder="13 digits" required={editRequiresCnic} aria-invalid={Boolean(fieldErrors.cnic)} />{fieldErrors.cnic?.[0] && <small className="field-error">{fieldErrors.cnic[0]}</small>}</label>
+              <label>{state.mode === 'edit' ? conflictRequiresCnic ? 'Replacement CNIC (required to resolve conflict)' : missingCnicRequiresCnic ? 'Replacement CNIC (required for missing CNIC)' : 'Replacement CNIC (leave blank to preserve)' : 'CNIC'}<input inputMode="numeric" autoComplete="off" value={cnic} onChange={(event) => setCnic(event.target.value.replace(/\D/g, '').slice(0, 13))} placeholder="13 digits" required={editRequiresCnic} aria-invalid={Boolean(fieldErrors.cnic)} />{currentCnic && <small>Current CNIC <code>{currentCnic}</code></small>}{fieldErrors.cnic?.[0] && <small className="field-error">{fieldErrors.cnic[0]}</small>}</label>
               {state.mode === 'create' && <label>Employee/user ID override (optional)<input inputMode="numeric" value={userIdOverride} onChange={(event) => setUserIdOverride(event.target.value.replace(/\D/g, '').slice(0, device.firmware_family === 'hikvision' ? 32 : 24))} aria-invalid={Boolean(fieldErrors.user_id_override)} />{fieldErrors.user_id_override?.[0] && <small className="field-error">{fieldErrors.user_id_override[0]}</small>}</label>}
               {state.mode === 'edit' && <label>Terminal role<select value={privilege} disabled={device.firmware_family === 'hikvision' && device.zkt?.capabilities.user_role_write === false} onChange={(event) => { setPrivilege(Number(event.target.value) as 0 | 14); setConfirmation(''); setElevationReason('') }}><option value={0}>Regular user</option><option value={14}>Permanent administrator</option></select><small>{device.firmware_family === 'hikvision' ? device.zkt?.capabilities.user_role_write === false ? 'Administrator-role changes are disabled for this terminal.' : 'Changes local terminal administrator access. Temporary enrollment leases are unavailable on Hikvision.' : 'Prefer the separate 10-minute enrollment lease for routine fingerprint enrollment.'}</small></label>}
             </div>
             <label className="check-field"><input type="checkbox" checked={shiftWorker} onChange={(event) => setShiftWorker(event.target.checked)} /><span><strong>Shift worker</strong><small>Adds the -S- identity marker used for raw-punch handling.</small></span></label>
-            <div className="preview-box"><span>Exact terminal name preview ({nameByteLimit} bytes)</span><code>{preview}</code><small>{previewBuilt ? `${utf8Length(preview)} / ${nameByteLimit} UTF-8 bytes${cnic ? '' : ' · stored CNIC kept (shown masked)'}${nameShortened ? ' · the name is shortened to fit the terminal' : ''}` : editRequiresCnic ? 'Verified CNIC is required before this update can be queued.' : 'Stored CNIC remains write-only.'}</small></div>
-            {replacesStoredCnic && user && <PastAttendanceBlock connectorId={device.connector_id} userKey={user.user_key} cnic={cnic} savedCnicMasked={user.cnic_masked} value={pastAttendance} onChange={setPastAttendance} onUnchanged={setUnchangedCnic} />}
+            <div className="preview-box"><span>Exact terminal name preview ({nameByteLimit} bytes)</span><code>{preview}</code><small>{previewBuilt ? `${utf8Length(preview)} / ${nameByteLimit} UTF-8 bytes${cnic ? '' : ' · stored CNIC kept'}${nameShortened ? ' · the name is shortened to fit the terminal' : ''}` : editRequiresCnic ? 'Verified CNIC is required before this update can be queued.' : user ? 'Stored CNIC kept.' : 'The terminal name ends with the CNIC.'}</small></div>
+            {replacesStoredCnic && user && <PastAttendanceBlock connectorId={device.connector_id} userKey={user.user_key} cnic={cnic} savedCnic={user.cnic || user.cnic_masked} value={pastAttendance} onChange={setPastAttendance} onUnchanged={setUnchangedCnic} />}
           </>
         )}
         {state.mode === 'delete' && (
@@ -327,7 +333,7 @@ export function IdentityResolutionDialog({
         <div className={resolving ? 'info-copy pattern-waiting' : 'destructive-copy pattern-blocked'}>
           <Icon name={resolving ? 'shield' : 'alert'} />
           <div>
-            <h3>{state.group.cnic_masked || 'Masked CNIC group'}</h3>
+            <h3>{formatCnic(state.group.cnic_masked) ? `CNIC ${formatCnic(state.group.cnic_masked)}` : 'Same-CNIC group'}</h3>
             <p>{state.group.members.map((member) => `${member.display_name} · User ${member.user_id}`).join(' | ')}</p>
             <p>No ZKT user, fingerprint template, UID, or attendance event is merged, deleted, or rewritten.</p>
           </div>

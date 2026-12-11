@@ -10,7 +10,7 @@ test('Attendance filters by status, keeps them in the address and offers an acce
       rows: [{
         ...representativeAttendance, ords_status: 'BLOCKED_IDENTITY', delivery_group: 'not_matched', oracle_confirmed_at: null,
         source_connector: { connector_id: device.connector_id, display_name: device.zone_id, zone_id: device.zone_id, zone_name: device.zone_name, friendly_name: 'SLIC Tower · 3rd Floor', division: 'health' },
-        direct_ords_identity: { eligible: true, cnic_source: 'SAVED_PUNCH', exclusion: null },
+        direct_ords_identity: { eligible: true, cnic_source: 'SAVED_PUNCH', exclusion: null, current_cnic: representativeAttendance.cnic_masked },
       }],
       next_cursor: null,
     }),
@@ -20,6 +20,8 @@ test('Attendance filters by status, keeps them in the address and offers an acce
   await expect(page.getByRole('tab', { name: 'Check-ins' })).toHaveAttribute('aria-selected', 'true')
   const row = page.getByRole('article', { name: /Ayesha Khan, Check-in/i })
   await expect(row).toBeVisible()
+  // The CNIC is on the row in full; it never reaches the address (checked below).
+  await expect(row).toContainText(`CNIC ${representativeAttendance.cnic_masked}`)
   const phone = (page.viewportSize()?.width || 0) <= 760
   if (phone) {
     await page.getByRole('button', { name: /More filters/ }).click()

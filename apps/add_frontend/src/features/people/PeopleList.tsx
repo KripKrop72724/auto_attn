@@ -6,6 +6,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { AnchoredLayer } from '../../AnchoredLayer'
 import { Icon } from '../../Icon'
 import { StatusChip, type Tone as ChipTone } from '../../ui'
+import { formatCnic } from '../../lib/cnic'
 import type { CommandStep } from '../../lib/useCommandTracker'
 import { LIST, ROW_STEP, personInitials, personProblems, type PersonProblem } from '../../words/people'
 import { needsFixing, type PeopleUser } from './model'
@@ -130,13 +131,13 @@ export function PeopleList({
               <strong data-user-text title={name.length > 40 ? name : undefined}>{name}</strong>
             </button>
             {phone && <small>{LIST.employeeId(user.user_id)}</small>}
-            {phone && user.cnic_masked && <small>CNIC {user.cnic_masked}</small>}
+            {phone && user.cnic_masked && <small>CNIC {formatCnic(user.cnic_masked)}</small>}
             {user.shift_worker && <small>{LIST.worksInShifts}</small>}
           </span>
           {phone && <Icon name="chevron" size="sm" className="people-card-chevron" />}
         </div>
         {!phone && <div className="people-cell people-cell-id">{user.user_id}</div>}
-        {!phone && <div className="people-cell people-cell-cnic">{user.cnic_masked || '—'}</div>}
+        {!phone && <div className="people-cell people-cell-cnic">{formatCnic(user.cnic_masked) || '—'}</div>}
         {!phone && <div className="people-cell people-cell-role">{user.privilege === 14 ? <StatusChip tone="neutral" label={LIST.machineAdmin} labelPrefix={null} size="sm" icon={null} /> : LIST.regular}</div>}
         <div className="people-cell people-cell-needs">{chips}</div>
         {!phone && (

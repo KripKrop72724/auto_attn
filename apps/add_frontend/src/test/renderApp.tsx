@@ -5,7 +5,8 @@ import { afterEach, beforeAll, beforeEach, expect, vi } from 'vitest'
 import { queryClient } from '../data'
 import type { Device, DeviceUser, Overview } from '../types'
 
-export const maskedCnic = '*****-****567-1'
+/** The CNIC as the server sends it for a screen, and its 13 digits. */
+export const shownCnic = '35202-1234567-1'
 export const fullCnic = '3520212345671'
 
 export const device: Device = {
@@ -64,7 +65,8 @@ export const user: DeviceUser = {
   uid: '7',
   user_id: '1007',
   display_name: 'Ayesha Fatima',
-  cnic_masked: maskedCnic,
+  cnic_masked: shownCnic,
+  cnic: fullCnic,
   cnic_available: true,
   identity_complete: true,
   identity_conflict_code: null,
@@ -77,7 +79,7 @@ export const user: DeviceUser = {
   lifecycle_state: 'ACTIVE',
   row_version: 3,
   observed_at: '2026-07-13T12:00:00Z',
-  machine_name_preview: 'Ayesha-*****-****567-1',
+  machine_name_preview: `Ayesha-${fullCnic}`,
   current_command_state: null,
   read_only: false,
 }
@@ -99,6 +101,7 @@ export const deliveryAlert = {
     failure_category: 'HTTP_503',
     http_status: 503,
     attempt_count: 4,
+    // A raw upstream answer: Problems prints named facts only, never this text.
     response_body: `must-not-render-${fullCnic}`,
   },
   first_seen_at: '2026-07-13T12:00:00Z',
@@ -315,7 +318,7 @@ export const fetchStub = (
         groups: hasConflict
           ? [{
               group_token: 'a'.repeat(64),
-              cnic_masked: maskedCnic,
+              cnic_masked: shownCnic,
               classification: 'POSSIBLE_NAME_VARIANT',
               status: 'UNRESOLVED',
               resolution_id: null,
