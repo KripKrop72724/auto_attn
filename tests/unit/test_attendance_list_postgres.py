@@ -29,6 +29,8 @@ from test_attendance_list import (  # noqa: F401 - fixtures and the cases to run
     read_all_pages,
     skipped,
     steady,
+    test_a_check_again_moment_still_ahead_of_this_clock_does_not_apply_yet,
+    test_a_cnic_search_leaves_out_punches_saved_with_another_cnic_under_a_reused_user_id,
     test_a_count_the_database_cannot_finish_in_time_is_unknown_not_an_error,
     test_a_name_saved_a_moment_ago_is_found_and_a_changed_one_after_the_reload,
     test_a_page_takes_the_same_number_of_queries_whatever_its_size,
@@ -239,3 +241,19 @@ def test_a_count_cut_off_by_the_statement_timeout_leaves_the_request_usable(ledg
     monkeypatch.setattr(attendance_list, "_statement", real)
     assert client.get("/api/v1/attendance/count").json() == {"count": 1, "capped": False}
     assert listed(client) == [punch]
+
+
+def test_a_finished_count_hands_the_transaction_back_with_its_own_statement_timeout(ledger, monkeypatch):
+    """The count's short timeout is for the count: what the request does after it keeps its own limit."""
+    monkeypatch.setattr(attendance_list, "COUNT_TIMEOUT_MS", 1_500)
+    machine = ledger.machine()
+    ledger.punch(machine, "1203")
+    ledger.db.commit()
+    ledger.db.execute(text("SET LOCAL statement_timeout = '25s'"))
+    plan = attendance_list.build(ledger.db, attendance_list.Filters(), place_connector_ids=None)
+    assert attendance_list.count(ledger.db, plan) == (1, False)
+    assert ledger.db.scalar(text("SHOW statement_timeout")) == "25s"
+    ledger.db.rollback()
+    assert ledger.db.scalar(text("SHOW statement_timeout")) == "30s"
+    assert attendance_list.count(ledger.db, plan) == (1, False)
+    assert ledger.db.scalar(text("SHOW statement_timeout")) == "30s"

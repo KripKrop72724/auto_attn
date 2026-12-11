@@ -70,6 +70,8 @@ SKIP_GROUPS = {
     "tech": hold_reasons.TECH,
 }
 SKIP_ANY = "any"
+# How the automatic-release status names a skip saved without a code.
+NO_CODE = "UNKNOWN"
 _CODE = re.compile(r"[A-Z][A-Z0-9_]{0,119}")
 _CNIC_TEXT = re.compile(r"[0-9]{13}")
 
@@ -353,10 +355,13 @@ def _search_condition(db: Session, query: str, *, per_punch: bool = False):
 def _cnic_alternatives(db: Session, cnic: str, *, per_punch: bool = False) -> list[list]:
     """Punches of one CNIC, as two disjoint sets of conditions.
 
-    The first is served by indexes: the CNIC saved with the punch, or the
-    punch's machine user holding that CNIC today. The second (only the CNIC
-    captured from the machine at punch time matches) has no index and reads
-    the table once, so it is a statement of its own and never slows the first.
+    The first is served by indexes: the CNIC saved with the punch, or, for a
+    punch saved without a CNIC, its machine user holding that CNIC today (the
+    row's "CNIC on synced user"). A punch saved with another CNIC is that
+    other person's, even when its user ID was given to this person later.
+    The second (only the CNIC captured from the machine at punch time
+    matches) has no index and reads the table once, so it is a statement of
+    its own and never slows the first.
     """
     lookup = cnic_lookup(cnic)
     saved = AttendanceEvent.cnic_lookup_hash == lookup
@@ -365,7 +370,8 @@ def _cnic_alternatives(db: Session, cnic: str, *, per_punch: bool = False) -> li
     captured = AttendanceEvent.captured_cnic_lookup_hash == lookup
     if holder is None:
         return [[saved], [captured, not_saved]]
-    return [[or_(saved, holder)], [captured, not_saved, not_(holder)]]
+    synced = and_(_saved_cnic_missing(), holder)
+    return [[or_(saved, synced)], [captured, not_saved, not_(synced)]]
 
 
 def retry_cutoff(db: Session, now: datetime | None = None) -> datetime:
@@ -373,12 +379,16 @@ def retry_cutoff(db: Session, now: datetime | None = None) -> datetime:
 
     The same window the releaser uses: ``retry_hours`` back, but never before
     the moment every held punch was ordered to be checked again
-    (``retry_from``, absent on databases older than that column).
+    (``retry_from``, absent on databases older than that column). The
+    database clock sets that moment at a deploy and may run a little ahead:
+    like the releaser, the list applies it only once this clock reaches it.
     """
     now = now or utc_now()
     cutoff = now - timedelta(hours=settings.unknown_identity_auto_release_retry_hours)
     retry_from = getattr(db.get(State, 1), "retry_from", None)
-    return max(cutoff, ensure_utc(retry_from)) if retry_from is not None else cutoff
+    if retry_from is None or ensure_utc(retry_from) > now:
+        return cutoff
+    return max(cutoff, ensure_utc(retry_from))
 
 
 def _releaser():
@@ -404,6 +414,9 @@ def _skip_codes(values) -> list:
             conditions.append(or_(Item.error_code.is_(None), Item.error_code.not_in(claimed)))
         elif group is not None:
             conditions.append(Item.error_code.in_(hold_reasons.codes_in(group)))
+        elif key == NO_CODE:
+            # The automatic-release panel's name for a skip saved without a code.
+            conditions.append(or_(Item.error_code.is_(None), Item.error_code.in_(("", NO_CODE))))
         elif _CODE.fullmatch(key):
             conditions.append(Item.error_code == key)
         else:
@@ -789,10 +802,14 @@ def count(db: Session, plan: Plan) -> tuple[int | None, bool]:
     if plan.empty:
         return 0, False
     total = 0
+    postgres = db.get_bind().dialect.name == "postgresql"
     try:
         with db.begin_nested():
-            if db.get_bind().dialect.name == "postgresql":
-                # SET LOCAL ends with the transaction; a failed count ends with its savepoint.
+            if postgres:
+                # A failed count ends with its savepoint, and so does this
+                # setting. A finished one releases the savepoint, which keeps
+                # it: the limit the request had is put back below.
+                before = db.scalar(text("SELECT current_setting('statement_timeout')"))
                 db.execute(text(f"SET LOCAL statement_timeout = '{int(COUNT_TIMEOUT_MS)}ms'"))
             for conditions in plan.branches:
                 statement = _statement(plan, conditions, AttendanceEvent.id)
@@ -802,6 +819,8 @@ def count(db: Session, plan: Plan) -> tuple[int | None, bool]:
                 total += int(db.scalar(select(func.count()).select_from(counted)) or 0)
                 if total > COUNT_CAP:
                     break
+            if postgres:
+                db.execute(text("SELECT set_config('statement_timeout', :value, true)"), {"value": before})
     except OperationalError as error:
         if not database_busy(error):
             raise

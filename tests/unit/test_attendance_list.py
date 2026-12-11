@@ -210,6 +210,26 @@ def test_a_typed_cnic_finds_saved_held_and_captured_punches(junaid, ledger, type
     assert listed(client, ("identity", "held_synced"), cnic=typed) == [punches["unnamed"], punches["named"]]
 
 
+def test_a_cnic_search_leaves_out_punches_saved_with_another_cnic_under_a_reused_user_id(junaid, ledger):
+    """Today's machine user speaks for a punch only when no CNIC was saved with it.
+
+    User ID 1203 belonged to someone else before: their punches carry their
+    own CNIC and are theirs, whoever holds the user ID today.
+    """
+    client, punches, machine = junaid
+    earlier_holder = ledger.punch(machine, "1203", name="Hamid Qazi", cnic=OTHER_CNIC, status="ACKED")
+    earlier_held = ledger.punch(machine, "1203", name="Hamid Qazi", cnic=OTHER_CNIC, status="QUARANTINED_IDENTITY_REUSE")
+    ledger.db.commit()
+    junaid_punches = {punches["named"], punches["unnamed"], punches["delivered"]}
+    for params in ({"cnic": JUNAID_CNIC}, {"q": "91101-0000001-7"}):
+        assert set(listed(client, **params)) == junaid_punches
+        assert client.get("/api/v1/attendance/count", params=params).json() == {"count": 3, "capped": False}
+        assert earlier_held not in client.get("/api/v1/attendance/ids", params=params).json()["event_ids"]
+    assert listed(client, cnic=OTHER_CNIC) == [earlier_held, earlier_holder]
+    rows = {row["id"]: row for row in client.get("/api/v1/attendance").json()["rows"]}
+    assert rows[earlier_holder]["identity_link"] == "SAVED"
+
+
 def test_search_words_match_the_saved_name_or_the_machine_user_but_all_of_them_must(junaid, ledger):
     client, punches, machine = junaid
     # A named punch whose user ID is no longer on the machine is found by its saved name only.
@@ -466,6 +486,8 @@ def test_skip_groups_list_the_punches_still_held_by_their_latest_attempt(skipped
         "choice", "retried", "conflict", "missing", "waiting", "clock", "technical", "new_code", "no_code"}
     assert group("any", "SUPERSEDED") == group("any") | {"superseded"}
     assert client.get("/api/v1/attendance", params={"auto_release_skip": "not a code"}).status_code == 422
+    # The panel lists a skip recorded without a code as "UNKNOWN"; its button must show those punches.
+    assert group("UNKNOWN") == {"no_code"}
     assert listed(client, ("auto_release_skip", "hr"), ("identity", "held_synced")) == [punches["conflict"]]
     assert listed(client, ("auto_release_skip", "hr"), ("identity", "saved")) == []
 
@@ -529,6 +551,33 @@ def test_the_retry_window_and_its_floor_decide_which_attempts_count(skipped, led
     assert listed(client, auto_release_skip="any") == [punches["retried"]]
     row = next(row for row in client.get("/api/v1/attendance").json()["rows"] if row["id"] == punches["choice"])
     assert row["auto_release"] is None
+
+
+def test_a_check_again_moment_still_ahead_of_this_clock_does_not_apply_yet(skipped, ledger, monkeypatch):
+    """The database clock sets ``retry_from`` at a deploy and may run ahead: the releaser waits for it, so does the list.
+
+    Otherwise the panel counts the skipped punches while the list behind its
+    buttons shows none of them.
+    """
+    client, punches = skipped
+    before = set(listed(client, auto_release_skip="any"))
+    assert punches["choice"] in before
+    state = State(id=1, enabled=True, stats={})
+    ledger.db.add(state)
+    ledger.db.commit()
+    ahead = NOW + timedelta(minutes=2)
+    if "retry_from" in State.__table__.columns:
+        state.retry_from = ahead
+        ledger.db.commit()
+    else:
+        monkeypatch.setattr(State, "retry_from", ahead, raising=False)
+    assert set(listed(client, auto_release_skip="any")) == before
+    row = next(row for row in client.get("/api/v1/attendance").json()["rows"] if row["id"] == punches["choice"])
+    assert row["auto_release"]["code"] == "CNIC_CHOICE_REQUIRED"
+    assert attendance_list.retry_cutoff(ledger.db, NOW) == NOW - timedelta(
+        hours=settings.unknown_identity_auto_release_retry_hours)
+    # Once this clock reaches it, it applies.
+    assert attendance_list.retry_cutoff(ledger.db, ahead + timedelta(seconds=1)) == ahead
 
 
 # Row additions -------------------------------------------------------------------
