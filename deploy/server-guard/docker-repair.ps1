@@ -8,8 +8,8 @@ Repair". Only the server guard starts that task.
 
 It first makes sure that Docker is really dead. Then it closes Docker's own programs in this Windows
 session, ends Docker's own Linux system and starts Docker Desktop. All containers start by
-themselves after that. Docker's data, other users, other programs and other Linux systems are
-never touched.
+themselves after that. Docker's data, other users and other programs are never touched. Other
+Linux systems of this user keep running.
 
 The result goes to repair\repair-result.json. The guard reads it as untrusted data.
 #>
@@ -129,6 +129,22 @@ function Stop-DockerProcess {
     }
 }
 
+function Start-LinuxHold {
+    # A Linux system goes to sleep, with all its services, soon after the last Windows program lets
+    # go of it, and often Docker Desktop is that last one. So each of them gets a small program that
+    # does nothing for an hour. By then Docker Desktop holds them again.
+    try {
+        $run = Invoke-NativeCommand $script:WslExe '--list --running --quiet' 20000
+        if ($run['exitCode'] -ne 0) { Write-Step 'No other Linux system is running, or Windows did not name them.' }
+        foreach ($name in @(Select-OtherLinux $run['output'])) {
+            Write-Step ('Keeping the Linux system {0} awake' -f $name)
+            Start-Process -FilePath $script:WslExe -ArgumentList ('--distribution {0} --exec sleep 3600' -f $name) -WindowStyle Hidden
+        }
+        Start-Sleep -Seconds 3
+    }
+    catch { Write-Step ('The other Linux systems may pause for a moment: {0}' -f $_.Exception.GetBaseException().Message) }
+}
+
 function Invoke-Repair {
     # 1. Is Docker really dead?
     $first = Get-EngineState
@@ -162,6 +178,7 @@ function Invoke-Repair {
     }
 
     # 3. Close what is left of Docker, then start it.
+    Start-LinuxHold
     Stop-DockerProcess
     Write-Step 'Ending the Linux system of Docker'
     $run = Invoke-NativeCommand $script:WslExe '--terminate docker-desktop' 60000

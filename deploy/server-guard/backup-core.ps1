@@ -384,11 +384,18 @@ function Move-BackupFile([string]$From, [string]$To, [switch]$Overwrite) {
     }
 }
 
-# Readers see the old text or the new text, never half of it.
+# Readers see the old text or the new text, never half of it. The bytes are on the disk before
+# the file gets its name; otherwise a power cut could leave a file that is full of zeros.
 function Write-BackupTextFile([string]$Path, [string]$Text) {
     $temporary = '{0}.{1}.tmp' -f $Path, [Guid]::NewGuid().ToString('N')
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($Text)
     try {
-        [IO.File]::WriteAllText($temporary, $Text, (New-Object Text.UTF8Encoding($false)))
+        $stream = New-Object IO.FileStream($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        }
+        finally { $stream.Dispose() }
         Move-BackupFile -From $temporary -To $Path -Overwrite
     }
     finally {

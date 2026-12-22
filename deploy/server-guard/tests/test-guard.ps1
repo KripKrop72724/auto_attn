@@ -376,14 +376,18 @@ Test-Case 'the repair waits for its conditions' {
     Assert-Equal 0 $world['repairs'].Count 'not when the state of Docker is unknown'
     Assert-Equal '3 alert add_api' (Get-Told $world) 'then ADD has its own alert'
 
-    $world = New-TestWorld
-    Step-World $world @{ docker_engine = $false; add_api = $false; add_web = $false; user_session = $false } 3
-    $world['maintenance'] = @{ active = $true; until = (Format-Iso $script:Start.AddHours(1)); reason = 'test'; problem = '' }
-    Step-World $world $script:Down 5
-    Assert-Equal 0 $world['repairs'].Count 'not during maintenance, even when the alert is open already'
-    $world['maintenance'] = Get-MaintenanceState $null $script:Start
-    Step-World $world $script:Down 4
-    Assert-Equal '11' ($world['repairs'].ToArray() -join ',') 'but after it, with the third new failure'
+    foreach ($case in @(@{ apiFirst = 0; repair = '11' }, @{ apiFirst = 3; repair = '12' })) {
+        # Maintenance starts while nobody is signed in and one or both alerts are open already.
+        $world = New-TestWorld
+        Step-World $world @{ add_api = $false } $case['apiFirst']
+        Step-World $world @{ docker_engine = $false; add_api = $false; add_web = $false; user_session = $false } 3
+        $world['maintenance'] = @{ active = $true; until = (Format-Iso $script:Start.AddHours(1)); reason = 'test'; problem = '' }
+        Step-World $world $script:Down 5
+        Assert-Equal 0 $world['repairs'].Count 'not during maintenance, even when an alert is open already'
+        $world['maintenance'] = Get-MaintenanceState $null $script:Start
+        Step-World $world $script:Down 4
+        Assert-Equal $case['repair'] ($world['repairs'].ToArray() -join ',') 'but after it, once Docker and ADD failed three times'
+    }
 
     $world = New-TestWorld
     $world['startWorks'] = $false
@@ -804,6 +808,12 @@ Test-Case 'the repair touches only a dead Docker and only its own programs' {
     )
     $chosen = @(Select-DockerProcess -Processes $all -SessionId 2 | ForEach-Object { $_['id'] })
     Assert-Equal '1,2,3' ($chosen -join ',') 'only programs of Docker in the same session'
+    $wide = ("Ubuntu`r`ndocker-desktop`r`ndocker-desktop-data`r`nkali-linux`r`n".ToCharArray() | ForEach-Object { "$_" + [char]0 }) -join ''
+    Assert-Equal 'Ubuntu,kali-linux' (@(Select-OtherLinux $wide) -join ',') 'other Linux systems, as Windows writes them'
+    Assert-Equal 'Ubuntu-22.04' (@(Select-OtherLinux "Ubuntu-22.04`n") -join ',') 'the same in plain text'
+    Assert-Equal 0 (@(Select-OtherLinux 'There are no running distributions.').Count) 'a sentence is not a name'
+    Assert-Equal 0 (@(Select-OtherLinux '').Count) 'no answer, no name'
+    Assert-Equal 0 (@(Select-OtherLinux "Ubuntu & calc.exe`n--shutdown").Count) 'only a plain name is ever used in a command'
     Assert-Equal 300 (Get-StartWaitSeconds $script:Start.AddMinutes(-4) $script:Start) 'a new start gets 5 minutes'
     Assert-Equal 0 (Get-StartWaitSeconds $script:Start.AddMinutes(-5) $script:Start) 'an old one does not'
     Assert-Equal 0 (Get-StartWaitSeconds $null $script:Start) 'nothing to wait for'
@@ -827,11 +837,17 @@ Test-Case 'the repair script does nothing unless Docker is really dead' {
     function Stop-DockerProcess { [void]$script:Fake['did'].Add('close') }
     function Invoke-NativeCommand {
         param($FilePath, $Arguments, $LimitMs)
+        if ($Arguments -eq '--list --running --quiet') { return $script:Fake['linux'] }
         [void]$script:Fake['did'].Add(('{0} {1}' -f [System.IO.Path]::GetFileName($FilePath), $Arguments))
         return @{ timedOut = $false }
     }
     function Start-Process {
-        param($FilePath)
+        param($FilePath, $ArgumentList, $WindowStyle)
+        if ($ArgumentList) {
+            if ($script:Fake['holdFails']) { throw 'no memory' }
+            [void]$script:Fake['did'].Add(('{0} {1} {2}' -f [System.IO.Path]::GetFileName($FilePath), $ArgumentList, $WindowStyle))
+            return
+        }
         [void]$script:Fake['did'].Add('start')
         $script:Fake['upAt'] = $script:Fake['asked'] + $script:Fake['needs']
     }
@@ -839,7 +855,7 @@ Test-Case 'the repair script does nothing unless Docker is really dead' {
     function Write-Host { param($Object) }
     function Get-RepairRun {
         param([hashtable]$Change)
-        $script:Fake = @{ engine = $false; port = $false; answer = $true; started = $null; asked = 0; upAt = 1000000; needs = 3; did = (New-Object System.Collections.ArrayList) }
+        $script:Fake = @{ engine = $false; port = $false; answer = $true; started = $null; asked = 0; upAt = 1000000; needs = 3; did = (New-Object System.Collections.ArrayList); linux = @{ exitCode = -1; output = '' }; holdFails = $false }
         foreach ($name in @($Change.Keys)) { $script:Fake[$name] = $Change[$name] }
         Invoke-Repair
         $result = ConvertFrom-JsonText (Read-TextFile (Join-Path $script:Folder 'repair-result.json'))['text']
@@ -847,7 +863,11 @@ Test-Case 'the repair script does nothing unless Docker is really dead' {
     }
     try {
         Assert-Equal 'repaired: close, wsl.exe --terminate docker-desktop, start' (Get-RepairRun @{}) 'a dead Docker is closed and started again'
-        Assert-Equal 'not_needed: ' (Get-RepairRun @{ upAt = 1 }) 'Docker answers'
+        $two = @{ exitCode = 0; output = "docker-desktop`r`nUbuntu`r`n" }
+        $holds = 'wsl.exe --distribution Ubuntu --exec sleep 3600 Hidden'
+        Assert-Equal ('repaired: {0}, close, wsl.exe --terminate docker-desktop, start' -f $holds) (Get-RepairRun @{ linux = $two }) 'another Linux system is kept awake before Docker is closed'
+        Assert-Equal 'repaired: close, wsl.exe --terminate docker-desktop, start' (Get-RepairRun @{ linux = $two; holdFails = $true }) 'Docker is repaired even if that does not work'
+        Assert-Equal 'not_needed: ' (Get-RepairRun @{ upAt = 1; linux = $two }) 'Docker answers'
         Assert-Equal 'not_needed: ' (Get-RepairRun @{ upAt = 2 }) 'Docker answers the second time'
         Assert-Equal 'not_needed: ' (Get-RepairRun @{ port = $true }) 'ADD can still be reached'
         Assert-Equal 'error: ' (Get-RepairRun @{ engine = $null }) 'docker.exe cannot be started'

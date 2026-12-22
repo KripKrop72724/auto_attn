@@ -196,6 +196,8 @@ try {
     Assert-Moment (Get-Moment 21 2) $status.lastOffsite 'second copy failed: the older second copy stays noted'
     Assert-True ($status.lastError -match 'second copy failed' -and $status.file -ceq 'C:\x\add-3.dump') 'second copy failed: the problem is noted'
     Assert-Same 1 @([IO.Directory]::GetFiles($work)).Count 'no temporary files are left behind'
+    Assert-Same 123 ([IO.File]::ReadAllBytes($statusFile)[0]) 'the status file starts with its first letter, without a hidden mark'
+    Assert-True ([string](Get-Item Function:\Write-BackupTextFile).Definition).Contains('.Flush($true)') 'the text is on the disk before the file gets its name'
 
     # --- copying and hashing -------------------------------------------------------------
     $from = Join-Path $work 'from.bin'
@@ -352,6 +354,125 @@ $proofAt = $main.IndexOf('Invoke-BackupRestoreProof -HostFile')
 $secondAt = $main.IndexOf('Invoke-BackupSecondCopy $copy')
 $cleanAt = $main.IndexOf('Remove-BackupOldFiles $settings.LocalDir')
 Assert-True ($proofAt -gt 0 -and $secondAt -gt $proofAt -and $cleanAt -gt $secondAt) 'old backups only go after the restore test and the second copy'
+
+# --- whole nights with a pretended Docker -----------------------------------------------
+# Takes the functions and the starting values out of backup.ps1 without running it. After that
+# everything that would leave this computer or take long is replaced.
+$tokens = $null
+$problems = $null
+$tree = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $source 'backup.ps1'), [ref]$tokens, [ref]$problems)
+$startValues = @()
+foreach ($part in $tree.EndBlock.Statements) {
+    $text = $part.Extent.Text
+    if ($part -is [System.Management.Automation.Language.FunctionDefinitionAst]) { . ([scriptblock]::Create($text)) }
+    elseif ($text -cmatch '^\$(limits|run|proofDatabase|neededDockerBytes) = ') { $startValues += $text }
+}
+Assert-Same 4 $startValues.Count 'the starting values of the backup are found'
+
+function Write-BackupLog([string]$Level, [string]$Message) { $pretend.Log += @($Level + ' ' + $Message) }
+function Start-Sleep([int]$Seconds, [int]$Milliseconds) {
+    if ($Seconds -gt 0) { $pretend.Naps++ } else { [Threading.Thread]::Sleep($Milliseconds) }
+}
+function Get-BackupWorkerPaths { }
+function Open-BackupSecondServer { return [pscustomobject]@{ Drive = 'none'; ShareRoot = 'none' } }
+function Disconnect-BackupShare([string]$Name, [string]$ShareRoot) { $pretend.Closed++ }
+function Copy-BackupFile([string]$From, [string]$To, [int]$TimeoutSeconds) {
+    if ($pretend.SecondDiskFull) {
+        [IO.File]::WriteAllText($To, 'half')
+        throw 'There is not enough space on the disk.'
+    }
+    [IO.File]::Copy($From, $To)
+}
+function Invoke-BackupDocker([string[]]$Arguments, [int]$TimeoutSeconds, [string]$FailureText, [string]$InputText = '', [switch]$HideErrorText, [switch]$AllowFailure) {
+    $line = $Arguments -join ' '
+    $output = ''
+    if ($line -match '^version ') {
+        if ($pretend.DockerDown -gt 0) { $pretend.DockerDown--; throw ($FailureText + '.') }
+        $output = '29.1.3'
+    }
+    elseif ($line -match '^ps --no-trunc ') { $output = 'a' * 64 }
+    elseif ($line -match '^inspect ') { $output = 'sha256:' + ('b' * 64) }
+    elseif ($line -match ' pg_isready ') {
+        if ($pretend.DatabaseDown -gt 0) { $pretend.DatabaseDown--; throw ($FailureText + '.') }
+    }
+    elseif ($line -match ' df -Pk ') { $output = $pretend.Df }
+    elseif ($line -match ' SELECT 1\z') { $output = '1' }
+    elseif ($line -match '^exec -i ') { $output = $pretend.Facts }
+    elseif ($line -match '^cp a{64}:') { [IO.File]::WriteAllBytes($Arguments[2], $pretend.Dump) }
+    elseif ($line -match ' sha256sum ') { $output = $pretend.Sha256 + '  /tmp/x' }
+    elseif ($line -match '^cp ') { $pretend.TestedName = [IO.Path]::GetFileName($Arguments[1]) }
+    elseif ($line -match ' pg_restore ' -and $pretend.Damaged) { throw ($FailureText + '.') }
+    return [pscustomobject]@{ ExitCode = 0; TimedOut = $false; Output = $output; ErrorLineCount = 0; FirstErrorLine = '' }
+}
+
+# One night in its own folders. Tells what the run reached and which files are there afterwards.
+function Invoke-PretendedNight([string]$Name, [hashtable]$Trouble) {
+    $pretend = @{
+        DockerDown = 0; DatabaseDown = 0; Damaged = $false; SecondDiskFull = $false; DryRun = $false; Ready = 900
+        Naps = 0; Closed = 0; TestedName = ''; Log = @(); Dump = $bytes; Sha256 = $wantedHash; Df = $df; Facts = $answer
+    }
+    foreach ($key in $Trouble.Keys) { $pretend[$key] = $Trouble[$key] }
+    . ([scriptblock]::Create($startValues -join "`n"))
+    $limits.Ready = $pretend.Ready
+    $neededLocalBytes = 1MB
+    $DryRun = $pretend.DryRun
+    $SkipOffsite = $false
+    $SkipRestoreProof = $false
+    $ExistingContainerDump = ''
+    $expectedFacts = $null
+    $previousStatus = $null
+    $config = [pscustomobject]@{ State = 'Ok'; Data = $null }
+    $here = Join-Path $nights ($Name + '-here')
+    $there = Join-Path $nights ($Name + '-there')
+    foreach ($folder in @($here, $there)) { [void][IO.Directory]::CreateDirectory($folder) }
+    $settings = [pscustomobject]@{ LocalDir = $here; KeepLocal = 7; OffsiteDir = $there; KeepOffsite = 14; ComposeProject = 'add-test' }
+    $runStamp = New-BackupStamp ([DateTime]::UtcNow)
+    $failure = ''
+    try { [void](Invoke-BackupRun) } catch { $failure = Get-BackupErrorText $_ }
+    return [pscustomobject]@{
+        Run     = $run
+        Failure = $failure
+        Pretend = $pretend
+        File    = (Get-BackupFileName $runStamp)
+        Here    = @([IO.Directory]::GetFiles($here) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        There   = @([IO.Directory]::GetFiles($there) | ForEach-Object { [IO.Path]::GetFileName($_) })
+    }
+}
+
+$nights = Join-Path ([IO.Path]::GetTempPath()) ('add-backup-nights-' + [Guid]::NewGuid().ToString('N'))
+try {
+    $night = Invoke-PretendedNight 'good' @{}
+    Assert-Same '' $night.Failure 'good night: no error'
+    Assert-True ($night.Run.BackupOk -and $null -ne $night.Run.ProofAt -and $null -ne $night.Run.OffsiteAt -and $night.Run.Problems.Count -eq 0) 'good night: proven and copied'
+    Assert-List @('preflight', 'facts', 'dump', 'copy', 'check', 'proof', 'offsite', 'retention') @($night.Run.Seconds.Keys) 'good night: every step, in this order'
+    Assert-Same ($night.File + '.partial') $night.Pretend.TestedName 'good night: the file has the name of an unfinished one while it is tested'
+    Assert-List @($night.File) $night.Here 'good night: one finished backup here'
+    Assert-List @($night.File) $night.There 'good night: one finished backup on the second server'
+
+    $night = Invoke-PretendedNight 'crash' @{ DockerDown = 2; DatabaseDown = 3 }
+    Assert-Same '' $night.Failure 'after a crash: the backup waits for Docker and then for the database'
+    Assert-Same 5 $night.Pretend.Naps 'after a crash: it asks once a minute'
+    $night = Invoke-PretendedNight 'gone' @{ DatabaseDown = 99; Ready = 0 }
+    Assert-True ($night.Failure -match 'database did not answer' -and -not $night.Run.BackupOk -and $night.Here.Count -eq 0) 'the database stays away: the waiting has an end'
+
+    $night = Invoke-PretendedNight 'dry' @{ DryRun = $true }
+    Assert-True ($night.Failure -ceq '' -and $night.Here.Count -eq 0 -and $night.There.Count -eq 0 -and -not $night.Run.BackupOk) 'dry run: no error and no files'
+    $night = Invoke-PretendedNight 'dry-down' @{ DryRun = $true; DockerDown = 1 }
+    Assert-True ($night.Failure -match 'Docker did not answer' -and $night.Pretend.Naps -eq 0) 'dry run: says at once that Docker does not answer'
+
+    $night = Invoke-PretendedNight 'damaged' @{ Damaged = $true }
+    Assert-True ($night.Failure -match 'restore test' -and -not $night.Run.BackupOk) 'restore test failed: not a good backup'
+    Assert-List @($night.File + '.partial') $night.Here 'restore test failed: the file keeps the name of an unfinished one'
+    Assert-Same 0 $night.There.Count 'restore test failed: nothing goes to the second server'
+
+    $night = Invoke-PretendedNight 'full' @{ SecondDiskFull = $true }
+    Assert-True ($night.Failure -ceq '' -and $night.Run.BackupOk -and $null -eq $night.Run.OffsiteAt) 'second server full: the backup here still counts'
+    Assert-True ([string]$night.Run.Problems -match 'second copy failed: There is not enough space') 'second server full: the reason is kept'
+    Assert-List @($night.File) $night.Here 'second server full: the finished backup is here'
+    Assert-Same 0 $night.There.Count 'second server full: half a copy does not stay there'
+    Assert-Same 1 $night.Pretend.Closed 'second server full: the connection is closed'
+}
+finally { if ([IO.Directory]::Exists($nights)) { [IO.Directory]::Delete($nights, $true) } }
 
 Write-Host ('{0} checks passed, {1} failed' -f $counts.Passed, $counts.Failed)
 if ($counts.Failed -gt 0) { exit 1 }

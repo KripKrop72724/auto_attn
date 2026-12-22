@@ -33,8 +33,10 @@ are all over the country and use the same way in as everybody else.
 - **Free the file memory that Docker holds**, at 86% memory use and at most every 30 minutes. This stops
   nothing.
 
-It never restarts Windows, never runs `wsl --shutdown` (other live services share it), never signs
-anybody in, and never deletes Docker data.
+It never restarts Windows, never signs anybody in, and never deletes Docker data. It never runs
+`wsl --shutdown`: the Linux system `Ubuntu` beside Docker has live services of its own. Only Docker
+Desktop keeps that system awake, so the repair holds it open while Docker is closed. Whoever closes
+Docker Desktop by hand should do the same first: `wsl -d Ubuntu --exec sleep 3600` in a second window.
 
 Docker and the dialysis job run only while the Docker user is signed in. **When you leave the server,
 close the remote window. Do not sign out.** After a restart of Windows somebody must sign in as that user.
@@ -86,6 +88,10 @@ write to. Store its login once; it can only be read again on this server:
 ```
 
 **The Google script:** the first lines of `relay/Code.gs` say how to set it up.
+
+**If the database becomes much smaller on purpose**, for example after old telemetry was deleted, the
+next backup is refused, because half the size usually means missing data. Set the number `bytes` in
+`state\backup-status.json` to `1` and start the backup again.
 
 ## Restoring a backup
 

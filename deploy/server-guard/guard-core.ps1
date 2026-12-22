@@ -1431,6 +1431,20 @@ function Select-DockerProcess {
     }
 }
 
+function Select-OtherLinux {
+    # Text: the answer of "wsl --list --running --quiet". Gives the names of the running Linux
+    # systems that are not Docker's own.
+    [CmdletBinding()]
+    param([string]$Text)
+    # wsl.exe writes two bytes for each letter, so there is a zero after every one of them.
+    foreach ($line in (($Text -replace '[^\x0A\x20-\x7E]', '') -split "`n")) {
+        $name = $line.Trim()
+        if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') { continue }
+        if ($name -match '^docker-desktop(-data)?$') { continue }
+        $name
+    }
+}
+
 function Get-StartWaitSeconds {
     # Docker Desktop that was started a moment ago gets time to finish its own start.
     [CmdletBinding()]

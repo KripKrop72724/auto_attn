@@ -6,7 +6,7 @@ Backs up the ADD database, proves the backup by restoring it, and keeps a second
 Runs as SYSTEM every night at 01:30, or by hand from an administrator window. ADD keeps
 working all the time: the live database only sees a few counts and a normal pg_dump.
 
-1. waits for a running ADD update, then checks Docker and the free space
+1. waits for a running ADD update and until the database answers, then checks the free space
 2. counts a few tables and dumps the database inside its own container
 3. copies the dump to this server and compares SHA-256 and size
 4. restores that copy into a throwaway database without network and compares the counts
@@ -55,10 +55,11 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'backup-core.ps1')
 
-# Hard limits in seconds. What takes longer is stopped and counts as failed. All of them
-# together stay below the 8 hours that the scheduled task allows.
+# Hard limits in seconds. What takes longer is stopped and counts as failed. The scheduled task
+# ends everything after 8 hours, which is about what all limits together add up to.
 $limits = @{
     Short      = 60
+    Ready      = 900
     Start      = 300
     Query      = 360
     Dump       = 2700
@@ -203,18 +204,25 @@ function Wait-BackupDeployEnd {
     Stop-BackupStep 'OK' 'the ADD update is finished'
 }
 
-# The guard may be starting Docker again at this very moment, so a real run asks for a while.
-function Wait-BackupEngine {
-    $attempts = 6
-    if ($DryRun) { $attempts = 1 }
-    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
-        $answer = Invoke-BackupDocker -Arguments @('version', '--format', '{{.Server.Version}}') -TimeoutSeconds $limits.Short -FailureText 'Docker did not answer' -AllowFailure
-        $version = $answer.Output.Trim()
-        if ($answer.ExitCode -eq 0 -and $version -match '^[0-9]+\.') { return $version }
-        Write-BackupLog 'DETAIL' ('docker version: exit code {0}: {1}' -f $answer.ExitCode, $answer.FirstErrorLine)
-        if ($attempt -lt $attempts) { Start-Sleep -Seconds 60 }
+# After a crash the guard starts Docker again, and the ADD database opens some time after that.
+# So a real run keeps asking for a while. Gives the database container and the Docker version.
+function Wait-BackupLiveDatabase {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            $answer = Invoke-BackupDocker -Arguments @('version', '--format', '{{.Server.Version}}') -TimeoutSeconds $limits.Short -FailureText 'Docker did not answer, so no backup was taken'
+            $live = Get-BackupLiveContainer
+            [void](Invoke-BackupDocker -TimeoutSeconds $limits.Short -FailureText 'The ADD database did not answer, so no backup was taken' -Arguments @(
+                'exec', $live.Id, 'sh', '-c', 'exec pg_isready -q -U $POSTGRES_USER -d $POSTGRES_DB'
+            ))
+            return [pscustomobject]@{ Id = $live.Id; ImageId = $live.ImageId; Version = $answer.Output.Trim() }
+        }
+        catch {
+            if ($DryRun -or $clock.Elapsed.TotalSeconds -ge $limits.Ready) { throw }
+            Write-BackupLog 'INFO' ('preflight: asking again in a minute: {0}' -f (Get-BackupErrorText $_))
+        }
+        Start-Sleep -Seconds 60
     }
-    throw 'Docker did not answer, so no backup was taken.'
 }
 
 # The running postgres container of ADD and the image it was started from.
@@ -274,8 +282,7 @@ function Remove-BackupLeftovers([string]$Container) {
 
 function Invoke-BackupPreflight {
     Start-BackupStep 'preflight'
-    $version = Wait-BackupEngine
-    $live = Get-BackupLiveContainer
+    $live = Wait-BackupLiveDatabase
     if (-not $DryRun) { Remove-BackupLeftovers $live.Id }
     $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($settings.LocalDir))
     $localFree = $drive.AvailableFreeSpace
@@ -287,7 +294,7 @@ function Invoke-BackupPreflight {
     if ($dockerFree -lt $neededDockerBytes) {
         throw ('Docker has only {0} free. The backup needs {1}.' -f (Format-BackupSize $dockerFree), (Format-BackupSize $neededDockerBytes))
     }
-    Stop-BackupStep 'OK' ('Docker {0} and the ADD database are running, {1} free on {2}, {3} free inside Docker' -f $version, (Format-BackupSize $localFree), $drive.Name, (Format-BackupSize $dockerFree))
+    Stop-BackupStep 'OK' ('Docker {0} and the ADD database are running, {1} free on {2}, {3} free inside Docker' -f $live.Version, (Format-BackupSize $localFree), $drive.Name, (Format-BackupSize $dockerFree))
     return $live
 }
 
@@ -320,8 +327,8 @@ function Get-BackupPreviousBytes {
     return $null
 }
 
-# Dumps inside the container, copies the dump here and compares both. The file only gets
-# its real name when it is complete.
+# Dumps inside the container, copies the dump here and compares both. The file keeps the name
+# of an unfinished one until it is proven.
 function Save-BackupHostCopy([string]$Container) {
     $stamp = $runStamp
     $dump = Get-BackupContainerDump $runStamp
@@ -360,10 +367,9 @@ function Save-BackupHostCopy([string]$Container) {
             if ($null -ne $previousBytes) { $before = 'the last good one had ' + (Format-BackupSize ([long]$previousBytes)) }
             throw ('The new backup is much too small: {0}, {1}.' -f (Format-BackupSize $bytes), $before)
         }
-        Move-BackupFile -From $partial -To $final
         $saved = $true
         Stop-BackupStep 'OK' ('{0} is the same here and inside Docker, SHA-256 {1}' -f [IO.Path]::GetFileName($final), $hashHere)
-        return [pscustomobject]@{ Path = $final; Bytes = $bytes; Sha256 = $hashHere }
+        return [pscustomobject]@{ Partial = $partial; Path = $final; Bytes = $bytes; Sha256 = $hashHere }
     }
     finally {
         # A dump that was handed to this run is only removed when it is safe here, and only
@@ -447,6 +453,7 @@ function Invoke-BackupSecondCopy($Copy, [bool]$Proven) {
     $partial = $final + '.partial'
     Start-BackupStep 'offsite'
     $server = Open-BackupSecondServer
+    $finished = $false
     try {
         [void][IO.Directory]::CreateDirectory($settings.OffsiteDir)
         if ([IO.File]::Exists($final)) { throw ('{0} is already there and was not touched.' -f $final) }
@@ -454,6 +461,7 @@ function Invoke-BackupSecondCopy($Copy, [bool]$Proven) {
         $hashThere = Get-BackupFileHash -Path $partial -TimeoutSeconds $limits.Offsite -FromDisk
         if ($hashThere -cne $Copy.Sha256) { throw 'the copy there differs from the backup here.' }
         Move-BackupFile -From $partial -To $final
+        $finished = $true
         $run.OffsiteAt = [DateTimeOffset]::Now
         Stop-BackupStep 'OK' ('{0} was read back and is the same' -f $final)
         if ($Proven) {
@@ -461,7 +469,11 @@ function Invoke-BackupSecondCopy($Copy, [bool]$Proven) {
             catch { Add-BackupProblem ('The backup is good on both servers, but old copies on the second server could not be removed: {0}' -f (Get-BackupErrorText $_)) }
         }
     }
-    finally { Disconnect-BackupShare $server.Drive $server.ShareRoot }
+    finally {
+        # Left there, half a copy would keep a full disk full, and then every next copy fails.
+        if (-not $finished) { try { [IO.File]::Delete($partial) } catch { } }
+        Disconnect-BackupShare $server.Drive $server.ShareRoot
+    }
 }
 
 # What a real run would do next, without doing it.
@@ -507,21 +519,17 @@ function Invoke-BackupRun {
     if ($SkipRestoreProof) { Write-BackupLog 'INFO' 'proof: skipped on request, so old backups stay' }
     else {
         Start-BackupStep 'proof'
-        try { $restored = Invoke-BackupRestoreProof -HostFile $copy.Path -ImageId $live.ImageId -ExpectedFacts $facts }
+        try { $restored = Invoke-BackupRestoreProof -HostFile $copy.Partial -ImageId $live.ImageId -ExpectedFacts $facts }
         catch {
-            $reason = $_
-            # A backup that was not proven must not look like a good one, and it must never
-            # push a good one out of the folder later.
-            try {
-                Move-BackupFile -From $copy.Path -To ($copy.Path + '.partial') -Overwrite
-                Write-BackupLog 'WARN' ('proof: the unproven backup is kept as {0}.partial' -f $copy.Path)
-            }
-            catch { Write-BackupLog 'WARN' ('proof: {0} is not proven but could not be renamed' -f $copy.Path) }
-            throw $reason
+            Write-BackupLog 'WARN' ('proof: the unproven backup is kept as {0}' -f $copy.Partial)
+            throw
         }
         $run.ProofAt = [DateTimeOffset]::Now
         Stop-BackupStep 'OK' ('restored and complete: {0}' -f (Format-BackupFacts $restored))
     }
+    # Only now it gets the name of a finished backup. So a power cut during the restore test
+    # cannot leave an untested file that looks good and later pushes a good one out.
+    Move-BackupFile -From $copy.Partial -To $copy.Path
     $run.File = $copy.Path
     $run.Bytes = $copy.Bytes
     $run.Sha256 = $copy.Sha256
