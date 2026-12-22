@@ -1174,7 +1174,8 @@ describe('State Life ADD interface', () => {
     expect(screen.getByRole('tabpanel').getAttribute('aria-labelledby')).toBe('device-tab-logs')
     fireEvent.keyDown(document, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-    expect(document.activeElement).toBe(inspect)
+    // The focus goes back in an effect that runs just after the dialog is gone.
+    await waitFor(() => expect(document.activeElement).toBe(inspect))
   })
 })
 
