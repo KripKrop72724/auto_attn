@@ -47,3 +47,4 @@ else {
     Write-Host "The scripts, settings and logs are still in $Root."
 }
 Write-Host 'Backups were not touched. Nobody is watching this server now.'
+Write-Host 'The Google script will soon report that the server is silent, and remind people again and again. To stop that, delete its two triggers in the Google project "ADD server alerts".'

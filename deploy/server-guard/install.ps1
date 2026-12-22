@@ -140,6 +140,7 @@ function Update-Config([string]$Path) {
             $aside = '{0}.broken-{1:yyyyMMddHHmmss}' -f $Path, (Get-Date)
             [IO.File]::Move($Path, $aside)
             Write-Warning "guard.json could not be read. It was kept as $(Split-Path $aside -Leaf) and a new one was written."
+            Write-Warning 'The second copy of the backup is off now. Switch it on again: set-offsite-login.ps1 -OffsiteDir <shared folder> -UseStoredLogin'
         }
     }
     if ($null -eq $config) { $config = New-DefaultConfig }

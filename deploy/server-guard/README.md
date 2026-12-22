@@ -78,7 +78,8 @@ The address is needed only the first time. It is a secret: whoever knows it can 
 owner through it. It belongs into `config\guard.json` on the server and nowhere else.
 
 An update keeps the settings. The new scripts are checked and tried first; when the new guard does not
-start, the old version is put back. `uninstall.ps1` removes the tasks and keeps all files and backups.
+start, the old version is put back. `uninstall.ps1` removes the tasks and keeps all files and backups. After
+that, delete the two triggers of the Google script as well, or it keeps reporting that the server is silent.
 
 **The second computer for the backups** needs a shared folder that a Windows user of that computer may
 write to. Store its login once; it can only be read again on this server:
@@ -104,7 +105,8 @@ next backup is refused, because half the size usually means missing data. Set th
    They are not part of the backup. **Keep a copy of that file in a safe place outside this server.**
 2. Find the newest good backup in
    `C:\ProgramData\StateLife\AttendanceDeviceDashboard\backups\nightly`, or on the second computer.
-   Files that end in `.partial` were never proven.
+   Files that end in `.partial` were never proven, and neither were files from a run by hand with
+   `-SkipRestoreProof`.
 3. Tell the guard, and stop the parts of ADD that write to the database:
 
    ```powershell
