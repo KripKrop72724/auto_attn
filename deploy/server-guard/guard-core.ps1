@@ -735,6 +735,7 @@ function Update-AlertState {
     }
     $map = Get-CheckMap $Checks
     $addDownNow = ($map.ContainsKey('add_api') -and ($map['add_api']['ok'] -eq $false))
+    $addWorksNow = ($map.ContainsKey('add_api') -and ($map['add_api']['ok'] -eq $true))
     $events = New-Object System.Collections.ArrayList
 
     foreach ($check in $Checks) {
@@ -755,6 +756,13 @@ function Update-AlertState {
             elseif ($alerts[$cause]['open'] -or ($map[$cause]['ok'] -eq $false)) {
                 # Not while the cause is only unknown: its effects could then stay untold for good.
                 $held = $true
+                # What the Docker message did not say is told: the web page stopped although "ADD still
+                # works", or the user signed out after that message.
+                if (($id -eq 'add_web') -and $addWorksNow -and (-not $alerts[$cause]['addDown']) -and ($map[$cause]['ok'] -ne $true)) { $held = $false }
+                if ($id -eq 'user_session') {
+                    $gap = Get-MinutesBetween $alerts[$cause]['notifiedAt'] $entry['failingSince']
+                    if (($null -ne $gap) -and ($gap -gt 0)) { $held = $false }
+                }
             }
         }
 
@@ -771,7 +779,11 @@ function Update-AlertState {
         elseif ((-not $held) -and ($check['ok'] -eq $false) -and ($entry['fails'] -ge (Get-AlertThreshold $id))) { $type = 'open' }
         if ($type -eq '') { continue }
 
-        if (($id -eq 'docker_engine') -and ($type -ne 'close') -and $addDownNow) { $entry['addDown'] = $true }
+        if (($id -eq 'docker_engine') -and ($type -ne 'close')) {
+            # What people were told last. After "ADD still works" a new stop of ADD is news again.
+            if ($addDownNow) { $entry['addDown'] = $true }
+            elseif ($addWorksNow) { $entry['addDown'] = $false }
+        }
         $since = $entry['failingSince']
         if ($since -eq '') { $since = $stamp }
         $until = $entry['okSince']
@@ -1213,7 +1225,7 @@ function Get-RecoveryText {
     }
     if ($Id -eq 'docker_engine') {
         if (-not $AddDown) {
-            return @{ subject = 'Docker answers again on the server'; good = 'Docker answers again on the server. ADD kept working all the time.' }
+            return @{ subject = 'Docker answers again on the server'; good = 'Docker, the program that runs ADD, answers again on the server.' }
         }
         if ($Context['addOk'] -ne $true) {
             return @{

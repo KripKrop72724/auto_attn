@@ -329,6 +329,36 @@ Test-Case 'a reminder never claims what nobody knows' {
     Assert-Match '^Reminder: ADD is down' (Get-Last $world) 'a docker.exe that cannot start does not stop the reminders'
     Step-World $world @{ docker_engine = $false } 1 400
     Assert-Match '^Reminder: Docker does not answer on the server, ADD still works' (Get-Last $world) 'ADD works again, so it is not called down'
+    Step-World $world $script:Down 3
+    Assert-Match '^ADD is down' (Get-Last $world) 'when ADD stops again after that, it is news'
+    $told = $world['messages'].Count
+    Step-World $world $script:Down 10
+    Assert-Equal $told $world['messages'].Count 'but only once'
+}
+
+Test-Case 'an open Docker alert hides nothing that its message did not say' {
+    $world = New-TestWorld
+    Step-World $world $script:Down 5
+    $out = @{ docker_engine = $false; add_api = $false; add_web = $false; user_session = $false }
+    Step-World $world $out 30
+    Assert-Equal '3 alert docker_engine, 8 alert user_session' (Get-Told $world) 'a sign-out after the Docker message is told once'
+    Assert-Match 'Please sign in to the server' (Get-Last $world) 'and says what to do'
+
+    $world = New-TestWorld
+    Step-World $world @{ docker_engine = $false } 5
+    Step-World $world @{ docker_engine = $false; add_web = $false } 30
+    Assert-Equal '3 alert docker_engine, 8 alert add_web' (Get-Told $world) 'the web page stops although ADD still works'
+
+    $world = New-TestWorld
+    Step-World $world $script:Down 6
+    Step-World $world @{ add_web = $false } 3
+    Step-World $world @{} 2
+    Assert-Equal '3 alert docker_engine, 8 recovery docker_engine' (Get-Told $world) 'a web page that only starts a little later is no news'
+
+    $world = New-TestWorld
+    Step-World $world @{ docker_engine = $false } 5
+    Step-World $world @{ add_api = $false } 2
+    Assert-True ((Get-Last $world) -notmatch 'ADD (kept|is) working') 'the good news about Docker claims nothing about ADD'
 }
 
 Test-Case 'a repair that did nothing takes no credit' {
