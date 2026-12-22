@@ -292,6 +292,9 @@ Test-Case 'Docker does not answer but ADD still works' {
     Assert-Equal '3 alert docker_engine, 11 alert docker_engine' (Get-Told $world) 'a new message when ADD stops too'
     Assert-Equal '11' ($world['repairs'].ToArray() -join ',') 'and only then a repair'
     Assert-Match 'ADD is down' (Get-Last $world) 'the new message says that ADD is down'
+    Assert-Match 'has been down since 10:09 ' (Get-Last $world) 'and since when ADD is down, not Docker'
+    Step-World $world @{} 2
+    Assert-Match 'It lasted 5 minutes, ' (Get-Last $world) 'the good news does not make it longer than it was'
 }
 
 Test-Case 'a flapping Docker cannot hide that ADD is down' {

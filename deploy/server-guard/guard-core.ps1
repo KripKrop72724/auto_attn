@@ -785,6 +785,8 @@ function Update-AlertState {
             elseif ($addWorksNow) { $entry['addDown'] = $false }
         }
         $since = $entry['failingSince']
+        # From now on the messages are about ADD, and ADD stopped later than Docker.
+        if ($type -eq 'worse') { $since = $alerts['add_api']['failingSince'] }
         if ($since -eq '') { $since = $stamp }
         $until = $entry['okSince']
         if ($until -eq '') { $until = $stamp }
