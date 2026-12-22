@@ -27,7 +27,8 @@ Checks everything that can be checked and changes nothing.
 Makes no copy on the other server.
 
 .PARAMETER SkipRestoreProof
-Makes no restore test. Old backups are then kept, because the new one is not proven.
+Makes no restore test. Old backups are then kept, because the new one is not proven. For the
+same reason it does not count as the last good backup in the status file.
 
 .PARAMETER ExistingContainerDump
 Uses a dump that is already inside the postgres container instead of making a new one.
@@ -69,7 +70,9 @@ $limits = @{
     Offsite    = 1800
     DeployWait = 7200
 }
-$neededLocalBytes = 60GB
+# Docker keeps its own disk in a file on the same drive as the backups. The restore test can make
+# that file grow by the whole database (43 GB) and three dumps, and it never shrinks by itself.
+$neededLocalBytes = 100GB
 $neededDockerBytes = 100GB
 $proofDatabase = 'add_restore_proof'
 

@@ -244,13 +244,14 @@ function New-BackupEndStatus($Previous, $StartedAt, $Result) {
     $problem = ([string](Get-BackupValue $Result 'Error' '')).Trim()
     $status.lastError = $null
     if ($problem.Length -gt 0) { $status.lastError = $problem }
-    if (Get-BackupValue $Result 'BackupOk' $false) {
+    # The guard only looks at lastSuccess, so a backup without a restore test must not move it.
+    $proofAt = ConvertTo-BackupIsoText (Get-BackupValue $Result 'ProofAt')
+    if ((Get-BackupValue $Result 'BackupOk' $false) -and $null -ne $proofAt) {
         $status.lastSuccess = ConvertTo-BackupIsoText (Get-BackupValue $Result 'FinishedAt')
         $status.file = Get-BackupValue $Result 'File'
         $status.bytes = Get-BackupValue $Result 'Bytes'
         $status.sha256 = Get-BackupValue $Result 'Sha256'
     }
-    $proofAt = ConvertTo-BackupIsoText (Get-BackupValue $Result 'ProofAt')
     if ($null -ne $proofAt) { $status.lastRestoreProof = $proofAt }
     $offsiteAt = ConvertTo-BackupIsoText (Get-BackupValue $Result 'OffsiteAt')
     if ($null -ne $offsiteAt) { $status.lastOffsite = $offsiteAt }

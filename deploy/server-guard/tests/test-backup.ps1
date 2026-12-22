@@ -195,6 +195,13 @@ try {
     Assert-Moment (Get-Moment 23 2) $status.lastSuccess 'second copy failed: the local backup still counts'
     Assert-Moment (Get-Moment 21 2) $status.lastOffsite 'second copy failed: the older second copy stays noted'
     Assert-True ($status.lastError -match 'second copy failed' -and $status.file -ceq 'C:\x\add-3.dump') 'second copy failed: the problem is noted'
+
+    $unproven = $good.Clone()
+    $unproven.FinishedAt = Get-Moment 24 2; $unproven.ProofAt = $null; $unproven.File = 'C:\x\add-4.dump'
+    $status = Save-Status (New-BackupEndStatus $status (Get-Moment 24 1) $unproven)
+    Assert-Moment (Get-Moment 24 1) $status.lastAttempt 'no restore test: the attempt is noted'
+    Assert-Moment (Get-Moment 23 2) $status.lastSuccess 'no restore test: it does not count as a good backup'
+    Assert-True ($status.file -ceq 'C:\x\add-3.dump') 'no restore test: the last proven file stays listed'
     Assert-Same 1 @([IO.Directory]::GetFiles($work)).Count 'no temporary files are left behind'
     Assert-Same 123 ([IO.File]::ReadAllBytes($statusFile)[0]) 'the status file starts with its first letter, without a hidden mark'
     Assert-True ([string](Get-Item Function:\Write-BackupTextFile).Definition).Contains('.Flush($true)') 'the text is on the disk before the file gets its name'
