@@ -186,16 +186,13 @@ function Read-BackupCheck {
     # Writes one check for the backup, and one for its copy when a second computer is set up.
     [CmdletBinding()]
     param([string]$Path, $InstalledAt, [hashtable]$Limits, [DateTimeOffset]$Now)
-    $status = $null
     $file = Read-TextFile $Path 262144
-    if ($file['status'] -eq 'ok') {
+    $status = ConvertFrom-JsonText $file['text']
+    if ($null -eq $status) {
+        # Perhaps it was being replaced just now. One failure is enough for this alert, so look once more.
+        Start-Sleep -Milliseconds 500
+        $file = Read-TextFile $Path 262144
         $status = ConvertFrom-JsonText $file['text']
-        if ($null -eq $status) {
-            # Perhaps it was read while it was being replaced, so it is read once more.
-            Start-Sleep -Milliseconds 500
-            $file = Read-TextFile $Path 262144
-            $status = ConvertFrom-JsonText $file['text']
-        }
     }
     $known = @{ Status = $status; Unreadable = ($file['status'] -eq 'error'); InstalledAt = $InstalledAt; Now = $Now }
     Get-BackupCheck @known -MaxAgeHours $Limits['maxAgeHours']

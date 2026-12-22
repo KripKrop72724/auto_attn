@@ -752,15 +752,21 @@ function Update-AlertState {
                 # The cause is over. Its effects get fresh tries before they are told.
                 if ((-not $entry['open']) -and ($entry['fails'] -gt 1)) { $entry['fails'] = 1 }
             }
-            elseif ($alerts[$cause]['open'] -or ($alerts[$cause]['fails'] -gt 0)) { $held = $true }
+            elseif ($alerts[$cause]['open'] -or ($map[$cause]['ok'] -eq $false)) {
+                # Not while the cause is only unknown: its effects could then stay untold for good.
+                $held = $true
+            }
         }
 
         $type = ''
         if ($closing[$id]) { $type = 'close' }
         elseif ($entry['open']) {
             $addTold = ($entry['addDown'] -or ($id -ne 'docker_engine'))
-            if ((-not $addTold) -and ($entry['fails'] -gt 0) -and ((Get-FailCount $alerts 'add_api') -ge 3)) { $type = 'worse' }
-            elseif ((-not $held) -and ($check['ok'] -ne $true) -and (Test-ReminderDue $entry $Now)) { $type = 'remind' }
+            # A reminder needs the numbers of this run, so it waits while the result is unknown. Docker is
+            # the exception: docker.exe that cannot even start any more is a part of that problem.
+            $sure = (($check['ok'] -eq $false) -or (($id -eq 'docker_engine') -and ($null -eq $check['ok'])))
+            if ((-not $addTold) -and $addDownNow -and ($entry['fails'] -gt 0) -and ((Get-FailCount $alerts 'add_api') -ge 3)) { $type = 'worse' }
+            elseif ((-not $held) -and $sure -and (Test-ReminderDue $entry $Now)) { $type = 'remind' }
         }
         elseif ((-not $held) -and ($check['ok'] -eq $false) -and ($entry['fails'] -ge (Get-AlertThreshold $id))) { $type = 'open' }
         if ($type -eq '') { continue }
@@ -860,6 +866,9 @@ function Update-StoppedCount {
     foreach ($container in @($Containers)) {
         if (@('exited', 'created') -notcontains $container['state']) { continue }
         $name = $container['name']
+        # An update that was cut off can leave a half-made copy with a code before its name. Started, it
+        # would work beside the real one, so it is only reported.
+        if ($name -match '^[0-9a-f]{12}_') { continue }
         $next[$name] = 1
         if ($Stopped.ContainsKey($name)) { $next[$name] = 1 + $Stopped[$name] }
     }
@@ -1288,19 +1297,23 @@ function Get-RunMessages {
         $id = $news['id']
         $numbers = $map[$id]['facts']
         if ($news['type'] -eq 'close') {
-            $context['repairRan'] = Test-RepairRan $Plan['state']['repair']['attempts'] $news['since']
+            # A repair that changed nothing or failed did not bring Docker back.
+            $context['repairRan'] = ((Test-RepairRan $Plan['state']['repair']['attempts'] $news['since']) -and
+                (@('not_needed', 'engine_failed', 'error') -notcontains $context['lastOutcome']))
             $text = Get-RecoveryText -Id $id -AddDown $news['addDown'] -Facts $numbers -Context $context
             $lasted = 'It lasted {0}, from {1} to {2}.' -f (Format-Duration (Get-MinutesBetween $news['since'] $news['until'])), (Format-When $news['since']), (Format-When $news['until'])
             [void]$messages.Add((New-GuardMessage 'recovery' $id $text['subject'] @($text['good'], $lasted, 'Nothing to do.')))
             continue
         }
+        # At the time of a reminder ADD may work again, although Docker still does not answer.
+        $addDown = ($news['addDown'] -and ($context['addOk'] -ne $true))
         if ($id -ne 'docker_engine') { $text = Get-ProblemText -Id $id -Since $news['since'] -Facts $numbers -Context $context }
-        elseif ($news['addDown'] -and ($reason -eq 'limit')) {
+        elseif ($addDown -and ($reason -eq 'limit')) {
             # The tries are used up already: one urgent message instead of two.
             $text = Get-UrgentText -Since $news['since'] -Context $context
             $urgentSent = $true
         }
-        else { $text = Get-DockerText -Since $news['since'] -AddDown $news['addDown'] -Context $context }
+        else { $text = Get-DockerText -Since $news['since'] -AddDown $addDown -Context $context }
 
         $subject = $text['subject']
         $intro = ''

@@ -303,6 +303,45 @@ Test-Case 'a flapping Docker cannot hide that ADD is down' {
     Assert-Equal '4 alert add_api' (Get-Told $world) 'ADD gets its own alert when Docker answers in between'
 }
 
+Test-Case 'a Docker that can no longer be checked hides nothing and repeats nothing' {
+    $world = New-TestWorld
+    Step-World $world $script:Down 2
+    Step-World $world @{ docker_engine = $null; add_api = $false } 10
+    Assert-Equal '3 alert add_api' (Get-Told $world) 'docker.exe cannot start any more: ADD gets its own alert'
+
+    $world = New-TestWorld
+    Step-World $world @{ add_api = $false } 3
+    Step-World $world @{ docker_engine = $false; add_api = $null } 10
+    Assert-Equal '3 alert add_api, 6 alert docker_engine' (Get-Told $world) 'ADD cannot be asked any more: not a message every minute'
+}
+
+Test-Case 'a reminder never claims what nobody knows' {
+    $world = New-TestWorld
+    Step-World $world @{ boxes_online = $false } 10
+    Step-World $world @{ boxes_online = $null } 1 200
+    Assert-Equal '10 alert boxes_online' (Get-Told $world) 'it waits while the result is unknown'
+    Step-World $world @{ boxes_online = $false }
+    Assert-Equal '10 alert boxes_online, 211 alert boxes_online' (Get-Told $world) 'and comes when it is known again'
+
+    $world = New-TestWorld
+    Step-World $world $script:Down 3
+    Step-World $world @{ docker_engine = $null; add_api = $false } 1 200
+    Assert-Match '^Reminder: ADD is down' (Get-Last $world) 'a docker.exe that cannot start does not stop the reminders'
+    Step-World $world @{ docker_engine = $false } 1 400
+    Assert-Match '^Reminder: Docker does not answer on the server, ADD still works' (Get-Last $world) 'ADD works again, so it is not called down'
+}
+
+Test-Case 'a repair that did nothing takes no credit' {
+    foreach ($outcome in @('not_needed', 'engine_failed', 'error')) {
+        $world = New-TestWorld
+        Step-World $world $script:Down 4
+        $world['facts']['repairResult'] = @{ outcome = $outcome; finishedAt = (Format-Iso $world['now']) }
+        Step-World $world @{} 2
+        Assert-Match '^ADD is working again' (Get-Last $world) ('the good news comes after {0}' -f $outcome)
+        Assert-True ((Get-Last $world) -notmatch 'automatic repair') ('without praise after {0}' -f $outcome)
+    }
+}
+
 # ---------------------------------------------------------------- limits of the repair
 
 Test-Case 'the repair keeps its distance, stops after three tries and calls a person' {
@@ -459,6 +498,12 @@ Test-Case 'stopped parts are left alone during an update, during maintenance and
     Assert-Match 'postgres \(not healthy\)' (Get-Last $world) 'an unhealthy part is a problem too'
     $decision = Get-ContainerStartDecision -Stopped @{ 'x & del' = 9 } -Starts @() -EngineOk $true -Maintenance $false -DeployRunning $false -Now $script:Start
     Assert-Equal 'none' $decision['action'] 'a strange name never reaches a command line'
+
+    $world = New-TestWorld
+    $world['containers'] += @{ name = '0a1b2c3d4e5f_attendance-device-dashboard-add-provisioner-1'; state = 'created'; status = 'Created'; service = 'add-provisioner' }
+    Step-World $world @{} 20
+    Assert-Equal 0 $world['starts'].Count 'a half-made copy from an update never works beside the real part'
+    Assert-Equal '5 alert add_containers' (Get-Told $world) 'but the owner is told'
 }
 
 Test-Case 'the file cache of Docker is freed at high memory use, but not too often' {
@@ -693,6 +738,16 @@ Test-Case 'the copy on the second computer has its own age' {
     }
     finally { [System.IO.Directory]::Delete($folder, $true) }
 
+    $script:Reads = 0
+    $script:Content = ConvertTo-Json -InputObject $status
+    function Read-TextFile {
+        param($Path, $MaxBytes)
+        $script:Reads = $script:Reads + 1
+        if ($script:Reads -eq 1) { return @{ status = 'missing'; text = '' } }
+        return @{ status = 'ok'; text = $script:Content }
+    }
+    Assert-Equal $true @(Read-BackupCheck 'x' $old (Get-DefaultConfig)['backup'] $now)[0]['ok'] 'a file that is being replaced just now raises no false alarm'
+
     $world = New-TestWorld
     $world['config']['backup']['offsiteDir'] = '\\10.10.50.3\ADD-Backups'
     Step-World $world @{ backup_offsite = $false } 1
@@ -833,6 +888,7 @@ Test-Case 'the repair script does nothing unless Docker is really dead' {
     }
     function Test-AddPort { return $script:Fake['port'] }
     function Test-AddAnswer { return $script:Fake['answer'] }
+    function Test-DockerUpdate { return $script:Fake['update'] }
     function Get-DesktopStart { return $script:Fake['started'] }
     function Stop-DockerProcess { [void]$script:Fake['did'].Add('close') }
     function Invoke-NativeCommand {
@@ -855,7 +911,7 @@ Test-Case 'the repair script does nothing unless Docker is really dead' {
     function Write-Host { param($Object) }
     function Get-RepairRun {
         param([hashtable]$Change)
-        $script:Fake = @{ engine = $false; port = $false; answer = $true; started = $null; asked = 0; upAt = 1000000; needs = 3; did = (New-Object System.Collections.ArrayList); linux = @{ exitCode = -1; output = '' }; holdFails = $false }
+        $script:Fake = @{ engine = $false; port = $false; answer = $true; started = $null; update = $false; asked = 0; upAt = 1000000; needs = 3; did = (New-Object System.Collections.ArrayList); linux = @{ exitCode = -1; output = '' }; holdFails = $false }
         foreach ($name in @($Change.Keys)) { $script:Fake[$name] = $Change[$name] }
         Invoke-Repair
         $result = ConvertFrom-JsonText (Read-TextFile (Join-Path $script:Folder 'repair-result.json'))['text']
@@ -864,17 +920,25 @@ Test-Case 'the repair script does nothing unless Docker is really dead' {
     try {
         Assert-Equal 'repaired: close, wsl.exe --terminate docker-desktop, start' (Get-RepairRun @{}) 'a dead Docker is closed and started again'
         $two = @{ exitCode = 0; output = "docker-desktop`r`nUbuntu`r`n" }
-        $holds = 'wsl.exe --distribution Ubuntu --exec sleep 3600 Hidden'
+        $holds = 'wsl.exe --distribution Ubuntu --exec sleep 86400 Hidden'
         Assert-Equal ('repaired: {0}, close, wsl.exe --terminate docker-desktop, start' -f $holds) (Get-RepairRun @{ linux = $two }) 'another Linux system is kept awake before Docker is closed'
         Assert-Equal 'repaired: close, wsl.exe --terminate docker-desktop, start' (Get-RepairRun @{ linux = $two; holdFails = $true }) 'Docker is repaired even if that does not work'
         Assert-Equal 'not_needed: ' (Get-RepairRun @{ upAt = 1; linux = $two }) 'Docker answers'
         Assert-Equal 'not_needed: ' (Get-RepairRun @{ upAt = 2 }) 'Docker answers the second time'
         Assert-Equal 'not_needed: ' (Get-RepairRun @{ port = $true }) 'ADD can still be reached'
         Assert-Equal 'error: ' (Get-RepairRun @{ engine = $null }) 'docker.exe cannot be started'
+        Assert-Equal 'not_needed: ' (Get-RepairRun @{ update = $true }) 'Docker Desktop is being updated'
         $just = [DateTimeOffset]::Now.AddMinutes(-1)
         Assert-Equal 'not_needed: ' (Get-RepairRun @{ started = $just; upAt = 5 }) 'a Docker that is just starting is left alone'
         $script:DesktopExe = Join-Path $folder 'missing.exe'
         Assert-Equal 'error: ' (Get-RepairRun @{}) 'nothing is closed when Docker Desktop could not be started after it'
+        # In place of the real wait of 5 minutes: an update begins during it.
+        function Wait-Until {
+            param($Question, $Seconds)
+            $script:Fake['update'] = $true
+            return $false
+        }
+        Assert-Equal 'not_needed: ' (Get-RepairRun @{ started = $just }) 'an update that begins during the wait is seen too'
     }
     finally { [System.IO.Directory]::Delete($folder, $true) }
 }

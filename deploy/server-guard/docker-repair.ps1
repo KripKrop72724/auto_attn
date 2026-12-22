@@ -58,7 +58,9 @@ function Save-Result {
         message    = (ConvertTo-SafeText $Message 400)
         steps      = $script:Steps.ToArray()
     }
-    Save-TextFile (Join-Path $script:Folder 'repair-result.json') (ConvertTo-Json -InputObject $data -Depth 4)
+    # A result that cannot be written must not stop the repair itself.
+    try { Save-TextFile (Join-Path $script:Folder 'repair-result.json') (ConvertTo-Json -InputObject $data -Depth 4) }
+    catch { Write-Step ('The result could not be written: {0}' -f $_.Exception.GetBaseException().Message) }
 }
 
 function Get-EngineState {
@@ -82,6 +84,11 @@ function Test-AddPort {
 function Test-AddAnswer {
     $answer = Complete-HttpCheck (Start-HttpCheck $script:Config['apiHealthUrl'] 5000) 5000
     return ($answer['status'] -eq 200)
+}
+
+function Test-DockerUpdate {
+    # During an update Docker is off on purpose. Starting it then could break the installation.
+    return (@(Get-Process | Where-Object { $_.ProcessName -like 'Docker Desktop Installer*' }).Count -gt 0)
 }
 
 function Wait-Until {
@@ -132,13 +139,14 @@ function Stop-DockerProcess {
 function Start-LinuxHold {
     # A Linux system goes to sleep, with all its services, soon after the last Windows program lets
     # go of it, and often Docker Desktop is that last one. So each of them gets a small program that
-    # does nothing for an hour. By then Docker Desktop holds them again.
+    # does nothing for a day. Docker Desktop holds them again long before that, unless this repair
+    # fails, perhaps at night.
     try {
         $run = Invoke-NativeCommand $script:WslExe '--list --running --quiet' 20000
         if ($run['exitCode'] -ne 0) { Write-Step 'No other Linux system is running, or Windows did not name them.' }
         foreach ($name in @(Select-OtherLinux $run['output'])) {
             Write-Step ('Keeping the Linux system {0} awake' -f $name)
-            Start-Process -FilePath $script:WslExe -ArgumentList ('--distribution {0} --exec sleep 3600' -f $name) -WindowStyle Hidden
+            Start-Process -FilePath $script:WslExe -ArgumentList ('--distribution {0} --exec sleep 86400' -f $name) -WindowStyle Hidden
         }
         Start-Sleep -Seconds 3
     }
@@ -171,6 +179,10 @@ function Invoke-Repair {
             Save-Result 'not_needed' 'Docker finished its own start. Nothing was changed.'
             return
         }
+    }
+    if (Test-DockerUpdate) {
+        Save-Result 'not_needed' 'Docker Desktop is being updated right now, so nothing was changed.'
+        return
     }
     if (-not [System.IO.File]::Exists($script:DesktopExe)) {
         Save-Result 'error' 'The program Docker Desktop is not on this server, so nothing was changed.'
@@ -221,7 +233,7 @@ try {
     if ($file['status'] -eq 'ok') { $script:Config = (Merge-GuardConfig (ConvertFrom-JsonText $file['text']))['config'] }
     Save-Result 'running' 'Checking if Docker is really dead'
     Invoke-Repair
-    Remove-OldRepairLog
+    try { Remove-OldRepairLog } catch { Write-Step 'An old log could not be deleted.' }
 }
 catch {
     $exitCode = 1
