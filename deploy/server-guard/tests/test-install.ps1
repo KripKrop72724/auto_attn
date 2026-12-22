@@ -103,3 +103,5 @@ finally {
     }
 }
 Write-Host "$script:passed install checks passed"
+# The refused guard above left its exit code behind, and GitHub would take it for ours.
+exit 0
