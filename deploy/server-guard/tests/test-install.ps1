@@ -27,7 +27,7 @@ function Assert-Fails([scriptblock]$Action, [string]$Pattern, [string]$What) {
 }
 function Get-Rights([string]$Path, [string]$Sid) {
     $rules = [IO.Directory]::GetAccessControl($Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-    return @($rules | Where-Object { $_.IdentityReference.Value -eq $Sid })
+    $rules | Where-Object { $_.IdentityReference.Value -eq $Sid }
 }
 function Get-Task([string]$Name) { return Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue }
 
@@ -52,11 +52,11 @@ try {
     Assert-True (@((Get-Task $taskNames[1]).Triggers | Where-Object { $_ }).Count -eq 0) 'nothing but the guard starts the repair'
 
     foreach ($folder in @($bin, (Join-Path $root 'config'), (Join-Path $root 'state'), (Join-Path $root 'repair'))) {
-        foreach ($sid in $everyone) { Assert-True ((Get-Rights $folder $sid).Count -eq 0) "ordinary users have no rights on $(Split-Path $folder -Leaf) ($sid)" }
+        foreach ($sid in $everyone) { Assert-True (@(Get-Rights $folder $sid).Count -eq 0) "ordinary users have no rights on $(Split-Path $folder -Leaf) ($sid)" }
     }
     $mine = @(Get-Rights $bin $me)
     Assert-True ($mine.Count -gt 0 -and -not ($mine | Where-Object { $_.FileSystemRights -band $write })) 'the Docker user can read the scripts but not change them'
-    Assert-True ((Get-Rights (Join-Path $root 'config') $me).Count -eq 0) 'the Docker user cannot read the settings'
+    Assert-True (@(Get-Rights (Join-Path $root 'config') $me).Count -eq 0) 'the Docker user cannot read the settings'
 
     $settings = [IO.File]::ReadAllText($config) | ConvertFrom-Json
     Assert-True ($settings.dockerUser -eq $env:USERNAME -and $settings.relayUrl -eq '') 'default settings are written'

@@ -12,19 +12,11 @@ const MANIFEST = JSON.parse(read('appsscript.json'));
 const script = new vm.Script(`'use strict';\n${CODE}`, { filename: 'Code.gs', lineOffset: -1 });
 
 const SECOND = 1000, MINUTE = 60 * SECOND, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
-const DASHBOARD = 'https://attendancedevices.slichealth.com/api/public/v1/status';
-const GATEWAY = 'https://autoattn.slichealth.com/health/ready';
 const RUN_LIMIT_S = 360;
-const WHOLE = '[ADD server] The whole server looks down';
-const DOWN = '[ADD server] ADD cannot be reached from outside';
-const SILENT = '[ADD server] The guard on the server has gone silent';
-const BACK = '[ADD server] ADD is back';
-const REPORTS = '[ADD server] The guard on the server is reporting again';
+const SILENT = '[ADD server] The server has gone silent';
+const REMINDER = '[ADD server] Reminder: the server has gone silent';
+const REPORTS = '[ADD server] The server is reporting again';
 const GOOD = 'No problem found. Memory 55% used. Last good ADD backup 9 hours ago.';
-
-// The ids that the guard uses, see guard-core.ps1.
-const ABOUT_ADD = ['docker_engine', 'docker_repair', 'add_api', 'add_web', 'add_containers'];
-const NOT_ABOUT_ADD = ['memory_warn', 'memory_critical', 'disk_c', 'dialysis_task', 'dialysis_quiet', 'backup_age', 'user_session'];
 
 /** Pakistan time in, milliseconds out. */
 const at = text => Date.parse(`${text}+05:00`);
@@ -34,14 +26,11 @@ class World {
   constructor({ start = '2026-12-22T10:00:00', recipients = 'owner@example.com, helper@example.org' } = {}) {
     this.now = at(start);
     this.props = new Map(recipients === null ? [] : [['RECIPIENTS', recipients]]);
-    this.sites = { [DASHBOARD]: 'ok', [GATEWAY]: 'ok' };
     this.quota = 1e9;
     this.mailWorks = true;
     this.lock = null;
     this.triggers = [];
     this.mails = [];
-    this.fetches = [];
-    this.sleeps = [];
     this.logs = [];
     this.runs = [];
     this.faults = [];
@@ -119,10 +108,6 @@ class World {
     this.say('heartbeat', 'heartbeat', { subject: 'Server guard is working', body: GOOD, ...more });
   }
 
-  bothSites(how) {
-    this.sites = { [DASHBOARD]: how, [GATEWAY]: how };
-  }
-
   /** Emails since the last call. */
   news() {
     const fresh = this.mails.slice(this.read);
@@ -173,13 +158,6 @@ class World {
         static now() { return world.now; }
       },
       Logger: { log: text => { world.logs.push(text); } },
-      Utilities: {
-        sleep: ms => {
-          if (world.lock === run) world.faults.push('slept with the lock');
-          world.sleeps.push(ms);
-          wait(ms / SECOND);
-        }
-      },
       LockService: {
         getScriptLock: () => ({
           tryLock: service(0.05, ms => {
@@ -230,35 +208,6 @@ class World {
           world.mails.push({ ...mail, at: world.now, by: run.name });
         })
       },
-      UrlFetchApp: {
-        fetch: (url, options) => {
-          if (world.lock === run) world.faults.push('a site was asked with the lock');
-          assert.equal(options.muteHttpExceptions, true);
-          assert.equal(options.followRedirects, false);
-          assert.ok(options.timeoutSeconds > 5 && options.timeoutSeconds <= 30);
-          world.fetches.push({ url, at: world.now });
-          let how = world.sites[url];
-          assert.ok(how, `unexpected address ${url}`);
-          if (typeof how === 'function') how = how();
-          const ignored = /^hang (\d+) s$/.exec(how);      // as if Google knew no timeoutSeconds
-          const answer = (code, text) => ({ getResponseCode: () => code, getContentText: () => text });
-          const good = url === DASHBOARD ? '{"total":1,"devices":[{"name":"Swat"}]}' : '{"ok":true}';
-          if (how === 'hang' || ignored) {
-            wait(ignored ? Number(ignored[1]) : options.timeoutSeconds);
-            throw new Error(`Timeout: ${url}`);
-          }
-          switch (how) {
-            case 'ok': wait(1.2); return answer(200, good);
-            case 'slow': wait(20); return answer(200, good);
-            case 'refused': wait(0.3); throw new Error(`Address unavailable: ${url}`);
-            case 'dns': wait(0.3); throw new Error(`DNS error: ${url}`);
-            case 'certificate': wait(0.3); throw new Error(`SSL Error ${url}`);
-            case 'web page': wait(0.5); return answer(200, '<html>Sign in</html>');
-            case 'no list': wait(0.5); return answer(200, '{"detail":"none"}');
-            default: wait(0.5); return answer(how, 'error');
-          }
-        }
-      },
       ScriptApp: {
         WeekDay: { MONDAY: 'MONDAY' },
         getProjectTriggers: () => world.triggers.slice(),
@@ -301,13 +250,12 @@ test('the manifest asks for no more than it needs', () => {
   assert.equal(MANIFEST.runtimeVersion, 'V8');
   assert.deepEqual(MANIFEST.webapp, { executeAs: 'USER_DEPLOYING', access: 'ANYONE_ANONYMOUS' });
   assert.deepEqual([...MANIFEST.oauthScopes].sort(), [
-    'https://www.googleapis.com/auth/script.external_request',
     'https://www.googleapis.com/auth/script.scriptapp',
     'https://www.googleapis.com/auth/script.send_mail'
   ]);
   // Any other Google service would need another scope.
   const used = [...new Set(CODE.match(/\b[A-Z]\w*(App|Service)\b(?=\.)/g))].sort();
-  assert.deepEqual(used, ['ContentService', 'LockService', 'MailApp', 'PropertiesService', 'ScriptApp', 'UrlFetchApp']);
+  assert.deepEqual(used, ['ContentService', 'LockService', 'MailApp', 'PropertiesService', 'ScriptApp']);
 });
 
 test('the files hold no email address, web app address or syntax that Google may not know', () => {
@@ -320,6 +268,13 @@ test('the files hold no email address, web app address or syntax that Google may
   // Only these can be run from Google's editor; the others end in an underscore, which hides them.
   const open = [...CODE.matchAll(/^function (\w+)\(/gm)].map(match => match[1]).filter(name => !name.endsWith('_'));
   assert.deepEqual(open.sort(), ['doGet', 'doPost', 'setup', 'status', 'watch', 'weekly']);
+});
+
+test('the guard sends what this script expects', () => {
+  const guard = ['guard.ps1', 'guard-core.ps1'].map(name => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')).join('\n');
+  assert.match(guard, /v\s+= 1\b/);
+  for (const kind of ['heartbeat', 'alert', 'recovery', 'test']) assert.ok(guard.includes(`New-GuardMessage '${kind}'`), kind);
+  for (const id of ['docker_engine', 'docker_repair']) assert.ok(guard.includes(`'${id}'`), id);
 });
 
 // ---- Messages from the guard -------------------------------------------------------------------
@@ -428,137 +383,20 @@ scenario('without RECIPIENTS the guard keeps its message', { recipients: null },
   world.beat();
 });
 
-// ---- Looking from outside ----------------------------------------------------------------------
-
-scenario('a healthy ADD is asked once per address and nobody is told anything', world => {
-  world.live(60);
-  assert.equal(world.fetches.length, 24);
-  assert.deepEqual(world.mails, []);
-});
-
-scenario('a site that fails is asked again 15 seconds later, and that may save the run', world => {
-  let calls = 0;
-  world.sites[GATEWAY] = () => (++calls % 2 ? 'refused' : 'ok');
-  world.live(30);
-  assert.deepEqual(world.mails, []);
-  const asked = world.fetches.slice(0, 3);
-  assert.deepEqual(asked.map(fetch => fetch.url), [DASHBOARD, GATEWAY, GATEWAY]);
-  const gap = asked[2].at - asked[1].at;
-  assert.ok(gap >= 15 * SECOND && gap <= 17 * SECOND, `${gap}`);
-});
-
-scenario('one bad run is not an outage', world => {
-  world.live(5);
-  world.bothSites('refused');
-  world.live(5);
-  world.bothSites('ok');
-  world.live(5);
-  world.bothSites('refused');
-  world.live(5);
-  world.bothSites('ok');
-  world.live(30);
-  assert.deepEqual(world.mails, []);
-});
-
-scenario('an outage: one email after two bad runs, reminders after 3 hours and every 6, one when it is back', world => {
-  world.live(10);
-  world.bothSites('refused');
-  world.live(5);
-  assert.deepEqual(world.subjects(), []);
-  world.live(5);
-  const [first, ...more] = world.news();
-  assert.equal(more.length, 0);
-  assert.equal(first.subject, DOWN);
-  assert.match(first.body, /^The attendance dashboard \(ADD\) has not been reachable from outside since about 10:10 on 22 Dec 2026\./);
-  assert.match(first.body, /Dashboard \(attendancedevices\.slichealth\.com\): does not answer/);
-  assert.match(first.body, /Guard on the server: works, last report at 10:12 on 22 Dec 2026/);
-  assert.match(first.body, /The last report of the guard said: No problem found\./);
-  assert.match(first.body, /What is being done: ADD is checked again every few minutes/);
-  assert.match(first.body, /What you need to do: Ask the network team to check the internet line and the firewall now\./);
-
-  const told = first.at;
-  world.live(23 * 60 + 40);
-  const reminders = world.news();
-  assert.deepEqual(reminders.map(mail => mail.subject), Array(4).fill(`[ADD server] Reminder: ${DOWN.slice(13)}`));
-  [3, 9, 15, 21].forEach((hours, i) => {
-    const late = reminders[i].at - told - hours * HOUR;
-    assert.ok(late >= 0 && late <= 11 * MINUTE, `reminder ${i} is ${late / MINUTE} minutes late`);
-  });
-  assert.match(reminders[0].body, /^This problem is still there\. It started 3 hours \d+ minutes? ago\./);
-
-  world.bothSites('ok');
-  world.live(120);
-  const [back, ...rest] = world.news();
-  assert.equal(rest.length, 0);
-  assert.equal(back.subject, BACK);
-  assert.match(back.body, /^The attendance dashboard \(ADD\) can be reached from outside again\.\nIt could not be reached for about 23 hours 50 minutes, from 10:10 on 22 Dec 2026 to 10:00 on 23 Dec 2026\./);
-  assert.match(back.body, /\n\nNothing to do\.$/);
-});
-
-const WRONG_ANSWERS = {
-  'refused': 'does not answer',
-  'hang': 'does not answer',
-  'dns': 'its internet name was not found',
-  'certificate': 'its security certificate was refused, it may have expired',
-  302: 'answers with an error (code 302)',
-  403: 'answers with an error (code 403)',
-  503: 'answers with an error (code 503)'
-};
-for (const [how, words] of Object.entries(WRONG_ANSWERS)) {
-  for (const url of [DASHBOARD, GATEWAY]) {
-    scenario(`${new URL(url).host}, ${how}: "${words}"`, world => {
-      world.live(5);
-      world.sites[url] = Number(how) || how;
-      world.live(10);
-      const [mail, ...more] = world.news();
-      assert.equal(more.length, 0);
-      assert.equal(mail.subject, '[ADD server] Part of ADD cannot be reached from outside');
-      const lines = mail.body.split('\n').filter(line => line.startsWith('- '));
-      const bad = lines.filter(line => line.includes(new URL(url).host));
-      assert.ok(bad[0].endsWith(`: ${words}`), bad[0]);
-      assert.equal(lines.filter(line => line.endsWith(': works')).length, 1);
-      // An error page proves that the internet line works.
-      assert.equal(mail.body.includes('network team'), !words.startsWith('answers'));
-      assert.equal(mail.body.includes('check the security certificate now'), how === 'certificate');
-      world.sites[url] = 'ok';
-      world.live(10);
-      assert.deepEqual(world.subjects(), [BACK]);
-    });
-  }
-}
-
-scenario('the dashboard must give the device list, not just any page', world => {
-  world.live(5);
-  for (const how of ['web page', 'no list']) {
-    world.sites[DASHBOARD] = how;
-    world.live(10);
-    assert.match(world.news()[0].body, /answers, but without the device list/);
-    world.sites[DASHBOARD] = 'ok';
-    world.live(10);
-    assert.deepEqual(world.subjects(), [BACK]);
-  }
-});
-
-scenario('the network team is only asked when the guard finds nothing wrong on the server', world => {
-  world.live(10);
-  world.bothSites('refused');
-  world.live(5);
-  world.beat({ body: 'Problem: ADD, ADD web page. Memory 55% used.' });
-  world.live(5, { beats: false });
-  const [mail] = world.news();
-  assert.equal(mail.subject, DOWN);
-  assert.match(mail.body, /The last report of the guard said: Problem: ADD, ADD web page\./);
-  assert.match(mail.body, /What you need to do: Ask the person who looks after the server to check it now\.$/);
-  assert.doesNotMatch(mail.body, /network team/);
-});
-
-scenario('an ADD that never answered from outside may be closed to other countries', world => {
-  world.bothSites('refused');
-  world.live(10);
-  assert.match(world.news()[0].body, /has never reached ADD\. If ADD works for you, ask the network team whether the firewall blocks/);
+scenario('a repair by hand is over when Docker is back', world => {
+  world.say('alert', 'docker_repair');
+  world.pass(MINUTE);
+  world.say('recovery', 'docker_engine');
+  const entry = world.state().ids.find(x => x.id === 'docker_repair');
+  assert.ok(entry.r > entry.a);
 });
 
 // ---- The guard goes silent -----------------------------------------------------------------------
+
+scenario('a guard that reports is never news', world => {
+  world.live(24 * 60);
+  assert.deepEqual(world.mails, []);
+});
 
 scenario('a guard that never reported is not missed', world => {
   world.live(120, { beats: false });
@@ -568,235 +406,91 @@ scenario('a guard that never reported is not missed', world => {
   assert.deepEqual(world.mails.slice(1), []);
 });
 
-scenario('a silent guard: one email after 15 minutes, a reminder, one when it is back', world => {
-  world.live(30);
-  const last = world.state().sign;
-  world.live(60, { beats: false });
-  const [mail, ...more] = world.news();
-  assert.equal(more.length, 0);
-  assert.equal(mail.subject, SILENT);
-  assert.ok(mail.at - last >= 15 * MINUTE && mail.at - last <= 21 * MINUTE);
-  assert.match(mail.body, /has not reported since 10:27 on 22 Dec 2026\./);
-  assert.match(mail.body, /ADD still answers from outside, so the server is on\./);
-  world.live(180, { beats: false });
-  assert.deepEqual(world.subjects(), ['[ADD server] Reminder: The guard on the server has gone silent']);
-  world.live(30);
-  const [back, ...rest] = world.news();
-  assert.equal(rest.length, 0);
-  assert.equal(back.subject, REPORTS);
-  assert.match(back.body, /It was silent for about 4 hours 5 minutes, from 10:27 on 22 Dec 2026 to 14:32 on 22 Dec 2026\./);
+// Whatever the moment of death: heartbeats and runs fall differently every time.
+scenario('a silent server is one email, 15 to 21 minutes later, and one when it is back', () => {
+  for (const beatAt of [0.1, 1, 2.2, 3.7, 4.9]) {
+    const world = new World();
+    world.live(20, { beatAt });
+    const last = world.state().sign;
+    world.live(60, { beats: false });
+    const [mail, ...more] = world.news();
+    assert.equal(more.length, 0);
+    assert.equal(mail.subject, SILENT);
+    assert.ok(mail.at - last >= 15 * MINUTE && mail.at - last <= 21 * MINUTE, `${(mail.at - last) / MINUTE}`);
+    assert.match(mail.body, /^The guard on the server \(WIN-TEST\) normally reports every 5 minutes\. It has not reported since 10:1\d on 22 Dec 2026\./);
+    assert.match(mail.body, /The server may be off, its internet may be down, or only the guard has stopped\./);
+    assert.match(mail.body, /\n\nWhat is being done: Nothing can be repaired from outside\./);
+    assert.match(mail.body, /\n\nWhat you need to do: Open ADD now: https:\/\/attendancedevices\.slichealth\.com\n- ADD opens: .*\n- ADD does not open: .*do not restart it without asking/);
+    world.live(60, { beatAt });
+    const [back, ...rest] = world.news();
+    assert.equal(rest.length, 0);
+    assert.equal(back.subject, REPORTS);
+    assert.match(back.body, /^The guard on the server is reporting again\.\nIt was silent for about 1 hour \d+ minutes?, from 10:1\d on 22 Dec 2026 to about 11:2\d on 22 Dec 2026\./);
+    assert.ok(back.body.includes(`\n\nThe last report of the guard said: ${GOOD}\n\n`));
+    assert.match(back.body, /\n\nNothing to do\. If something is still wrong, the guard sends you a separate email\.$/);
+    assert.deepEqual(world.faults, []);
+  }
 });
 
-scenario('an alert is a sign of life too', world => {
+scenario('two missed reports are not an outage', world => {
+  for (let i = 0; i < 20; i++) {
+    world.live(10, { beatAt: 0.1 });
+    world.pass(4 * MINUTE);
+  }
+  assert.deepEqual(world.mails, []);
+});
+
+scenario('reminders come after 3 hours and then every 6 hours, however long it takes', world => {
+  world.live(10);
+  world.live(27 * 60, { beats: false });
+  const [first, ...reminders] = world.news();
+  assert.equal(first.subject, SILENT);
+  assert.deepEqual(reminders.map(mail => mail.subject), Array(4).fill(REMINDER));
+  [3, 9, 15, 21].forEach((hours, i) => {
+    const late = reminders[i].at - first.at - hours * HOUR;
+    assert.ok(late >= 0 && late <= 21 * MINUTE, `reminder ${i} is ${late / MINUTE} minutes late`);
+  });
+  assert.match(reminders[0].body, /^This problem is still there\. It started 3 hours \d+ minutes? ago\.\n\nThe guard on the server/);
+  world.live(10);
+  assert.deepEqual(world.subjects(), [REPORTS]);
+  world.live(12 * 60);
+  assert.deepEqual(world.subjects(), [], 'no reminder after it is over');
+  world.live(40, { beats: false });
+  assert.deepEqual(world.subjects(), [SILENT], 'the next silence is told again');
+});
+
+scenario('an alert is a sign of life too, a test message is not', world => {
   world.beat();
   for (let i = 0; i < 6; i++) {
     world.live(10, { beats: false });
     world.say('alert', `disk_${i}`);
   }
   assert.ok(world.mails.every(mail => mail.by === 'doPost'));
-});
-
-// Whatever the moment of death: heartbeats, runs and tries fall differently every time.
-for (const how of ['hang', 'refused', 502]) {
-  scenario(`a dead server (${how}) is one email that says so, not two`, () => {
-    for (let second = 0; second < 300; second += 7) {
-      for (const beatAt of [0.1, 2.2, 4.9]) {
-        const world = new World();
-        world.live(20, { beatAt });
-        const death = world.now + second * SECOND;
-        world.sites = Object.fromEntries([DASHBOARD, GATEWAY].map(url => [url, () => (world.now < death ? 'ok' : how)]));
-        const start = world.now;
-        for (let m = 0; m < 90; m += 5) {
-          world.events.push({ at: start + m * MINUTE, act: () => world.run('watch') });
-          world.events.push({ at: start + (m + beatAt) * MINUTE, act: () => { if (world.now < death) world.beat(); } });
-        }
-        world.pass(90 * MINUTE);
-        const [mail, ...more] = world.news();
-        const moment = `died after ${second} s, heartbeat at ${beatAt}`;
-        assert.equal(more.length, 0, moment);
-        assert.equal(mail.subject, WHOLE, moment);
-        assert.ok(mail.at - death <= 21 * MINUTE, `${moment}: told after ${(mail.at - death) / MINUTE} minutes`);
-        assert.match(mail.body, /^Nothing on the server has answered since about /);
-        assert.match(mail.body, /The server may be off or its internet may be down\./);
-        assert.match(mail.body, /check now that the server \(WIN-TEST\) is on and that its internet works\./);
-
-        world.bothSites('ok');
-        world.live(60, { beatAt });
-        assert.deepEqual(world.subjects(), [BACK], moment);
-        assert.deepEqual(world.faults, []);
-      }
-    }
-  });
-}
-
-scenario('the server comes back in two steps', world => {
-  world.live(10);
-  world.bothSites('hang');
-  world.live(40, { beats: false });
-  assert.deepEqual(world.subjects(), [WHOLE]);
-  world.live(60);
-  assert.deepEqual(world.subjects(), [], 'the guard is back but ADD is not: no news yet');
-  world.bothSites('ok');
-  world.live(60);
-  const [back, ...more] = world.news();
-  assert.equal(more.length, 0);
-  assert.equal(back.subject, BACK);
-  assert.match(back.body, /Guard on the server: works/);
-});
-
-scenario('ADD comes back but the guard does not', world => {
-  world.live(10);
-  world.bothSites('refused');
-  world.live(40, { beats: false });
-  assert.deepEqual(world.subjects(), [WHOLE]);
-  world.bothSites('ok');
-  world.live(15, { beats: false });
-  assert.deepEqual(world.subjects(), ['[ADD server] ADD is back, but the guard on the server is silent']);
-  world.live(180, { beats: false });
-  assert.deepEqual(world.subjects(), ['[ADD server] Reminder: The guard on the server has gone silent']);
-  world.live(10);
-  assert.deepEqual(world.subjects(), [REPORTS]);
-});
-
-scenario('first ADD goes down, much later the guard goes silent too', world => {
-  world.live(10);
-  world.bothSites('refused');
-  world.live(40);
-  assert.deepEqual(world.subjects(), [DOWN]);
-  world.live(40, { beats: false });
-  assert.deepEqual(world.subjects(), [WHOLE]);
-});
-
-scenario('first the guard goes silent, much later ADD goes down too', world => {
-  world.live(10);
-  world.live(40, { beats: false });
-  assert.deepEqual(world.subjects(), [SILENT]);
-  world.bothSites('refused');
-  world.live(20, { beats: false });
-  assert.deepEqual(world.subjects(), [WHOLE]);
-});
-
-scenario('an outage that ends before its cause was clear is still told, once', world => {
-  world.live(20, { beatAt: 0.1 });
-  world.bothSites('refused');
-  world.live(10, { beats: false });
-  assert.deepEqual(world.subjects(), []);
-  world.bothSites('ok');
-  world.live(60);
-  const [mail, ...more] = world.news();
-  assert.equal(more.length, 0);
-  assert.equal(mail.subject, BACK);
-  assert.match(mail.body, /It could not be reached for about 10 minutes, from /);
-});
-
-// ---- The guard has reported it already -----------------------------------------------------------
-
-test('the guard sends what the relay expects', () => {
-  const guard = ['guard.ps1', 'guard-core.ps1'].map(name => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')).join('\n');
-  for (const id of [...ABOUT_ADD, ...NOT_ABOUT_ADD.filter(name => !name.startsWith('disk_'))]) {
-    assert.ok(guard.includes(`'${id}'`), `the guard knows no ${id}`);
+  world.news();
+  for (let i = 0; i < 6; i++) {
+    world.live(5, { beats: false });
+    world.say('test', `t${i}`);
   }
-  assert.ok(guard.includes("'disk_' + "));
-  assert.match(guard, /v\s+= 1\b/);
-  for (const kind of ['heartbeat', 'alert', 'recovery', 'test']) assert.ok(guard.includes(`New-GuardMessage '${kind}'`), kind);
-  // The advice in the emails depends on these words of the heartbeat.
-  assert.ok(guard.includes("'Problem: {0}.'") && guard.includes("'No problem found.'"));
+  assert.ok(world.subjects().includes(SILENT));
 });
 
-for (const id of ABOUT_ADD) {
-  scenario(`no second email for what the guard reported as ${id}`, world => {
-    world.live(10);
-    world.say('alert', id);
-    world.news();
-    world.bothSites('refused');
-    world.live(20);
-    assert.deepEqual(world.subjects(), []);
-    // The alert that a person must repair Docker ends with the good news about Docker.
-    world.say('recovery', id === 'docker_repair' ? 'docker_engine' : id);
-    world.news();
-    world.live(5);
-    world.bothSites('ok');
-    world.live(60);
-    assert.deepEqual(world.subjects(), [], 'ADD needs a few minutes to start after the repair');
-    // That is over now, so the next outage is a new one.
-    world.bothSites('refused');
-    world.live(10);
-    assert.deepEqual(world.subjects(), [DOWN]);
-  });
-}
-
-for (const id of NOT_ABOUT_ADD) {
-  scenario(`an alert about ${id} does not hide that ADD is down`, world => {
-    world.live(10);
-    world.say('alert', id);
-    world.news();
-    world.bothSites('refused');
-    world.live(10);
-    assert.deepEqual(world.subjects(), [DOWN]);
-  });
-}
-
-scenario('when the repair does not help, the outage is told 30 minutes after the guard did', world => {
+scenario('what the first version of this script stored does no harm', world => {
   world.live(10);
-  world.say('alert', 'docker_engine');
-  const reported = world.now;
-  world.news();
-  world.bothSites('refused');
+  const old = {
+    ...world.state(), site: { at: 5, okAt: 0, bad: 7, since: 5, sure: 6, told: 0, back: 0, why: { dashboard: 'does not answer' } },
+    quiet: { told: 0, from: 0 }, mail: { at: 0, n: 0 }, run: 5, time: { left: 400, at: 5 }
+  };
+  world.props.set('STATE', JSON.stringify(old));
   world.live(60);
-  const [mail, ...more] = world.news();
-  assert.equal(more.length, 0);
-  assert.equal(mail.subject, DOWN);
-  assert.ok(mail.at - reported > 30 * MINUTE && mail.at - reported <= 36 * MINUTE);
-  assert.match(mail.body, /What is being done: The guard on the server reported a problem at 10:10 on 22 Dec 2026 and repairs what it can\./);
-  assert.match(mail.body, /What you need to do: Ask the person who looks after the server to check it now\./);
-  // The guard sends reminders of its own: no double ones.
-  world.live(5 * 60 / 2);
-  world.say('alert', 'docker_engine');
-  world.news();
-  world.live(180);
-  assert.deepEqual(world.subjects(), []);
-});
-
-scenario('what the guard calls repaired but nobody can reach is told 10 minutes later', world => {
-  world.live(10);
-  world.say('alert', 'docker_engine');
-  world.bothSites('refused');
-  world.live(10);
-  world.say('recovery', 'docker_engine', { subject: 'Docker is running again, ADD is still starting' });
-  const repaired = world.now;
-  world.news();
-  world.live(30);
-  const [mail, ...more] = world.news();
-  assert.equal(more.length, 0);
-  assert.equal(mail.subject, DOWN);
-  assert.ok(mail.at - repaired >= 10 * MINUTE && mail.at - repaired <= 16 * MINUTE);
-  assert.doesNotMatch(mail.body, /reported a problem/);
-});
-
-scenario('an alert that the guard forgot is over when it is not repeated', world => {
-  world.live(10);
-  world.say('alert', 'add_api');
-  world.live(8 * 60);
-  world.news();
-  world.bothSites('refused');
-  world.live(10);
-  const [mail] = world.news();
-  assert.equal(mail.subject, DOWN);
-  assert.doesNotMatch(mail.body, /reported a problem/);
-});
-
-scenario('the guard reports a problem and then the whole server dies', world => {
-  world.live(10);
-  world.say('alert', 'docker_engine');
-  world.news();
-  world.bothSites('hang');
-  world.live(60, { beats: false });
-  assert.deepEqual(world.subjects(), [WHOLE]);
+  assert.deepEqual(world.mails, []);
+  for (const name of ['site', 'mail', 'run', 'time']) assert.ok(!(name in world.state()), name);
+  world.live(4 * 60, { beats: false });
+  assert.deepEqual(world.subjects(), [SILENT, REMINDER]);
 });
 
 // ---- Limits --------------------------------------------------------------------------------------
 
-scenario('40 emails a day per recipient count, but the first about a new outage always goes out', world => {
+scenario('40 emails a day per recipient count, but the first about a new problem always goes out', world => {
   world.say('alert', 'memory_warn');
   for (let i = 0; i < 30; i++) {
     world.pass(MINUTE);
@@ -806,11 +500,10 @@ scenario('40 emails a day per recipient count, but the first about a new outage 
   assert.equal(world.state().held.length, 11);
 
   world.say('alert', 'dialysis_task');
-  assert.deepEqual(world.subjects(), ['[ADD server] dialysis_task alert'], 'a new outage from the guard');
-  world.bothSites('refused');
-  world.live(10);
-  assert.deepEqual(world.subjects(), [DOWN], 'a new outage seen from outside');
-  world.bothSites('ok');
+  assert.deepEqual(world.subjects(), ['[ADD server] dialysis_task alert'], 'a new problem on the server');
+  world.beat();
+  world.live(25, { beats: false });
+  assert.deepEqual(world.subjects(), [SILENT], 'the silence of the server');
   world.say('recovery', 'dialysis_task');
   world.live(10);
   assert.deepEqual(world.subjects(), [], 'the rest waits');
@@ -819,42 +512,37 @@ scenario('40 emails a day per recipient count, but the first about a new outage 
   world.live(190);
   world.say('recovery', 'dialysis_task');
   world.say('alert', 'dialysis_task');
-  assert.deepEqual(world.subjects(), ['[ADD server] dialysis_task alert'], 'after 3 hours it is a new outage');
+  assert.deepEqual(world.subjects(), ['[ADD server] dialysis_task alert'], 'after 3 hours it is a new problem');
 
   world.live(12 * 60);
   const late = world.news();
   assert.equal(late.length, 1, 'one email the next day, not a second flood');
   assert.ok(late[0].at >= at('2026-12-23T00:00:00') && late[0].at < at('2026-12-23T00:10:00'));
   assert.equal(late[0].subject, '[ADD server] 15 earlier messages, sent late');
-  for (const text of ['Memory again 19', 'Memory again 29', 'dialysis_task recovery', 'ADD is back']) {
+  for (const text of ['Memory again 19', 'Memory again 29', 'dialysis_task recovery', 'The server is reporting again']) {
     assert.ok(late[0].body.includes(text), text);
   }
   assert.ok(![...world.props.keys()].some(key => key.startsWith('HELD_')));
 });
 
-scenario('an outage that comes and goes all day cannot use up what Google allows', world => {
-  const start = world.now;
+scenario('a server that comes and goes all day cannot use up what Google allows', world => {
   world.quota = 100;
-  for (let i = 0; i < 40; i++) {
-    world.bothSites('refused');
-    world.live(10);
-    world.bothSites('ok');
+  world.live(10);
+  for (let i = 0; i < 25; i++) {
+    world.live(25, { beats: false });
     world.live(10);
   }
-  assert.ok(world.now - start < 14 * HOUR);
-  const people = 2 * world.news().length;
+  const people = 2 * world.news().filter(mail => mail.at < at('2026-12-23T00:00:00')).length;
   assert.ok(people >= 40 && people <= 50, `${people} emails`);
-  world.say('alert', 'dialysis_task');
-  assert.equal(world.subjects().length, 1);
 });
 
 scenario('a reminder that may not go out today comes tomorrow with fresh facts', world => {
   for (let i = 0; i < 25; i++) world.say('alert', 'memory_warn', { time: iso(world.now + i * SECOND) });
-  world.bothSites('refused');
-  world.live(13 * 60);
+  world.beat();
+  world.live(13 * 60, { beats: false });
   world.news();
-  world.live(70);
-  const reminder = world.news().find(mail => mail.subject.includes('Reminder'));
+  world.live(70, { beats: false });
+  const reminder = world.news().find(mail => mail.subject === REMINDER);
   assert.ok(reminder.at >= at('2026-12-23T00:00:00') && reminder.at < at('2026-12-23T00:20:00'));
   assert.match(reminder.body, /^This problem is still there\. It started 14 hours( \d+ minutes?)? ago\./);
 });
@@ -878,15 +566,14 @@ for (const trouble of ['Google allows no more', 'the mail service fails']) {
     assert.match(mail.body, /^This email is late\. It was written at 10:10 on 22 Dec 2026, when .*\n\nDocker stopped at 10:09\./);
 
     broken(true);
-    world.bothSites('refused');
-    world.live(60);
-    world.bothSites('ok');
+    world.live(60, { beats: false });
     world.live(20);
     broken(false);
     world.live(10);
     const [both, ...others] = world.news();
     assert.equal(others.length, 0);
-    assert.ok(both.body.indexOf('ADD cannot be reached') < both.body.indexOf('ADD is back'));
+    assert.ok(both.body.indexOf('has gone silent') >= 0);
+    assert.ok(both.body.indexOf('has gone silent') < both.body.indexOf('is reporting again'));
   });
 }
 
@@ -924,115 +611,26 @@ scenario('the biggest messages fit into what Google stores', world => {
 });
 
 scenario('damaged storage does not stop the watch', world => {
-  world.props.set('STATE', '{"site":');
+  world.props.set('STATE', '{"beat":');
   world.props.set('SEEN', 'x');
   world.live(10);
   world.say('alert', 'memory_warn');
   assert.equal(world.mails.length, 1);
 });
 
-// ---- Run time ------------------------------------------------------------------------------------
-
-const DAYS = {
-  'a normal day': ['ok', 35],
-  'both sites hang': ['hang', 60],
-  'both hang and Google gives up after a minute': ['hang 60 s', 60],
-  'both hang until Google stops the run': ['hang 400 s', 60],
-  'both are very slow but work': ['slow', 60]
-};
-for (const [name, [how, limit]] of Object.entries(DAYS)) {
-  scenario(`run time in 24 hours: ${name}`, world => {
-    world.live(60);
-    const start = world.now;
-    world.news();
-    world.bothSites(how);
-    world.live(24 * 60);
-    const minutes = world.triggerMinutes(start);
-    assert.ok(minutes < limit, `${minutes.toFixed(1)} minutes`);
-    const subjects = world.subjects();
-    if (how === 'ok' || how === 'slow') {
-      assert.deepEqual(subjects, []);
-    } else {
-      assert.equal(subjects[0], DOWN);
-      assert.equal(subjects.length, 5, 'the first and 4 reminders');
-    }
-    world.bothSites('ok');
-    world.live(8 * 60);
-    assert.deepEqual(world.subjects(), how === 'ok' || how === 'slow' ? [] : [BACK]);
-  });
-}
-
-scenario('run time in 24 hours: hanging that comes and goes', world => {
-  let n = 0;
-  world.sites[DASHBOARD] = world.sites[GATEWAY] = () => (Math.floor(n++ / 9) % 2 ? 'ok' : 'hang');
+scenario('a normal day uses little of the run time that Google allows', world => {
   world.live(24 * 60);
-  assert.ok(world.triggerMinutes() < 60, `${world.triggerMinutes().toFixed(1)} minutes`);
+  assert.ok(world.triggerMinutes() < 15, `${world.triggerMinutes().toFixed(1)} minutes`);
 });
 
-scenario('during a known outage a site is tried once, and a hanging one is enough', world => {
-  world.live(10);
-  world.bothSites('hang');
-  world.live(10);
-  world.fetches = [];
-  world.live(10);
-  assert.equal(world.fetches.length, 2, 'one try in each of two runs');
-  world.bothSites('refused');
-  world.fetches = [];
-  world.live(10);
-  assert.equal(world.fetches.length, 4, 'quick answers cost nothing, so both are asked');
-});
-
-scenario('a run that Google cut off is a bad run', world => {
-  world.live(10);
-  world.bothSites('hang 400 s');
-  world.run('watch');
-  assert.equal(world.runs.at(-1).killed, true);
-  assert.equal(world.state().site.bad, 0, 'nobody could count it yet');
-  world.bothSites('refused');
-  world.run('watch');
-  assert.equal(world.state().site.bad, 2, 'the lost run and this one');
-  world.live(10);
-  assert.deepEqual(world.subjects(), [DOWN]);
-});
-
-scenario('a very slow run that ends after the next one began is counted once', world => {
-  world.live(6 * 60);
-  world.bothSites('hang 80 s');
-  let outer = true;
-  world.events.push({ at: world.now + 5 * MINUTE, act: () => { outer = false; world.bothSites('refused'); world.run('watch'); } });
-  world.run('watch');
-  assert.equal(outer, false);
-  assert.deepEqual(world.runs.slice(-2).map(run => run.killed), [false, false]);
-  assert.equal(world.state().site.bad, 2, 'one for each run');
-  assert.equal(world.state().run, 0);
-});
-
-scenario('two runs at the same time do not disturb each other', world => {
-  world.live(5);
-  world.sites[DASHBOARD] = 'slow';
-  let inside = 0;
-  world.events.push({ at: world.now + 5 * SECOND, act: () => { inside = world.fetches.length; world.run('watch'); } });
-  world.run('watch');
-  assert.equal(inside, 3);
-  assert.equal(world.fetches.length, 4, 'the second run asked nothing');
-  assert.equal(world.state().run, 0);
-});
-
-scenario('messages from the guard get through while the sites are being asked', world => {
-  world.live(5);
-  world.bothSites('hang');
-  const replies = [];
-  for (const second of [5, 20, 60, 90]) {
-    world.events.push({
-      at: world.now + second * SECOND,
-      act: () => replies.push(world.post(world.message(second === 60 ? 'alert' : 'heartbeat', 'memory_warn')))
-    });
-  }
-  world.run('watch');
-  assert.deepEqual(replies, Array(4).fill({ ok: true }));
-  assert.equal(world.mails.length, 1);
-  assert.equal(world.state().ids.length, 1, 'the watch did not overwrite what came in');
-  assert.equal(world.state().site.bad, 1);
+scenario('when another run holds the lock, nothing is claimed to be done', world => {
+  world.live(30);
+  world.lock = { name: 'another run' };
+  assert.throws(() => world.run('watch'), /nothing was checked this time/);
+  assert.throws(() => world.run('weekly'), /the weekly email was not sent/);
+  assert.throws(() => world.run('setup'), /the test email was not sent: other runs were busy/);
+  world.lock = null;
+  assert.deepEqual(world.mails, []);
 });
 
 // ---- Set-up, weekly email, status ----------------------------------------------------------------
@@ -1049,17 +647,10 @@ scenario('setup makes the two triggers and sends a test email, however often it 
     const [mail, ...more] = world.news();
     assert.equal(more.length, 0);
     assert.equal(mail.subject, '[ADD server] Test: alert emails work');
-    assert.match(mail.body, /Dashboard .*: works\n.*: works\n- Guard on the server: has never reported/);
-    assert.doesNotMatch(mail.body, /firewall/);
+    assert.match(mail.body, /\n\nGuard on the server: has never reported\.\n\n/);
   }
   assert.match(world.logs.join('\n'), /Test email sent to 2 address\(es\)\. Set-up is complete\./);
   assert.doesNotMatch(world.logs.join('\n'), /@/);
-});
-
-scenario('setup tells when Google cannot reach ADD', world => {
-  world.bothSites('refused');
-  world.run('setup');
-  assert.match(world.mails[0].body, /has never reached ADD\. If ADD works for you, ask the network team/);
 });
 
 scenario('setup stops with a clear message before it changes anything', { recipients: null }, world => {
@@ -1085,38 +676,23 @@ scenario('a typing mistake in RECIPIENTS does not stop the others', { recipients
   assert.equal(world.mails[0].to, 'owner@example.com,helper@example.org');
 });
 
-scenario('the weekly email says that everything is being watched', { start: '2026-12-14T09:00:00' }, world => {
+scenario('the weekly email says that the server is being watched', { start: '2026-12-14T09:00:00' }, world => {
   world.live(10);
   world.say('alert', 'memory_warn');
   world.live(5 * 24 * 60);
   world.say('alert', 'disk_c');
   world.say('recovery', 'disk_c');
-  world.bothSites('refused');
-  world.live(20);
-  world.bothSites('ok');
+  world.live(30, { beats: false });
   while (world.now < at('2026-12-21T09:15:00')) world.live(60);
   world.news();
   world.run('weekly');
   const [mail, ...more] = world.news();
   assert.equal(more.length, 0);
-  assert.equal(mail.subject, '[ADD server] Weekly check: everything is being watched');
-  assert.match(mail.body, /Guard on the server: works, last report at 09:\d\d on 21 Dec 2026/);
+  assert.equal(mail.subject, '[ADD server] Weekly check: the server is being watched');
+  assert.match(mail.body, /Guard on the server: works, last report at 09:\d\d on 21 Dec 2026\./);
   assert.ok(mail.body.includes(`\n\nThe last report of the guard said: ${GOOD}\n\n`));
-  assert.match(mail.body, /Alert emails in the last 7 days: 2\./, 'the disk and ADD, not the memory alert before');
+  assert.match(mail.body, /Alert emails in the last 7 days: 2\./, 'the disk and the silence, not the memory alert before');
   assert.match(mail.body, /\n\nNothing to do\.$/);
-});
-
-scenario('during an outage the weekly email points to the email about it', world => {
-  world.live(10);
-  world.bothSites('refused');
-  world.live(10);
-  world.news();
-  world.run('weekly');
-  const [mail] = world.news();
-  assert.equal(mail.subject, '[ADD server] Weekly check: everything is being watched, and ADD is down now');
-  assert.match(mail.body, /^Everything is being watched\.\nADD cannot be reached from outside right now\. You get a separate email/);
-  assert.match(mail.body, /What you need to do: Follow the separate email about ADD\.$/);
-  assert.doesNotMatch(mail.body, /Nothing to do/);
 });
 
 scenario('the weekly email does not claim what is not true', world => {
@@ -1124,19 +700,15 @@ scenario('the weekly email does not claim what is not true', world => {
     world.news();
     world.run('weekly');
     const [mail] = world.news();
-    assert.equal(mail.subject, '[ADD server] Weekly check: NOT everything is being watched');
-    assert.match(mail.body, /What you need to do: Ask the person who looks after the server/);
+    assert.equal(mail.subject, '[ADD server] Weekly check: the server is NOT being watched');
+    assert.match(mail.body, /What you need to do: Ask the person who looks after the server to check this today\.$/);
+    assert.doesNotMatch(mail.body, /Nothing to do/);
     return mail.body;
   };
-  assert.match(weekly(), /The guard on the server has never reported\. ADD has not been checked from outside yet\./);
+  assert.match(weekly(), /^The server is not being watched\. The guard on the server has never reported\./);
   world.live(30);
   world.live(30, { beats: false });
-  assert.match(weekly(), /The guard on the server has gone silent\./);
-  for (let i = 0; i < 20; i++) {
-    world.beat();
-    world.pass(5 * MINUTE);
-  }
-  assert.match(weekly(), /The check from outside has stopped\. It last ran at 10:55 on 22 Dec 2026\./);
+  assert.match(weekly(), /^The server is not being watched\. The guard on the server has gone silent\./);
 });
 
 scenario('status only logs', world => {
@@ -1165,24 +737,20 @@ const written = mail => {
   return late ? moment(late[1]) : mail.at;
 };
 
-test('after any week, people know the truth', () => {
-  for (let seed = 1; seed <= 60; seed++) {
+for (const part of [1, 2, 3, 4]) test(`after any week, people know the truth, part ${part} of 4`, () => {
+  for (let seed = part; seed <= 40; seed += 4) {
     let x = seed * 2654435761 >>> 0;
     const random = n => { x = (x * 1664525 + 1013904223) >>> 0; return Math.floor(x / 2 ** 32 * n); };
     const pick = list => list[random(list.length)];
     const world = new World();
     world.live(30);
     for (let i = 0; i < 60; i++) {
-      world.sites[DASHBOARD] = pick(['ok', 'ok', 'ok', 'hang', 'refused', 503, 'hang 400 s']);
-      world.sites[GATEWAY] = random(3) ? world.sites[DASHBOARD] : pick(['ok', 'refused', 'slow']);
       world.mailWorks = random(8) > 0;
       if (!random(3)) world.say(pick(['alert', 'recovery', 'alert', 'test']), pick(['docker_engine', 'memory_warn', 'add_api']));
       world.live(5 * (1 + random(20)), { beats: random(3) > 0, beatAt: 0.2 + random(45) / 10 });
     }
     world.mailWorks = true;
-    const calm = seed % 2;
-    world.bothSites(calm ? 'ok' : 'refused');
-    if (!calm) for (const id of ['docker_engine', 'add_api']) world.say('recovery', id);
+    const calm = Math.ceil(seed / 4) % 2;
     world.live(26 * 60, { beats: Boolean(calm) });
 
     // Late emails hold several messages; put everything back in the order in which it was written.
@@ -1193,18 +761,17 @@ test('after any week, people know the truth', () => {
       })
       : [{ at: written(mail), subject: mail.subject.replace('[ADD server] ', '') }]))
       .sort((a, b) => a.at - b.at).map(mail => mail.subject)
-      .filter(subject => /ADD is back|cannot be reached|whole server|gone silent|reporting again/.test(subject));
-    const last = told.at(-1) || 'ADD is back';
-    if (calm) assert.match(last, /ADD is back$|reporting again/, `seed ${seed}`);
-    else assert.match(last, /The whole server looks down/, `seed ${seed}`);
+      .filter(subject => /gone silent|reporting again/.test(subject));
+    assert.match(told.at(-1) || 'reporting again', calm ? /reporting again/ : /gone silent/, `seed ${seed}`);
+
+    // Good and bad news take turns: nobody hears "silent" twice, or "back" without "silent" before.
+    const turns = told.filter(subject => !subject.startsWith('Reminder'));
+    turns.forEach((subject, i) => assert.match(subject, i % 2 ? /reporting again/ : /gone silent/, `seed ${seed}: ${turns.join(' | ')}`));
 
     assert.deepEqual(world.faults, [], `seed ${seed}`);
     for (let day = at('2026-12-22T00:00:00'); day < world.now; day += DAY) {
       const people = 2 * world.mails.filter(mail => mail.at >= day && mail.at < day + DAY).length;
       assert.ok(people <= 100, `seed ${seed}: ${people} emails in one day`);
-      const minutes = world.runs.filter(run => run.name === 'watch' && run.start >= day && run.start < day + DAY)
-        .reduce((sum, run) => sum + run.seconds + 1, 0) / 60;
-      assert.ok(minutes < 65, `seed ${seed}: ${minutes.toFixed(1)} minutes of run time in one day`);
     }
   }
 });

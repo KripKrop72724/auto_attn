@@ -105,6 +105,8 @@ function New-DefaultConfig {
         composeProject       = 'attendance-device-dashboard'
         apiHealthUrl         = 'http://127.0.0.1:8096/health/ready'
         webHealthUrl         = 'http://127.0.0.1:8095/health/ui'
+        boxStatusUrl         = 'http://127.0.0.1:8095/api/public/v1/status'
+        boxMinPercent        = 15
         dockerUser           = 'Asad.ullah'
         repairTaskName       = $RepairTask
         autoRepair           = $true
@@ -123,6 +125,7 @@ function New-DefaultConfig {
             keepLocal             = 7
             keepOffsite           = 14
             maxAgeHours           = 27
+            maxOffsiteAgeHours    = 51
             offsiteDir            = ''
             offsiteCredentialFile = ''
         }

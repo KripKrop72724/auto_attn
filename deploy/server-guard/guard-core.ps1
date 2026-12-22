@@ -185,6 +185,8 @@ function Get-DefaultConfig {
         composeProject        = 'attendance-device-dashboard'
         apiHealthUrl          = 'http://127.0.0.1:8096/health/ready'
         webHealthUrl          = 'http://127.0.0.1:8095/health/ui'
+        boxStatusUrl          = 'http://127.0.0.1:8095/api/public/v1/status'
+        boxMinPercent         = 15
         dockerUser            = 'Asad.ullah'
         repairTaskName        = 'StateLife Docker Repair'
         autoRepair            = $true
@@ -198,7 +200,7 @@ function Get-DefaultConfig {
             heartbeatFiles  = @('run.log', 'live.out', 'report.csv', 'results.jsonl')
             maxQuietMinutes = 45
         }
-        backup                = @{ maxAgeHours = 27 }
+        backup                = @{ maxAgeHours = 27; offsiteDir = ''; maxOffsiteAgeHours = 51 }
     }
 }
 
@@ -219,6 +221,7 @@ function Merge-GuardConfig {
         composeProject = '^[a-z0-9][a-z0-9_-]*$'
         apiHealthUrl   = '^https?://\S+$'
         webHealthUrl   = '^https?://\S+$'
+        boxStatusUrl   = '^https?://\S+$'
         dockerUser     = '^[^\\/"]+$'
         repairTaskName = '^[^"]+$'
     }
@@ -233,6 +236,11 @@ function Merge-GuardConfig {
         if (-not $Data.Contains($name)) { continue }
         $number = ConvertTo-Number $Data[$name] 1 100
         if ($null -ne $number) { $config[$name] = $number } else { [void]$wrong.Add($name) }
+    }
+
+    if ($Data.Contains('boxMinPercent')) {
+        $number = ConvertTo-Number $Data['boxMinPercent'] 0 100
+        if ($null -ne $number) { $config['boxMinPercent'] = $number } else { [void]$wrong.Add('boxMinPercent') }
     }
 
     if ($Data.Contains('autoRepair')) {
@@ -284,10 +292,17 @@ function Merge-GuardConfig {
     if ($Data.Contains('backup')) {
         $section = $Data['backup']
         if ($section -isnot [System.Collections.IDictionary]) { [void]$wrong.Add('backup') }
-        elseif ($section.Contains('maxAgeHours')) {
-            $number = ConvertTo-Number $section['maxAgeHours'] 1 1000
-            if ($null -ne $number) { $config['backup']['maxAgeHours'] = $number }
-            else { [void]$wrong.Add('backup.maxAgeHours') }
+        else {
+            foreach ($name in @('maxAgeHours', 'maxOffsiteAgeHours')) {
+                if (-not $section.Contains($name)) { continue }
+                $number = ConvertTo-Number $section[$name] 1 1000
+                if ($null -ne $number) { $config['backup'][$name] = $number }
+                else { [void]$wrong.Add('backup.' + $name) }
+            }
+            if ($section.Contains('offsiteDir')) {
+                if ($section['offsiteDir'] -is [string]) { $config['backup']['offsiteDir'] = $section['offsiteDir'].Trim() }
+                else { [void]$wrong.Add('backup.offsiteDir') }
+            }
         }
     }
 
@@ -347,11 +362,13 @@ function Get-CheckName {
         add_api         = 'ADD'
         add_web         = 'ADD web page'
         add_containers  = 'parts of ADD'
+        boxes_online    = 'connection of the attendance boxes'
         memory_warn     = 'memory'
-        memory_critical = 'memory almost full'
+        memory_critical = 'memory'
         dialysis_task   = 'dialysis job'
         dialysis_quiet  = 'dialysis activity'
         backup_age      = 'ADD backup'
+        backup_offsite  = 'second copy of the ADD backup'
         user_session    = 'sign-in of the Docker user'
     }
     if ($names.ContainsKey($Id)) { return $names[$Id] }
@@ -381,6 +398,26 @@ function Get-WebCheck {
     if ($Answer['status'] -lt 0) { return (New-Check $Id $null ('could not be asked: {0}' -f $problem)) }
     if ($Answer['status'] -eq 0) { return (New-Check $Id $false ('no answer: {0}' -f $problem)) }
     return (New-Check $Id ($Answer['status'] -eq 200) ('HTTP {0}' -f $Answer['status']))
+}
+
+function Get-BoxCheck {
+    # The attendance boxes are all over the country, so they show whether ADD can be reached from
+    # outside: the internet line, the firewall, the internet name and the certificate. The server
+    # cannot open its own public address. Answer: the device list of ADD from Complete-HttpCheck.
+    [CmdletBinding()]
+    param([hashtable]$Answer, [double]$MinPercent)
+    if ($Answer['status'] -ne 200) { return (New-Check 'boxes_online' $null 'ADD did not give the list of its devices') }
+    $total = 0
+    $away = 0
+    foreach ($device in @(Get-Field (ConvertFrom-JsonText $Answer['text']) 'devices')) {
+        if ($device -isnot [System.Collections.IDictionary]) { continue }
+        $total = $total + 1
+        if ((Get-Field $device 'reason_code' '') -eq 'no_internet') { $away = $away + 1 }
+    }
+    if ($total -lt 10) { return (New-Check 'boxes_online' $null ('the list has only {0} devices' -f $total)) }
+    $connected = $total - $away
+    $detail = '{0} of {1} boxes connected' -f $connected, $total
+    return (New-Check 'boxes_online' (($connected * 100) -ge ($total * $MinPercent)) $detail @{ connected = $connected; total = $total })
 }
 
 function Get-TaskCheck {
@@ -443,32 +480,41 @@ function Get-QuietCheck {
 function Get-BackupCheck {
     # Status: content of backup-status.json, $null when the file is missing or broken.
     # Unreadable: the file is there but was locked, so nothing is known this time.
+    # Id: backup_age for the backup itself, backup_offsite for its copy on the second computer.
     [CmdletBinding()]
-    param([hashtable]$Status, [bool]$Unreadable, $InstalledAt, [double]$MaxAgeHours, [DateTimeOffset]$Now)
-    if ($Unreadable) { return (New-Check 'backup_age' $null 'backup-status.json could not be read this time') }
-    $last = ConvertTo-Time (Get-Field $Status 'lastSuccess')
+    param([hashtable]$Status, [bool]$Unreadable, $InstalledAt, [double]$MaxAgeHours, [DateTimeOffset]$Now, [string]$Id = 'backup_age')
+    if ($Unreadable) { return (New-Check $Id $null 'backup-status.json could not be read this time') }
+    $field = 'lastSuccess'
+    $what = 'good backup'
+    if ($Id -eq 'backup_offsite') {
+        $field = 'lastOffsite'
+        $what = 'copy on the second computer'
+    }
+    $last = ConvertTo-Time (Get-Field $Status $field)
     $age = Get-MinutesBetween $last $Now
     if (($null -eq $age) -or ($age -lt -60)) {
         $installed = Get-MinutesBetween $InstalledAt $Now
         if (($null -eq $installed) -or ($installed -lt 1440)) {
-            return (New-Check 'backup_age' $null 'no good backup yet, still within the first 24 hours')
+            return (New-Check $Id $null ('no {0} yet, still within the first 24 hours' -f $what))
         }
-        return (New-Check 'backup_age' $false 'no good backup yet' @{ maxAgeHours = $MaxAgeHours })
+        return (New-Check $Id $false ('no {0} yet' -f $what) @{ maxAgeHours = $MaxAgeHours })
     }
     if ($age -lt 0) { $age = 0 }
     $facts = @{ lastSuccess = (Format-Iso $last); ageMinutes = $age; maxAgeHours = $MaxAgeHours }
-    $detail = 'last good backup {0} ago' -f (Format-Duration $age)
-    return (New-Check 'backup_age' ($age -le ($MaxAgeHours * 60)) $detail $facts)
+    $detail = 'last {0} {1} ago' -f $what, (Format-Duration $age)
+    return (New-Check $Id ($age -le ($MaxAgeHours * 60)) $detail $facts)
 }
 
 function ConvertFrom-ContainerText {
-    # Lines of "name|state|status|service|one-off". Helpers that an update runs once are left out.
+    # Lines of "name|state|status|service|one-off". Only the containers that Docker Compose keeps
+    # running have the mark False. Helpers that run once, or that somebody starts by hand from the
+    # same image, are not a part of ADD and must never be started again.
     [CmdletBinding()]
     param([string]$Text)
     foreach ($line in ($Text -split "`r?`n")) {
         $parts = @($line.Trim() -split '\|')
         if ($parts.Count -lt 5) { continue }
-        if ($parts[4].Trim() -eq 'True') { continue }
+        if ($parts[4].Trim() -ne 'False') { continue }
         $name = @($parts[0] -split ',')[0].Trim()
         $service = $parts[3].Trim()
         if ($service -eq '') { $service = $name }
@@ -623,7 +669,7 @@ function Get-AlertThreshold {
     # How many failures in a row open the alert. One run is one minute.
     [CmdletBinding()]
     param([string]$Id)
-    $limits = @{ add_containers = 5; dialysis_task = 10; dialysis_quiet = 1; backup_age = 1 }
+    $limits = @{ add_containers = 5; boxes_online = 10; dialysis_task = 10; dialysis_quiet = 1; backup_age = 1; backup_offsite = 1 }
     if ($limits.ContainsKey($Id)) { return $limits[$Id] }
     return 3
 }
@@ -679,7 +725,7 @@ function Update-AlertState {
 
     $closing = @{}
     foreach ($id in @($alerts.Keys)) {
-        $closing[$id] = ((-not $Silenced) -and $alerts[$id]['open'] -and ($alerts[$id]['oks'] -ge 2))
+        $closing[$id] = ($alerts[$id]['open'] -and ($alerts[$id]['oks'] -ge 2))
     }
 
     # While the cause has a problem, its effects are not told as well.
@@ -1110,6 +1156,26 @@ function Get-ProblemText {
                 todo    = 'ADD itself works. If there is no good news by tomorrow morning, ask the person who looks after ADD to check the backup.'
             }
         }
+        'boxes_online' {
+            return @{
+                subject = 'Most attendance boxes cannot reach ADD'
+                wrong   = 'Only {0} of {1} attendance boxes are connected to ADD. It has been like this since {2}. ADD itself works on the server, so the cause is probably the internet line of the server, the firewall, or the security certificate of the ADD address.' -f (Get-Field $Facts 'connected' '?'), (Get-Field $Facts 'total' '?'), $when
+                doing   = 'It only watches this. The boxes keep their records and send them when they reach ADD again.'
+                todo    = 'Ask the network team to check now that the internet line of the server works and that the firewall lets the boxes in.'
+            }
+        }
+        'backup_offsite' {
+            $wrong = 'There is no copy of the ADD backup on the second computer yet.'
+            if ($Facts.ContainsKey('lastSuccess')) {
+                $wrong = 'The last copy of the ADD backup on the second computer is from {0}, {1} ago.' -f (Format-When $Facts['lastSuccess']), (Format-Duration $Facts['ageMinutes'])
+            }
+            return @{
+                subject = 'The second copy of the ADD backup is too old'
+                wrong   = $wrong + ' The backup on the server itself is watched separately.'
+                doing   = 'The copy is tried again by itself every night, and the guard tells you when it has worked.'
+                todo    = 'ADD itself works. Check that the second computer ({0}) is switched on and has free space, and that the password of its Windows user was not changed.' -f $Context['offsiteHost']
+            }
+        }
         'user_session' {
             return @{
                 subject = '{0} is not signed in on the server' -f $user
@@ -1159,6 +1225,8 @@ function Get-RecoveryText {
         dialysis_task   = @('The dialysis job is running again', 'The dialysis job on the server is running again.')
         dialysis_quiet  = @('The dialysis job is working again', 'The dialysis job on the server shows signs of work again.')
         backup_age      = @('There is a new good ADD backup', 'There is a new good backup of the attendance dashboard (ADD).')
+        backup_offsite  = @('The second copy of the ADD backup is fresh again', 'There is a new copy of the ADD backup on the second computer.')
+        boxes_online    = @('The attendance boxes reach ADD again', 'The attendance boxes are connected to ADD again.')
         user_session    = @(('{0} is signed in again' -f $Context['user']), ('The Windows user {0} is signed in on the server again.' -f $Context['user']))
     }
     if ($lines.ContainsKey($Id)) {
@@ -1211,6 +1279,7 @@ function Get-RunMessages {
         deployRunning  = $Facts['deployRunning']
         containerStart = ($Plan['containers']['action'] -eq 'start')
         releasePercent = $Config['memoryReleasePercent']
+        offsiteHost    = @($Config['backup']['offsiteDir'].TrimStart('\') -split '\\')[0]
     }
     $urgentSent = ($Plan['state']['repair']['urgentSent'] -eq $true)
     $messages = New-Object System.Collections.ArrayList
@@ -1264,8 +1333,8 @@ function Get-StatusLine {
     # One line for the heartbeat and the log.
     [CmdletBinding()]
     param([object[]]$Checks, [hashtable]$Maintenance)
-    $bad = @($Checks | Where-Object { $_['ok'] -eq $false } | ForEach-Object { Get-CheckName $_['id'] })
-    $unknown = @($Checks | Where-Object { $null -eq $_['ok'] } | ForEach-Object { Get-CheckName $_['id'] })
+    $bad = @($Checks | Where-Object { $_['ok'] -eq $false } | ForEach-Object { Get-CheckName $_['id'] } | Select-Object -Unique)
+    $unknown = @($Checks | Where-Object { $null -eq $_['ok'] } | ForEach-Object { Get-CheckName $_['id'] } | Select-Object -Unique)
     $parts = @()
     if ($bad.Count -gt 0) { $parts += ('Problem: {0}.' -f ($bad -join ', ')) } else { $parts += 'No problem found.' }
     if ($unknown.Count -gt 0) { $parts += ('Could not check: {0}.' -f ($unknown -join ', ')) }
@@ -1277,6 +1346,9 @@ function Get-StatusLine {
         }
         elseif (($check['id'] -like 'disk_*') -and $facts.ContainsKey('freeGB')) {
             $parts += ('Disk {0} {1} GB free.' -f $facts['drive'], $facts['freeGB'])
+        }
+        elseif (($check['id'] -eq 'boxes_online') -and $facts.ContainsKey('connected')) {
+            $parts += ('{0} of {1} attendance boxes connected.' -f $facts['connected'], $facts['total'])
         }
         elseif (($check['id'] -eq 'backup_age') -and $facts.ContainsKey('ageMinutes')) {
             $parts += ('Last good ADD backup {0} ago.' -f (Format-Duration $facts['ageMinutes']))
@@ -1502,6 +1574,7 @@ function Start-HttpCheck {
         $client = New-Object System.Net.Http.HttpClient($handler)
         $job['client'] = $client
         $client.Timeout = [TimeSpan]::FromMilliseconds($LimitMs)
+        $client.MaxResponseContentBufferSize = 4194304
         $job['task'] = $client.GetAsync($Url)
     }
     catch { $job['problem'] = $_.Exception.GetBaseException().Message }
@@ -1512,12 +1585,16 @@ function Complete-HttpCheck {
     # status: the HTTP status, 0 for no answer, -1 when the question could not even be asked.
     [CmdletBinding()]
     param([hashtable]$Job, [int]$LimitMs)
-    $result = @{ status = -1; problem = $Job['problem'] }
+    $result = @{ status = -1; problem = $Job['problem']; text = '' }
     if ($null -ne $Job['task']) {
         $result['status'] = 0
         try {
             $left = [math]::Max(0, $LimitMs - [int]$Job['clock'].ElapsedMilliseconds)
-            if ($Job['task'].Wait($left)) { $result['status'] = [int]$Job['task'].Result.StatusCode }
+            if ($Job['task'].Wait($left)) {
+                # The whole answer is here already, so reading its text does not wait.
+                $result['text'] = [string]$Job['task'].Result.Content.ReadAsStringAsync().Result
+                $result['status'] = [int]$Job['task'].Result.StatusCode
+            }
             else { $result['problem'] = 'no answer in time' }
         }
         catch { $result['problem'] = $_.Exception.GetBaseException().Message }

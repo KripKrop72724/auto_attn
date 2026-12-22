@@ -116,7 +116,8 @@ function Read-Settings {
     $file = Read-TextFile $Path 262144
     $data = $null
     if ($file['status'] -eq 'ok') { $data = ConvertFrom-JsonText $file['text'] }
-    $settings = Merge-GuardConfig $data
+    try { $settings = Merge-GuardConfig $data }
+    catch { $settings = Merge-GuardConfig $null }
     $script:RelayUrl = $settings['config']['relayUrl']
     return $settings
 }
@@ -131,7 +132,7 @@ function Read-GuardState {
         if ((Get-Field $data 'alerts') -is [System.Collections.IDictionary]) { return (ConvertTo-GuardState $data) }
     }
     if ($file['status'] -ne 'missing') {
-        Write-GuardLog ('The saved state is broken ({0}). Starting fresh.' -f $file['status']) 'WARN'
+        Write-GuardLog 'The saved state is broken or could not be read. Starting fresh.' 'WARN'
         if ((-not $LookOnly) -and ($file['status'] -ne 'error')) { Move-FileAside $Path }
     }
     return (New-GuardState)
@@ -182,8 +183,9 @@ function Read-RepairResult {
 }
 
 function Read-BackupCheck {
+    # Writes one check for the backup, and one for its copy when a second computer is set up.
     [CmdletBinding()]
-    param([string]$Path, $InstalledAt, [double]$MaxAgeHours, [DateTimeOffset]$Now)
+    param([string]$Path, $InstalledAt, [hashtable]$Limits, [DateTimeOffset]$Now)
     $status = $null
     $file = Read-TextFile $Path 262144
     if ($file['status'] -eq 'ok') {
@@ -195,8 +197,9 @@ function Read-BackupCheck {
             $status = ConvertFrom-JsonText $file['text']
         }
     }
-    return (Get-BackupCheck -Status $status -Unreadable ($file['status'] -eq 'error') -InstalledAt $InstalledAt `
-        -MaxAgeHours $MaxAgeHours -Now $Now)
+    $known = @{ Status = $status; Unreadable = ($file['status'] -eq 'error'); InstalledAt = $InstalledAt; Now = $Now }
+    Get-BackupCheck @known -MaxAgeHours $Limits['maxAgeHours']
+    if ($Limits['offsiteDir'] -ne '') { Get-BackupCheck @known -MaxAgeHours $Limits['maxOffsiteAgeHours'] -Id 'backup_offsite' }
 }
 
 # ---------------------------------------------------------------- looking
@@ -329,6 +332,7 @@ function Get-AllChecks {
     $quser = Start-NativeCommand ([System.IO.Path]::Combine([Environment]::SystemDirectory, 'quser.exe'))
     $api = Start-HttpCheck $Config['apiHealthUrl'] 10000
     $web = Start-HttpCheck $Config['webHealthUrl'] 10000
+    $boxes = Start-HttpCheck $Config['boxStatusUrl'] 10000
 
     $system = Get-SystemFacts
     $memory = @(Get-MemoryChecks $system['totalKB'] $system['freeKB'] $Config['memoryWarnPercent'] $Config['memoryCriticalPercent'])
@@ -336,7 +340,7 @@ function Get-AllChecks {
     $job = $Config['dialysis']
     $task = Get-TaskCheck (Get-TaskState $job['taskName'])
     $quiet = Get-QuietCheck (Get-NewestWrite $job['stateDir'] $job['heartbeatFiles']) $job['maxQuietMinutes'] $Now
-    $backup = Read-BackupCheck $Paths['backup'] $InstalledAt $Config['backup']['maxAgeHours'] $Now
+    $backup = @(Read-BackupCheck $Paths['backup'] $InstalledAt $Config['backup'] $Now)
     $facts = @{
         uptimeMinutes = $system['uptimeMinutes']
         deployRunning = (Get-DeployRunning)
@@ -346,12 +350,13 @@ function Get-AllChecks {
 
     $apiCheck = Get-WebCheck 'add_api' (Complete-HttpCheck $api 10000)
     $webCheck = Get-WebCheck 'add_web' (Complete-HttpCheck $web 10000)
+    $boxCheck = Get-BoxCheck (Complete-HttpCheck $boxes 10000) $Config['boxMinPercent']
     $user = Get-UserSessionCheck (Complete-NativeCommand $quser 10000) $Config['dockerUser']
     $engine = Get-DockerCheck (Complete-NativeCommand $docker 20000) 20
     $containers = Get-AddContainerCheck $Config $engine['ok']
     if ($engine['ok'] -ne $true) { $facts['repairRunning'] = ((Get-TaskState $Config['repairTaskName']) -eq 'running') }
 
-    $checks = @($engine, $apiCheck, $webCheck, $containers) + $memory + $disks + @($task, $quiet, $backup, $user)
+    $checks = @($engine, $apiCheck, $webCheck, $containers, $boxCheck) + $memory + $disks + @($task, $quiet) + $backup + @($user)
     return @{ checks = $checks; facts = $facts }
 }
 
@@ -591,17 +596,16 @@ function Invoke-GuardRun {
 
     Write-NoteOnce $next 'config' ($Settings['problems'] -join '; ')
     Write-NoteOnce $next 'maintenance' $maintenance['problem']
-    Write-NoteOnce $next 'repair' ('Docker repair: {0}, {1} tries in 6 hours' -f $repair['reason'], $repair['tries'])
+    Write-NoteOnce $next 'repair' ('Docker repair: {0}, {1} in 6 hours' -f $repair['reason'], (Format-Count $repair['tries'] 'attempt'))
     Write-NoteOnce $next 'containers' ('Start of stopped ADD parts: {0} {1}' -f $containers['reason'], ($containers['names'] -join ' '))
     Write-NoteOnce $next 'memory' ('Memory release: {0}' -f $memory['reason'])
 
-    if (($repair['action'] -eq 'start') -or ($containers['action'] -eq 'start') -or ($memory['action'] -eq 'release')) {
-        # The tries are saved before anything is done, so a crash cannot lead to endless tries. The
-        # alerts are not saved yet: if this run dies now, the next one still tells the owner.
-        $early = ConvertTo-PlainData $state
-        foreach ($part in @('repair', 'containers', 'memory')) { $early[$part] = $next[$part] }
-        Save-GuardState $Paths['stateFile'] $early
-    }
+    # The tries are saved before anything is done, so a crash cannot lead to endless tries. The alerts
+    # are not saved yet: if this run dies now, the next one still tells the owner. When nothing can be
+    # saved the run ends here, or the same message would go out every minute.
+    $early = ConvertTo-PlainData $state
+    foreach ($part in @('repair', 'containers', 'memory')) { $early[$part] = $next[$part] }
+    Save-GuardState $Paths['stateFile'] $early
 
     $repairStart = ''
     if ($repair['action'] -eq 'start') {

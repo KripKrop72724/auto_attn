@@ -54,6 +54,16 @@ function New-TestContainer {
     return @{ name = ('attendance-device-dashboard-{0}-1' -f $Service); state = $State; status = $Status; service = $Service }
 }
 
+function New-TestBoxAnswer {
+    # What ADD answers when some boxes are connected, some are not, and some have a broken machine.
+    param([int]$Connected, [int]$Away, [int]$Broken = 0)
+    $rows = @()
+    for ($i = 0; $i -lt $Connected; $i++) { $rows += '{"code":"A","status":"online","reason_code":null}' }
+    for ($i = 0; $i -lt $Away; $i++) { $rows += '{"code":"B","status":"offline","reason_code":"no_internet"}' }
+    for ($i = 0; $i -lt $Broken; $i++) { $rows += '{"code":"C","status":"offline","reason_code":"machine_not_responding"}' }
+    return @{ status = 200; problem = ''; text = ('{{"total":{0},"devices":[{1}]}}' -f $rows.Count, ($rows -join ',')) }
+}
+
 function New-TestWorld {
     return @{
         state       = (New-GuardState)
@@ -92,7 +102,8 @@ function Get-TestChecks {
         (New-Check 'docker_engine' $true 'version 29.1.3'),
         (New-Check 'add_api' $true 'HTTP 200'),
         (New-Check 'add_web' $true 'HTTP 200'),
-        (Get-ContainerCheck $list 'Docker does not answer')
+        (Get-ContainerCheck $list 'Docker does not answer'),
+        (Get-BoxCheck (New-TestBoxAnswer 42 17 13) 25)
     )
     $checks += @(Get-MemoryChecks $total $free 80 90)
     $checks += @(
@@ -101,6 +112,7 @@ function Get-TestChecks {
         (Get-TaskCheck 'running'),
         (Get-QuietCheck $now.AddMinutes(-2) 45 $now),
         (Get-BackupCheck -Status @{ lastSuccess = (Format-Iso $now.AddHours(-9)) } -Unreadable $false -InstalledAt $script:Start -MaxAgeHours 27 -Now $now),
+        (Get-BackupCheck -Status @{ lastOffsite = (Format-Iso $now.AddHours(-8)) } -Unreadable $false -InstalledAt $script:Start -MaxAgeHours 51 -Now $now -Id 'backup_offsite'),
         (New-Check 'user_session' $true 'Asad.ullah is signed in')
     )
     foreach ($check in $checks) {
@@ -132,10 +144,11 @@ function Step-World {
             $message['minute'] = $minute
             [void]$World['messages'].Add($message)
         }
-        # Between two runs the state is a file.
-        $World['state'] = ConvertTo-GuardState (ConvertFrom-JsonText (ConvertTo-Json -InputObject $plan['state'] -Depth 8))
+        $World['state'] = $plan['state']
         $World['plan'] = $plan
     }
+    # Between two runs the state is a file, so it goes through JSON as well.
+    $World['state'] = ConvertTo-GuardState (ConvertFrom-JsonText (ConvertTo-Json -InputObject $World['state'] -Depth 8))
 }
 
 function Get-Told {
@@ -310,6 +323,20 @@ Test-Case 'the repair keeps its distance, stops after three tries and calls a pe
     Step-World $world $script:Down 20
     Assert-Equal '3 alert docker_engine, 51 alert docker_repair, 54 recovery docker_engine, 57 alert docker_engine' (Get-Told $world) 'a new crash is told once'
     Assert-Match '^URGENT' (Get-Last $world) 'and is urgent at once, because no tries are left'
+    Step-World $world @{} 2
+    Step-World $world @{} 1 400
+    Step-World $world $script:Down 52
+    $urgent = @($world['messages'].ToArray() | Where-Object { $_['id'] -eq 'docker_repair' })
+    Assert-Equal 2 $urgent.Count 'a crash on another day gets its own three tries and its own urgent message'
+
+    $repair = @{ attempts = @(-50, -34, -18 | ForEach-Object { Format-Iso $script:Start.AddMinutes($_) }); urgentSent = $false }
+    $question = @{ Alerts = @{ docker_engine = @{ fails = 60 }; add_api = @{ fails = 60 } }; Repair = $repair; AutoRepair = $true; SignedIn = $true; Maintenance = $false; UptimeMinutes = 100; TaskRunning = $false; LastResult = @{}; Now = $script:Start }
+    Assert-Equal 'urgent' (Get-RepairDecision @question)['action'] 'a person is needed'
+    $question['TaskRunning'] = $true
+    Assert-Equal 'none' (Get-RepairDecision @question)['action'] 'not yet while the last repair still works'
+    $question['TaskRunning'] = $false
+    $repair['urgentSent'] = $true
+    Assert-Equal 'none' (Get-RepairDecision @question)['action'] 'and only once'
 }
 
 Test-Case 'the urgent message comes early when the third repair has reported a failure' {
@@ -348,6 +375,15 @@ Test-Case 'the repair waits for its conditions' {
     Step-World $world @{ docker_engine = $null; add_api = $false } 20
     Assert-Equal 0 $world['repairs'].Count 'not when the state of Docker is unknown'
     Assert-Equal '3 alert add_api' (Get-Told $world) 'then ADD has its own alert'
+
+    $world = New-TestWorld
+    Step-World $world @{ docker_engine = $false; add_api = $false; add_web = $false; user_session = $false } 3
+    $world['maintenance'] = @{ active = $true; until = (Format-Iso $script:Start.AddHours(1)); reason = 'test'; problem = '' }
+    Step-World $world $script:Down 5
+    Assert-Equal 0 $world['repairs'].Count 'not during maintenance, even when the alert is open already'
+    $world['maintenance'] = Get-MaintenanceState $null $script:Start
+    Step-World $world $script:Down 4
+    Assert-Equal '11' ($world['repairs'].ToArray() -join ',') 'but after it, with the third new failure'
 
     $world = New-TestWorld
     $world['startWorks'] = $false
@@ -584,7 +620,81 @@ Test-Case 'a missing or broken guard.json falls back to the built-in settings' {
     Assert-Equal 'C:,I:' (@($config['diskWarnGB'].Keys | Sort-Object) -join ',') 'no valid disk means the built-in ones'
 }
 
+Test-Case 'the settings for the boxes and for the second copy are taken over' {
+    $config = (Merge-GuardConfig $null)['config']
+    Assert-Equal 'http://127.0.0.1:8095/api/public/v1/status' $config['boxStatusUrl'] 'built-in address of the device list'
+    Assert-Equal '' $config['backup']['offsiteDir'] 'no second computer at first'
+    $good = '{"boxMinPercent":0,"boxStatusUrl":"http://127.0.0.1:1/x","backup":{"offsiteDir":"\\\\pc\\share","maxOffsiteAgeHours":60}}'
+    $settings = Merge-GuardConfig (ConvertFrom-JsonText $good)
+    Assert-Equal 0 @($settings['problems']).Count 'all are valid'
+    Assert-Equal 0 $settings['config']['boxMinPercent'] '0 switches the check of the boxes off'
+    Assert-Equal '\\pc\share' $settings['config']['backup']['offsiteDir'] 'the folder on the second computer'
+    Assert-Equal 60 $settings['config']['backup']['maxOffsiteAgeHours'] 'the age of the copy'
+    Assert-Equal 27 $settings['config']['backup']['maxAgeHours'] 'the age of the backup stays built-in'
+    $bad = '{"boxMinPercent":101,"boxStatusUrl":"x","backup":{"offsiteDir":null,"maxOffsiteAgeHours":0}}'
+    Assert-Equal 4 @((Merge-GuardConfig (ConvertFrom-JsonText $bad))['problems']).Count 'every wrong value is named'
+}
+
 # ---------------------------------------------------------------- from raw answers to checks
+
+Test-Case 'boxes that are away show that ADD cannot be reached from outside' {
+    $check = Get-BoxCheck (New-TestBoxAnswer 42 17 13) 25
+    Assert-Equal $true $check['ok'] 'a normal day'
+    Assert-Equal '55 of 72 boxes connected' $check['detail'] 'a box with a broken machine is connected'
+    Assert-Equal $true (Get-BoxCheck (New-TestBoxAnswer 18 54) 25)['ok'] 'exactly a quarter is allowed'
+    Assert-Equal $false (Get-BoxCheck (New-TestBoxAnswer 17 55) 25)['ok'] 'less is not'
+    Assert-Equal $false (Get-BoxCheck (New-TestBoxAnswer 0 72) 25)['ok'] 'nobody gets through'
+    Assert-Equal $true (Get-BoxCheck (New-TestBoxAnswer 0 72) 0)['ok'] 'the check can be switched off'
+    Assert-Equal $null (Get-BoxCheck (New-TestBoxAnswer 0 9) 25)['ok'] 'too few devices prove nothing'
+    foreach ($status in @(-1, 0, 404, 503)) {
+        Assert-Equal $null (Get-BoxCheck @{ status = $status; problem = ''; text = '' } 25)['ok'] ('answer {0} proves nothing' -f $status)
+    }
+    foreach ($text in @('', 'x', '[]', '{}', '{"devices":null}', '{"devices":[]}', '{"devices":"x"}', '{"devices":[1,2,3,4,5,6,7,8,9,10,11,12]}')) {
+        Assert-Equal $null (Get-BoxCheck @{ status = 200; problem = ''; text = $text } 25)['ok'] ('a strange list proves nothing: {0}' -f $text)
+    }
+
+    $world = New-TestWorld
+    Step-World $world @{ boxes_online = $false } 9
+    Assert-Equal 0 $world['messages'].Count '9 minutes are not told'
+    Step-World $world @{ boxes_online = $false } 1
+    Assert-Equal 1 $world['messages'].Count '10 minutes are'
+    Assert-Equal 'Most attendance boxes cannot reach ADD' $world['messages'][0]['subject'] 'subject'
+    Assert-Match 'Only 55 of 72 attendance boxes are connected' $world['messages'][0]['body'] 'numbers'
+    Assert-Match 'Ask the network team' $world['messages'][0]['body'] 'who can help'
+    Assert-Match '55 of 72 attendance boxes connected\.' (Get-StatusLine @(Get-TestChecks $world @{}) $world['maintenance']) 'status line'
+}
+
+Test-Case 'the copy on the second computer has its own age' {
+    $now = $script:Start
+    $old = $now.AddDays(-30)
+    $status = @{ lastSuccess = (Format-Iso $now.AddHours(-9)); lastOffsite = (Format-Iso $now.AddHours(-51)) }
+    $check = Get-BackupCheck $status $false $old 51 $now 'backup_offsite'
+    Assert-Equal $true $check['ok'] 'one missed night is allowed'
+    Assert-Equal 'last copy on the second computer 2 days 3 hours ago' $check['detail'] 'detail'
+    $status['lastOffsite'] = Format-Iso $now.AddHours(-51).AddMinutes(-1)
+    Assert-Equal $false (Get-BackupCheck $status $false $old 51 $now 'backup_offsite')['ok'] 'two missed nights are not'
+    Assert-Equal $true (Get-BackupCheck $status $false $old 27 $now)['ok'] 'the backup itself is fine meanwhile'
+    $status['lastOffsite'] = $null
+    Assert-Equal $false (Get-BackupCheck $status $false $old 51 $now 'backup_offsite')['ok'] 'never copied is a problem'
+    Assert-Equal $null (Get-BackupCheck $status $false $now.AddHours(-2) 51 $now 'backup_offsite')['ok'] 'but not on the first day'
+
+    $folder = New-TestFolder
+    try {
+        $path = Join-Path $folder 'backup-status.json'
+        Save-TextFile $path (ConvertTo-Json -InputObject $status)
+        $limits = (Get-DefaultConfig)['backup']
+        Assert-Equal 'backup_age' ((@(Read-BackupCheck $path $old $limits $now) | ForEach-Object { $_['id'] }) -join ',') 'no second computer, no check'
+        $limits['offsiteDir'] = '\\10.10.50.3\ADD-Backups'
+        Assert-Equal 'backup_age,backup_offsite' ((@(Read-BackupCheck $path $old $limits $now) | ForEach-Object { $_['id'] }) -join ',') 'two checks with one'
+    }
+    finally { [System.IO.Directory]::Delete($folder, $true) }
+
+    $world = New-TestWorld
+    $world['config']['backup']['offsiteDir'] = '\\10.10.50.3\ADD-Backups'
+    Step-World $world @{ backup_offsite = $false } 1
+    Assert-Equal 'The second copy of the ADD backup is too old' $world['messages'][0]['subject'] 'subject'
+    Assert-Match 'the second computer \(10\.10\.50\.3\) is switched on' $world['messages'][0]['body'] 'the message names the computer'
+}
 
 Test-Case 'the answers of the programs are read correctly' {
     $run = @{ started = $true; timedOut = $false; exitCode = 0; output = "29.1.3`r`n"; errors = ''; problem = '' }
@@ -607,10 +717,11 @@ Test-Case 'the answers of the programs are read correctly' {
         'attendance-device-dashboard-add-api-1|running|Up 2 minutes (unhealthy)|add-api|False',
         'attendance-device-dashboard-redis-1|exited|Exited (0) 3 minutes ago|redis|False',
         'attendance-device-dashboard-add-api-run-1a2b|exited|Exited (0) 2 days ago|add-api|True',
+        'started_by_hand|exited|Exited (0) 2 days ago|add-api|',
         'garbage'
     )
     $containers = @(ConvertFrom-ContainerText ($lines -join "`r`n"))
-    Assert-Equal 3 $containers.Count 'helpers of an old update and garbage are left out'
+    Assert-Equal 3 $containers.Count 'helpers and garbage are left out'
     $check = Get-ContainerCheck $containers
     Assert-Equal $false $check['ok'] 'two parts have a problem'
     Assert-Equal 'add-api (not healthy), redis (stopped)' ($check['facts']['problems'] -join ', ') 'both are named'
@@ -698,11 +809,61 @@ Test-Case 'the repair touches only a dead Docker and only its own programs' {
     Assert-Equal 0 (Get-StartWaitSeconds $null $script:Start) 'nothing to wait for'
 }
 
+Test-Case 'the repair script does nothing unless Docker is really dead' {
+    $folder = New-TestFolder
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $folder 'repair'))
+    . (Join-Path $script:Source 'docker-repair.ps1') -Root $folder
+    $script:DesktopExe = Join-Path $folder 'Docker Desktop.exe'
+    [System.IO.File]::WriteAllText($script:DesktopExe, 'not a program')
+    # Inside this test these answer for Docker and Windows. Nothing real is closed or started.
+    function Get-EngineState {
+        $script:Fake['asked'] = $script:Fake['asked'] + 1
+        if ($script:Fake['asked'] -ge $script:Fake['upAt']) { return $true }
+        return $script:Fake['engine']
+    }
+    function Test-AddPort { return $script:Fake['port'] }
+    function Test-AddAnswer { return $script:Fake['answer'] }
+    function Get-DesktopStart { return $script:Fake['started'] }
+    function Stop-DockerProcess { [void]$script:Fake['did'].Add('close') }
+    function Invoke-NativeCommand {
+        param($FilePath, $Arguments, $LimitMs)
+        [void]$script:Fake['did'].Add(('{0} {1}' -f [System.IO.Path]::GetFileName($FilePath), $Arguments))
+        return @{ timedOut = $false }
+    }
+    function Start-Process {
+        param($FilePath)
+        [void]$script:Fake['did'].Add('start')
+        $script:Fake['upAt'] = $script:Fake['asked'] + $script:Fake['needs']
+    }
+    function Start-Sleep { param($Seconds, $Milliseconds) }
+    function Write-Host { param($Object) }
+    function Get-RepairRun {
+        param([hashtable]$Change)
+        $script:Fake = @{ engine = $false; port = $false; answer = $true; started = $null; asked = 0; upAt = 1000000; needs = 3; did = (New-Object System.Collections.ArrayList) }
+        foreach ($name in @($Change.Keys)) { $script:Fake[$name] = $Change[$name] }
+        Invoke-Repair
+        $result = ConvertFrom-JsonText (Read-TextFile (Join-Path $script:Folder 'repair-result.json'))['text']
+        return ('{0}: {1}' -f $result['outcome'], ($script:Fake['did'].ToArray() -join ', '))
+    }
+    try {
+        Assert-Equal 'repaired: close, wsl.exe --terminate docker-desktop, start' (Get-RepairRun @{}) 'a dead Docker is closed and started again'
+        Assert-Equal 'not_needed: ' (Get-RepairRun @{ upAt = 1 }) 'Docker answers'
+        Assert-Equal 'not_needed: ' (Get-RepairRun @{ upAt = 2 }) 'Docker answers the second time'
+        Assert-Equal 'not_needed: ' (Get-RepairRun @{ port = $true }) 'ADD can still be reached'
+        Assert-Equal 'error: ' (Get-RepairRun @{ engine = $null }) 'docker.exe cannot be started'
+        $just = [DateTimeOffset]::Now.AddMinutes(-1)
+        Assert-Equal 'not_needed: ' (Get-RepairRun @{ started = $just; upAt = 5 }) 'a Docker that is just starting is left alone'
+        $script:DesktopExe = Join-Path $folder 'missing.exe'
+        Assert-Equal 'error: ' (Get-RepairRun @{}) 'nothing is closed when Docker Desktop could not be started after it'
+    }
+    finally { [System.IO.Directory]::Delete($folder, $true) }
+}
+
 # ---------------------------------------------------------------- messages, queue and log
 
 Test-Case 'every message is plain and complete' {
     $world = New-TestWorld
-    foreach ($id in @('docker_engine', 'add_api', 'add_web', 'add_containers', 'memory_warn', 'memory_critical', 'disk_c', 'dialysis_task', 'dialysis_quiet', 'backup_age', 'user_session')) {
+    foreach ($id in @('docker_engine', 'add_api', 'add_web', 'add_containers', 'memory_warn', 'memory_critical', 'disk_c', 'dialysis_task', 'dialysis_quiet', 'backup_age', 'user_session', 'boxes_online', 'backup_offsite')) {
         $one = New-TestWorld
         Step-World $one @{ $id = $false } 10
         Step-World $one @{ $id = $false } 1 200
@@ -741,6 +902,8 @@ Test-Case 'the queue sends oldest first, five at most, and drops what is too old
             return $script:Answer
         }
         $now = $script:Start
+        $plan = Get-OutboxPlan -Items @(@{ name = 'a'; time = $now }, @{ name = 'b'; time = $now.AddMinutes(-1) }) -Now $now
+        Assert-Equal 'b,a' ($plan['send'] -join ',') 'the time decides, not the name'
         foreach ($age in @(3, 50, 1, 7, 2, 6, 4, 5)) {
             [void](Add-OutboxMessage $folder (New-GuardMessage 'alert' ('hours_{0}' -f $age) 'subject' @('body')) $now.AddHours(-$age))
         }
@@ -782,6 +945,60 @@ Test-Case 'the queue sends oldest first, five at most, and drops what is too old
     }
     finally {
         $script:LogFolder = ''
+        [System.IO.Directory]::Delete($folder, $true)
+    }
+}
+
+Test-Case 'a whole run looks, remembers, repairs, queues and sends' {
+    $folder = New-TestFolder
+    $script:Fake = @{ broken = $script:Down; repairs = 0; online = $false; posted = (New-Object System.Collections.ArrayList) }
+    # Inside this test these three answer for the server, the Task Scheduler and the internet.
+    function Get-AllChecks {
+        param($Config, $Paths, $InstalledAt, $Now)
+        $world = New-TestWorld
+        $world['now'] = $Now
+        return @{ checks = @(Get-TestChecks $world $script:Fake['broken']); facts = $world['facts'] }
+    }
+    function Start-RepairTask {
+        param($TaskName)
+        $script:Fake['repairs'] = $script:Fake['repairs'] + 1
+        return ''
+    }
+    function Send-RelayMessage {
+        param($Url, $Json, $LimitMs)
+        if (-not $script:Fake['online']) { return @{ ok = $false; answered = $false; problem = ('no way to {0}' -f $Url) } }
+        [void]$script:Fake['posted'].Add((ConvertFrom-JsonText $Json)['kind'])
+        return @{ ok = $true; answered = $true; problem = '' }
+    }
+    try {
+        $config = Join-Path $folder 'config'
+        [void][System.IO.Directory]::CreateDirectory($config)
+        Save-TextFile (Join-Path $config 'guard.json') '{"relayUrl":"https://relay.test/SECRET"}'
+        for ($i = 0; $i -lt 4; $i++) { Invoke-NormalRun $folder }
+        $outbox = Join-Path $folder 'outbox'
+        Assert-Equal 1 $script:Fake['repairs'] 'the repair is started once'
+        Assert-Equal 2 @([System.IO.Directory]::GetFiles($outbox, '*.json')).Count 'without internet the sign of life and the alert wait'
+
+        $script:Fake['online'] = $true
+        $script:Fake['broken'] = @{}
+        for ($i = 0; $i -lt 3; $i++) { Invoke-NormalRun $folder }
+        Assert-Equal 'heartbeat,alert,recovery' ($script:Fake['posted'].ToArray() -join ',') 'everything arrives once and in order'
+        Assert-Equal 0 @([System.IO.Directory]::GetFiles($outbox, '*.json')).Count 'the queue is empty'
+
+        $path = Join-Path (Join-Path $folder 'state') 'guard-state.json'
+        [System.IO.File]::WriteAllText($path, '{"alerts":')
+        Invoke-NormalRun $folder
+        Assert-Equal 1 (Read-GuardState $path $true)['alerts']['add_api']['oks'] 'a broken state is replaced by a new one'
+        Assert-Equal 0 $script:ExitCode 'no run failed'
+
+        $log = (Read-TextFile @([System.IO.Directory]::GetFiles((Join-Path $folder 'logs'), 'guard-*.log'))[0])['text']
+        Assert-Match 'repair task was started' $log 'the repair is in the log'
+        Assert-Match 'no way to \[relay address\]' $log 'the reason for waiting is in the log'
+        Assert-True ($log -notmatch 'SECRET') 'the address of the relay is not'
+    }
+    finally {
+        $script:LogFolder = ''
+        $script:RelayUrl = ''
         [System.IO.Directory]::Delete($folder, $true)
     }
 }

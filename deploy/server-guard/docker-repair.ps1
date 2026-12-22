@@ -137,12 +137,13 @@ function Invoke-Repair {
         Start-Sleep -Seconds 10
         $second = Get-EngineState
     }
-    if (($null -eq $first) -and ($null -eq $second)) {
-        Save-Result 'error' 'docker.exe could not be started, so nothing was changed.'
-        return
-    }
     if (-not (Test-DockerDead ($first -eq $true) ($second -eq $true) (Test-AddPort))) {
         Save-Result 'not_needed' 'Docker answers or ADD can still be reached. Nothing was changed.'
+        return
+    }
+    if (($null -eq $first) -or ($null -eq $second)) {
+        # A program that does not even start says nothing about Docker.
+        Save-Result 'error' 'docker.exe could not be started, so nothing was changed.'
         return
     }
 
