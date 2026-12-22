@@ -24,13 +24,20 @@ concurrency:
 
 jobs:
   scripts:
+    name: ${{ matrix.part }}
     runs-on: windows-2022
     timeout-minutes: 15
+    # The parts do not depend on each other, so they run at the same time.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [guard, backup and install, alerts]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Scripts are plain ASCII and parse in Windows PowerShell 5.1
+        if: matrix.part == 'backup and install'
         shell: powershell
         run: |
           if ($PSVersionTable.PSVersion.Major -ne 5) { throw 'Expected Windows PowerShell 5.1' }
@@ -43,16 +50,20 @@ jobs:
             Write-Host "ok  $($file.Name)"
           }
       - name: Guard decisions in Windows PowerShell 5.1
+        if: matrix.part == 'guard'
         shell: powershell
         run: ./deploy/server-guard/tests/test-guard.ps1
       - name: Backup decisions in Windows PowerShell 5.1
+        if: matrix.part == 'backup and install'
         shell: powershell
         run: ./deploy/server-guard/tests/test-backup.ps1
       - name: Alert script for Google
+        if: matrix.part == 'alerts'
         shell: powershell
         run: |
           node deploy/server-guard/tests/test-relay.mjs
           if ($LASTEXITCODE -ne 0) { throw 'The alert script tests failed.' }
       - name: Install, update, refuse a bad update and uninstall
+        if: matrix.part == 'backup and install'
         shell: powershell
         run: ./deploy/server-guard/tests/test-install.ps1
