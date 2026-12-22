@@ -18,6 +18,13 @@ const REMINDER = '[ADD server] Reminder: the server has gone silent';
 const REPORTS = '[ADD server] The server is reporting again';
 const GOOD = 'No problem found. Memory 55% used. Last good ADD backup 9 hours ago.';
 
+/** What the guard says about Docker under one id, from bad to worst. */
+const [HANGS, ADD_DOWN, URGENT] = [
+  ['Docker does not answer on the server, ADD still works', 'Nothing for now. You get a new message if ADD stops.'],
+  ['ADD is down, the automatic repair has started', 'Nothing for now. You get a message when ADD works again, or if a person is needed.'],
+  ['URGENT: ADD is down and a person is needed', 'Please act now.']
+].map(([subject, todo]) => ({ subject, body: `What you need to do: ${todo}` }));
+
 /** Pakistan time in, milliseconds out. */
 const at = text => Date.parse(`${text}+05:00`);
 const iso = ms => new Date(ms + 5 * HOUR).toISOString().slice(0, 19) + '+05:00';
@@ -275,6 +282,8 @@ test('the guard sends what this script expects', () => {
   assert.match(guard, /v\s+= 1\b/);
   for (const kind of ['heartbeat', 'alert', 'recovery', 'test']) assert.ok(guard.includes(`New-GuardMessage '${kind}'`), kind);
   for (const id of ['docker_engine', 'docker_repair']) assert.ok(guard.includes(`'${id}'`), id);
+  // The words that tell this script how bad an alert is.
+  for (const text of ["'What you need to do: ' +", "'Nothing for now. ", "'ADD is down", "'URGENT: ADD is down"]) assert.ok(guard.includes(text), text);
 });
 
 // ---- Messages from the guard -------------------------------------------------------------------
@@ -419,6 +428,7 @@ scenario('a silent server is one email, 15 to 21 minutes later, and one when it 
     assert.ok(mail.at - last >= 15 * MINUTE && mail.at - last <= 21 * MINUTE, `${(mail.at - last) / MINUTE}`);
     assert.match(mail.body, /^The guard on the server \(WIN-TEST\) normally reports every 5 minutes\. It has not reported since 10:1\d on 22 Dec 2026\./);
     assert.match(mail.body, /The server may be off, its internet may be down, or only the guard has stopped\./);
+    assert.ok(mail.body.includes(`\n\nThe last report of the guard said: ${GOOD}\n\n`), 'planned work or full memory would show here');
     assert.match(mail.body, /\n\nWhat is being done: Nothing can be repaired from outside\./);
     assert.match(mail.body, /\n\nWhat you need to do: Open ADD now: https:\/\/attendancedevices\.slichealth\.com\n- ADD opens: .*\n- ADD does not open: .*do not restart it without asking/);
     world.live(60, { beatAt });
@@ -427,9 +437,20 @@ scenario('a silent server is one email, 15 to 21 minutes later, and one when it 
     assert.equal(back.subject, REPORTS);
     assert.match(back.body, /^The guard on the server is reporting again\.\nIt was silent for about 1 hour \d+ minutes?, from 10:1\d on 22 Dec 2026 to about 11:2\d on 22 Dec 2026\./);
     assert.ok(back.body.includes(`\n\nThe last report of the guard said: ${GOOD}\n\n`));
-    assert.match(back.body, /\n\nNothing to do\. If something is still wrong, the guard sends you a separate email\.$/);
+    assert.match(back.body, /\n\nPlease wait a few minutes\. If something is still wrong, the guard sends you a separate email .* there is nothing to do\.$/);
     assert.deepEqual(world.faults, []);
   }
+});
+
+scenario('the good news does not quote a report from before the silence', world => {
+  world.live(10);
+  world.live(60, { beats: false });
+  world.say('alert', 'boxes_online');
+  world.news();
+  world.run('watch');
+  const [back] = world.news();
+  assert.equal(back.subject, REPORTS);
+  assert.doesNotMatch(back.body, /last report/);
 });
 
 scenario('two missed reports are not an outage', world => {
@@ -486,6 +507,10 @@ scenario('what the first version of this script stored does no harm', world => {
   for (const name of ['site', 'mail', 'run', 'time']) assert.ok(!(name in world.state()), name);
   world.live(4 * 60, { beats: false });
   assert.deepEqual(world.subjects(), [SILENT, REMINDER]);
+  const { told, from } = world.state().quiet;
+  world.props.set('STATE', JSON.stringify({ ...world.state(), quiet: { told, from } }));
+  world.live(7 * 60, { beats: false });
+  assert.deepEqual(world.subjects(), [REMINDER, REMINDER], 'a silence that the first version reported');
 });
 
 // ---- Limits --------------------------------------------------------------------------------------
@@ -525,6 +550,42 @@ scenario('40 emails a day per recipient count, but the first about a new problem
   assert.ok(![...world.props.keys()].some(key => key.startsWith('HELD_')));
 });
 
+scenario('when a known problem gets worse, the daily limit does not hold that back', world => {
+  for (let i = 0; i < 20; i++) world.say('alert', 'memory_warn', { time: iso(world.now + i * SECOND) });
+  world.news();
+  for (const news of [HANGS, ADD_DOWN, URGENT]) {
+    world.say('alert', 'docker_engine', news);
+    assert.deepEqual(world.subjects(), [`[ADD server] ${news.subject}`]);
+    world.live(20);
+    world.say('alert', 'docker_engine', { ...news, subject: `Reminder: ${news.subject}` });
+    assert.deepEqual(world.subjects(), [], 'a reminder is not news');
+    world.pass(MINUTE);
+  }
+  world.say('recovery', 'docker_engine');
+  world.live(20);
+  for (const news of [HANGS, ADD_DOWN, URGENT]) {
+    world.say('alert', 'docker_engine', news);
+    world.pass(MINUTE);
+  }
+  assert.deepEqual(world.subjects(), [], 'people were told the worst less than an hour ago');
+});
+
+scenario('a problem that gets worse all day cannot use up what Google allows', world => {
+  world.quota = 100;
+  world.live(10);
+  while (world.now < at('2026-12-22T22:00:00')) {
+    for (const news of [HANGS, ADD_DOWN, URGENT]) {
+      world.say('alert', 'docker_engine', news);
+      world.live(5);
+    }
+    world.say('recovery', 'docker_engine');
+    world.live(5);
+  }
+  world.news();
+  world.say('alert', 'dialysis_task');
+  assert.deepEqual(world.subjects(), ['[ADD server] dialysis_task alert'], 'a new problem is still told');
+});
+
 scenario('a server that comes and goes all day cannot use up what Google allows', world => {
   world.quota = 100;
   world.live(10);
@@ -562,7 +623,7 @@ for (const trouble of ['Google allows no more', 'the mail service fails']) {
     world.live(10);
     const [mail, ...more] = world.news();
     assert.equal(more.length, 0);
-    assert.equal(mail.subject, '[ADD server] docker_engine alert');
+    assert.equal(mail.subject, '[ADD server] Late message from 10:10 on 22 Dec 2026: docker_engine alert');
     assert.match(mail.body, /^This email is late\. It was written at 10:10 on 22 Dec 2026, when .*\n\nDocker stopped at 10:09\./);
 
     broken(true);
@@ -576,6 +637,41 @@ for (const trouble of ['Google allows no more', 'the mail service fails']) {
     assert.ok(both.body.indexOf('has gone silent') < both.body.indexOf('is reporting again'));
   });
 }
+
+scenario('an email that failed goes out before the news that came after it', world => {
+  world.mailWorks = false;
+  world.say('alert', 'docker_engine', ADD_DOWN);
+  world.pass(2 * MINUTE);
+  world.mailWorks = true;
+  world.say('recovery', 'docker_engine', { subject: 'ADD is working again' });
+  world.live(10);
+  assert.deepEqual(world.subjects(), [
+    '[ADD server] Late message from 10:00 on 22 Dec 2026: ADD is down, the automatic repair has started',
+    '[ADD server] ADD is working again'
+  ]);
+
+  world.mailWorks = false;
+  world.live(30, { beats: false });
+  world.beat();
+  world.mailWorks = true;
+  world.live(10);
+  const [silent, back, ...more] = world.subjects();
+  assert.match(silent, /^\[ADD server\] Late message from 10:\d\d on 22 Dec 2026: The server has gone silent$/);
+  assert.equal(back, REPORTS);
+  assert.deepEqual(more, []);
+});
+
+scenario('good news from yesterday does not look like news from today', world => {
+  for (let i = 0; i < 20; i++) world.say('alert', 'memory_warn', { time: iso(world.now + i * SECOND) });
+  world.say('alert', 'docker_engine', ADD_DOWN);
+  world.live(10);
+  world.say('recovery', 'docker_engine', { subject: 'ADD is working again' });
+  world.live(200);
+  world.say('alert', 'docker_engine', ADD_DOWN);
+  assert.equal(world.news().length, 22, 'ADD is down again');
+  while (world.now < at('2026-12-23T00:10:00')) world.live(5);
+  assert.deepEqual(world.subjects(), ['[ADD server] Late message from 10:10 on 22 Dec 2026: ADD is working again']);
+});
 
 scenario('a first email that failed does not then wait for the daily limit', world => {
   for (let i = 0; i < 25; i++) world.say('alert', 'memory_warn', { time: iso(world.now + i * SECOND) });
@@ -608,6 +704,12 @@ scenario('the biggest messages fit into what Google stores', world => {
   assert.match(mail.subject, /40 earlier messages, sent late/);
   assert.match(mail.body, /230 older messages were dropped/);
   assert.ok([...world.props.keys()].every(key => ['RECIPIENTS', 'STATE', 'SEEN'].includes(key)));
+});
+
+scenario('strange text is not refused, because the guard would try it again for two days', world => {
+  world.quota = 0;
+  ['\ud83d'.repeat(1600), '"'.repeat(4800), '\\'.repeat(4800)].forEach((body, i) => world.say('alert', `m${i}`, { body }));
+  assert.equal(world.state().held.length, 3);
 });
 
 scenario('damaged storage does not stop the watch', world => {
@@ -692,7 +794,7 @@ scenario('the weekly email says that the server is being watched', { start: '202
   assert.match(mail.body, /Guard on the server: works, last report at 09:\d\d on 21 Dec 2026\./);
   assert.ok(mail.body.includes(`\n\nThe last report of the guard said: ${GOOD}\n\n`));
   assert.match(mail.body, /Alert emails in the last 7 days: 2\./, 'the disk and the silence, not the memory alert before');
-  assert.match(mail.body, /\n\nNothing to do\.$/);
+  assert.match(mail.body, /\n\nNothing to do, unless the last report of the guard names a problem\.$/);
 });
 
 scenario('the weekly email does not claim what is not true', world => {
@@ -711,6 +813,19 @@ scenario('the weekly email does not claim what is not true', world => {
   assert.match(weekly(), /^The server is not being watched\. The guard on the server has gone silent\./);
 });
 
+scenario('the weekly email notices that nobody looks for a silent server any more', world => {
+  world.live(30);
+  for (let i = 0; i < 20; i++) {
+    world.pass(5 * MINUTE);
+    world.beat();
+  }
+  world.run('weekly');
+  const [mail] = world.news();
+  assert.equal(mail.subject, '[ADD server] Weekly check: the server is NOT being watched');
+  assert.match(mail.body, /^The server is not being watched\. Google no longer checks every 5 minutes/);
+  assert.match(mail.body, /check this today\.$/);
+});
+
 scenario('status only logs', world => {
   world.run('status');
   world.live(30);
@@ -723,6 +838,7 @@ scenario('status only logs', world => {
   assert.deepEqual(world.subjects(), []);
   const log = world.logs.join('\n');
   assert.match(log, /Recipients: 2\n/);
+  assert.match(log, /Last check for silence: 10:25 on 22 Dec 2026\n/);
   assert.match(log, /Emails today: 2 of 40/);
   assert.match(log, /No problem found/);
   assert.doesNotMatch(log, /@/);

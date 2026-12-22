@@ -76,8 +76,9 @@ function watch() {
   const done = locked_(function () {
     const now = Date.now();
     const st = load_();
-    report_(st, now);
+    st.looked = now;
     sendHeld_(st, now);
+    report_(st, now);
     save_(st);
     log_(guardLine_(st, now));
     return true;
@@ -91,7 +92,8 @@ function weekly() {
     const now = Date.now();
     const st = load_();
     const missing = !st.beat ? 'The guard on the server has never reported.'
-      : isSilent_(st, now) ? 'The guard on the server has gone silent.' : '';
+      : isSilent_(st, now) ? 'The guard on the server has gone silent.'
+      : now - st.looked > HOUR ? 'Google no longer checks every 5 minutes if the whole server has gone silent.' : '';
     const alerts = recentAlerts_(st, now).length;
     tell_(st, now, 'weekly', '', {
       subject: missing ? 'Weekly check: the server is NOT being watched' : 'Weekly check: the server is being watched',
@@ -103,7 +105,7 @@ function weekly() {
           + (alerts ? ' If you did not get them, look in your junk folder.' : ''),
         'This email comes every Monday morning. If it stops coming, the alerts are broken.',
         missing ? 'What you need to do: Ask the person who looks after the server to check this today.'
-          : 'Nothing to do.'
+          : 'Nothing to do, unless the last report of the guard names a problem.'
       ])
     });
     save_(st);
@@ -159,6 +161,7 @@ function status() {
     'Recipients: ' + recipients_().length,
     'Triggers: ' + (triggers.join(', ') || 'none, run setup()'),
     guardLine_(st, now),
+    'Last check for silence: ' + (st.looked ? pkt_(st.looked) : 'never'),
     'Last report of the guard said: ' + (st.beat && st.beat.text ? st.beat.text : 'nothing'),
     'People were told that the guard is silent: ' + (st.quiet.told ? 'yes, at ' + pkt_(st.quiet.told) : 'no'),
     'Alert emails in the last 7 days: ' + recentAlerts_(st, now).length,
@@ -258,8 +261,10 @@ function report_(st, now) {
       body: letter_([
         'The guard on the server is reporting again.\nIt was silent for about ' + lasting_(st.sign - q.from)
           + ', from ' + pkt_(q.from) + ' to about ' + pkt_(st.sign) + '.',
-        guardSaid_(st),
-        'Nothing to do. If something is still wrong, the guard sends you a separate email.'
+        st.beat.at > q.from ? guardSaid_(st) : '',    // not the one from before the silence
+        // After a restart ADD stays off until somebody signs in, so this must not say "nothing to do".
+        'Please wait a few minutes. If something is still wrong, the guard sends you a separate email that says '
+          + 'what to do. If no email comes, there is nothing to do.'
       ])
     });
     st.quiet = { told: 0, from: 0, last: 0, n: 0 };
@@ -275,6 +280,7 @@ function silence_(st, reminder, age) {
       'The guard on the server' + host + ' normally reports every 5 minutes. It has not reported since '
         + pkt_(st.sign) + '.\nThe server may be off, its internet may be down, or only the guard has stopped. '
         + 'This email comes from outside the server and cannot see which one it is.',
+      guardSaid_(st),
       'What is being done: Nothing can be repaired from outside. You get an email when the server reports again.',
       'What you need to do: Open ADD now: ' + DASHBOARD + '\n'
         + '- ADD opens: the server is on. Ask the person who looks after it to check the guard today, because '
@@ -303,24 +309,40 @@ function guardLine_(st, now) {
  * Emails something now, or keeps it for the next day when no more email may go out.
  * The first email about a new outage is never held back by the daily cap. An outage is not new when
  * the last email people got about it said "down", less than 3 hours ago: that way one problem that
- * comes and goes all day cannot use up what Google allows.
+ * comes and goes all day cannot use up what Google allows. But when it is worse than that email
+ * said, it is news again.
  */
 function tell_(st, now, kind, id, mail) {
+  sendHeld_(st, now);                  // older news first, or an old "down" would come after "works again"
   const x = kind === 'alert' || kind === 'recovery' ? entry_(st, id) : null;
+  const weight = weight_(mail);
   let first = false;
   if (kind === 'alert') {
-    first = !isOpen_(x, now) && !(x.mailed && now - x.mailed < REMIND_FIRST);
+    if (!isOpen_(x, now) && now - x.mailed >= REMIND_FIRST) x.worst = -1;
+    first = weight > x.worst;
     x.a = now;
     countAlert_(st, now);
   }
   const problem = send_(st, now, mail.subject, mail.body, first);
   if (kind === 'recovery') x.r = now;
-  if (x && !problem) x.mailed = kind === 'alert' ? now : 0;
+  if (x && !problem) {
+    x.mailed = kind === 'alert' ? now : 0;
+    x.worst = kind === 'alert' ? Math.max(x.worst, weight) : -1;
+  }
   if (problem) {
     log_('Email kept for later: ' + problem);
     hold_(st, now, mail);
     st.heldFirst = st.heldFirst || first;
   }
+}
+
+/**
+ * How bad an alert is: 2 when a person must act, 1 when ADD is down, else 0. The guard uses one id
+ * for "Docker does not answer, ADD still works", "ADD is down" and "a person is needed".
+ */
+function weight_(mail) {
+  if (/What you need to do: (?!Nothing)/.test(mail.body)) return 2;
+  return /ADD is down/.test(mail.subject) ? 1 : 0;
 }
 
 /** Sends one plain text email to everyone. Returns '' when it is sent, or the reason why not. */
@@ -371,7 +393,8 @@ function sendHeld_(st, now) {
   if (mails.length) {
     const late = 'the daily email limit was reached, or the email service did not work.';
     const one = mails.length === 1 && !st.dropped;
-    const subject = one ? mails[0].subject : mails.length + ' earlier messages, sent late';
+    const subject = one ? 'Late message from ' + pkt_(mails[0].at) + ': ' + mails[0].subject
+      : mails.length + ' earlier messages, sent late';
     const body = one
       ? 'This email is late. It was written at ' + pkt_(mails[0].at) + ', when ' + late + '\n\n' + mails[0].body
       : letter_([
@@ -388,10 +411,14 @@ function sendHeld_(st, now) {
   st.dropped = 0;
 }
 
-/** What is known about one id: last alert, last recovery, and when people were last told "down". */
+/**
+ * What is known about one id: last alert, last recovery, when people were last told "down", and the
+ * worst that they were told then (see weight_; -1 is nothing).
+ */
 function entry_(st, id) {
-  const x = st.ids.filter(function (y) { return y.id === id; })[0] || { id: id, a: 0, r: 0, mailed: 0 };
-  st.ids = st.ids.filter(function (y) { return y !== x; }).concat(x).slice(-MAX_IDS);
+  const x = Object.assign({ id: id, a: 0, r: 0, mailed: 0, worst: -1 },
+    st.ids.filter(function (y) { return y.id === id; })[0]);
+  st.ids = st.ids.filter(function (y) { return y.id !== id; }).concat(x).slice(-MAX_IDS);
   return x;
 }
 
@@ -444,6 +471,7 @@ function load_() {
   const st = {
     beat: null,                        // the last heartbeat: at, time, host, text
     sign: 0,                           // when the guard last sent anything
+    looked: 0,                         // when watch() last ran
     quiet: { told: 0, from: 0, last: 0, n: 0 },  // its silence: told at, since, last email, reminders
     ids: [],
     alerts: [],
@@ -457,6 +485,8 @@ function load_() {
   Object.keys(st).forEach(function (name) {
     if (saved[name] !== undefined) st[name] = saved[name];
   });
+  // The first version did not store when it last sent an email about the silence.
+  if (!st.quiet.last) st.quiet = { told: st.quiet.told, from: st.quiet.from, last: st.quiet.told, n: 0 };
   return st;
 }
 
@@ -507,9 +537,10 @@ function lasting_(ms) {
     .filter(Boolean).join(' ') || 'less than a minute';
 }
 
-/** Plain text: line breaks stay, other control characters go. */
+/** Plain text: line breaks stay, other control characters go. Half an emoji becomes a question mark. */
 function plain_(text) {
-  return String(text || '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, '').trim();
+  return String(text || '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, '')
+    .replace(/[\uD800-\uDFFF]/gu, '?').trim();
 }
 
 function oneLine_(text) {
