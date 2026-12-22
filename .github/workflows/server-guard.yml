@@ -67,3 +67,15 @@ jobs:
         if: matrix.part == 'backup and install'
         shell: powershell
         run: ./deploy/server-guard/tests/test-install.ps1
+
+  restore-guide:
+    name: restore guide
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The commands in the guide bring a lost database back
+        shell: pwsh
+        run: ./deploy/server-guard/tests/test-restore-guide.ps1

@@ -124,8 +124,9 @@ next backup is refused, because half the size usually means missing data. Set th
 
 ## Restoring a backup
 
-> This was proven every night up to step 4, with a throwaway database. Steps 5 to 7, the swap on the
-> live server, have never been rehearsed. Do them with a second person.
+> Every night proves that the newest backup can be restored completely. The commands of steps 3 to 6
+> run in every test on GitHub, on a small database with the same names. The swap on the live server
+> itself was never done, so do it with a second person.
 
 1. A backup is useless without the keys in
    `C:\ProgramData\StateLife\AttendanceDeviceDashboard\config\add.env`
@@ -149,7 +150,12 @@ next backup is refused, because half the size usually means missing data. Set th
    docker cp <backup file> "$add-postgres-1:/tmp/restore.dump"
    docker exec "$add-postgres-1" createdb -U add_service -T template0 attendance_devices_new
    docker exec "$add-postgres-1" pg_restore -U add_service -d attendance_devices_new -j 4 --exit-on-error /tmp/restore.dump
+   docker exec "$add-postgres-1" vacuumdb -U add_service -d attendance_devices_new --analyze-only -j 4
+   docker exec "$add-postgres-1" rm /tmp/restore.dump
    ```
+
+   The line with `vacuumdb` must not be left out: a restored database knows nothing about its own data
+   yet, and ADD would be very slow.
 
 5. Swap the names. The old database stays, so this can be undone:
 
@@ -189,4 +195,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\test-backup.ps1
 node tests/test-relay.mjs
 ```
 
-`tests\test-install.ps1` registers real tasks and refuses to run anywhere but on a GitHub runner.
+Two more tests refuse to run anywhere but on a GitHub runner: `tests\test-install.ps1` registers real
+tasks, and `tests/test-restore-guide.ps1` runs the commands of "Restoring a backup" with Docker.
