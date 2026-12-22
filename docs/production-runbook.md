@@ -138,7 +138,9 @@ An isolated `add-watchdog` watches the Docker health state of PostgreSQL, Redis,
 process liveness, and Nginx and restarts a service after Docker's own bounded health retries
 declare it unhealthy. Configuration readiness remains separate so a deliberately disabled
 provisioner cannot create a restart loop. API process recovery remains liveness-only inside its
-own probe. The watchdog has no network interface and no application secrets. Its Docker socket
+own probe. None of this helps when Docker itself is dead or the server runs out of memory: that is the
+job of the [server guard](../deploy/server-guard/README.md), which runs outside Docker, sends the emails
+and makes the nightly backup. The watchdog has no network interface and no application secrets. Its Docker socket
 mount grants host-engine control by necessity; no application container receives that mount, and
 the Compose contract test enforces that boundary.
 
@@ -472,6 +474,7 @@ RSSI; `read_paused` and `bytes_since_ping` come from the matching keepalive line
 
 | Alert/state | Immediate action | Do not do |
 | --- | --- | --- |
+| ADD does not open at all, or an email "[ADD server] ..." arrived | Read the email. The [server guard](../deploy/server-guard/README.md) repairs a dead Docker by itself within minutes; if it gives up, follow "When Docker stays dead" there | Do not run `wsl --shutdown`, reset Docker, or restart Windows as a first try |
 | ESP offline | Check branch power/internet; retain queued commands | Do not repeatedly restart ZKT |
 | ZKT flapping/retry wait | Observe next retry and last good time; check LAN/power | Do not probe port 4370 manually in a loop |
 | Duplicate serial quarantine | Find duplicate physical/config mapping; keep both read-only | Do not override write block |

@@ -41,6 +41,34 @@ Docker Desktop by hand should do the same first: `wsl -d Ubuntu --exec sleep 360
 Docker and the dialysis job run only while the Docker user is signed in. **When you leave the server,
 close the remote window. Do not sign out.** After a restart of Windows somebody must sign in as that user.
 
+## When Docker stays dead
+
+The guard says so in an email after its last try. These steps brought ADD back on 22 December 2026 in
+about two minutes. Sign in to the server as the Docker user and open Windows PowerShell twice, **not** as
+administrator.
+
+1. In the first window, keep the Linux system beside Docker awake. Leave this window open:
+
+   ```powershell
+   wsl.exe -d Ubuntu --exec sleep 3600
+   ```
+
+2. In the second window, close what is left of Docker Desktop and start it again:
+
+   ```powershell
+   $session = (Get-Process -Id $PID).SessionId
+   Get-Process | Where-Object { $_.SessionId -eq $session -and $_.ProcessName -match '^(Docker Desktop|com\.docker\..*|docker)$' } | Stop-Process -Force
+   wsl.exe --terminate docker-desktop
+   Start-Process 'C:\Program Files\Docker\Docker\Docker Desktop.exe'
+   ```
+
+3. Wait two minutes, then open <http://127.0.0.1:8096/health/ready> on the server. ADD starts by itself
+   with Docker. The attendance boxes keep their records while ADD is away and send them afterwards.
+
+Never run `wsl --shutdown`, never choose "Reset to factory defaults" or "Clean / Purge data" in Docker
+Desktop, and do not restart Windows as a first try: the dialysis job runs there too, and nothing starts
+again before somebody signs in.
+
 ## Planned work
 
 Tell the guard first, or it will send emails and may repair what you are working on. It forgets the
