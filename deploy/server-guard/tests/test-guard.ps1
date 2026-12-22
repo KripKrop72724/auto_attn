@@ -1,0 +1,847 @@
+<#
+.SYNOPSIS
+Checks the decisions, messages, queue and saved state of the server guard.
+
+.DESCRIPTION
+Needs no Docker, no internet and no administrator rights, and changes nothing outside a temporary
+folder. Works in Windows PowerShell 5.1 and in PowerShell 7. Ends with exit code 1 when a check fails.
+
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File .\test-guard.ps1
+#>
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+$script:Source = Split-Path -Parent $PSScriptRoot
+. (Join-Path $script:Source 'guard.ps1')
+
+$script:Passed = 0
+$script:Failed = New-Object System.Collections.ArrayList
+$script:Start = ConvertTo-Time '2026-12-22T10:00:00+05:00'
+$script:Down = @{ docker_engine = $false; add_api = $false; add_web = $false }
+
+function Assert-Equal {
+    param($Expected, $Actual, [string]$What)
+    if (($null -eq $Expected) -and ($null -eq $Actual)) { $script:Passed = $script:Passed + 1; return }
+    if (($null -ne $Actual) -and ($null -ne $Expected) -and ($Actual -ceq $Expected)) { $script:Passed = $script:Passed + 1; return }
+    [void]$script:Failed.Add(('{0}: expected "{1}", got "{2}"' -f $What, $Expected, $Actual))
+}
+
+function Assert-True {
+    param($Condition, [string]$What)
+    Assert-Equal $true ($Condition -eq $true) $What
+}
+
+function Assert-Match {
+    param([string]$Pattern, [string]$Text, [string]$What)
+    if ($Text -match $Pattern) { $script:Passed = $script:Passed + 1; return }
+    [void]$script:Failed.Add(('{0}: "{1}" is not in "{2}"' -f $What, $Pattern, $Text))
+}
+
+function Test-Case {
+    param([string]$Name, [scriptblock]$Body)
+    $before = $script:Failed.Count
+    try { & $Body }
+    catch { [void]$script:Failed.Add(('{0}: {1} (line {2})' -f $Name, $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber)) }
+    if ($script:Failed.Count -eq $before) { Write-Host ('ok    {0}' -f $Name) }
+    else { Write-Host ('FAIL  {0}' -f $Name) }
+}
+
+# ---------------------------------------------------------------- a small world with its own clock
+
+function New-TestContainer {
+    param([string]$Service, [string]$State = 'running', [string]$Status = 'Up 3 hours (healthy)')
+    return @{ name = ('attendance-device-dashboard-{0}-1' -f $Service); state = $State; status = $Status; service = $Service }
+}
+
+function New-TestWorld {
+    return @{
+        state       = (New-GuardState)
+        now         = $script:Start
+        config      = (Get-DefaultConfig)
+        maintenance = (Get-MaintenanceState $null $script:Start)
+        facts       = @{
+            uptimeMinutes = 5000; deployRunning = $false; repairRunning = $false
+            repairResult = @{ outcome = ''; finishedAt = '' }
+        }
+        containers  = @(
+            (New-TestContainer 'add-api'), (New-TestContainer 'postgres'), (New-TestContainer 'redis'),
+            (New-TestContainer 'add-provisioner'), (New-TestContainer 'add-web'), (New-TestContainer 'add-watchdog')
+        )
+        percent     = 55
+        startWorks  = $true
+        plan        = $null
+        messages    = (New-Object System.Collections.ArrayList)
+        repairs     = (New-Object System.Collections.ArrayList)
+        starts      = (New-Object System.Collections.ArrayList)
+        releases    = (New-Object System.Collections.ArrayList)
+    }
+}
+
+function Get-TestChecks {
+    # All checks are good, except the ones in Broken: id = $false (bad) or $null (unknown).
+    param([hashtable]$World, [hashtable]$Broken)
+    $engine = $true
+    if ($Broken.ContainsKey('docker_engine')) { $engine = $Broken['docker_engine'] }
+    $list = $World['containers']
+    if ($engine -ne $true) { $list = $null }
+    $now = $World['now']
+    $total = 340000000
+    $free = $total * (100 - $World['percent']) / 100
+    $checks = @(
+        (New-Check 'docker_engine' $true 'version 29.1.3'),
+        (New-Check 'add_api' $true 'HTTP 200'),
+        (New-Check 'add_web' $true 'HTTP 200'),
+        (Get-ContainerCheck $list 'Docker does not answer')
+    )
+    $checks += @(Get-MemoryChecks $total $free 80 90)
+    $checks += @(
+        (Get-DiskCheck 'C:' (526 * 1GB) 120),
+        (Get-DiskCheck 'I:' (704 * 1GB) 100),
+        (Get-TaskCheck 'running'),
+        (Get-QuietCheck $now.AddMinutes(-2) 45 $now),
+        (Get-BackupCheck -Status @{ lastSuccess = (Format-Iso $now.AddHours(-9)) } -Unreadable $false -InstalledAt $script:Start -MaxAgeHours 27 -Now $now),
+        (New-Check 'user_session' $true 'Asad.ullah is signed in')
+    )
+    foreach ($check in $checks) {
+        if ($Broken.ContainsKey($check['id'])) { $check['ok'] = $Broken[$check['id']] }
+        $check
+    }
+}
+
+function Step-World {
+    # Runs of the guard, one after the other, the same way Invoke-GuardRun does it.
+    param([hashtable]$World, [hashtable]$Broken = @{}, [int]$Times = 1, [int]$Minutes = 1)
+    for ($i = 0; $i -lt $Times; $i++) {
+        $now = $World['now'].AddMinutes($Minutes)
+        $World['now'] = $now
+        $minute = [int](Get-MinutesBetween $script:Start $now)
+        $checks = @(Get-TestChecks $World $Broken)
+        $plan = Get-RunPlan -State $World['state'] -Checks $checks -Config $World['config'] -Maintenance $World['maintenance'] -Facts $World['facts'] -Now $now
+        $start = ''
+        if ($plan['repair']['action'] -eq 'start') {
+            [void]$World['repairs'].Add($minute)
+            $start = 'started'
+            if (-not $World['startWorks']) { $start = 'start_failed' }
+        }
+        if ($plan['containers']['action'] -eq 'start') { [void]$World['starts'].Add(('{0}: {1}' -f $minute, ($plan['containers']['names'] -join ' '))) }
+        if ($plan['memory']['action'] -eq 'release') { [void]$World['releases'].Add($minute) }
+        $news = Get-RunMessages -Plan $plan -Checks $checks -Config $World['config'] -Facts $World['facts'] -RepairStart $start -Now $now
+        $plan['state']['repair']['urgentSent'] = $news['urgentSent']
+        foreach ($message in $news['messages']) {
+            $message['minute'] = $minute
+            [void]$World['messages'].Add($message)
+        }
+        # Between two runs the state is a file.
+        $World['state'] = ConvertTo-GuardState (ConvertFrom-JsonText (ConvertTo-Json -InputObject $plan['state'] -Depth 8))
+        $World['plan'] = $plan
+    }
+}
+
+function Get-Told {
+    # All messages so far as "minute kind id".
+    param([hashtable]$World)
+    return (@($World['messages'].ToArray() | ForEach-Object { '{0} {1} {2}' -f $_['minute'], $_['kind'], $_['id'] }) -join ', ')
+}
+
+function Get-Last {
+    param([hashtable]$World)
+    if ($World['messages'].Count -eq 0) { return '' }
+    $message = $World['messages'][$World['messages'].Count - 1]
+    return ($message['subject'] + "`n" + $message['body'])
+}
+
+function Get-OpeningRun {
+    # After how many bad runs in a row the alert opens. 0: not within 20 runs.
+    param([string]$Id)
+    $world = New-TestWorld
+    for ($run = 1; $run -le 20; $run++) {
+        Step-World $world @{ $Id = $false }
+        if ($world['messages'].Count -gt 0) { return $run }
+    }
+    return 0
+}
+
+function New-TestFolder {
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) ('guard-test-' + [guid]::NewGuid().ToString('N'))
+    [void][System.IO.Directory]::CreateDirectory($path)
+    return $path
+}
+
+# ---------------------------------------------------------------- when alerts open, close and repeat
+
+Test-Case 'an alert opens after the right number of failures in a row' {
+    foreach ($id in @('docker_engine', 'add_api', 'add_web', 'memory_warn', 'memory_critical', 'disk_c', 'disk_i', 'user_session')) {
+        Assert-Equal 3 (Get-OpeningRun $id) ('runs until {0} opens' -f $id)
+    }
+    Assert-Equal 5 (Get-OpeningRun 'add_containers') 'runs until add_containers opens'
+    Assert-Equal 10 (Get-OpeningRun 'dialysis_task') 'runs until dialysis_task opens'
+    Assert-Equal 1 (Get-OpeningRun 'dialysis_quiet') 'runs until dialysis_quiet opens'
+    Assert-Equal 1 (Get-OpeningRun 'backup_age') 'runs until backup_age opens'
+
+    $world = New-TestWorld
+    Step-World $world @{ add_api = $false } 2
+    Step-World $world
+    Step-World $world @{ add_api = $false } 2
+    Assert-Equal '' (Get-Told $world) 'one good result starts the count again'
+}
+
+Test-Case 'an alert closes after two good results and says how long it lasted' {
+    $world = New-TestWorld
+    Step-World $world @{ add_api = $false } 7
+    Step-World $world
+    Assert-Equal '3 alert add_api' (Get-Told $world) 'one good result is not enough'
+    Step-World $world @{ add_api = $false }
+    Step-World $world @{} 2
+    Assert-Equal '3 alert add_api, 11 recovery add_api' (Get-Told $world) 'two good results in a row close it'
+    Assert-Match 'ADD is working again' (Get-Last $world) 'the good news is named'
+    Assert-Match 'It lasted 9 minutes' (Get-Last $world) 'from the first failure to the first good result'
+    Step-World $world @{} 5
+    Assert-Equal 2 $world['messages'].Count 'the good news is told once'
+}
+
+Test-Case 'reminders come after 3 hours and then every 6 hours' {
+    $world = New-TestWorld
+    Step-World $world @{ add_web = $false } 3
+    Step-World $world @{ add_web = $false } 32 30
+    Assert-Equal '3 alert add_web, 183 alert add_web, 543 alert add_web, 903 alert add_web' (Get-Told $world) 'times of the reminders'
+    Assert-Match '^Reminder: The ADD web page does not open' (Get-Last $world) 'a reminder says that it is one'
+    Assert-Match 'It started 15 hours 2 minutes ago' (Get-Last $world) 'a reminder says since when'
+}
+
+Test-Case 'unknown results neither open nor close an alert' {
+    $world = New-TestWorld
+    Step-World $world @{ add_api = $null } 30
+    Assert-Equal '' (Get-Told $world) 'unknown alone opens nothing'
+    Step-World $world @{ add_api = $false } 2
+    Step-World $world @{ add_api = $null } 4
+    Assert-Equal '' (Get-Told $world) 'unknown is not counted as a failure'
+    Step-World $world @{ add_api = $false }
+    Assert-Equal '37 alert add_api' (Get-Told $world) 'and does not start the count again'
+    Step-World $world @{ add_api = $null } 5
+    Step-World $world
+    Step-World $world @{ add_api = $null } 3
+    Assert-Equal 1 $world['messages'].Count 'unknown closes nothing'
+    Step-World $world
+    Assert-Equal '37 alert add_api, 47 recovery add_api' (Get-Told $world) 'the second good result closes it'
+}
+
+# ---------------------------------------------------------------- Docker crash
+
+Test-Case 'a Docker crash gives one message, one repair and one good message' {
+    $world = New-TestWorld
+    Step-World $world @{} 3
+    Step-World $world $script:Down 2
+    Assert-Equal '' (Get-Told $world) 'nothing is told before the third failure'
+    Step-World $world $script:Down 2
+    Assert-Equal '6 alert docker_engine' (Get-Told $world) 'one message for Docker, ADD and the web page'
+    Assert-Equal '6' ($world['repairs'].ToArray() -join ',') 'the repair starts with the message'
+    Assert-Match 'ADD is down, the automatic repair has started' (Get-Last $world) 'the message says both'
+    Assert-Match 'What you need to do: Nothing for now' (Get-Last $world) 'the owner need not do anything'
+    Step-World $world @{} 2
+    Assert-Equal '6 alert docker_engine, 9 recovery docker_engine' (Get-Told $world) 'one good message'
+    Assert-Match 'ADD is working again' (Get-Last $world) 'ADD works again'
+    Assert-Match 'The automatic repair started Docker again' (Get-Last $world) 'and why'
+    Assert-Match 'It lasted 4 minutes' (Get-Last $world) 'and how long it was down'
+    Step-World $world @{} 30
+    Assert-Equal 2 $world['messages'].Count 'nothing more is told'
+}
+
+Test-Case 'ADD gets time to start after Docker is back' {
+    $world = New-TestWorld
+    Step-World $world $script:Down 6
+    Step-World $world @{ add_api = $false; add_web = $false } 3
+    Assert-Equal '3 alert docker_engine, 8 recovery docker_engine' (Get-Told $world) 'no second alarm while ADD starts'
+    Assert-Match 'ADD does not answer yet' (Get-Last $world) 'the good news does not claim too much'
+    Step-World $world @{ add_api = $false } 5
+    Assert-Equal '3 alert docker_engine, 8 recovery docker_engine, 10 alert add_api' (Get-Told $world) 'ADD that stays down gets its own alert'
+}
+
+Test-Case 'nobody signed in: the one message asks to sign in and nothing is repaired' {
+    $world = New-TestWorld
+    $out = @{ docker_engine = $false; add_api = $false; add_web = $false; user_session = $false }
+    Step-World $world $out 9
+    Assert-Equal '3 alert docker_engine' (Get-Told $world) 'one message, also for the missing sign-in'
+    Assert-Equal 0 $world['repairs'].Count 'no repair without a signed-in user'
+    Assert-Match 'please sign in to the server as Asad\.ullah' (Get-Last $world) 'it says what to do'
+    Assert-True ((Get-Last $world) -notmatch 'repair has started') 'it does not claim a repair'
+    Step-World $world $script:Down 1
+    Assert-Equal '10' ($world['repairs'].ToArray() -join ',') 'after the sign-in the repair may start'
+}
+
+Test-Case 'Docker does not answer but ADD still works' {
+    $world = New-TestWorld
+    Step-World $world @{ docker_engine = $false } 8
+    Assert-Equal '3 alert docker_engine' (Get-Told $world) 'one message'
+    Assert-Match 'ADD still works' (Get-Last $world) 'it says that ADD works'
+    Assert-Equal 0 $world['repairs'].Count 'a working ADD is never interrupted'
+    Step-World $world $script:Down 5
+    Assert-Equal '3 alert docker_engine, 11 alert docker_engine' (Get-Told $world) 'a new message when ADD stops too'
+    Assert-Equal '11' ($world['repairs'].ToArray() -join ',') 'and only then a repair'
+    Assert-Match 'ADD is down' (Get-Last $world) 'the new message says that ADD is down'
+}
+
+Test-Case 'a flapping Docker cannot hide that ADD is down' {
+    $world = New-TestWorld
+    for ($i = 0; $i -lt 4; $i++) {
+        Step-World $world $script:Down
+        Step-World $world @{ add_api = $false }
+    }
+    Assert-Equal '4 alert add_api' (Get-Told $world) 'ADD gets its own alert when Docker answers in between'
+}
+
+# ---------------------------------------------------------------- limits of the repair
+
+Test-Case 'the repair keeps its distance, stops after three tries and calls a person' {
+    $world = New-TestWorld
+    Step-World $world $script:Down 60
+    Assert-Equal '3,19,35' ($world['repairs'].ToArray() -join ',') 'more than 15 minutes between the tries, three at most'
+    Assert-Equal '3 alert docker_engine, 51 alert docker_repair' (Get-Told $world) 'one urgent message after the third try'
+    Assert-Match '^URGENT: ADD is down and a person is needed' (Get-Last $world) 'it is marked as urgent'
+    Assert-Match 'repair ran 3 times' (Get-Last $world) 'it says what was tried'
+    Step-World $world $script:Down 1 295
+    Step-World $world $script:Down 24
+    Assert-Equal '3,19,35,363,379' ($world['repairs'].ToArray() -join ',') 'new tries when the old ones are 6 hours old'
+    Assert-Equal '3 alert docker_engine, 51 alert docker_repair, 355 alert docker_engine' (Get-Told $world) 'after that only the normal reminder'
+
+    $world = New-TestWorld
+    Step-World $world $script:Down 52
+    Step-World $world @{} 2
+    Step-World $world $script:Down 20
+    Assert-Equal '3 alert docker_engine, 51 alert docker_repair, 54 recovery docker_engine, 57 alert docker_engine' (Get-Told $world) 'a new crash is told once'
+    Assert-Match '^URGENT' (Get-Last $world) 'and is urgent at once, because no tries are left'
+}
+
+Test-Case 'the urgent message comes early when the third repair has reported a failure' {
+    $world = New-TestWorld
+    Step-World $world $script:Down 36
+    Assert-Equal 1 $world['messages'].Count 'the third try is still working'
+    $world['facts']['repairResult'] = @{ outcome = 'engine_failed'; finishedAt = (Format-Iso $world['now']) }
+    Step-World $world $script:Down 1
+    Assert-Equal '3 alert docker_engine, 37 alert docker_repair' (Get-Told $world) 'no waiting for the full 15 minutes'
+    Assert-Match 'Docker did not start again' (Get-Last $world) 'the result is told in plain words'
+}
+
+Test-Case 'the repair waits for its conditions' {
+    $world = New-TestWorld
+    $world['facts']['uptimeMinutes'] = 8
+    Step-World $world $script:Down 6
+    Assert-Equal 0 $world['repairs'].Count 'not within 10 minutes after Windows has started'
+    $world['facts']['uptimeMinutes'] = $null
+    Step-World $world $script:Down 1
+    Assert-Equal 0 $world['repairs'].Count 'not when nobody knows when Windows has started'
+    $world['facts']['uptimeMinutes'] = 11
+    Step-World $world $script:Down 1
+    Assert-Equal 1 $world['repairs'].Count 'but after that'
+
+    $world = New-TestWorld
+    $world['config']['autoRepair'] = $false
+    Step-World $world $script:Down 20
+    Assert-Equal 0 $world['repairs'].Count 'not when it is switched off'
+    Assert-Match 'switched off' (Get-Last $world) 'and the message says so'
+
+    $world = New-TestWorld
+    Step-World $world @{ docker_engine = $false; add_api = $false; user_session = $null } 20
+    Assert-Equal 0 $world['repairs'].Count 'not when the sign-in is unknown'
+
+    $world = New-TestWorld
+    Step-World $world @{ docker_engine = $null; add_api = $false } 20
+    Assert-Equal 0 $world['repairs'].Count 'not when the state of Docker is unknown'
+    Assert-Equal '3 alert add_api' (Get-Told $world) 'then ADD has its own alert'
+
+    $world = New-TestWorld
+    $world['startWorks'] = $false
+    Step-World $world $script:Down 3
+    Assert-Match 'could not be started' (Get-Last $world) 'a repair that cannot start is told'
+
+    $world = New-TestWorld
+    Step-World $world $script:Down 3
+    $world['facts']['repairRunning'] = $true
+    Step-World $world $script:Down 27
+    Assert-Equal '3' ($world['repairs'].ToArray() -join ',') 'no second repair while the first one works'
+}
+
+Test-Case 'a wrong clock cannot block or multiply the repair' {
+    $repair = @{ attempts = @('2099-01-01T00:00:00+05:00', 'nonsense', (Format-Iso $script:Start.AddHours(-7))); urgentSent = $false }
+    $alerts = @{ docker_engine = @{ fails = 3 }; add_api = @{ fails = 3 } }
+    $decision = Get-RepairDecision -Alerts $alerts -Repair $repair -AutoRepair $true -SignedIn $true -Maintenance $false -UptimeMinutes 100 -TaskRunning $false -LastResult @{} -Now $script:Start
+    Assert-Equal 'start' $decision['action'] 'future, broken and old tries do not count'
+    Assert-Equal 0 $decision['tries'] 'none of them is a try'
+    $repair['attempts'] = @((Format-Iso $script:Start.AddMinutes(-15)))
+    $decision = Get-RepairDecision -Alerts $alerts -Repair $repair -AutoRepair $true -SignedIn $true -Maintenance $false -UptimeMinutes 100 -TaskRunning $false -LastResult @{} -Now $script:Start
+    Assert-Equal 'cooldown' $decision['reason'] 'exactly 15 minutes is not more than 15 minutes'
+}
+
+# ---------------------------------------------------------------- stopped parts of ADD and memory
+
+Test-Case 'stopped parts of ADD are started again, but not too often' {
+    $world = New-TestWorld
+    $world['containers'][0]['state'] = 'exited'
+    $world['containers'][1]['state'] = 'created'
+    Step-World $world @{} 4
+    Assert-Equal 0 $world['starts'].Count 'not before the fifth run'
+    Step-World $world @{} 1
+    $names = 'attendance-device-dashboard-postgres-1 attendance-device-dashboard-add-api-1'
+    Assert-Equal ('5: ' + $names) $world['starts'][0] 'the database is started first'
+    Assert-Equal '5 alert add_containers' (Get-Told $world) 'the owner is told once'
+    Assert-Match 'add-api \(stopped\)' (Get-Last $world) 'which part it is'
+    Assert-Match 'starting the stopped parts again now' (Get-Last $world) 'and what is done'
+    Step-World $world @{} 60
+    Assert-Equal 3 $world['starts'].Count 'three times in 6 hours at most'
+    Assert-Match '^20: ' $world['starts'][1] 'once in 15 minutes at most'
+    Assert-Match '^35: ' $world['starts'][2] 'once in 15 minutes at most, third time'
+    Step-World $world @{} 1 300
+    Assert-Equal 4 $world['starts'].Count 'again when the first try is 6 hours old'
+}
+
+Test-Case 'stopped parts are left alone during an update, during maintenance and without Docker' {
+    foreach ($deploy in @($true, $null)) {
+        $world = New-TestWorld
+        $world['containers'][0]['state'] = 'exited'
+        $world['facts']['deployRunning'] = $deploy
+        Step-World $world @{} 20
+        Assert-Equal 0 $world['starts'].Count 'nothing is started when an update runs or may run'
+        $world['facts']['deployRunning'] = $false
+        Step-World $world
+        Assert-Equal 1 $world['starts'].Count 'but right after it'
+    }
+    $world = New-TestWorld
+    $world['containers'][0]['state'] = 'exited'
+    Step-World $world @{} 4
+    Step-World $world @{ docker_engine = $false } 1
+    Step-World $world @{} 4
+    Assert-Equal 0 $world['starts'].Count 'a Docker failure starts the count again'
+    $world = New-TestWorld
+    $world['containers'][0]['state'] = 'restarting'
+    $world['containers'][1]['status'] = 'Up 2 minutes (unhealthy)'
+    Step-World $world @{} 20
+    Assert-Equal 0 $world['starts'].Count 'only stopped parts are started'
+    Assert-Match 'postgres \(not healthy\)' (Get-Last $world) 'an unhealthy part is a problem too'
+    $decision = Get-ContainerStartDecision -Stopped @{ 'x & del' = 9 } -Starts @() -EngineOk $true -Maintenance $false -DeployRunning $false -Now $script:Start
+    Assert-Equal 'none' $decision['action'] 'a strange name never reaches a command line'
+}
+
+Test-Case 'the file cache of Docker is freed at high memory use, but not too often' {
+    $world = New-TestWorld
+    $world['percent'] = 86
+    Step-World $world
+    Assert-Equal 0 $world['releases'].Count 'once is not enough'
+    $world['percent'] = 85
+    Step-World $world
+    $world['percent'] = 86
+    Step-World $world
+    Assert-Equal 0 $world['releases'].Count 'twice in a row is needed'
+    Step-World $world @{} 62
+    Assert-Equal '4,34,64' ($world['releases'].ToArray() -join ',') 'once in 30 minutes at most'
+    Assert-Equal 'attendance-device-dashboard-postgres-1' $world['plan']['memory']['container'] 'with the image of the database'
+
+    $world = New-TestWorld
+    $world['percent'] = 95
+    Step-World $world @{ docker_engine = $false } 10
+    Assert-Equal 0 $world['releases'].Count 'not without Docker'
+    $world['containers'] = @((New-TestContainer 'add-api'), (New-TestContainer 'postgres' 'exited'))
+    Step-World $world @{} 4
+    Assert-Equal 0 $world['releases'].Count 'not without a running database'
+}
+
+Test-Case 'memory that is almost full gives one message, not two' {
+    $world = New-TestWorld
+    $world['percent'] = 93
+    Step-World $world @{} 5
+    Assert-Equal '3 alert memory_critical' (Get-Told $world) 'the warning is a part of it'
+    Assert-Match '93% used' (Get-Last $world) 'with the number'
+    $world['percent'] = 84
+    Step-World $world @{} 4
+    Assert-Equal '3 alert memory_critical, 7 recovery memory_critical, 9 alert memory_warn' (Get-Told $world) 'then the warning is on its own'
+}
+
+# ---------------------------------------------------------------- maintenance
+
+Test-Case 'the maintenance flag is believed only when it makes sense' {
+    $now = $script:Start
+    $flag = '{{"until":"{0}","reason":"Windows updates"}}'
+    Assert-Equal $false (Get-MaintenanceState $null $now)['active'] 'no file'
+    Assert-Equal '' (Get-MaintenanceState $null $now)['problem'] 'no file is no problem'
+    $state = Get-MaintenanceState ($flag -f (Format-Iso $now.AddMinutes(30))) $now
+    Assert-Equal $true $state['active'] '30 minutes from now'
+    Assert-Equal 'Windows updates' $state['reason'] 'the reason is kept'
+    Assert-Equal $true (Get-MaintenanceState ($flag -f (Format-Iso $now.AddHours(12))) $now)['active'] 'exactly 12 hours'
+    $state = Get-MaintenanceState ($flag -f (Format-Iso $now.AddHours(12).AddMinutes(1))) $now
+    Assert-Equal $false $state['active'] 'more than 12 hours is ignored'
+    Assert-Match 'more than 12 hours' $state['problem'] 'and named'
+    $state = Get-MaintenanceState ($flag -f (Format-Iso $now)) $now
+    Assert-Equal $false $state['active'] 'it is over when the time is reached'
+    Assert-Equal '' $state['problem'] 'an old flag is no problem'
+    foreach ($text in @('', 'yes', '[]', '{}', '{"until":', '{"until":""}', '{"until":"tomorrow"}', '{"until":true}', '{"until":["2026-12-22T11:00:00+05:00","x"]}')) {
+        $state = Get-MaintenanceState $text $now
+        Assert-Equal $false $state['active'] ('a broken flag is ignored: {0}' -f $text)
+        Assert-Match 'broken' $state['problem'] ('a broken flag is named: {0}' -f $text)
+    }
+}
+
+Test-Case 'maintenance silences alerts and actions, not the memory of old problems' {
+    $quiet = @{ active = $true; until = (Format-Iso $script:Start.AddHours(1)); reason = 'test'; problem = '' }
+    $loud = Get-MaintenanceState $null $script:Start
+    $world = New-TestWorld
+    $world['maintenance'] = $quiet
+    $world['percent'] = 95
+    $world['containers'][2]['state'] = 'exited'
+    Step-World $world @{ backup_age = $false; dialysis_quiet = $false } 10
+    Step-World $world $script:Down 10
+    Assert-Equal '' (Get-Told $world) 'no message'
+    Assert-Equal 0 ($world['repairs'].Count + $world['starts'].Count + $world['releases'].Count) 'no action'
+    $world['maintenance'] = $loud
+    $world['percent'] = 55
+    Step-World $world $script:Down 2
+    Assert-Equal '' (Get-Told $world) 'after it three new failures are needed'
+    Step-World $world $script:Down 1
+    Assert-Equal '23 alert docker_engine' (Get-Told $world) 'then the alert opens'
+
+    $world = New-TestWorld
+    Step-World $world @{ add_api = $false } 3
+    $world['maintenance'] = $quiet
+    Step-World $world @{} 5
+    Assert-Equal 1 $world['messages'].Count 'the good news waits during maintenance'
+    $world['maintenance'] = $loud
+    Step-World $world
+    Assert-Equal '3 alert add_api, 9 recovery add_api' (Get-Told $world) 'and is told after it'
+    Assert-Match 'It lasted 3 minutes' (Get-Last $world) 'with the true length'
+}
+
+# ---------------------------------------------------------------- broken files
+
+Test-Case 'a broken state never stops the guard' {
+    $odd = @(
+        '{}', '{"alerts":5}', '{"alerts":{"add_api":7,"add_web":{"fails":"x","oks":-3,"open":"maybe"}}}',
+        '{"alerts":{"docker_engine":{"fails":2,"open":true,"notifiedAt":"never"}},"repair":7,"containers":{"stopped":[1],"starts":"x"},"memory":[],"notes":3}'
+    )
+    foreach ($text in $odd) {
+        $world = New-TestWorld
+        $world['state'] = ConvertTo-GuardState (ConvertFrom-JsonText $text)
+        Step-World $world $script:Down 4
+        Assert-Equal 1 $world['repairs'].Count ('the guard still repairs with the state {0}' -f $text)
+    }
+    foreach ($text in @('', 'x', '[1,2]', '"a"', '{"alerts":')) {
+        Assert-Equal $null (ConvertFrom-JsonText $text) ('no usable data in: {0}' -f $text)
+    }
+
+    $folder = New-TestFolder
+    try {
+        $script:LogFolder = $folder
+        $path = Join-Path $folder 'guard-state.json'
+        Assert-Equal 0 (Read-GuardState $path $false)['alerts'].Count 'a missing state is a fresh start'
+        $world = New-TestWorld
+        Step-World $world $script:Down 5
+        Save-GuardState $path $world['state']
+        Save-GuardState $path $world['state']
+        $again = Read-GuardState $path $false
+        Assert-Equal 5 $again['alerts']['docker_engine']['fails'] 'a saved state comes back'
+        Assert-Equal $true $again['alerts']['docker_engine']['open'] 'with open alerts'
+        Assert-Equal 1 @($again['repair']['attempts']).Count 'and with the tries'
+        [System.IO.File]::WriteAllText($path, '{"alerts":{"add_api":')
+        Assert-Equal 0 (Read-GuardState $path $true)['alerts'].Count 'a broken state is a fresh start'
+        Assert-Equal $true ([System.IO.File]::Exists($path)) 'the dry run leaves the broken file where it is'
+        Assert-Equal 0 (Read-GuardState $path $false)['alerts'].Count 'a broken state is a fresh start in a real run too'
+        Assert-Equal $false ([System.IO.File]::Exists($path)) 'the broken file is moved'
+        Assert-Equal 1 @([System.IO.Directory]::GetFiles($folder, '*.bad')).Count 'and kept aside'
+        Assert-Equal 0 @([System.IO.Directory]::GetFiles($folder, '*.tmp')).Count 'no half-written file stays behind'
+    }
+    finally {
+        $script:LogFolder = ''
+        [System.IO.Directory]::Delete($folder, $true)
+    }
+}
+
+Test-Case 'a missing or broken guard.json falls back to the built-in settings' {
+    $settings = Merge-GuardConfig $null
+    Assert-Equal 1 @($settings['problems']).Count 'it is named'
+    Assert-Equal 'http://127.0.0.1:8096/health/ready' $settings['config']['apiHealthUrl'] 'built-in address of ADD'
+    Assert-Equal 27 $settings['config']['backup']['maxAgeHours'] 'built-in age of the backup'
+    Assert-Equal $true $settings['config']['autoRepair'] 'the repair is on'
+
+    $good = '{"relayUrl":"https://script.google.com/macros/s/SECRET/exec","memoryWarnPercent":70,"autoRepair":false,"diskWarnGB":{"C:":50,"d":20},"dialysis":{"maxQuietMinutes":60,"heartbeatFiles":["a.log"]},"backup":{"maxAgeHours":30,"localDir":"x"},"other":1}'
+    $settings = Merge-GuardConfig (ConvertFrom-JsonText $good)
+    $config = $settings['config']
+    Assert-Equal 0 @($settings['problems']).Count 'a good file has no problem'
+    Assert-Equal 70 $config['memoryWarnPercent'] 'a number is taken over'
+    Assert-Equal 90 $config['memoryCriticalPercent'] 'a missing number stays built-in'
+    Assert-Equal $false $config['autoRepair'] 'the repair can be switched off'
+    Assert-Equal 'C:,D:' (@($config['diskWarnGB'].Keys | Sort-Object) -join ',') 'the disks are taken over'
+    Assert-Equal 60 $config['dialysis']['maxQuietMinutes'] 'a nested number is taken over'
+    Assert-Equal 'a.log' (@($config['dialysis']['heartbeatFiles']) -join ',') 'a list with one entry works'
+    Assert-Equal 'Dialysis harness live' $config['dialysis']['taskName'] 'a missing nested value stays built-in'
+
+    $bad = '{"relayUrl":"http://example.com/SECRET","memoryWarnPercent":"lots","memoryReleasePercent":500,"autoRepair":"false","composeProject":"x\" & del","diskWarnGB":{"C:":"x"},"dialysis":5,"backup":{"maxAgeHours":-1},"dockerExe":7}'
+    $settings = Merge-GuardConfig (ConvertFrom-JsonText $bad)
+    $config = $settings['config']
+    Assert-Equal 9 @($settings['problems']).Count 'every wrong value is named'
+    Assert-True ((@($settings['problems']) -join ' ') -notmatch 'SECRET') 'without the value itself'
+    Assert-Equal '' $config['relayUrl'] 'an address that is not https is not used'
+    Assert-Equal 80 $config['memoryWarnPercent'] 'a word is not a number'
+    Assert-Equal 86 $config['memoryReleasePercent'] 'a percentage above 100 is refused'
+    Assert-Equal $true $config['autoRepair'] 'the word "false" does not count as true or false'
+    Assert-Equal 'attendance-device-dashboard' $config['composeProject'] 'a dangerous name is refused'
+    Assert-Equal 'C:,I:' (@($config['diskWarnGB'].Keys | Sort-Object) -join ',') 'no valid disk means the built-in ones'
+}
+
+# ---------------------------------------------------------------- from raw answers to checks
+
+Test-Case 'the answers of the programs are read correctly' {
+    $run = @{ started = $true; timedOut = $false; exitCode = 0; output = "29.1.3`r`n"; errors = ''; problem = '' }
+    Assert-Equal $true (Get-DockerCheck $run 20)['ok'] 'a version number is a good answer'
+    $run['output'] = ''
+    $run['exitCode'] = 1
+    Assert-Equal $false (Get-DockerCheck $run 20)['ok'] 'an error is a failure'
+    $run['timedOut'] = $true
+    Assert-Equal $false (Get-DockerCheck $run 20)['ok'] 'no answer in time is a failure'
+    $run['started'] = $false
+    Assert-Equal $null (Get-DockerCheck $run 20)['ok'] 'a program that cannot start proves nothing'
+
+    Assert-Equal $true (Get-WebCheck 'add_api' @{ status = 200; problem = '' })['ok'] 'status 200'
+    Assert-Equal $false (Get-WebCheck 'add_api' @{ status = 503; problem = '' })['ok'] 'status 503'
+    Assert-Equal $false (Get-WebCheck 'add_api' @{ status = 0; problem = 'x' })['ok'] 'no answer'
+    Assert-Equal $null (Get-WebCheck 'add_api' @{ status = -1; problem = 'x' })['ok'] 'could not ask'
+
+    $lines = @(
+        'attendance-device-dashboard-postgres-1|running|Up 3 hours (healthy)|postgres|False',
+        'attendance-device-dashboard-add-api-1|running|Up 2 minutes (unhealthy)|add-api|False',
+        'attendance-device-dashboard-redis-1|exited|Exited (0) 3 minutes ago|redis|False',
+        'attendance-device-dashboard-add-api-run-1a2b|exited|Exited (0) 2 days ago|add-api|True',
+        'garbage'
+    )
+    $containers = @(ConvertFrom-ContainerText ($lines -join "`r`n"))
+    Assert-Equal 3 $containers.Count 'helpers of an old update and garbage are left out'
+    $check = Get-ContainerCheck $containers
+    Assert-Equal $false $check['ok'] 'two parts have a problem'
+    Assert-Equal 'add-api (not healthy), redis (stopped)' ($check['facts']['problems'] -join ', ') 'both are named'
+    Assert-Equal $false (Get-ContainerCheck @())['ok'] 'no ADD container at all is a problem'
+    Assert-Equal $null (Get-ContainerCheck $null)['ok'] 'a list that could not be read is unknown'
+    $starting = @(ConvertFrom-ContainerText 'attendance-device-dashboard-add-api-1|running|Up 5 seconds (health: starting)|add-api|False')
+    Assert-Equal $true (Get-ContainerCheck $starting)['ok'] 'a part that is starting is fine'
+
+    $quser = " USERNAME              SESSIONNAME        ID  STATE   IDLE TIME  LOGON TIME`r`n>administrator         rdp-tcp#1           1  Active          .  12/22/2026 9:00 AM`r`n asad.ullah                                2  Disc         1:20  12/22/2026 8:00 AM"
+    Assert-Equal $true (Test-UserListed $quser 'Asad.ullah') 'a disconnected session counts as signed in'
+    Assert-Equal $true (Test-UserListed $quser 'Administrator') 'the session of the caller is found too'
+    Assert-Equal $false (Test-UserListed $quser 'Asad.ullah2') 'a longer name is somebody else'
+    Assert-Equal $false (Test-UserListed $quser 'asad') 'a shorter name is somebody else'
+    Assert-Equal $false (Test-UserListed '' 'Asad.ullah') 'nobody is signed in'
+
+    Assert-Equal $true (Test-DeployRunning @('C:\Actions-Runner\bin.2.330.0\Runner.Worker.exe')) 'the runner of ADD'
+    Assert-Equal $false (Test-DeployRunning @('C:\actions-runner-fwa-viewer\bin\Runner.Worker.exe')) 'the runner of the other project'
+    Assert-Equal $false (Test-DeployRunning @()) 'no runner at work'
+    Assert-Equal $null (Test-DeployRunning @('')) 'a path that cannot be read is unknown'
+}
+
+Test-Case 'numbers and ages are judged correctly' {
+    $now = $script:Start
+    Assert-Equal '80%' @(Get-MemoryChecks 1000 200 80 90)[1]['facts']['percentText'] 'memory in percent'
+    Assert-Equal $false @(Get-MemoryChecks 1000 200 80 90)[1]['ok'] '80 percent is already the warning'
+    Assert-Equal $true @(Get-MemoryChecks 1000 101 80 90)[0]['ok'] '89.9 percent is not almost full yet'
+    Assert-Equal $null @(Get-MemoryChecks $null 101 80 90)[0]['ok'] 'memory that could not be read is unknown'
+    Assert-Equal $true (Get-DiskCheck 'C:' (120 * 1GB) 120)['ok'] 'exactly the limit is fine'
+    Assert-Equal $false (Get-DiskCheck 'C:' (119.9 * 1GB) 120)['ok'] 'less is not'
+    Assert-Equal $false (Get-DiskCheck 'I:' 'missing' 100)['ok'] 'a missing disk is a problem'
+    Assert-Equal $null (Get-DiskCheck 'I:' $null 100)['ok'] 'a disk that could not be read is unknown'
+    Assert-Equal $true (Get-QuietCheck $now.AddMinutes(-45) 45 $now)['ok'] '45 quiet minutes are allowed'
+    Assert-Equal $false (Get-QuietCheck $now.AddMinutes(-46) 45 $now)['ok'] '46 are not'
+    Assert-Equal $null (Get-QuietCheck $null 45 $now)['ok'] 'no file, no answer'
+
+    $status = @{ lastSuccess = (Format-Iso $now.AddHours(-27)) }
+    $old = $now.AddDays(-30)
+    Assert-Equal $true (Get-BackupCheck $status $false $old 27 $now)['ok'] 'a backup from 27 hours ago'
+    $status['lastSuccess'] = Format-Iso $now.AddHours(-27).AddMinutes(-1)
+    Assert-Equal $false (Get-BackupCheck $status $false $old 27 $now)['ok'] 'a minute older'
+    Assert-Equal $null (Get-BackupCheck $null $false $now.AddHours(-23) 27 $now)['ok'] 'no file on the first day is unknown'
+    Assert-Equal $false (Get-BackupCheck $null $false $now.AddHours(-24) 27 $now)['ok'] 'no file after the first day is a problem'
+    Assert-Equal $false (Get-BackupCheck @{ lastSuccess = $null; lastError = 'x' } $false $old 27 $now)['ok'] 'never a good one is a problem'
+    Assert-Equal $false (Get-BackupCheck @{ lastSuccess = '2099-01-01T00:00:00+05:00' } $false $old 27 $now)['ok'] 'a date in the future is not believed'
+    Assert-Equal $null (Get-BackupCheck $null $true $old 27 $now)['ok'] 'a locked file is unknown'
+
+    Assert-Equal 'less than a minute' (Format-Duration 0.4) 'short'
+    Assert-Equal '1 minute' (Format-Duration 1.9) 'one minute'
+    Assert-Equal '2 hours 5 minutes' (Format-Duration 125) 'hours'
+    Assert-Equal '1 day 3 hours' (Format-Duration 1625) 'days'
+    Assert-Equal $true (Test-HeartbeatDue '' $now) 'the first sign of life is due at once'
+    Assert-Equal $false (Test-HeartbeatDue (Format-Iso $now.AddMinutes(-4)) $now) 'not after 4 minutes'
+    Assert-Equal $true (Test-HeartbeatDue (Format-Iso $now.AddMinutes(-5)) $now) 'after 5 minutes'
+    Assert-Equal $true (Test-HeartbeatDue (Format-Iso $now.AddDays(3)) $now) 'a time in the future cannot stop it'
+}
+
+Test-Case 'the repair result of a normal user is not trusted' {
+    $now = $script:Start
+    $text = '{{"outcome":"{0}","finishedAt":"{1}","message":"click http://evil"}}'
+    $result = ConvertFrom-RepairText ($text -f 'repaired', (Format-Iso $now)) $now
+    Assert-Equal 'repaired' $result['outcome'] 'a known word is taken over'
+    Assert-Equal 2 $result.Count 'free text never is'
+    Assert-Equal '' (ConvertFrom-RepairText ($text -f 'delete everything', (Format-Iso $now)) $now)['outcome'] 'an unknown word is not'
+    Assert-Equal '' (ConvertFrom-RepairText ($text -f 'repaired', '2099-01-01T00:00:00+05:00') $now)['finishedAt'] 'a time in the future is not'
+    foreach ($broken in @($null, '', '[]', '{"outcome":["repaired","x"]}', '{"outcome":{"a":1}}', 'x')) {
+        Assert-Equal '' (ConvertFrom-RepairText $broken $now)['outcome'] ('broken result: {0}' -f $broken)
+    }
+}
+
+Test-Case 'the repair touches only a dead Docker and only its own programs' {
+    Assert-Equal $true (Test-DockerDead $false $false $false) 'two failures and a closed port'
+    Assert-Equal $false (Test-DockerDead $true $true $false) 'Docker answers'
+    Assert-Equal $false (Test-DockerDead $false $true $false) 'Docker answers the second time'
+    Assert-Equal $false (Test-DockerDead $false $false $true) 'ADD can still be reached'
+    $all = @(
+        @{ id = 1; name = 'Docker Desktop'; session = 2 }, @{ id = 2; name = 'com.docker.backend'; session = 2 },
+        @{ id = 3; name = 'docker'; session = 2 }, @{ id = 4; name = 'Docker Desktop'; session = 3 },
+        @{ id = 5; name = 'com.docker.service'; session = 0 }, @{ id = 6; name = 'python'; session = 2 },
+        @{ id = 7; name = 'llama-server'; session = 2 }, @{ id = 8; name = 'dockerd'; session = 2 }, @{ id = 9; name = 'wsl'; session = 2 }
+    )
+    $chosen = @(Select-DockerProcess -Processes $all -SessionId 2 | ForEach-Object { $_['id'] })
+    Assert-Equal '1,2,3' ($chosen -join ',') 'only programs of Docker in the same session'
+    Assert-Equal 300 (Get-StartWaitSeconds $script:Start.AddMinutes(-4) $script:Start) 'a new start gets 5 minutes'
+    Assert-Equal 0 (Get-StartWaitSeconds $script:Start.AddMinutes(-5) $script:Start) 'an old one does not'
+    Assert-Equal 0 (Get-StartWaitSeconds $null $script:Start) 'nothing to wait for'
+}
+
+# ---------------------------------------------------------------- messages, queue and log
+
+Test-Case 'every message is plain and complete' {
+    $world = New-TestWorld
+    foreach ($id in @('docker_engine', 'add_api', 'add_web', 'add_containers', 'memory_warn', 'memory_critical', 'disk_c', 'dialysis_task', 'dialysis_quiet', 'backup_age', 'user_session')) {
+        $one = New-TestWorld
+        Step-World $one @{ $id = $false } 10
+        Step-World $one @{ $id = $false } 1 200
+        Step-World $one @{} 2
+        Assert-Equal 3 $one['messages'].Count ('{0}: alert, reminder and good news' -f $id)
+        foreach ($message in $one['messages'].ToArray()) { [void]$world['messages'].Add($message) }
+    }
+    Step-World $world $script:Down 60
+    foreach ($reason in @('waiting', 'started', 'cooldown', 'running', 'start_failed', 'not_signed_in', 'sign_in_unknown', 'switched_off')) {
+        $text = Get-DockerText -Since (Format-Iso $script:Start) -AddDown $true -Context @{ user = 'Asad.ullah'; repair = $reason; addOk = $false }
+        Assert-Equal 4 $text.Count ('text for {0}' -f $reason)
+        [void]$world['messages'].Add((New-GuardMessage 'alert' 'docker_engine' $text['subject'] @($text['wrong'], ('What the guard is doing: ' + $text['doing']), ('What you need to do: ' + $text['todo']))))
+    }
+    foreach ($message in $world['messages'].ToArray()) {
+        $all = $message['subject'] + ' ' + $message['body']
+        Assert-True ($all -notmatch 'WSL|commit|pipe|container|engine|HTTP|null|\{\d') ('no jargon and no gap: {0}' -f $all)
+        Assert-True ($all -notmatch '[^\x0A\x20-\x7E]') ('plain letters: {0}' -f $message['subject'])
+        Assert-True ($message['subject'].Length -le 90) ('short subject: {0}' -f $message['subject'])
+        if ($message['kind'] -eq 'alert') {
+            Assert-Match 'What the guard is doing: \S' $message['body'] $message['subject']
+            Assert-Match 'What you need to do: \S' $message['body'] $message['subject']
+        }
+        else { Assert-Match 'It lasted .+Nothing to do' ($message['body'] -replace "`n", ' ') $message['subject'] }
+    }
+}
+
+Test-Case 'the queue sends oldest first, five at most, and drops what is too old' {
+    $folder = New-TestFolder
+    try {
+        $script:LogFolder = $folder
+        $script:Posted = New-Object System.Collections.ArrayList
+        $script:Answer = @{ ok = $true; answered = $true; problem = '' }
+        $sender = {
+            param($Url, $Json, $LimitMs)
+            [void]$script:Posted.Add((ConvertFrom-JsonText $Json)['id'])
+            return $script:Answer
+        }
+        $now = $script:Start
+        foreach ($age in @(3, 50, 1, 7, 2, 6, 4, 5)) {
+            [void](Add-OutboxMessage $folder (New-GuardMessage 'alert' ('hours_{0}' -f $age) 'subject' @('body')) $now.AddHours(-$age))
+        }
+        $mail = Send-Outbox -Folder $folder -RelayUrl '' -Now $now -Sender $sender
+        Assert-Equal 0 $script:Posted.Count 'without an address nothing is sent'
+        Assert-Equal 1 $mail['dropped'] 'more than 48 hours old is dropped'
+        Assert-Equal 7 $mail['waiting'] 'the rest is kept'
+        $mail = Send-Outbox -Folder $folder -RelayUrl 'https://relay.test/x' -Now $now -Sender $sender
+        Assert-Equal 'hours_7,hours_6,hours_5,hours_4,hours_3' ($script:Posted.ToArray() -join ',') 'five, oldest first'
+        Assert-Equal 2 $mail['waiting'] 'two are left'
+
+        $script:Posted.Clear()
+        $script:Answer = @{ ok = $false; answered = $false; problem = 'no internet' }
+        $mail = Send-Outbox -Folder $folder -RelayUrl 'https://relay.test/x' -Now $now -Sender $sender
+        Assert-Equal 1 $script:Posted.Count 'without internet one try is enough'
+        Assert-Equal 2 $mail['waiting'] 'nothing is lost'
+        $script:Posted.Clear()
+        $script:Answer = @{ ok = $false; answered = $true; problem = 'refused' }
+        $mail = Send-Outbox -Folder $folder -RelayUrl 'https://relay.test/x' -Now $now -Sender $sender
+        Assert-Equal 'hours_2,hours_1' ($script:Posted.ToArray() -join ',') 'a refused message does not block the next one'
+
+        [void](Add-OutboxMessage $folder (New-GuardMessage 'heartbeat' 'heartbeat' 's' @('one')) $now)
+        [void](Add-OutboxMessage $folder (New-GuardMessage 'heartbeat' 'heartbeat' 's' @('two')) $now.AddMinutes(5))
+        $beats = @([System.IO.Directory]::GetFiles($folder, '*-heartbeat-*.json'))
+        Assert-Equal 1 $beats.Count 'only one sign of life waits'
+        $data = ConvertFrom-JsonText (Read-TextFile $beats[0])['text']
+        Assert-Equal 'two' $data['body'] 'the newest one'
+        Assert-Equal 1 $data['v'] 'version of the message'
+        Assert-Equal 'body,host,id,kind,subject,time,v' (@($data.Keys | Sort-Object) -join ',') 'the agreed fields'
+        Assert-Equal 0 (Get-MinutesBetween $now.AddMinutes(5) $data['time']) 'the time of the message'
+
+        [System.IO.File]::WriteAllText((Join-Path $folder 'broken.json'), '{"kind":')
+        $name = Add-OutboxMessage $folder (New-GuardMessage 'test' 'test' 's' @('b')) $now
+        $script:Posted.Clear()
+        $script:Answer = @{ ok = $true; answered = $true; problem = '' }
+        $mail = Send-Outbox -Folder $folder -RelayUrl 'https://relay.test/x' -Now $now -Sender $sender -Only $name
+        Assert-Equal 'test' ($script:Posted.ToArray() -join ',') 'the test message goes alone'
+        Assert-Equal $false ([System.IO.File]::Exists((Join-Path $folder 'broken.json'))) 'a broken message is put aside'
+    }
+    finally {
+        $script:LogFolder = ''
+        [System.IO.Directory]::Delete($folder, $true)
+    }
+}
+
+Test-Case 'the relay address stays out of the log and old logs go' {
+    $secret = 'https://script.google.com/macros/s/AKfycbSECRET/exec'
+    $folder = New-TestFolder
+    try {
+        $script:LogFolder = $folder
+        $script:RelayUrl = 'https://relay.test/SECRET'
+        Write-GuardLog ('failed at {0} and {1} and https://script.googleusercontent.com/x?SECRET' -f $secret, $script:RelayUrl)
+        $files = @([System.IO.Directory]::GetFiles($folder, 'guard-*.log'))
+        Assert-Equal 1 $files.Count 'one file for today'
+        $log = (Read-TextFile $files[0])['text']
+        Assert-Match 'failed at \[relay address\] and \[relay address\]' $log 'the address is replaced'
+        Assert-True ($log -notmatch 'SECRET') 'no part of it is left'
+    }
+    finally {
+        $script:LogFolder = ''
+        $script:RelayUrl = ''
+        [System.IO.Directory]::Delete($folder, $true)
+    }
+    $names = @('guard-2026-11-21.log', 'guard-2026-11-22.log', 'guard-2026-12-22.log', 'backup-2020-01-01.log', 'guard-x.log')
+    Assert-Equal 'guard-2026-11-21.log' (@(Get-ExpiredLogNames -Names $names -Prefix 'guard' -Now $script:Start) -join ',') '30 days are kept, other files are left alone'
+}
+
+Test-Case 'no script contains a forbidden command' {
+    $forbidden = @(
+        '--shutdown', '--unregister', '\b(system|volume|image|container|builder|network)\s+prune\b', '\bcompose\b[^\r\n]*\bdown\b',
+        '\bvolume\s+rm\b', 'Restart-Computer', 'Stop-Computer', '\bshutdown(\.exe)?\s+[/-]'
+    )
+    $files = @([System.IO.Directory]::GetFiles($script:Source, '*.ps1'))
+    Assert-True ($files.Count -ge 3) 'the scripts are there'
+    foreach ($file in $files) {
+        $leaf = [System.IO.Path]::GetFileName($file)
+        $text = [System.IO.File]::ReadAllText($file)
+        $code = [regex]::Replace($text, '(?s)<#.*?#>', '')
+        $code = [regex]::Replace($code, '(?m)^\s*#.*$', '')
+        foreach ($pattern in $forbidden) { Assert-True ($code -notmatch $pattern) ('{0} must not contain {1}' -f $leaf, $pattern) }
+        foreach ($match in [regex]::Matches($code, '--terminate\s+([^\s'']+)')) {
+            Assert-Equal 'docker-desktop' $match.Groups[1].Value ('{0} ends only the Linux system of Docker' -f $leaf)
+        }
+    }
+    foreach ($leaf in @('guard-core.ps1', 'guard.ps1', 'docker-repair.ps1')) {
+        $path = Join-Path $script:Source $leaf
+        $text = [System.IO.File]::ReadAllText($path)
+        Assert-True ($text -notmatch 'prune') ('{0} does not even mention it' -f $leaf)
+        Assert-True ($text -notmatch '[^\x00-\x7F]') ('{0} is plain ASCII' -f $leaf)
+        $tokens = $null
+        $problems = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$problems)
+        Assert-Equal 0 @($problems).Count ('{0} has no syntax error' -f $leaf)
+    }
+}
+
+Write-Host ''
+if ($script:Failed.Count -gt 0) {
+    foreach ($line in $script:Failed) { Write-Host ('FAILED: {0}' -f $line) }
+    Write-Host ('{0} checks passed, {1} failed' -f $script:Passed, $script:Failed.Count)
+    exit 1
+}
+Write-Host ('{0} guard checks passed' -f $script:Passed)
+exit 0
