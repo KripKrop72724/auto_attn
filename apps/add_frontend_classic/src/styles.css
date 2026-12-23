@@ -192,6 +192,7 @@ details > summary { cursor: pointer; }
 .dialog-body > label, .form-grid label, .control-card label {
   display: grid;
   gap: 6px;
+  align-content: start;
   margin-bottom: 16px;
   color: var(--text);
   font-size: 13px;
@@ -312,7 +313,9 @@ details > summary { cursor: pointer; }
 .command-progress h3 { margin: 0 0 2px; font-size: 15px; }
 .command-progress p { margin: 0; color: var(--text-secondary); font-size: 13px; }
 .command-progress .eyebrow { margin-bottom: 2px; }
-.bulk-deletion-progress small { display: block; margin-top: 4px; color: var(--text-secondary); }
+.command-progress > .icon-button { align-self: start; }
+.bulk-deletion-progress ul { max-height: 168px; margin: 6px 0 0; padding-left: 18px; overflow-y: auto; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
+.bulk-deletion-progress li strong { color: var(--text); }
 .bulk-cancel { display: flex; align-items: center; gap: 8px; }
 .bulk-cancel input { min-width: 220px; }
 .operational-error { display: flex; align-items: center; gap: 12px; margin: 14px; }
@@ -427,6 +430,8 @@ details > summary { cursor: pointer; }
 .mobile-more-trigger { display: none; }
 
 .app-workspace {
+  /* Keeps the invisible texts for screen readers (.sr-only) inside this scrolling box. */
+  position: relative;
   min-width: 0;
   min-height: 0;
   height: 100%;
@@ -448,9 +453,7 @@ details > summary { cursor: pointer; }
   gap: 16px;
   padding: 0 var(--app-gutter);
   border-bottom: 1px solid var(--border);
-  background: rgba(246, 247, 249, .86);
-  backdrop-filter: saturate(160%) blur(14px);
-  -webkit-backdrop-filter: saturate(160%) blur(14px);
+  background: var(--canvas);
 }
 .app-header-context { min-width: 0; display: flex; align-items: center; gap: 10px; opacity: 0; transform: translateY(4px); transition: opacity var(--motion-content) var(--ease-corporate), transform var(--motion-content) var(--ease-corporate); }
 .app-header.is-scrolled .app-header-context { opacity: 1; transform: none; }
@@ -677,18 +680,34 @@ details > summary { cursor: pointer; }
 .device-card strong, .device-card small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-card strong { margin-bottom: 2px; font-size: 14px; font-weight: 500; }
 .device-identity strong { font-weight: 600; }
+.device-card .device-identity > strong { white-space: normal; overflow-wrap: anywhere; }
 .device-card small { color: var(--text-tertiary); font-size: 12px; }
 .device-card-actions { display: flex; align-items: center; justify-content: center; padding-right: 8px; }
 .device-card-actions .icon-button { color: var(--text-tertiary); }
 .device-card-actions .icon-button:hover { color: var(--accent); background: var(--accent-subtle); }
 .device-status-stack { min-width: 0; display: grid; justify-items: start; gap: 4px; }
-.device-card .device-health-line { grid-column: 1 / -1; margin-top: -8px; overflow: hidden; color: var(--tone-fg, var(--text-secondary)); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.device-status-stack .status-badge { height: auto; min-height: 22px; padding-block: 2px; line-height: 1.3; white-space: normal; }
+.device-status-stack .status-badge > span { line-height: 1.3; white-space: normal; }
+.device-card .device-health-line { grid-column: 1 / -1; margin-top: -8px; color: var(--tone-fg, var(--text-secondary)); font-size: 12px; font-weight: 500; white-space: normal; overflow-wrap: anywhere; }
 
 /* Alerts ------------------------------------------------------------------ */
 .queue-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
 .queue-selects { display: flex; gap: 8px; }
 .queue-selects label { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--text-secondary); font-size: 13px; }
 .queue-selects select { width: auto; min-width: 170px; }
+/* The two filters share the room beside the tabs, so the Device box never leaves the page. */
+@media (min-width: 1024px) {
+  .queue-selects { min-width: 0; }
+  .queue-selects label:first-child { flex: 0 1 auto; min-width: 190px; }
+  .queue-selects label:last-child { flex: 0 1 auto; min-width: 0; }
+  .queue-selects label > span { flex: none; }
+  .queue-selects select { min-width: 0; }
+  .queue-selects label:first-child select { flex: 0 1 170px; width: 170px; }
+}
+@media (min-width: 1024px) and (max-width: 1311px) {
+  .queue-toolbar { gap: 8px; }
+  .queue-selects, .queue-selects label { gap: 6px; }
+}
 .alert-list { display: grid; gap: 12px; }
 .alert-card {
   display: grid;
@@ -705,7 +724,7 @@ details > summary { cursor: pointer; }
 .alert-card > .alert-icon { align-self: stretch; width: 4px; height: auto; margin: -16px 0; background: var(--tone-solid, var(--neutral-solid)); }
 .alert-card > .alert-icon svg { display: none; }
 .alert-card h2 { margin: 6px 0 2px; font-size: 15px; line-height: 1.4; }
-.alert-card p { margin: 0; color: var(--text-secondary); font-size: 13px; }
+.alert-card p { margin: 0; color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
 .alert-card .alert-diagnostics { margin-top: 6px; color: var(--text-secondary); font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
 .alert-card.pattern-confirmed { opacity: .85; }
 .alert-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--text-tertiary); font-size: 12px; }
@@ -715,10 +734,12 @@ details > summary { cursor: pointer; }
 .attendance-quarantine-panel { margin-top: 16px; }
 .quarantine-clear { margin: 0; padding: 14px 20px; color: var(--text-tertiary); font-size: 13px; }
 .quarantine-summary { display: flex; align-items: center; gap: 10px; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); font-size: 13px; }
+.quarantine-summary strong { white-space: nowrap; }
 .quarantine-summary span:last-child { color: var(--text-secondary); }
 .quarantine-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 14px 20px; border-bottom: 1px solid var(--border); }
 .quarantine-row:last-child { border-bottom: 0; }
-.quarantine-row p, .quarantine-row small { display: block; margin: 2px 0 0; color: var(--text-secondary); font-size: 12px; }
+.quarantine-row p, .quarantine-row small { display: block; margin: 2px 0 0; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.quarantine-row strong { overflow-wrap: anywhere; }
 .quarantine-row > div:last-child { min-width: 190px; text-align: right; }
 .quarantine-row-actions { display: grid; justify-items: end; gap: 6px; }
 .quarantine-review-content { display: grid; gap: 16px; }
@@ -760,6 +781,8 @@ details > summary { cursor: pointer; }
   max-height: calc(100dvh - 48px);
   overflow: auto;
   overscroll-behavior: contain;
+  /* A field or message brought into view stops above the button bar. */
+  scroll-padding-bottom: 96px;
   border-radius: var(--radius-xl);
   background: var(--surface);
   box-shadow: var(--shadow-xl);
@@ -773,6 +796,9 @@ details > summary { cursor: pointer; }
 .dialog-body { padding: 20px 24px 24px; }
 .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
 .dialog-panel .dialog-body > .dialog-actions:last-child { position: sticky; bottom: 0; z-index: 2; margin: 20px -24px -24px; padding: 14px 24px 20px; background: var(--surface); }
+/* While a refusal shows, a late answer higher up in the form does not push it back under the bar. */
+.dialog-body:has(> [role="alert"]) > :not([role="alert"]) { overflow-anchor: none; }
+.dialog-actions > .machine-away { flex: 1 1 200px; align-items: center; margin: 0; padding: 3px 10px; font-size: 12px; line-height: 16px; }
 @keyframes backdrop-enter { from { opacity: 0; } }
 @keyframes dialog-enter { from { opacity: 0; transform: translateY(8px) scale(.985); } }
 
@@ -786,6 +812,7 @@ details > summary { cursor: pointer; }
 }
 .anchored-layer > * { max-height: inherit; }
 @keyframes popover-enter { from { opacity: 0; transform: translateY(-4px); } }
+.anchored-backdrop { position: fixed; inset: 0; z-index: var(--z-popover, 76); background: rgba(16, 24, 40, .42); animation: backdrop-enter var(--motion-content) var(--ease-corporate) both; }
 
 .device-drawer {
   position: fixed;
@@ -811,7 +838,7 @@ details > summary { cursor: pointer; }
 .tabs button { min-height: 44px; flex: 0 0 auto; margin-bottom: -1px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--text-secondary); background: transparent; font-size: 14px; font-weight: 500; white-space: nowrap; transition: color var(--motion-control) var(--ease-corporate), border-color var(--motion-control) var(--ease-corporate); }
 .tabs button:hover { color: var(--text); }
 .tabs button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
-.drawer-content { flex: 1; overflow: auto; overscroll-behavior: contain; padding: 20px 24px 48px; background: var(--canvas); }
+.drawer-content { flex: 1; grid-auto-rows: max-content; overflow: auto; overscroll-behavior: contain; padding: 20px 24px 48px; background: var(--canvas); }
 .exception-actions { display: grid; gap: 12px; }
 .exception-actions label { display: grid; gap: 6px; }
 .revealed-evidence label { display: block; margin-top: 12px; font-weight: 600; }
@@ -857,6 +884,7 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
 .terminal-view .log-pattern-blocked strong { color: #f97066; }
 .terminal-view .log-pattern-blocked span { color: #fecdca; }
 .terminal-empty { padding: 64px 24px; color: #8b95a7; font-size: 13px; text-align: center; }
+.terminal-end { padding: 14px 24px; color: #8b95a7; font-size: 12px; text-align: center; }
 
 .control-stack { display: grid; gap: 12px; }
 .control-card { min-width: 0; display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: start; gap: 14px; padding: 18px 20px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-xs); }
@@ -868,6 +896,7 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
 .control-card p { max-width: 580px; margin: 0 0 12px; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
 .control-card p.pattern-blocked { color: var(--critical); }
 .control-card label { margin: 12px 0 0; }
+.control-card .message { margin: 12px 0 0; scroll-margin: 20px; }
 .control-card > .button { margin-top: 2px; }
 .comm-key-controls, .comm-key-reveal { display: grid; gap: 4px; max-width: 640px; }
 .comm-key-controls label, .comm-key-reveal label { display: grid; gap: 6px; }
@@ -906,6 +935,17 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
 .toast > button { width: 28px; min-height: 28px; height: 28px; margin: -3px 0 -3px 4px; }
 .toast > button svg { width: 16px; height: 16px; }
 @keyframes toast-enter { from { opacity: 0; transform: translateY(8px); } }
+.toast.is-leaving { animation: toast-leave 200ms var(--ease-corporate) both; }
+@keyframes toast-leave { to { opacity: 0; } }
+/* While a window is open a message never lies on its buttons: beside the window where there is room, else at the top. */
+#overlay-root:has(.dialog-backdrop) .toast { top: 12px; bottom: auto; left: 12px; right: auto; width: max-content; max-width: min(440px, calc(100vw - 76px)); }
+@media (min-width: 1200px) {
+  #overlay-root:has(.device-drawer) .toast { top: auto; bottom: 24px; left: auto; right: 864px; max-width: min(440px, calc(100vw - 888px)); }
+  #overlay-root:has(.dialog-panel:not(.device-drawer, .health-cleanup-dialog, .direct-send-panel)) .toast { top: auto; bottom: 24px; left: auto; right: 24px; max-width: min(440px, calc(50vw - 360px)); }
+}
+/* The dark bar on Users keeps its buttons free. */
+body:has(.bulk-selection-bar) .toast { bottom: 122px; }
+@media (max-width: 760px) { body:has(.bulk-selection-bar) .toast { bottom: calc(var(--app-bottom-nav-height) + env(safe-area-inset-bottom) + 176px); } }
 
 .mobile-more-backdrop { position: fixed; inset: 0; z-index: var(--z-modal); display: none; align-items: flex-end; background: rgba(16, 24, 40, .42); animation: backdrop-enter var(--motion-content) var(--ease-corporate) both; }
 .mobile-more-sheet { width: 100%; padding: 8px max(16px, env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); border-radius: 20px 20px 0 0; background: var(--surface); box-shadow: var(--shadow-xl); animation: sheet-enter var(--motion-surface) var(--ease-corporate) both; }
@@ -965,7 +1005,7 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
   .control-card { grid-template-columns: 36px minmax(0, 1fr); }
   .control-card > .button { grid-column: 1 / -1; width: 100%; }
   .inventory-assignment-card { grid-template-columns: 36px minmax(0, 1fr); }
-  .inventory-assignment-card > .button { grid-column: 1 / -1; width: 100%; }
+  .inventory-assignment-card > .inventory-assignment-actions { grid-column: 1 / -1; justify-content: flex-start; }
 }
 
 @media (max-width: 760px) {
@@ -987,9 +1027,7 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
     padding-bottom: env(safe-area-inset-bottom);
     border-top: 1px solid var(--border);
     border-right: 0;
-    background: rgba(255, 255, 255, .94);
-    backdrop-filter: saturate(160%) blur(14px);
-    -webkit-backdrop-filter: saturate(160%) blur(14px);
+    background: var(--surface);
   }
   .app-brand, .sidebar-footer { display: none; }
   .app-sidebar nav { height: 100%; display: flex; align-items: stretch; justify-content: space-around; gap: 0; padding: 0 20% 0 0; overflow: visible; }
@@ -1016,14 +1054,14 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
   .app-sidebar nav button > span:not(.nav-count) { position: static; width: auto; height: auto; overflow: visible; clip: auto; }
   .mobile-more-trigger { position: absolute; inset: 0 0 env(safe-area-inset-bottom) auto; width: 20%; display: flex; align-items: center; }
   .app-sidebar .nav-count { position: absolute; top: 6px; right: calc(50% - 22px); min-width: 17px; height: 17px; padding: 0 4px; font-size: 10px; box-shadow: 0 0 0 2px var(--surface); }
-  .app-header { padding: 0 8px 0 16px; background: rgba(255, 255, 255, .92); }
+  .app-header { padding: 0 8px 0 16px; background: var(--surface); }
   .app-header-context { opacity: 1; transform: none; }
   .app-header-context img { width: 28px; height: 28px; display: block; border-radius: 7px; object-fit: cover; }
   .app-header-context strong { font-size: 16px; }
-  .operator-area { gap: 4px; }
+  .operator-area { flex: none; gap: 4px; }
   .operator { display: none; }
-  .live-sync { width: 32px; justify-content: center; padding: 0; border-color: transparent; background: transparent; }
-  .live-sync > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .live-sync.connection-live, .live-sync.connection-connecting { width: 32px; justify-content: center; padding: 0; border-color: transparent; background: transparent; }
+  .live-sync.connection-live > span, .live-sync.connection-connecting > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
   .page-content { padding: 20px 16px calc(32px + var(--app-bottom-nav-height) + env(safe-area-inset-bottom)); }
   .page-header { align-items: stretch; flex-direction: column; gap: 14px; margin-bottom: 20px; }
   .page-header h1 { font-size: 22px; }
@@ -1046,6 +1084,8 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
   .device-list-head, .device-terminal { display: none; }
   .device-card { grid-template-columns: minmax(0, 1fr) 52px; }
   .device-card-main { gap: 10px; min-height: 64px; padding: 12px 4px 12px 16px; }
+  .device-card .device-health-line { margin-top: -4px; }
+  .device-status-stack { max-width: 116px; }
   .queue-selects { flex-direction: column; }
   .queue-selects label { display: grid; gap: 4px; }
   .queue-selects select { width: 100%; }
@@ -1057,11 +1097,13 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
   .quarantine-row > div:last-child { min-width: 0; text-align: left; }
   .quarantine-row-actions { justify-items: start; }
   .command-progress { grid-template-columns: 36px minmax(0, 1fr); }
+  .command-progress.can-dismiss { grid-template-columns: 36px minmax(0, 1fr) auto; }
   .command-progress .button { grid-column: 1 / -1; width: 100%; }
   .bulk-cancel { grid-column: 1 / -1; align-items: stretch; flex-direction: column; }
   .bulk-cancel input { min-width: 0; }
   .device-drawer { width: 100%; }
   .drawer-status { padding: 8px 16px; }
+  .device-status-line { flex-wrap: wrap; gap: 6px 10px; }
   .drawer-content { padding: 16px 12px 88px; }
   .dialog-header { padding: 16px 12px 14px 16px; }
   .terminal-view > div { height: calc(100dvh - 300px); }
@@ -1083,12 +1125,28 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
   .form-grid, .review-facts { grid-template-columns: minmax(0, 1fr); }
   .review-facts div:nth-child(odd) { border-right: 0; }
   .dialog-backdrop { padding: 0; }
-  .dialog-panel { width: 100%; min-height: 100vh; min-height: 100dvh; max-height: 100vh; max-height: 100dvh; border-radius: 0; }
+  .dialog-panel { width: 100%; min-height: 100vh; min-height: 100dvh; max-height: 100vh; max-height: 100dvh; border-radius: 0; scroll-padding-bottom: 130px; }
   .dialog-body { padding: 16px; }
   .dialog-actions { flex-direction: column-reverse; }
   .dialog-panel .dialog-body > .dialog-actions:last-child { margin: 20px -16px -16px; padding: 12px 16px max(12px, env(safe-area-inset-bottom)); }
   .dialog-actions .button { width: 100%; }
+  .dialog-actions > .machine-away { flex: none; order: 1; }
+  /* The note about an offline machine makes the button bar higher: the password box must stop above it too. */
+  .dialog-panel:has(.dialog-actions > .machine-away) { scroll-padding-bottom: 185px; }
   .login-card { padding: 24px 20px; border-radius: var(--radius-lg); }
+}
+
+/* Low screens (office PCs with 1366x768, or Windows at 150%): less empty space inside a window,
+   so the password box is not hidden behind the button bar. Same boxes, same order. */
+@media (min-width: 521px) and (max-height: 720px) {
+  .dialog-backdrop { padding-top: 8px; padding-bottom: 8px; }
+  .dialog-panel:not(.device-drawer) { max-height: calc(100dvh - 16px); }
+  .dialog-panel:not(.device-drawer) > .dialog-header { padding-top: 12px; padding-bottom: 10px; }
+  .dialog-body { padding-top: 12px; }
+  .dialog-body > label, .dialog-body .form-grid label { margin-bottom: 10px; }
+  .dialog-body .preview-box { gap: 2px; margin-bottom: 10px; padding: 8px 14px; }
+  .dialog-body > .operator-reason-count { margin-top: -4px; margin-bottom: 10px; }
+  .dialog-panel .dialog-body > .dialog-actions:last-child { margin-top: 12px; padding: 10px 24px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1108,7 +1166,7 @@ dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 500
 .device-chip { display: inline-flex; align-items: center; margin-left: 8px; padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); background: var(--surface-sunken); font-size: 11px; font-weight: 600; vertical-align: middle; }
 .device-card.is-backup .device-card-main { padding-left: 40px; }
 .device-card.is-backup { background: var(--surface-subtle); }
-.device-card .device-backup-line { color: var(--text-secondary); }
+.device-card .device-backup-line { color: var(--text-secondary); white-space: normal; overflow-wrap: anywhere; }
 .fleet-location-device.is-backup { margin-left: 16px; }
 .inventory-assignment-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .remove-device-list { margin: 4px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }

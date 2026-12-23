@@ -51,6 +51,7 @@ export function AnchoredLayer({
   onDismiss: (reason: AnchoredLayerDismissReason) => void
 }) {
   const layerRef = useRef<HTMLDivElement>(null)
+  const backdropRef = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<LayerPosition>(initialPosition)
 
   const updatePosition = useCallback(() => {
@@ -126,6 +127,8 @@ export function AnchoredLayer({
 
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
+      // The dark layer behind a phone sheet closes it on the click, so the same tap cannot press the page behind.
+      if (target && target === backdropRef.current) return
       if (target && !layerRef.current?.contains(target) && !anchorRef.current?.contains(target)) {
         onDismiss('outside')
       }
@@ -163,14 +166,17 @@ export function AnchoredLayer({
   } as CSSProperties
 
   return createPortal(
-    <div
-      ref={layerRef}
-      className={`anchored-layer ${position.mobile ? 'is-mobile-sheet' : ''} ${className}`.trim()}
-      data-placement={position.placement}
-      style={style}
-    >
-      {children}
-    </div>,
+    <>
+      {position.mobile && <div ref={backdropRef} className="anchored-backdrop" aria-hidden="true" onClick={() => onDismiss('outside')} />}
+      <div
+        ref={layerRef}
+        className={`anchored-layer ${position.mobile ? 'is-mobile-sheet' : ''} ${className}`.trim()}
+        data-placement={position.placement}
+        style={style}
+      >
+        {children}
+      </div>
+    </>,
     overlayRoot(),
   )
 }

@@ -7,7 +7,9 @@ time that state began, and nothing else:
 * Offline when ADD cannot receive the device's attendance: the ESP is not
   connected (health tier OFFLINE), or the ESP is up but cannot read its
   terminal (terminal link DISCONNECTED, which device_health reports only after
-  terminal_disconnected_warning_seconds; ERROR; or no terminal bound).
+  terminal_disconnected_warning_seconds; ERROR; or no terminal bound), or the
+  attendance of a Hikvision terminal is not switched on yet (its HikvisionPolicy
+  is not enabled, so ADD stores its events but takes no attendance from them).
 * Online otherwise. DEGRADED and ONLINE_WITH_WARNINGS devices are Online: their
   attendance still arrives.
 
@@ -60,6 +62,7 @@ from zk_add.device_names import (  # noqa: F401  (re-exported: /status names liv
     device_name,
 )
 from zk_add.device_names import natural as _natural
+from zk_add.hikvision_delivery import HikvisionPolicy
 from zk_add.models import Connector, PublicDeviceStatus
 from zk_add.redundancy import ROLE_BACKUP, parse_dup
 from zk_add.settings import settings
@@ -88,6 +91,8 @@ REASONS = {
                         "The attendance machine is not giving its attendance properly, so it needs "
                         "to be checked."),
     "not_set_up": ("Not set up yet", "No attendance machine has been linked to this device yet."),
+    "attendance_off": ("Attendance not switched on yet",
+                       "The machine is connected, but its attendance is not taken in yet."),
 }
 TERMINAL_ERROR_REASONS = {
     "HIK_SOURCE_CHANGED": "machine_records_changed",
@@ -128,9 +133,11 @@ def observed_status(connector: Connector, health, now: datetime) -> tuple[str, d
     return ONLINE, link["since"] if link["state"] == "CONNECTED" else None
 
 
-def offline_reason(health) -> str:
+def offline_reason(health, connector: Connector | None = None) -> str:
     """Why an Offline device's attendance is not arriving: a key of REASONS."""
     link = health.terminal_link
+    if connector is not None and connector.last_seen_at is None:
+        return "not_set_up"  # registered, but this box has never connected to ADD
     if health.tier == "OFFLINE":
         return "no_internet"
     if link["reason"] == "NO_TERMINAL":
@@ -179,15 +186,22 @@ class StatusTracker:
         stored = {row.connector_id: row for row in session.scalars(select(PublicDeviceStatus))}
         grace = {OFFLINE: timedelta(seconds=settings.public_status_offline_grace_seconds),
                  ONLINE: timedelta(seconds=settings.public_status_online_grace_seconds)}
+        # ADD takes no attendance from a Hikvision machine until its policy is
+        # enabled (hikvision_delivery.deliver_observation), however well it answers.
+        switched_on = set(session.scalars(
+            select(HikvisionPolicy.connector_id).where(HikvisionPolicy.enabled.is_(True))))
         warming = now < self.started_at + timedelta(seconds=settings.offline_startup_grace_seconds)
         rows = []
         for connector in connectors:
             health = healths[connector.id]
             status, evidence = observed_status(connector, health, now)
+            reason_now = offline_reason(health, connector) if status == OFFLINE else None
+            if status == ONLINE and connector.firmware_family == "hikvision" and connector.id not in switched_on:
+                status, evidence, reason_now = OFFLINE, None, "attendance_off"
             if status == ONLINE:
                 self._online_seen[connector.id] = now
             else:
-                self._reason[connector.id] = offline_reason(health)
+                self._reason[connector.id] = reason_now
             row = stored.get(connector.id)
             if row is None:
                 row = PublicDeviceStatus(connector_id=connector.id, status=status,

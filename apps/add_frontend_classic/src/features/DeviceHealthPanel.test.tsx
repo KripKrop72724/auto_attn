@@ -186,9 +186,9 @@ describe('DeviceHealthPanel', () => {
     const worker = screen.getByRole('listitem', { name: 'ESP delivery worker fault' })
     expect(within(worker).getByText(/Acknowledged by StateHealthAdmin/)).toBeTruthy()
     expect(within(worker).queryByRole('button', { name: 'Acknowledge' })).toBeNull()
-    const others = screen.getByRole('region', { name: 'Other open items (no health effect)' })
+    const others = screen.getByRole('region', { name: 'Other open items' })
     const drift = within(others).getByRole('listitem', { name: 'ZKT clock drift' })
-    expect(within(drift).getByText('No health effect')).toBeTruthy()
+    expect(within(drift).getByText('Warning')).toBeTruthy()
     expect(screen.getByText(/ADD derives ESP delivery worker fault from the active alerts/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Re-evaluate device error' }))
     expect(onClearError).toHaveBeenCalledTimes(1)
@@ -199,7 +199,7 @@ describe('DeviceHealthPanel', () => {
     delete summary.reasons
     delete summary.coverage
     render(<DeviceHealthPanel device={device} health={summary} />)
-    expect(screen.getByText(/Warning: Delivery worker add_delivery reported STOPPED\./)).toBeTruthy()
+    expect(screen.getByText(/Warning: Delivery worker add_delivery reported STOPPED · /)).toBeTruthy()
   })
 
   it('keeps older backends readable without a health object', () => {

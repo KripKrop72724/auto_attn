@@ -29,10 +29,12 @@ POSTed a different CNIC is held for review instead (PREVIOUS_POST_UNCERTAIN).
 """
 
 from dataclasses import dataclass, replace
+import logging
 from types import SimpleNamespace
 from uuid import uuid4
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import func, select, tuple_, update
+from sqlalchemy.exc import OperationalError
 
 from zk_add import source_newest_slot as newest_slot
 from zk_add.attendance_cnic_link import unknown_synced_cnic_expression
@@ -74,6 +76,7 @@ from zk_add.audit import append_audit
 from zk_add.crypto import (
     cnic_lookup, decrypt_cnic, decrypt_json, encrypt_json, encrypt_text, format_cnic, normalize_cnic,
 )
+from zk_add.attendance_hold_reasons import CHECK_FAILED, SENTENCES as HOLD_SENTENCES
 from zk_add.db import session_scope, wait_longer_for_locks
 from zk_add.models import (
     AttendanceEvent,
@@ -113,6 +116,11 @@ PUNCH_TIME_SOURCE = "PUNCH_TIME_HISTORY"
 REPLACEABLE_STATUSES = frozenset({
     "BLOCKED_IDENTITY", "WAITING_FOR_SNAPSHOT", "PENDING", "FAILED_RETRYABLE", "RETRYING",
 })
+# A worker step in which every approved punch of a run (this many or more)
+# fails to queue is a fault of ADD, not of one punch: see _queue_each.
+WHOLE_BATCH_FAULT_SIZE = 5
+
+log = logging.getLogger(__name__)
 
 REASONS = {
     "CLOCK_INVALID": "The terminal clock was invalid for this punch. It is never sent to Oracle.",
@@ -1464,6 +1472,61 @@ def _observe(session, job):
         item.updated_at = utc_now()
 
 
+class QueueFault(Exception):
+    """Every approved punch of a run failed to queue: the fault is not in one punch."""
+
+    def __init__(self, job_id: int):
+        super().__init__(f"Direct ORDS run {job_id}: every punch failed to queue")
+        self.job_id = job_id
+
+
+def _queue_each(session, job, ready) -> None:
+    """Queue each approved punch on its own, so one bad punch cannot stop every send.
+
+    Each punch is queued in a savepoint. A punch whose queueing raises is
+    rolled back alone and set aside as ``CHECK_FAILED`` (not sent, the punch
+    stays saved); the others are queued as usual and the run moves on.
+
+    When every punch of a step of ``WHOLE_BATCH_FAULT_SIZE`` or more fails,
+    the fault is not in one punch: nothing is saved and ``QueueFault`` is
+    raised, so the worker reports it and no approval is used up. ``tick``
+    then moves the run to the back of the line, so other runs still go.
+    """
+    if not ready:
+        return
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite's driver begins a transaction at the first write, not at
+        # SAVEPOINT: a savepoint opened first would be the whole transaction.
+        # A write that changes nothing begins it.
+        session.execute(update(Job).where(Job.id == job.id).values(updated_at=Job.updated_at))
+    failed, error = [], None
+    for item in ready:
+        item_id, event_id = item.id, item.attendance_event_id
+        try:
+            with session.begin_nested():
+                _queue(session, job, item)
+                session.flush()
+        except Exception as exc:  # noqa: BLE001 - the punch is set aside and the run moves on.
+            # A lost lock race, a time limit or a lost connection is not this punch's fault:
+            # the whole step is rolled back and runs again.
+            if isinstance(exc, OperationalError):
+                raise
+            # No name or CNIC in the log: the punch number and the kind of error only.
+            log.error(
+                "Direct ORDS could not queue punch %s of run %s (%s)",
+                event_id, job.job_id, type(exc).__name__,
+            )
+            failed.append(item_id)
+            error = exc
+    if error is not None and len(failed) == len(ready) >= WHOLE_BATCH_FAULT_SIZE:
+        raise QueueFault(job.id) from error
+    for item_id in failed:
+        item = session.get(Item, item_id)
+        item.status, item.error_code, item.completed_at = "SKIPPED", CHECK_FAILED, utc_now()
+        item.result = {"reason": HOLD_SENTENCES[CHECK_FAILED]}
+        item.updated_at = utc_now()
+
+
 def advance_once(session):
     _lock_scheduler(session)
     job = session.scalar(
@@ -1476,8 +1539,7 @@ def advance_once(session):
         select(Item).where(Item.job_id == job.id, Item.status == "READY")
         .order_by(Item.id).limit(BATCH)
     ).all()
-    for item in ready:
-        _queue(session, job, item)
+    _queue_each(session, job, ready)
     _observe(session, job)
     session.flush()
     counts = dict(session.execute(
@@ -1497,8 +1559,15 @@ def advance_once(session):
 
 
 def tick():
-    with session_scope() as session:
-        advance_once(session)
+    try:
+        with session_scope() as session:
+            advance_once(session)
+    except QueueFault as fault:
+        # Nothing of the step was saved. Put the run at the back of the line,
+        # so the next steps serve the other runs, then let the worker report it.
+        with session_scope() as session:
+            session.execute(update(Job).where(Job.id == fault.job_id).values(updated_at=utc_now()))
+        raise
 
 
 def recheck_legacy(session, job, *, actor: str) -> int:

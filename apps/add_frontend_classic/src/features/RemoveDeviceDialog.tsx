@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Dialog, idempotency, relativeTime } from '../App'
+import { useDevices } from '../deviceData'
 import { Icon } from '../Icon'
 import {
   explainLifecycleError, fetchRemovalPreview, removeDevice, warningText, type LifecycleFailure,
 } from '../lib/deviceLifecycleApi'
+import { isDeviceConnected } from '../lib/redundancy'
 import type { Device, RemovalPreview, RemoveDeviceResult } from '../types'
 import { OperatorFailureMessage } from './AlertResolveDialog'
 
@@ -23,16 +25,20 @@ const cancelLabels: Record<string, [string, string]> = {
 type Claimant = NonNullable<RemovalPreview['serial_also_claimed_by']>[number]
 
 /** What removing this board does to another board on the same terminal, from the backend's flags. */
-export function claimantOutcome(row: Claimant, removedRole?: string | null): string {
+export function claimantOutcome(row: Claimant, removedRole?: string | null, offline = false): string {
   if (row.quarantine_lifted_by_removal) return ' will stop being blocked as a duplicate.'
   if (row.linked_partner) {
-    if (removedRole === 'BACKUP') return ' is its linked main device and keeps working.'
-    if (removedRole === 'PRIMARY') return ' is its linked backup and keeps working.'
-    return ' is its linked main device or backup and keeps working.'
+    const ending = offline ? ', but it is offline now.' : ' and keeps working.'
+    if (removedRole === 'BACKUP') return ` is its linked main device${ending}`
+    if (removedRole === 'PRIMARY') return ` is its linked backup${ending}`
+    return ` is its linked main device or backup${ending}`
   }
   if (row.quarantined) return ' stays blocked: another board still reads this terminal.'
   return ' also reads this terminal.'
 }
+
+// Server warnings that this window already says in its own words above.
+const statedAbove = new Set(['UNDELIVERED_PUNCHES', 'IDENTITY_HELD_PUNCHES', 'WORK_CANCELLED', 'QUARANTINE_LIFTED', 'BACKUP_PROMOTED'])
 
 const plural = (count: number, one: string, many: string) => `${count.toLocaleString()} ${count === 1 ? one : many}`
 
@@ -60,6 +66,9 @@ export function RemoveDeviceDialog({
   const [failure, setFailure] = useState<LifecycleFailure | null>(null)
   const key = useRef(idempotency('device-remove'))
   const titleId = `remove-device-${device.connector_id}`
+  const devices = useDevices()
+  // The other board of the pair when the device list says it is silent. Not in the list = unknown = nothing is said about it.
+  const silentBoard = (connectorId: string) => devices.find((row) => row.connector_id === connectorId && !isDeviceConnected(row))
 
   useEffect(() => {
     const controller = new AbortController()
@@ -115,8 +124,11 @@ export function RemoveDeviceDialog({
     .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && entry[1] > 0)
   const claimants = preview?.serial_also_claimed_by || []
   const promoted = preview?.redundancy?.promote_on_remove || null
+  const silentBackup = promoted ? silentBoard(promoted.connector_id) : undefined
   const orphanBackups = !promoted && preview?.redundancy?.role === 'PRIMARY' ? preview.redundancy.backups || [] : []
-  const warnings = (preview?.warnings || []).map(warningText).filter(Boolean)
+  const warnings = (preview?.warnings || [])
+    .filter((row) => typeof row === 'string' || !(statedAbove.has(row.code || '') || (online && row.code === 'SEEN_RECENTLY')))
+    .map(warningText).filter(Boolean)
   const undelivered = preview?.undelivered_punches || 0
   const held = preview?.identity_held_punches || 0
   const openAlerts = preview?.open_alerts || 0
@@ -149,13 +161,13 @@ export function RemoveDeviceDialog({
               <h3 id={`${titleId}-happens`}>What happens</h3>
               <ul className="remove-device-list">
                 <li>ADD stops accepting this board.</li>
-                <li>Its attendance and history are kept.</li>
+                <li>The attendance ADD already has, and its history, are kept.</li>
                 <li>{undelivered ? `${plural(undelivered, 'punch', 'punches')} still waiting for Oracle will still be sent.` : 'Punches still waiting for Oracle will still be sent.'}</li>
-                {held > 0 && <li>{plural(held, 'punch is', 'punches are')} held for a missing identity. They stay held and can still be released.</li>}
+                {held > 0 && <li>{plural(held, 'punch is', 'punches are')} held for a missing identity. They stay held and can still be released in Attendance.</li>}
                 <li>The terminal is freed, so a replacement board on the same terminal stops being blocked as a duplicate.</li>
                 <li>Its MAC is freed, so the same board can be set up again with the installer.</li>
                 <li>You can restore it later from Fleet › Removed.</li>
-                {promoted && <li><strong>Its backup {promoted.display_name} becomes the main device.</strong></li>}
+                {promoted && <li><strong>Its backup {promoted.display_name} becomes the main device.</strong>{silentBackup && ` It is offline now${silentBackup.last_seen_at ? ` (last contact ${relativeTime(silentBackup.last_seen_at)})` : ''}. It sends no attendance until it is back.`}</li>}
                 {orphanBackups.length > 0 && <li>Its backup {orphanBackups.map((row) => row.display_name).join(', ')} will have no main device until you link it again.</li>}
               </ul>
             </div>
@@ -185,7 +197,7 @@ export function RemoveDeviceDialog({
             <div>
               <h3 id={`${titleId}-shared`}>Other devices on the same terminal</h3>
               <ul className="remove-device-list">{claimants.map((row) => <li key={row.connector_id}>
-                {row.display_name}{claimantOutcome(row, preview.redundancy?.role)}
+                {row.display_name}{claimantOutcome(row, preview.redundancy?.role, Boolean(silentBoard(row.connector_id)))}
               </li>)}</ul>
             </div>
           </section>}

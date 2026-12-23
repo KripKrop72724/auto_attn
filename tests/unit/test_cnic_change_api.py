@@ -54,7 +54,7 @@ ADMIN_PASSWORD = "synthetic-admin-password"
 ROOT = "/api/v2/cnic-changes"
 PREVIEW_KEYS = {
     "current_cnic_masked", "new_cnic_masked", "punches", "oracle_ready", "new_cnic_in_hr",
-    "old_cnic_in_hr", "other_devices", "active_job",
+    "old_cnic_in_hr", "new_cnic_taken_by", "other_devices", "active_job",
 }
 
 
@@ -933,7 +933,7 @@ def test_past_cnics_and_a_change_started_by_hand(api):
     assert [(row["cnic_masked"], row["total"]) for row in body["rows"]] == [
         (format_cnic(A), 3), (format_cnic(B), 1),
     ]
-    assert set(body["rows"][0]) == {"cnic_masked", "total", "first_at", "last_at", "display_name", "group_token"}
+    assert set(body["rows"][0]) == {"cnic_masked", "total", "first_at", "last_at", "display_name", "other_name", "group_token"}
     assert body["rows"][0]["first_at"] == "2026-09-01T04:00:00+00:00"
     # The CNICs are shown as written; a lookup hash is never sent.
     for secret in (cnic_lookup(A), cnic_lookup(B), cnic_lookup(C)):

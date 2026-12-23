@@ -19,7 +19,7 @@ const connectionLabels: Record<RealtimeState, string> = {
   connecting: 'Connecting',
   live: 'Live transport',
   reconnecting: 'Reconnecting',
-  stale: 'Cached data',
+  stale: 'Updates delayed',
 }
 
 const pktTime = (value: Date) => value.toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour: 'numeric', minute: '2-digit', second: '2-digit' })
@@ -47,12 +47,17 @@ export function AppShell({
   route: DashboardRoute
   openAlertCount: number
   onNavigate: (route: DashboardRoute) => void
-  onLogout: () => void
+  onLogout: () => Promise<void>
   realtimeState: RealtimeState
   lastSyncAt: Date | null
   workspaceRef: RefObject<HTMLElement | null>
 }) {
   const [moreOpen, setMoreOpen] = useState(false)
+  const [leaving, setLeaving] = useState(false)
+  const signOut = async () => {
+    setLeaving(true)
+    try { await onLogout() } finally { setLeaving(false) }
+  }
   const [scrolled, setScrolled] = useState(false)
   const moreTriggerRef = useRef<HTMLButtonElement>(null)
   const moreSheetRef = useRef<HTMLElement>(null)
@@ -98,7 +103,9 @@ export function AppShell({
   const connectionLabel = connectionLabels[realtimeState]
   const current = navigation.find((item) => item.id === route) || navigation[0]
   const secondaryActive = !mobilePrimary.has(route)
-  const syncDetail = lastSyncAt ? `Last stream activity ${pktTime(lastSyncAt)} PKT. Each panel shows its own evidence age.` : 'Connecting to live operations'
+  const syncDetail = realtimeState === 'stale'
+    ? 'New numbers arrive late at the moment. ADD keeps asking for them by itself.'
+    : lastSyncAt ? `Last news from ADD at ${pktTime(lastSyncAt)} PKT.` : 'Connecting to live operations'
   return (
     <div className="app-shell">
       <aside className="app-sidebar">
@@ -145,7 +152,7 @@ export function AppShell({
               <span className="operator-avatar" aria-hidden="true">{operatorInitials(username)}</span>
               <span><strong>{username}</strong><small>State Life operator</small></span>
             </span>
-            <button className="icon-button" onClick={onLogout} aria-label="Sign out" title="Sign out"><Icon name="logout" /></button>
+            <button className={leaving ? 'icon-button is-loading' : 'icon-button'} disabled={leaving} onClick={() => void signOut()} aria-label={leaving ? 'Signing out' : 'Sign out'} title="Sign out"><Icon name={leaving ? 'refresh' : 'logout'} /></button>
           </div>
         </header>
         <main className="page-content">{children}</main>

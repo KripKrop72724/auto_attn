@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import re
+import time
 from uuid import uuid4
 
 from sqlalchemy import and_, delete, func, or_, select
@@ -288,14 +289,39 @@ def redundancy_blockers(connector: Connector) -> list[dict[str, str]]:
     return blockers
 
 
+def _active_job_blocker(session: Session, connector: Connector) -> dict[str, str] | None:
+    """The open job that refuses a new one; the start refuses with the same words."""
+    active_job = session.scalar(
+        select(ReconciliationJob).where(
+            ReconciliationJob.connector_id == connector.id,
+            ReconciliationJob.status.not_in(TERMINAL_JOB_STATES),
+        ).order_by(ReconciliationJob.id.desc()).limit(1)
+    )
+    if active_job is None:
+        return None
+    held = active_job.status == "NEEDS_ATTENTION"
+    return {
+        "code": "RECONCILIATION_HELD" if held else "RECONCILIATION_ACTIVE",
+        "message": f"Device already has active reconciliation {active_job.job_id}."
+        + (f" It is held for review ({active_job.error_code or active_job.wait_reason});"
+           " retry or cancel it before starting another." if held else ""),
+        "job_id": active_job.job_id,
+    }
+
+
 def preflight_reconciliation(
     session: Session, connector: Connector, *, include_active_job: bool = True, scope: str | None = None,
 ) -> dict:
     """Readiness for a new job. The scheduler passes include_active_job=False
     for the job it is running, which must not block itself."""
+    active_job = _active_job_blocker(session, connector) if include_active_job else None
     if connector.firmware_family == "hikvision":
         from zk_add.hikvision_reconciliation import preflight
-        return preflight(session, connector, scope)
+        result = preflight(session, connector, scope)
+        if active_job:
+            result["hard_blockers"].append(active_job)
+            result.update(eligible=False, ready_now=False)
+        return result
     hard: list[dict[str, str]] = redundancy_blockers(connector)
     waitable: list[dict[str, str]] = []
     zkt = connector.zkt_device
@@ -428,22 +454,8 @@ def preflight_reconciliation(
     # its own generation and is judged when it seals.
     if include_active_job and generation["state"] == "NEWER_THAN_CONNECTOR":
         hard.append({"code": SOURCE_GENERATION_STALE, "message": generation["message"]})
-    if include_active_job:
-        active_job = session.scalar(
-            select(ReconciliationJob).where(
-                ReconciliationJob.connector_id == connector.id,
-                ReconciliationJob.status.not_in(TERMINAL_JOB_STATES),
-            ).order_by(ReconciliationJob.id.desc()).limit(1)
-        )
-        if active_job is not None:
-            held = active_job.status == "NEEDS_ATTENTION"
-            hard.append({
-                "code": "RECONCILIATION_HELD" if held else "RECONCILIATION_ACTIVE",
-                "message": f"Device already has active reconciliation {active_job.job_id}."
-                + (f" It is held for review ({active_job.error_code or active_job.wait_reason});"
-                   " retry or cancel it before starting another." if held else ""),
-                "job_id": active_job.job_id,
-            })
+    if active_job:
+        hard.append(active_job)
     return {
         "eligible": not hard,
         "ready_now": not hard and not waitable,
@@ -3546,6 +3558,32 @@ def source_exception_assurance(
     return result
 
 
+# Display only: the job list shows the figures the background pass has just
+# worked out. Retry, certification and the evidence views never read this.
+LIST_ASSURANCE_SECONDS = 60
+_list_assurance: dict[str, tuple[float, tuple, dict]] = {}
+
+
+def _list_assurance_facts(job: ReconciliationJob) -> tuple:
+    return (job.status, job.cutoff_count, job.committed_next_ordinal, job.quarantined_count,
+            job.raw_preserved_count, job.capture_certified_at, job.last_chain_digest, job.source_epoch_id)
+
+
+def _remember_list_assurance(job: ReconciliationJob, assurance: dict) -> None:
+    if len(_list_assurance) >= 1000:
+        _list_assurance.clear()
+    _list_assurance[job.job_id] = (time.monotonic(), _list_assurance_facts(job), assurance)
+
+
+def list_source_assurance(session: Session, job: ReconciliationJob) -> dict:
+    hit = _list_assurance.get(job.job_id)
+    if hit and time.monotonic() - hit[0] < LIST_ASSURANCE_SECONDS and hit[1] == _list_assurance_facts(job):
+        return hit[2]
+    assurance = source_exception_assurance(session, job)
+    _remember_list_assurance(job, assurance)
+    return assurance
+
+
 def _source_review_gate_evidence(
     session: Session, job: ReconciliationJob, assurance: dict
 ) -> dict:
@@ -3593,6 +3631,8 @@ def _source_review_gate_evidence(
 def refresh_reconciliations_for_source_exception(
     session: Session, row: TerminalRecordManifest
 ) -> list[ReconciliationJob]:
+    # A review also changes jobs this refresh skips (still reading, or finished).
+    _list_assurance.clear()
     jobs = session.scalars(
         select(ReconciliationJob)
         .where(
@@ -3657,6 +3697,8 @@ def refresh_reconciliation_assurance(
     # Sealed review evidence is checked after capture; the ongoing identity
     # count is a scoped aggregate while capture is still incomplete.
     source_assurance = source_exception_assurance(session, job) if job.capture_certified_at else None
+    if source_assurance is not None:
+        _remember_list_assurance(job, source_assurance)
     # An independent capture of a punch a newest-slot read held or re-read
     # belongs to this job's Oracle membership.
     newest_events = (source_assurance or {}).get("newest_received_event_ids") or []
@@ -4085,7 +4127,10 @@ def assignment_rows(session: Session) -> list[tuple[str, dict]]:
             and job.next_retry_at is not None
             and ensure_utc(job.next_retry_at) > now
         ):
-            if job.phase != "VERIFYING_SOURCE_CHANGE":
+            # A Hikvision page that is still on its way: the job is at work.
+            page_asked = (job.mode == "HIKVISION_SERIAL_HISTORY" and job.wait_reason is None
+                          and job.phase in WORKING_PHASES)
+            if job.phase != "VERIFYING_SOURCE_CHANGE" and not page_asked:
                 job.phase = "RECOVERING_AFTER_INTERRUPTION"
                 job.wait_reason = job.wait_reason or "TRANSIENT_STEP_RETRY"
             continue
@@ -4295,6 +4340,23 @@ def assignment_rows(session: Session) -> list[tuple[str, dict]]:
     return assignments
 
 
+SCANNING_PHASES = ("ANCHORING", "SCANNING_TERMINAL", "VERIFYING_SOURCE_CHANGE")
+# A caught-up Hikvision tail follows the machine: it works, but uses no scan slot.
+WORKING_PHASES = (*SCANNING_PHASES, "FOLLOWING_TERMINAL_TAIL")
+
+
+def job_waits(job: ReconciliationJob) -> bool:
+    """An open job that is not at work: what the tile "Queued and waiting" counts.
+
+    The job filter in web.py asks the same question in SQL, and the card says it in words.
+    """
+    return (
+        job.status in {"QUEUED", "RUNNING"}
+        and job.capture_certified_at is None
+        and (job.wait_reason is not None or job.phase not in WORKING_PHASES)
+    )
+
+
 def reconciliation_scheduler_state(session: Session) -> dict:
     rows = session.scalars(
         select(ReconciliationJob).where(
@@ -4303,10 +4365,11 @@ def reconciliation_scheduler_state(session: Session) -> dict:
         )
     ).all()
     active = sum(
-        row.phase in {"ANCHORING", "SCANNING_TERMINAL", "VERIFYING_SOURCE_CHANGE"}
+        row.phase in SCANNING_PHASES
         and row.wait_reason is None
         for row in rows
     )
+    waiting = sum(job_waits(row) for row in rows)
     history_backlog = session.scalar(
         select(func.count(OrdsOutbox.id)).where(
             OrdsOutbox.delivery_type == "FULL_HISTORY",
@@ -4325,7 +4388,7 @@ def reconciliation_scheduler_state(session: Session) -> dict:
         "policy": "BOUNDED_PARALLEL_PER_DEVICE",
         "device_concurrency": settings.reconciliation_device_concurrency,
         "active_scan_jobs": active,
-        "waiting_scan_jobs": max(0, len(rows) - active),
+        "waiting_scan_jobs": waiting,
         "available_scan_slots": max(
             0, settings.reconciliation_device_concurrency - active
         ),
@@ -4341,7 +4404,9 @@ def reconciliation_scheduler_state(session: Session) -> dict:
     }
 
 
-def serialize_job(session: Session, job: ReconciliationJob, *, include_events: bool = False) -> dict:
+def serialize_job(
+    session: Session, job: ReconciliationJob, *, include_events: bool = False, reuse_assurance: bool = False
+) -> dict:
     connector = session.get(Connector, job.connector_id)
     chunks = session.scalar(
         select(func.count(ReconciliationChunk.id)).where(ReconciliationChunk.job_id == job.id)
@@ -4355,7 +4420,7 @@ def serialize_job(session: Session, job: ReconciliationJob, *, include_events: b
     )
     source_epoch = session.get(TerminalSourceEpoch, job.source_epoch_id) if job.source_epoch_id else None
     operator_state, operator_message = _operator_status(job, connected=bool(connector and connector.connected))
-    exception_assurance = source_exception_assurance(session, job)
+    exception_assurance = (list_source_assurance if reuse_assurance else source_exception_assurance)(session, job)
     result = {
         "job_id": job.job_id,
         "mode": job.mode,
@@ -5200,6 +5265,16 @@ def _assurance_outcome(job: ReconciliationJob) -> str | None:
     return "ALL_CONFIRMED"
 
 
+# Why a job that has not started, or has stopped for a moment, is waiting.
+WAITING_FOR_TURN_COPY = {
+    "WAITING_FOR_SCAN_SLOT": "Waiting for a free slot; other machines are being read first. ADD continues by itself.",
+    "COMMAND_ACTIVE": "Waiting for another command on this machine to finish. ADD continues by itself.",
+    "LEASE_ACTIVE": "Waiting until the enrollment access on this machine has ended. ADD continues by itself.",
+    "IDENTITY_SNAPSHOT_UNSTABLE": "Waiting for the complete user list of this machine. ADD continues by itself.",
+    "WAITING_FOR_ZKT": "Waiting for the attendance machine to answer. ADD continues by itself.",
+}
+
+
 def _operator_status(job: ReconciliationJob, *, connected: bool) -> tuple[str, str]:
     if job.status in {"PAUSED", "PAUSE_REQUESTED"}:
         return (
@@ -5211,7 +5286,12 @@ def _operator_status(job: ReconciliationJob, *, connected: bool) -> tuple[str, s
             "CANCELLED",
             "Reconciliation was cancelled without deleting its committed source evidence.",
         )
-    if not connected or job.wait_reason == "WAITING_FOR_DEVICE":
+    # Only a job that still has to read the machine waits for its box.
+    if (
+        job.status in {"QUEUED", "RUNNING"}
+        and job.capture_certified_at is None
+        and (not connected or job.wait_reason == "WAITING_FOR_DEVICE")
+    ):
         return (
             "WAITING_FOR_DEVICE",
             "Waiting for the device to reconnect. Committed progress is safe and will resume automatically.",
@@ -5219,12 +5299,16 @@ def _operator_status(job: ReconciliationJob, *, connected: bool) -> tuple[str, s
     if job.phase == "VERIFYING_SOURCE_CHANGE":
         return (
             "VERIFYING_SOURCE_CHANGE",
-            "ADD is confirming a terminal-history change with independent fresh reads.",
+            "Waiting to read this machine again, to confirm a change in its history. ADD continues by itself."
+            if job_waits(job)
+            else "ADD is confirming a terminal-history change with independent fresh reads.",
         )
     if job.phase in {"RECOVERING_AFTER_INTERRUPTION", "RECOVERING_AFTER_SOURCE_CHANGE"}:
         return (
             "RECOVERING",
-            "Reconciliation is recovering automatically from its last durable checkpoint.",
+            "Waiting for the next try. ADD continues by itself from the last saved point."
+            if job_waits(job)
+            else "Reconciliation is recovering automatically from its last durable checkpoint.",
         )
     if job.wait_reason in {"HISTORY_BACKLOG_BACKPRESSURE", "HISTORY_BACKLOG_CREDIT_EXHAUSTED"}:
         return (
@@ -5268,8 +5352,18 @@ def _operator_status(job: ReconciliationJob, *, connected: bool) -> tuple[str, s
         )
     if job.status == "COMPLETED":
         return ("COMPLETED", "Terminal source coverage and Oracle membership are certified.")
+    if job.status == "INVALIDATED":
+        return (
+            "INVALIDATED",
+            "This result is no longer valid. If no newer job covers this machine, start a new reconcile.",
+        )
     if job.capture_certified_at is not None:
         return ("VERIFYING_ORACLE", "Terminal source capture is complete; ADD is proving Oracle membership.")
+    if job.status == "QUEUED" or job_waits(job):
+        return (
+            "WAITING_FOR_ITS_TURN",
+            WAITING_FOR_TURN_COPY.get(job.wait_reason, "Waiting for its turn. ADD continues by itself."),
+        )
     return (
         "CAPTURING_SOURCE",
         "ADD is committing terminal source records in bounded restart-safe chunks.",

@@ -35,9 +35,10 @@ from starlette.concurrency import run_in_threadpool
 from zk_add import cnic_change as cc
 from zk_add.crypto import cnic_lookup, format_cnic, normalize_cnic
 from zk_add.db import database_busy
-from zk_add.models import CnicChangeJob, Connector, DeviceUser
+from zk_add.models import CnicChangeJob, Connector, DeviceUser, ZKTDevice
 from zk_add.realtime import browser_events
 from zk_add.security import AdminContext
+from zk_add.service import find_terminal_cnic_claims
 
 
 logger = logging.getLogger(__name__)
@@ -261,6 +262,11 @@ def build_router(
                     raise cc.CnicChangeError("CNIC_UNCHANGED")
                 counted = cc.user_preview(db, user, new_cnic)
                 active = cc.unfinished_job(db, user)
+                # The look-up that refuses the save: other people on this machine with this CNIC.
+                taken = find_terminal_cnic_claims(
+                    db, zkt=db.get(ZKTDevice, user.zkt_device_id),
+                    lookup=cnic_lookup(new_cnic), exclude_user_id=user.id,
+                )
                 answer = {
                     "current_cnic_masked": cc.shown_cnic(
                         user.cnic_encrypted, user.cnic_last4, user.cnic_lookup_hash
@@ -272,6 +278,9 @@ def build_router(
                     "oracle_ready": counted["oracle_ready"],
                     "new_cnic_in_hr": None,
                     "old_cnic_in_hr": None,
+                    "new_cnic_taken_by": [
+                        {"user_id": row.user_id, "display_name": row.display_name} for row in taken[:5]
+                    ],
                     "other_devices": counted["other_devices"],
                     "active_job": cc.serialize(active, db) if active is not None else None,
                 }

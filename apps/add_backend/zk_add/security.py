@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import secrets
 import threading
 import time
@@ -50,14 +51,22 @@ class LoginRateLimiter:
             self._events[key] = events
             if len(events) >= self.attempts:
                 self._locked_until[key] = now + self.lock_seconds
+                # The wait is the whole penalty: after it the count starts again.
+                self._events.pop(key, None)
 
     def success(self, key: str) -> None:
         with self._lock:
             self._events.pop(key, None)
             self._locked_until.pop(key, None)
 
+    def wait_minutes(self, key: str) -> int:
+        """Whole minutes until this key may try again."""
+        with self._lock:
+            left = self._locked_until.get(key, 0) - time.monotonic()
+        return max(1, math.ceil(left / 60))
 
-login_rate_limiter = LoginRateLimiter()
+
+login_rate_limiter = LoginRateLimiter(lock_seconds=120)
 
 
 @dataclass(frozen=True)
@@ -116,7 +125,12 @@ def admin_context(request: Request, session: Session) -> AdminContext:
     if ensure_utc(row.last_seen_at) + timedelta(seconds=settings.admin_session_idle_seconds) <= now:
         row.revoked_at = now
         raise HTTPException(status_code=401, detail="Session expired.")
-    row.last_seen_at = now
+    # Saved at most once a minute, and at once: a page's background read must
+    # not keep this row locked until its answer is out, while a button press on
+    # the event loop waits for it (each would wait for the other).
+    if ensure_utc(row.last_seen_at) + timedelta(seconds=60) <= now:
+        row.last_seen_at = now
+        session.commit()
     return AdminContext(row.id, row.username, row.csrf_token, row.last_step_up_at)
 
 
@@ -128,9 +142,6 @@ def require_csrf(context: AdminContext, submitted: str | None) -> None:
 def require_step_up(password: str, session: Session, context: AdminContext) -> None:
     if not verify_admin_password(context.username, password):
         raise HTTPException(status_code=403, detail="Password confirmation failed.")
-    row = session.get(AdminSession, context.row_id)
-    if row is not None:
-        row.last_step_up_at = utc_now()
 
 
 def connector_token_hash(value: str) -> str:

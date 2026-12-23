@@ -220,6 +220,10 @@ keeps driving tier and holds, and later evidence refreshes or resolves the same
 row. The Problems page has tabs New (`NEEDS_ACTION`, default), Seen (`SEEN`:
 OPEN and acknowledged) and Fixed (`RESOLVED`). Legacy `ACKNOWLEDGED` rows from
 before 10 Oct are listed apart (`LEGACY_SEEN`) behind one note on the Seen tab.
+They close by themselves too when fresh evidence says the condition is over:
+resolution kind `CONDITION_CLEARED`, `last_seen_at` unchanged, nothing deleted.
+Storage faults (`ESP_DURABILITY_FAULT`, `ESP_PRESERVATION_UNVERIFIED`) do not;
+a person decides on those in the stranded-alert cleanup below.
 
 ## Operator actions
 

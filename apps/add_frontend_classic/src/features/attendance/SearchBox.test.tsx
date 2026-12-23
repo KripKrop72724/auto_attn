@@ -308,7 +308,7 @@ describe('Attendance search box', () => {
     type('zone-lahore')
     expect(await screen.findByRole('option', { name: /ZONE-LAHORE-01/ })).toBeTruthy()
     type('zzzz')
-    expect(await screen.findByText('No person or machine matches.')).toBeTruthy()
+    expect(await screen.findByText('ADD could not look up people just now.')).toBeTruthy()
     expect(screen.getByText(/Enter to search punches for “zzzz”/)).toBeTruthy()
   })
 

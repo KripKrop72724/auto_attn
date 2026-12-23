@@ -95,8 +95,11 @@ describe('SetAsideSheet', () => {
     expect(body.idempotency_key).toMatch(/^attendance-quarantine-reveal:/)
     expect(document.body.textContent).not.toContain('local-quarantine-step-up')
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
-    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
-    expect(screen.queryByText(/protected-attendance-evidence/)).toBeNull()
+    // The sheet starts to listen a moment after the record is on the screen: on a slow computer the first event can come too early.
+    await waitFor(() => {
+      act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+      expect(screen.queryByText(/protected-attendance-evidence/)).toBeNull()
+    })
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
   })
 

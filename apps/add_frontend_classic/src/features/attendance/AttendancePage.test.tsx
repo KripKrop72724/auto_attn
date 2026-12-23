@@ -990,7 +990,7 @@ describe('Attendance page: words and the keyboard', () => {
     expect(chipLabels()).toEqual([`Automatic release: ${holdGroupWords('FIX').title}`])
     expect(screen.getAllByRole('note')[0].textContent).toContain('Status “Held” with Identity “CNIC not linked”')
     // The list is short, so the reason for the count is in words a person can read.
-    expect(screen.getByLabelText('Loaded attendance results').textContent).toContain('need a look (no name, no CNIC, or a clock that was not verified)')
+    expect(screen.getByLabelText('Loaded attendance results').textContent).toContain('need a look (no name, no CNIC on the punch, or a wrong clock)')
   })
 
   it('says on a row what the Status filter says, and keeps the exact code under Details', async () => {

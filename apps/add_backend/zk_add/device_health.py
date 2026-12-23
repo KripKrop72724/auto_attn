@@ -23,7 +23,7 @@ from zk_add.hil_startup import PHASES as HIL_STARTUP_PHASES, STORAGE_COUNTERS, S
 from zk_add.models import Connector, DeviceAlert, DeviceTelemetry, ZKTDevice
 from zk_add.queue_evidence import OPERATOR_ONLY_REASONS, custody_only, unheld_evidence
 from zk_add.settings import settings
-from zk_add.time_utils import ensure_utc, parse_datetime, utc_now
+from zk_add.time_utils import ensure_utc, parse_datetime, plain_duration, utc_now
 
 CURRENT, HELD, PREVIOUS_BOOT, LATCHED = "CURRENT", "HELD", "PREVIOUS_BOOT", "LATCHED"
 DEGRADED, WARNING = "DEGRADED", "WARNING"
@@ -251,8 +251,7 @@ def _link(state, raw, since, reason, message) -> dict:
 
 
 def _minutes(seconds: float) -> str:
-    minutes = int(seconds // 60)
-    return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    return plain_duration(int(seconds // 60))
 
 
 def terminal_link(connector: Connector, now: datetime | None = None, *,
@@ -285,8 +284,7 @@ def terminal_link(connector: Connector, now: datetime | None = None, *,
             return _link("MAINTENANCE", raw, zkt.last_transition_at, raw,
                          "The terminal session is in a planned refresh or protocol restart.")
         return _link("DISCONNECTED", raw, zkt.last_transition_at, "MAINTENANCE_OVERRAN",
-                     f"A planned terminal session {raw.lower().replace('_', ' ')} has lasted "
-                     f"{_minutes(transition_age)}.")
+                     f"A planned refresh or restart of the terminal session has lasted {_minutes(transition_age)}.")
     if mapped in {"STARTING", "RECONNECTING"}:
         since = zkt.offline_since or zkt.last_transition_at
         age = _age(now, since)
@@ -918,21 +916,21 @@ def operator_policy(reason: Reason, *, duplicate_claimed: bool | None = None) ->
     if reason.alert is None:
         return refuse("DERIVED_REASON", "Derived from live state; it clears on its own.")
     if reason.code in WORKFLOW_OWNED_CODES:
-        return refuse("ALERT_WORKFLOW_OWNED", "Its own review workflow resolves this alert.")
+        return refuse("ALERT_WORKFLOW_OWNED", "Closes by itself when it is over. If it stays, tell IT.")
     if reason.code not in POLICY:
         return refuse("ALERT_WORKFLOW_OWNED", "This alert code has no reviewed operator resolution.")
     if reason.code == "ESP_PRESERVATION_UNVERIFIED":
         return refuse("ALERT_CONDITION_CURRENT",
-                      "Preservation stays unverified until firmware that reports storage verifies it.")
+                      "Closes by itself after a firmware update that lets the device check its storage.")
     if reason.code == "QUARANTINED_DUPLICATE_SERIAL":
         if duplicate_claimed is False:
             return {"resolvable": True, "refusal_code": None, "refusal": None}
-        return refuse("ALERT_CONDITION_CURRENT", "Another connector may still claim this terminal serial.")
+        return refuse("ALERT_CONDITION_CURRENT", "Another device may still be using this same terminal. Settle that first.")
     if reason.currency == CURRENT:
-        return refuse("ALERT_CONDITION_CURRENT", "The latest evidence still asserts this condition.")
+        return refuse("ALERT_CONDITION_CURRENT", "Not over yet. ADD closes it by itself when it is over.")
     if reason.currency == HELD and reason.code in DIAGNOSTICS_CODES:
         return refuse("ALERT_CONDITION_CURRENT",
-                      "Held on this boot until the device reports verified evidence.")
+                      "Closes by itself when the device confirms that the problem is over.")
     return {"resolvable": True, "refusal_code": None, "refusal": None}
 
 
@@ -971,7 +969,7 @@ def derived_reasons(connector: Connector, *, now: datetime, link: dict) -> list[
     if stale is not None and stale > settings.heartbeat_stale_degraded_seconds:
         reasons.append(_derived(
             "HEARTBEAT_STALE", since=zkt.last_seen_at,
-            message=f"The ESP is connected, but ADD has not accepted a heartbeat for {int(stale)} s."))
+            message=f"The ESP is connected, but ADD has not accepted a heartbeat for {_minutes(stale)}."))
     if link["state"] == "DISCONNECTED":
         reasons.append(_derived("TERMINAL_DISCONNECTED", message=link["message"], since=link["since"]))
     elif link["reason"] == "STABILIZING_STALLED":

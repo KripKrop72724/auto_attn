@@ -10,7 +10,8 @@ other systems such as APEX dashboards can use it.
   online with warnings are Online here too.
 - **Offline**: ADD cannot receive the device's attendance. Either the ESP is not connected, or the
   ESP is up but cannot read its terminal: unreachable for more than 5 minutes, failing its checks,
-  or no terminal bound.
+  or no terminal bound. A connected Hikvision terminal whose attendance is not switched on yet is
+  Offline too, because ADD takes no attendance from it.
 
 An Offline device's "since" is when its attendance stopped. That is its last contact, or when its
 terminal was lost. For a Hikvision terminal failing its checks, it is the terminal's last delivery
@@ -30,7 +31,8 @@ The page shows the heading and the sentence; the API also gives a fixed `reason_
 | `machine_records_changed` | Machine records changed | The attendance machine's saved records have changed, for example after a reset, so it needs to be checked. | A Hikvision terminal's records no longer match (`HIK_SOURCE_CHANGED`). |
 | `machine_settings_wrong` | Wrong machine settings | The attendance machine's password or settings do not match, so its attendance cannot be read. | `HIK_AUTH` or `HIK_CONFIGURATION`. |
 | `machine_problem` | Machine problem | The attendance machine is not giving its attendance properly, so it needs to be checked. | Any other terminal check failure. |
-| `not_set_up` | Not set up yet | No attendance machine has been linked to this device yet. | No terminal is bound. |
+| `not_set_up` | Not set up yet | No attendance machine has been linked to this device yet. | The ESP is registered but has never connected to ADD, or no terminal is bound. |
+| `attendance_off` | Attendance not switched on yet | The machine is connected, but its attendance is not taken in yet. | A Hikvision terminal whose attendance policy is not enabled (`PUT /api/v1/devices/{id}/hikvision-policy`). Its events are stored and are taken in after it is enabled. |
 
 The reason is the latest one seen while the device looked offline, so a terminal whose state
 flickers keeps its reason. Right after an ADD restart, a device that is coming back online may
@@ -63,6 +65,11 @@ Every endpoint is read-only, needs no credentials and allows any origin. Add `?z
 ADD refreshes the snapshot every 10 seconds. At most 200 live connections (event streams plus
 WebSockets) are served at once; beyond that, the event stream answers 503 with `Retry-After` and
 the WebSocket closes with code 1013.
+
+The page itself says **Live** while its figures are fresh. After 45 seconds without news it asks the
+JSON endpoint, and it opens a new event stream when the old one is closed or stays silent. When the
+figures are older than two minutes, it says so above the numbers and the running times stop. It counts
+with ADD's clock (the `Date` of the JSON answer), so a wrong clock on the viewer's computer changes nothing.
 
 ```json
 {

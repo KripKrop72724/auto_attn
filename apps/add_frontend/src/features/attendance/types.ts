@@ -18,6 +18,12 @@ export type AttendanceRow = Omit<AttendanceEvent, 'source_connector'> & {
 export type AttendanceListResponse = {
   rows: AttendanceRow[]
   next_cursor: number | null
+  /**
+   * A filter that needs a look at each check-in ran out of time before the
+   * page was full: the rows are what was found so far (possibly none) and
+   * `next_cursor` goes on from there. Never a sign that nothing matches.
+   */
+  partial?: boolean
   status_options?: string[]
 }
 

@@ -2047,7 +2047,7 @@ def test_duplicate_cnic_snapshot_is_quarantined_then_recovers_without_data_loss(
     make_writable(connector)
     with pytest.raises(
         ValueError,
-        match=r"exact CNIC on active user records 1001, 1002",
+        match=r"already on users 1001, 1002 on this machine",
     ):
         create_device_user_command(
             db,
@@ -3675,6 +3675,7 @@ def test_step_up_authentication_rejects_wrong_password(db: Session):
     )
     context = AdminContext(row.id, row.username, row.csrf_token, row.last_step_up_at)
     require_step_up("correct-password", db, context)
+    assert not db.dirty  # a password action must not lock the sign-in row while it runs
     with pytest.raises(HTTPException) as exc:
         require_step_up("wrong-password", db, context)
     assert exc.value.status_code == 403
@@ -5920,7 +5921,7 @@ def test_admin_can_repin_only_matching_migrated_terminal_binding(
 
 
 @pytest.mark.parametrize("changed,expected_status", [
-    (None, 202), ("active", 409), ("successful", 409),
+    (None, 202), ("cancelled", 202), ("active", 409), ("successful", 409),
     ("expected_serial", 409), ("confirmed_serial", 409), ("prior_serial", 409),
 ])
 def test_expired_terminal_pin_can_retry_only_the_same_confirmed_identity(
@@ -5936,7 +5937,7 @@ def test_expired_terminal_pin_can_retry_only_the_same_confirmed_identity(
         desired_state={"expected_serial": "replacement" if changed == "prior_serial" else SERIAL},
         idempotency_key="old-pin", actor="StateHealthAdmin", expires_in_seconds=600,
     )
-    pin.status = "WAITING_FOR_DEVICE" if changed == "active" else "SUCCEEDED" if changed == "successful" else "EXPIRED"
+    pin.status = "WAITING_FOR_DEVICE" if changed == "active" else "SUCCEEDED" if changed == "successful" else "CANCELLED" if changed == "cancelled" else "EXPIRED"
     if changed in {"expected_serial", "confirmed_serial"}:
         setattr(zkt, changed, "replacement")
     raw_session, admin = create_admin_session(
@@ -7089,7 +7090,8 @@ def test_browser_stream_finishes_auth_transaction_before_first_event(db, monkeyp
     token, row = create_admin_session(
         db, username="StateHealthAdmin", ip_address=None, user_agent="test",
     )
-    previous_seen = utc_now() - timedelta(seconds=30)
+    # The time is saved at most once a minute, and then at once.
+    previous_seen = utc_now() - timedelta(seconds=120 if mode == "valid" else 30)
     row.last_seen_at = previous_seen
     db.commit()
     row_id = row.id

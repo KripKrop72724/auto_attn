@@ -511,13 +511,14 @@ def tail_summary(data: dict) -> dict:
 
 def tail_operator_status(job, data: dict) -> tuple[str, str] | None:
     """Tail jobs never certify coverage; never show the certified wording."""
+    from zk_add.reconciliation import job_waits
     held = data.get("fact_conflicts", 0) + data.get("continuity_conflicts", 0)
     review = (f" {held:,} changed terminal serial(s) remain held for source review." if held else "")
     if job.status == "COMPLETED":
         return ("TAIL_RECOVERY_ENDED",
                 "Recent-tail recovery ended because the ESP's own checkpointed poll works again. "
                 "No full-history coverage was certified." + review)
-    if job.status in {"RUNNING", "QUEUED"} and data.get("caught_up"):
+    if job.status in {"RUNNING", "QUEUED"} and data.get("caught_up") and not job_waits(job):
         return ("FOLLOWING_TERMINAL_TAIL",
                 f"Caught up to terminal serial {data.get('last_serial')} with {data.get('records', 0):,} new "
                 f"record(s) after serial {data.get('anchor_serial')}; ADD checks for new punches every "

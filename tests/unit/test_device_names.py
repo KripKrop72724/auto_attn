@@ -119,7 +119,7 @@ def test_device_rows_carry_names_and_the_public_status(db):
 
 def test_device_rows_offline_count_equals_the_public_status_page(db, monkeypatch):
     online = _device(db, "ZONE-MULTAN-01", 1)
-    _device(db, "ZONE-MULTAN-02", 2)  # never seen: no internet
+    _device(db, "ZONE-MULTAN-02", 2)  # never seen: not set up yet
     _device(db, "ZONE-QUETTA-01", 3, spare=True)
     online.connected = True
     online.last_seen_at = utc_now()

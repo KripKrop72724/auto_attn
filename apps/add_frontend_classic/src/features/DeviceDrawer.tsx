@@ -1,14 +1,14 @@
 import { deviceActivity } from '../hikvisionHealth'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { api, ApiError, queryString } from '../api'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { api, ApiError, passwordRejected, queryString } from '../api'
 import { deviceChangeKey, deviceSnapshots, useDevice, useDevices } from '../deviceData'
 import {
   CommandProgress, Dialog, StatusBadge, TerminalLinkBadge, dateTime, drawerTabs, idempotency,
-  relativeTime, useToast, type DrawerTab,
+  relativeTime, terminalCommandStates, useToast, type DrawerTab,
 } from '../App'
 import { Icon } from '../Icon'
-import { firmwareLabel, normalizedStatus } from '../status'
-import { AlertCard, alertNeedsAction } from './AlertCard'
+import { firmwareLabel, humanizeStatus, normalizedStatus } from '../status'
+import { AlertCard, alertNeedsAction, useJustMoved } from './AlertCard'
 import { AlertResolveDialog, DeviceErrorClearDialog, explainOperatorError } from './AlertResolveDialog'
 import { DeviceHealthPanel, type HealthAlertTarget } from './DeviceHealthPanel'
 import { FirmwareHealth } from './FirmwareHealth'
@@ -26,6 +26,9 @@ import type {
 /** The open drawer reloads its detail at most this often. */
 export const DRAWER_REFRESH_MS = 5_000
 
+/** The parts of the drawer that load by themselves. */
+type Part = 'open' | 'resolved' | 'history' | 'key' | 'logs'
+
 const tabLabels: Record<DrawerTab, string> = { overview: 'Overview', logs: 'Live logs', alerts: 'Alerts', control: 'Controls' }
 const isResolved = (alert: Alert) => normalizedStatus(alert.state).toUpperCase() === 'RESOLVED'
 const logClock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
@@ -33,10 +36,19 @@ const logTime = (value: string) => logClock.format(new Date(value)).replace(',',
 const logLevelPattern = (level: string) => /ERR|FATAL|CRIT/i.test(level) ? 'blocked' : /WARN/i.test(level) ? 'waiting' : 'notice'
 
 type RemoveTarget = DeviceRef & Partial<Device>
+type Step = 'restart' | 'key' | 'reveal' | 'replace' | 'spare'
+
+// A restart or reread that ran out of time. Its message and its box say the same.
+const expiredText = (row: Command) => !row.dispatched_at
+  ? 'The machine could not be reached in time. Nothing was done.'
+  : row.type === 'RESTART_ZKT'
+    ? 'The machine did not answer in time. Check the machine before you try again.'
+    : 'The machine did not answer in time. The list can still arrive. Try again only if it has not come after some minutes.'
+const outOfTime = (row: Command) => normalizedStatus(row.status) === 'EXPIRED' && row.error_code === 'COMMAND_EXPIRED'
 
 // Moving a live device to spares changes what the fleet reports, so it is
 // confirmed first. Returning a spare needs no confirmation.
-function SpareConfirmDialog({ device, busy, onConfirm, onClose }: { device: Device; busy: boolean; onConfirm: () => void; onClose: () => void }) {
+function SpareConfirmDialog({ device, busy, refusal, onConfirm, onClose }: { device: Device; busy: boolean; refusal: ReactNode; onConfirm: () => void; onClose: () => void }) {
   return (
     <Dialog titleId="spare-confirm-title" title={`Move ${device.display_name} to spare inventory?`} description={`${device.zone_id} · ${device.hardware_id}`} onClose={() => { if (!busy) onClose() }} className="operator-action-dialog">
       <div className="dialog-body">
@@ -55,6 +67,7 @@ function SpareConfirmDialog({ device, busy, onConfirm, onClose }: { device: Devi
             </ul>
           </div>
         </div>
+        {refusal}
         <div className="dialog-actions">
           <button type="button" className="button secondary" disabled={busy} onClick={onClose}>Cancel</button>
           <button type="button" className="button primary" disabled={busy} onClick={onConfirm}>{busy ? 'Moving…' : 'Move to spare'}</button>
@@ -120,6 +133,14 @@ export function DeviceDrawer({
   const [revealPassword, setRevealPassword] = useState('')
   const [revealedKey, setRevealedKey] = useState<CommKeyReveal | null>(null)
   const [busy, setBusy] = useState(false)
+  // ADD's last refusal stays beside the button it belongs to; the corner message is gone after a few seconds.
+  const [refusal, setRefusal] = useState<{ step: Step; text: string } | null>(null)
+  const refusalRef = useRef<HTMLDivElement>(null)
+  const refuse = (step: Step, text: string) => { setRefusal({ step, text }); toast.error(text) }
+  const refusalBox = (step: Step) => refusal?.step === step && <div ref={refusalRef} className="message pattern-blocked" role="alert"><Icon name="alert" />{refusal.text}</div>
+  useEffect(() => { refusalRef.current?.scrollIntoView?.({ block: 'nearest' }) }, [refusal])
+  const [rereadBusy, setRereadBusy] = useState(false)
+  const [logsBusy, setLogsBusy] = useState(false)
   const [spareBusy, setSpareBusy] = useState(false)
   const [spareConfirmOpen, setSpareConfirmOpen] = useState(false)
   const [removeTarget, setRemoveTarget] = useState<RemoveTarget | null>(null)
@@ -128,10 +149,19 @@ export function DeviceDrawer({
   const [health, setHealth] = useState<DeviceHealth | null>(null)
   const [activeAlerts, setActiveAlerts] = useState<Alert[]>([])
   const [resolvedAlerts, setResolvedAlerts] = useState<Alert[]>([])
-  const [alertsLoaded, setAlertsLoaded] = useState(false)
+  // Nothing here: still loading. A failed reload keeps the rows of the last good one.
+  const [parts, setParts] = useState<Partial<Record<Part, 'ok' | 'failed'>>>({})
+  const settle = (part: Part, ok: boolean) => setParts((now) => ({ ...now, [part]: ok || (part !== 'logs' && now[part] === 'ok') ? 'ok' : 'failed' }))
+  // The restart or reread that was started in this window.
+  const [tracked, setTracked] = useState<Command | null>(null)
   const [resolveTarget, setResolveTarget] = useState<HealthAlertTarget | null>(null)
   const [clearErrorOpen, setClearErrorOpen] = useState(false)
-  const [alertBusy, setAlertBusy] = useState(false)
+  const [savingAlerts, setSavingAlerts] = useState<number[]>([])
+  const { justMoved, markMoved } = useJustMoved()
+  // One failed refresh is normal; from the second in a row the window says how old its details are (same rule as the Alerts page).
+  const failedLoads = useRef(0)
+  const lastLoad = useRef<string | null>(null)
+  const [detailsFrom, setDetailsFrom] = useState<string | null>(null)
   const load = useCallback(async () => {
     const request = ++requestNumber.current
     const alerts = (queue: 'ACTIVE' | 'RESOLVED', limit: number) =>
@@ -157,14 +187,23 @@ export function DeviceDrawer({
     // Backends without queue filters return every row; split by state here too.
     if (active.status === 'fulfilled') setActiveAlerts(active.value.rows.filter((row) => !isResolved(row)))
     if (resolved.status === 'fulfilled') setResolvedAlerts(resolved.value.rows.filter(isResolved).slice(0, 20))
-    if (active.status === 'fulfilled' || resolved.status === 'fulfilled') setAlertsLoaded(true)
+    settle('history', history.status === 'fulfilled')
+    settle('key', keyState.status === 'fulfilled')
+    settle('open', active.status === 'fulfilled')
+    settle('resolved', resolved.status === 'fulfilled')
+    if (detail.status === 'fulfilled' && active.status === 'fulfilled') {
+      failedLoads.current = 0
+      lastLoad.current = new Date().toISOString()
+      setDetailsFrom(null)
+    } else if (++failedLoads.current >= 2) setDetailsFrom(lastLoad.current)
   }, [seed.connector_id, seed.firmware_family])
   const loadLogs = useCallback(async () => {
     try {
       const result = await api<{ rows: DeviceLog[] }>(`/api/v1/devices/${seed.connector_id}/logs?limit=250`)
-      if (mounted.current) setLogs(result.rows)
+      if (mounted.current) { setLogs(result.rows); settle('logs', true) }
     } catch {
       // The log view keeps its last rows; the Refresh button retries.
+      if (mounted.current) settle('logs', false)
     }
   }, [seed.connector_id])
   // One non-overlapping runner: realtime changes schedule a reload at most every
@@ -205,22 +244,50 @@ export function DeviceDrawer({
       document.removeEventListener('visibilitychange', hideWhenBackgrounded)
     }
   }, [revealedKey])
+  // Follows the restart or reread that was started here until it ends.
+  useEffect(() => {
+    if (!tracked || terminalCommandStates.has(normalizedStatus(tracked.status))) return
+    // An answer that was on its way while the command was cancelled is older than the cancellation.
+    let current = true
+    const timer = window.setTimeout(async () => {
+      const next = await api<Command>(`/api/v2/commands/${tracked.command_id}`).catch(() => null)
+      if (!current) return
+      setTracked(next ?? { ...tracked })
+      const status = normalizedStatus(next?.status)
+      if (!next || !terminalCommandStates.has(status)) return
+      const name = humanizeStatus(next.type)
+      if (status === 'SUCCEEDED') toast.notice(`${name} is done. The machine confirmed it.`)
+      else if (status === 'CANCELLED') toast.notice(`${name} was cancelled. Nothing was changed on the machine.`)
+      else if (outOfTime(next)) toast.error(`${name}: ${expiredText(next)}`)
+      else toast.error(`${name} did not work: ${next.error_message || humanizeStatus(next.error_code)}`)
+      void refresh.runNow()
+    }, Date.now() - Date.parse(tracked.created_at) > 120_000 ? 15_000 : 3_000)
+    return () => { current = false; window.clearTimeout(timer) }
+  }, [tracked, refresh, toast.notice, toast.error])
+  // The end state stays until another command starts; it must not come back after that one.
+  const activeCommandId = device.active_command?.command_id
+  useEffect(() => {
+    if (activeCommandId) setTracked((now) => now && now.command_id !== activeCommandId && terminalCommandStates.has(normalizedStatus(now.status)) ? null : now)
+  }, [activeCommandId])
   const restart = async () => {
     if (!password) return toast.error('Confirm the administrator password before restart.')
     setBusy(true)
+    setRefusal(null)
     try {
-      await api(`/api/v1/devices/${device.connector_id}/restart`, { method: 'POST', body: JSON.stringify({ reason, password, idempotency_key: idempotency('restart') }) })
+      setTracked(await api<Command>(`/api/v1/devices/${device.connector_id}/restart`, { method: 'POST', body: JSON.stringify({ reason, password, idempotency_key: idempotency('restart') }) }))
       toast.notice('Authenticated ZKT restart is queued.')
       setPassword('')
       await refresh.runNow()
     } catch (error) {
-      toast.error(lifecycleErrorText(error, 'Restart could not be queued.'))
+      if (passwordRejected(error)) setPassword('')
+      refuse('restart', lifecycleErrorText(error, 'Restart could not be queued.'))
     } finally {
       setBusy(false)
     }
   }
-  const updateSpareState = async () => {
-    const spare = !device.is_spare
+  // The button says what it wants. Working it out here would undo what a colleague did a moment earlier.
+  const updateSpareState = async (spare: boolean) => {
+    setRefusal(null)
     setSpareBusy(true)
     try {
       const updated = await api<Device>(`/api/v1/devices/${device.connector_id}/spare`, {
@@ -234,22 +301,26 @@ export function DeviceDrawer({
       setSpareConfirmOpen(false)
       await onInventoryChanged()
     } catch (error) {
-      toast.error(lifecycleErrorText(error, 'Device inventory assignment could not be updated.'))
+      refuse('spare', lifecycleErrorText(error, 'Device inventory assignment could not be updated.'))
     } finally {
       setSpareBusy(false)
     }
   }
   const refreshUsers = async () => {
+    setRereadBusy(true)
     try {
-      await api(`/api/v1/devices/${device.connector_id}/users/refresh`, { method: 'POST', body: '{}' })
+      setTracked(await api<Command>(`/api/v1/devices/${device.connector_id}/users/refresh`, { method: 'POST', body: '{}' }))
       toast.notice('A complete terminal user reread was requested.')
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Refresh could not be queued.')
+      toast.error(lifecycleErrorText(error, 'Refresh could not be queued.'))
+    } finally {
+      setRereadBusy(false)
     }
   }
   const cancelCommand = async (command: Command) => {
     try {
-      await api<Command>(`/api/v2/commands/${command.command_id}/cancel`, { method: 'POST', body: '{}' })
+      const cancelled = await api<Command>(`/api/v2/commands/${command.command_id}/cancel`, { method: 'POST', body: '{}' })
+      setTracked((now) => now?.command_id === cancelled.command_id ? cancelled : now)
       toast.notice('Command cancellation was recorded before execution.')
       await refresh.runNow()
     } catch (error) {
@@ -263,6 +334,7 @@ export function DeviceDrawer({
     }
     if (!commKeyPassword) return toast.error('Confirm the administrator password for this key change.')
     setBusy(true)
+    setRefusal(null)
     try {
       await api(`/api/v1/devices/${device.connector_id}/comm-key/changes`, {
         method: 'POST',
@@ -283,7 +355,8 @@ export function DeviceDrawer({
       setCommKeyConfirmation('')
       await refresh.runNow()
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'COMM Key change could not be queued.')
+      if (passwordRejected(error)) setCommKeyPassword('')
+      refuse('key', lifecycleErrorText(error, 'COMM Key change could not be queued.'))
     } finally {
       setBusy(false)
     }
@@ -291,6 +364,7 @@ export function DeviceDrawer({
   const revealCommKey = async () => {
     if (!revealPassword) return toast.error('Confirm the administrator password before reveal.')
     setBusy(true)
+    setRefusal(null)
     try {
       const revealed = await api<CommKeyReveal>(`/api/v1/devices/${device.connector_id}/comm-key/reveal`, {
         method: 'POST',
@@ -300,7 +374,8 @@ export function DeviceDrawer({
       setRevealPassword('')
       setRevealConfirmation('')
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'COMM Key could not be revealed.')
+      if (passwordRejected(error)) setRevealPassword('')
+      refuse('reveal', error instanceof Error ? error.message : 'COMM Key could not be revealed.')
     } finally {
       setBusy(false)
     }
@@ -321,6 +396,7 @@ export function DeviceDrawer({
     if (!currentSerial || !observedSerial || currentSerial === observedSerial) return
     if (!replacementPassword) return toast.error('Confirm the administrator password for this terminal replacement.')
     setBusy(true)
+    setRefusal(null)
     try {
       await api(`/api/v1/devices/${device.connector_id}/terminal-binding/replace`, {
         method: 'POST',
@@ -338,21 +414,27 @@ export function DeviceDrawer({
       setReplacementConfirmation('')
       await refresh.runNow()
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Terminal replacement could not be authorized.')
+      if (passwordRejected(error)) setReplacementPassword('')
+      refuse('replace', error instanceof Error ? error.message : 'Terminal replacement could not be authorized.')
     } finally {
       setBusy(false)
     }
   }
   const acknowledgeAlert = async (alertId: number) => {
-    setAlertBusy(true)
+    setSavingAlerts((ids) => [...ids, alertId])
     try {
-      await api<Alert>(`/api/v1/alerts/${alertId}/acknowledge`, { method: 'POST', body: '{}' })
-      toast.notice('Alert acknowledged with an audit entry. It stays active until its condition clears.')
-      await Promise.all([refresh.runNow(), onInventoryChanged()])
+      const saved = await api<Alert>(`/api/v1/alerts/${alertId}/acknowledge`, { method: 'POST', body: '{}' })
+      toast.notice(`${device.display_name}: alert acknowledged. It stays active until its condition clears.`)
+      setActiveAlerts((rows) => rows.map((row) => row.id === saved.id ? { ...row, ...saved } : row))
+      markMoved()
+      // A refresh that began before this answer would bring the old card back.
+      requestNumber.current += 1
+      void onInventoryChanged()
+      await refresh.runNow()
     } catch (error) {
       toast.error(explainOperatorError(error, 'Unable to acknowledge alert.').summary)
     } finally {
-      setAlertBusy(false)
+      setSavingAlerts((ids) => ids.filter((id) => id !== alertId))
     }
   }
   const afterOperatorAction = async () => {
@@ -396,15 +478,28 @@ export function DeviceDrawer({
   ;[...(health?.reasons || []), ...(health?.other_active_alerts || [])].forEach((reason) => {
     if (reason.alert_id != null && reason.operator) operatorByAlert.set(reason.alert_id, reason.operator)
   })
+  const offline = normalizedStatus(device.state).toUpperCase() === 'OFFLINE'
+  const running = device.active_command && device.active_command.command_id !== tracked?.command_id ? device.active_command : tracked
+  const withEnd = (row: Command | null) => row && outOfTime(row) ? { ...row, error_code: null, error_message: expiredText(row) } : row
+  const shownCommand = withEnd(running)
+  // An older request can still wait here (a reread waits for hours). The one started after it gets its own box below.
+  const laterCommand = running && tracked && Date.parse(tracked.created_at) > Date.parse(running.created_at) ? withEnd(tracked) : null
+  const retry = (part: Part) => {
+    setParts((now) => ({ ...now, [part]: undefined }))
+    void (part === 'logs' ? logRefresh : refresh).runNow()
+  }
+  // What an empty part of the drawer says: still loading, failed, or really empty.
+  const emptyPart = (part: Part, empty: string) => parts[part] === 'ok' ? empty
+    : parts[part] === 'failed' ? <>Could not load this. <button type="button" className="text-button try-again" onClick={() => retry(part)}>Try again</button></> : 'Loading…'
   const needsAction = activeAlerts.filter(alertNeedsAction)
   const acknowledgedAlerts = activeAlerts.filter((row) => !alertNeedsAction(row))
-  const resolveAlert = (row: Alert) => setResolveTarget({ id: row.id, code: row.code, message: row.message })
-  const alertList = (rows: Alert[], empty: string) => rows.length
-    ? rows.map((row) => <AlertCard key={row.id} alert={row} headingLevel={4} operator={operatorByAlert.get(row.id)} busy={alertBusy} onAcknowledge={(item) => void acknowledgeAlert(item.id)} onResolve={resolveAlert} />)
-    : <p className="device-alerts-empty">{alertsLoaded ? empty : 'Loading alerts…'}</p>
+  const resolveAlert = (row: Alert) => setResolveTarget({ id: row.id, code: row.code, message: row.message, plain_title: row.plain_title, plain_detail: row.plain_detail })
+  const alertList = (rows: Alert[], part: Part, empty: string) => rows.length
+    ? rows.map((row) => <AlertCard key={row.id} alert={row} headingLevel={4} operator={row.operator ?? operatorByAlert.get(row.id)} busy={savingAlerts.includes(row.id)} held={justMoved} onAcknowledge={(item) => void acknowledgeAlert(item.id)} onResolve={resolveAlert} />)
+    : <p className="device-alerts-empty">{emptyPart(part, empty)}</p>
   return (
     <Dialog titleId="device-drawer-title" title={device.display_name} description={`${device.zone_id} · ${device.hardware_id}`} onClose={onClose} className="device-drawer">
-      <div className={`drawer-status ${device.is_spare ? 'spare-drawer-status' : ''}`}><StatusBadge state={device.is_spare ? 'SPARE' : device.state} live={!device.is_spare && device.connected} />{!device.is_spare && terminalLink && <TerminalLinkBadge link={terminalLink} />}<span>{device.is_spare ? 'Reserve inventory · Excluded from fleet health and alerts' : `${deviceActivity(device)} · Last contact ${relativeTime(device.last_seen_at)}`}</span></div>
+      <div className={`drawer-status device-status-line ${device.is_spare ? 'spare-drawer-status' : ''}`}><StatusBadge state={device.is_spare ? 'SPARE' : device.state} live={!device.is_spare && device.connected} />{!device.is_spare && terminalLink && <TerminalLinkBadge link={terminalLink} />}<span>{device.is_spare ? 'Reserve inventory · Excluded from fleet health and alerts' : `${deviceActivity(device)} · Last contact ${relativeTime(device.last_seen_at)}`}</span>{detailsFrom && <span className="status-badge pattern-waiting" role="status"><Icon name="alert" /><span>Details are from {relativeTime(detailsFrom)}</span></span>}</div>
       <div className="tabs" role="tablist" aria-label="Device details">
         {drawerTabs.map((item, index) => (
           <button
@@ -424,6 +519,7 @@ export function DeviceDrawer({
         ))}
       </div>
       <div
+        key={tab}
         id="device-tabpanel"
         className="drawer-content"
         role="tabpanel"
@@ -433,19 +529,19 @@ export function DeviceDrawer({
           {!device.is_spare && <DeviceHealthPanel
             device={device}
             health={health ?? device.health}
-            busy={alertBusy}
+            busy={savingAlerts.length > 0}
             onAcknowledge={(alertId) => void acknowledgeAlert(alertId)}
             onResolve={setResolveTarget}
             onClearError={() => setClearErrorOpen(true)}
           />}
           {quarantined && <QuarantineResolution device={device} devices={devices} toast={toast} onOpenDevice={openDevice} onRemoveDevice={setRemoveTarget} onChanged={afterOperatorAction} />}
           <RedundancyCard device={device} devices={devices} toast={toast} onOpenDevice={openDevice} onChanged={afterOperatorAction} />
-          <article className="detail-card"><p className="eyebrow">ESP CONNECTOR</p><h3>{device.connected ? 'Connected to ADD' : 'Not currently connected'}</h3><dl><div><dt>Firmware</dt><dd>{firmwareLabel(device.firmware_version)}</dd></div><div><dt>Wi-Fi MAC</dt><dd>{device.hardware_id}</dd></div><div><dt>Onboarding generation</dt><dd>{device.onboarding_generation}</dd></div><div><dt>Last onboarding</dt><dd>{dateTime(device.last_onboarded_at)}</dd></div></dl></article>
+          <article className="detail-card"><p className="eyebrow">ESP CONNECTOR</p><h3>{!device.connected ? 'Not currently connected' : normalizedStatus(device.state).toUpperCase() === 'OFFLINE' ? 'Reconnecting to ADD' : 'Connected to ADD'}</h3><dl><div><dt>Firmware</dt><dd>{firmwareLabel(device.firmware_version)}</dd></div><div><dt>Wi-Fi MAC</dt><dd>{device.hardware_id}</dd></div><div><dt>Onboarding generation</dt><dd>{device.onboarding_generation}</dd></div><div><dt>Last onboarding</dt><dd>{dateTime(device.last_onboarded_at)}</dd></div></dl></article>
           <article className="detail-card"><p className="eyebrow">{device.firmware_family === 'hikvision' ? 'HIKVISION TERMINAL' : 'ZKT TERMINAL'}</p><h3>{device.zkt?.model || (device.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'Awaiting terminal')}</h3><dl><div><dt>Serial</dt><dd>{device.zkt?.serial || '—'}</dd></div><div><dt>Address</dt><dd>{device.zkt?.ip_address || '—'}</dd></div><div><dt>Certification</dt><dd><StatusBadge state={device.zkt?.certification_state || 'UNKNOWN'} /></dd></div><div><dt>Snapshot</dt><dd>{device.zkt?.snapshot_complete ? 'Complete' : 'Incomplete'}</dd></div><div><dt>Terminal clock</dt><dd>{device.zkt?.device_time ? dateTime(device.zkt.device_time) : 'No live sample'}</dd></div><div><dt>Clock drift</dt><dd>{device.zkt?.device_time_sampled_at ? `${device.zkt.drift_seconds == null ? 'Unknown' : `${Math.round(device.zkt.drift_seconds)} s`} · sampled ${relativeTime(device.zkt.device_time_sampled_at)}` : 'Not sampled yet'}</dd></div></dl></article>
           {device.firmware_family === 'hikvision' ? <article className="detail-card">
             <p className="eyebrow">HIKVISION CAPTURE HEALTH</p>
             <p>{deviceActivity(device)}</p>
-            <h3>{device.hikvision?.capture_mode === 'poll' ? `${device.hikvision.poll_interval_seconds ?? 'Unknown'}-second polling` : 'Awaiting capture telemetry'}</h3>
+            <h3>{device.hikvision?.capture_mode ? `${device.connected ? '' : 'Last reported: '}${device.hikvision.capture_mode === 'stream' ? 'Live event stream' : `${device.hikvision.poll_interval_seconds ?? 'Unknown'}-second polling`}` : 'Awaiting capture telemetry'}</h3>
             <dl>
               <div><dt>Last successful check</dt><dd>{device.hikvision?.last_successful_poll_epoch ? relativeTime(new Date(device.hikvision.last_successful_poll_epoch * 1000).toISOString()) : 'Not reported'}</dd></div>
               <div><dt>Queued source records</dt><dd>{device.hikvision?.source_queue_depth ?? 'Not reported'}</dd></div>
@@ -463,7 +559,7 @@ export function DeviceDrawer({
             </dl>}
             <p>Live polling continues during reconciliation. Slow terminal responses can extend the target interval. Full history and Oracle assurance are reported in Reconciliation.</p>
           </article> : <article className="detail-card">
-            <p className="eyebrow">CAPTURE HEALTH</p>
+            <p className="eyebrow">CAPTURE HEALTH{offline && device.last_seen_at ? ` · AS OF ${relativeTime(device.last_seen_at).toUpperCase()}` : ''}</p>
             <h3>{device.zkt?.attendance_count == null ? 'Punch count pending' : `${device.zkt.attendance_count.toLocaleString()} terminal punches`}</h3>
             <p>{device.zkt?.user_count == null ? 'User count pending' : `${device.zkt.user_count.toLocaleString()} users`}{device.zkt?.capabilities.source_coverage_certified ? ' · Append-tail assurance' : device.zkt?.last_reconcile_at ? ` · Last full reconciliation ${relativeTime(device.zkt.last_reconcile_at)}` : ' · No full reconciliation yet'}</p>
             {device.zkt?.capabilities.source_coverage_certified ? <dl>
@@ -488,50 +584,51 @@ export function DeviceDrawer({
               </div>
             </dl>}
           </article>}
-          <FirmwareHealth diagnostics={device.firmware_diagnostics} observedAt={device.firmware_diagnostics_at} bootId={device.boot_id} imageDigest={device.ota_image_sha256} />
+          <FirmwareHealth diagnostics={device.firmware_diagnostics} observedAt={device.firmware_diagnostics_at} bootId={device.boot_id} imageDigest={device.ota_image_sha256} clockSkew={device.clock_skew_ms} />
           {device.firmware_family !== 'hikvision' && <ZktCustodyStatus connectorId={device.connector_id} revision={custodyRevision} />}
-          <article className="detail-card wide"><div className="detail-title"><div><p className="eyebrow">INTERMITTENT CONNECTIVITY HISTORY</p><h3>Bounded reconnect and anti-flap state</h3></div><StatusBadge state={device.zkt?.connection_state || 'UNKNOWN'} /></div><div className="connection-list">{connections.slice(0, 12).map((row) => <div key={row.id}><time>{dateTime(row.observed_at)}</time><StatusBadge state={row.from_state || 'START'} /><Icon name="chevron" /><StatusBadge state={row.to_state} /><span>{row.reason || 'State observation'} · failures {row.consecutive_failures} · flaps {row.flap_count_15m}</span></div>)}{!connections.length && <p>No connectivity transitions recorded yet.</p>}</div></article>
+          <article className="detail-card wide"><div className="detail-title"><div><p className="eyebrow">INTERMITTENT CONNECTIVITY HISTORY</p><h3>Bounded reconnect and anti-flap state</h3></div>{offline && terminalLink ? <TerminalLinkBadge link={terminalLink} /> : <StatusBadge state={(!offline && device.zkt?.connection_state) || 'UNKNOWN'} />}</div><div className="connection-list">{connections.slice(0, 12).map((row) => <div key={row.id}><time>{dateTime(row.observed_at)}</time><StatusBadge state={row.from_state || 'START'} /><Icon name="chevron" /><StatusBadge state={row.to_state} /><span>{row.reason || 'State observation'} · failures {row.consecutive_failures} · flaps {row.flap_count_15m}</span></div>)}{!connections.length && <p>{emptyPart('history', 'No connectivity transitions recorded yet.')}</p>}</div></article>
           <article className={`detail-card wide inventory-assignment-card ${device.is_spare ? 'is-spare' : ''}`}>
             <span className="inventory-assignment-icon"><Icon name={device.is_spare ? 'server' : 'grid'} /></span>
             <div><p className="eyebrow">INVENTORY ASSIGNMENT</p><h3>{device.is_spare ? 'Spare device' : 'Active fleet device'}</h3><p>{device.is_spare ? 'Telemetry remains available, but this device is excluded from active fleet availability, outage counts, and the operations queue.' : 'This device contributes to active fleet health, availability, and operational alert reporting.'}</p>{quarantined && <p>Moving to spare does not free the terminal. To clear the duplicate block, use the options in “Blocked as a duplicate” above.</p>}</div>
             <div className="inventory-assignment-actions">
-              <button className="button secondary" disabled={spareBusy} onClick={() => device.is_spare ? void updateSpareState() : setSpareConfirmOpen(true)}>{spareBusy ? 'Updating…' : device.is_spare ? 'Return to active fleet' : 'Move to spare inventory'}</button>
+              <button className="button secondary" disabled={spareBusy} onClick={() => { setRefusal(null); if (device.is_spare) void updateSpareState(false); else setSpareConfirmOpen(true) }}>{spareBusy ? 'Updating…' : device.is_spare ? 'Return to active fleet' : 'Move to spare inventory'}</button>
               {device.is_spare && <button className="button destructive-outline" onClick={() => setRemoveTarget(device)}>Remove from ADD</button>}
             </div>
           </article>
         </div>}
         {tab === 'alerts' && <div className="device-alerts">
           <section aria-labelledby="device-alerts-needs-action">
-            <h3 id="device-alerts-needs-action">Needs action <span className="tab-count">{needsAction.length}</span></h3>
-            {alertList(needsAction, 'Nothing on this device needs action.')}
+            <h3 id="device-alerts-needs-action">Needs action <span className="tab-count">{parts.open === 'ok' ? needsAction.length : '—'}</span></h3>
+            {alertList(needsAction, 'open', 'Nothing on this device needs action.')}
           </section>
           <section aria-labelledby="device-alerts-acknowledged">
-            <h3 id="device-alerts-acknowledged">Acknowledged <span className="tab-count">{acknowledgedAlerts.length}</span></h3>
-            {alertList(acknowledgedAlerts, 'No acknowledged alerts are active. Acknowledged alerts stay here until their condition clears.')}
+            <h3 id="device-alerts-acknowledged">Acknowledged <span className="tab-count">{parts.open === 'ok' ? acknowledgedAlerts.length : '—'}</span></h3>
+            {alertList(acknowledgedAlerts, 'open', 'No acknowledged alerts are active. Acknowledged alerts stay here until their condition clears.')}
           </section>
           <section aria-labelledby="device-alerts-resolved">
             <h3 id="device-alerts-resolved">Recently resolved</h3>
-            {alertList(resolvedAlerts, 'No resolved alerts yet.')}
+            {alertList(resolvedAlerts, 'resolved', 'No resolved alerts yet.')}
           </section>
         </div>}
-        {tab === 'logs' && <section className="terminal-view" aria-label="Live ESP serial monitor"><header><span><i /><i /><i /></span><strong>{device.hardware_id} · live operations log</strong><button className="text-button" onClick={() => void logRefresh.runNow()}><Icon name="refresh" /> Refresh</button></header><div>{logs.map((row) => <p key={row.id} className={`log-pattern-${logLevelPattern(row.level)}`}><time dateTime={row.device_time || row.received_at} title={dateTime(row.device_time || row.received_at)}>{logTime(row.device_time || row.received_at)}</time><strong>{row.level}</strong><em>{row.subsystem}</em><span>{row.code ? `[${row.code}] ` : ''}{row.message}</span></p>)}{!logs.length && <div className="terminal-empty">Waiting for live Zone Lite logs…</div>}</div></section>}
+        {tab === 'logs' && <section className="terminal-view" aria-label="Live ESP serial monitor"><header><span><i /><i /><i /></span><strong>{device.hardware_id} · live operations log</strong><button className="text-button" disabled={logsBusy} onClick={() => { setLogsBusy(true); void logRefresh.runNow().finally(() => setLogsBusy(false)) }}><Icon name="refresh" /> {logsBusy ? 'Refreshing…' : 'Refresh'}</button></header><div>{parts.logs === 'failed' && logs.length > 0 && <div className="terminal-end">The newest lines could not be loaded. Press “Refresh” to try again.</div>}{logs.map((row) => <p key={row.id} className={`log-pattern-${logLevelPattern(row.level)}`}><time dateTime={row.device_time || row.received_at} title={dateTime(row.device_time || row.received_at)}>{logTime(row.device_time || row.received_at)}</time><strong>{row.level}</strong><em>{row.subsystem}</em><span>{row.code ? `[${row.code}] ` : ''}{row.message}</span></p>)}{!logs.length && <div className="terminal-empty">{parts.logs === 'ok' ? 'No logs are stored for this device yet.' : parts.logs === 'failed' ? 'The logs could not be loaded. Press “Refresh” to try again.' : 'Loading…'}</div>}</div></section>}
         {tab === 'control' && <div className="control-stack">
           {backup
             ? <article className="control-card"><span><Icon name="users" /></span><div><h3>Selected-terminal users</h3><p>This is a backup device. It sends attendance only. Use the main device{mainDevice ? `, ${mainDevice.display_name},` : ''} for user changes, temporary admin and restarts.</p></div>{mainDevice ? <button className="button primary" onClick={() => openDevice(mainDevice.connector_id)}>Open main device</button> : <button className="button secondary" disabled>Use the main device</button>}</article>
             : <article className="control-card"><span><Icon name="users" /></span><div><h3>Selected-terminal users</h3><p>{device.firmware_family === 'hikvision' ? 'Manage employee profiles and ADD identity mappings. Biometric enrollment takes place on the terminal.' : 'Create, edit, delete, or grant a 10-minute enrollment lease. Every write requires current certification and a full snapshot.'}</p></div><button className="button primary" onClick={() => onManageUsers(device)}>Open Users workspace</button></article>}
-          <article className="control-card"><span><Icon name="refresh" /></span><div><h3>Refresh terminal users</h3><p>Request two matching terminal reads. Current verified revision: {device.zkt?.identity_snapshot_revision || 'none'} · {device.zkt?.identity_snapshot_stable ? 'stable' : 'awaiting verification'}{device.zkt?.identity_snapshot_observed_at ? ` · ${relativeTime(device.zkt.identity_snapshot_observed_at)}` : ''}.</p></div><button className="button secondary" onClick={() => void refreshUsers()}>Request verified reread</button></article>
+          <article className="control-card"><span><Icon name="refresh" /></span><div><h3>Refresh terminal users</h3><p>Request two matching terminal reads. Current verified revision: {device.zkt?.identity_snapshot_revision || 'none'} · {device.zkt?.identity_snapshot_stable ? 'stable' : 'awaiting verification'}{device.zkt?.identity_snapshot_observed_at ? ` · ${relativeTime(device.zkt.identity_snapshot_observed_at)}` : ''}.</p></div><button className="button secondary" disabled={rereadBusy} aria-busy={rereadBusy} onClick={() => void refreshUsers()}>Request verified reread</button></article>
           {terminalReplacementNeeded && <article className="control-card pattern-blocked"><span><Icon name="shield" /></span><div>
             <h3>Replace terminal binding</h3>
             <p>The authenticated physical terminal reports serial <strong>{observedTerminalSerial}</strong>, while this connector remains bound to <strong>{currentBindingSerial}</strong>. User and attendance writes remain blocked until the ESP persists the replacement serial.</p>
             <label>Operational reason<input value={replacementReason} onChange={(event) => setReplacementReason(event.target.value)} /></label>
             <label>Type <strong>REPLACE {device.connector_id} {currentBindingSerial} {observedTerminalSerial}</strong><input value={replacementConfirmation} onChange={(event) => setReplacementConfirmation(event.target.value)} /></label>
             <label>Confirm administrator password<input type="password" autoComplete="current-password" value={replacementPassword} onChange={(event) => setReplacementPassword(event.target.value)} /></label>
+            {refusalBox('replace')}
           </div><button className="button destructive" disabled={busy} onClick={() => void replaceTerminalBinding()}>{busy ? 'Authorizing…' : 'Replace binding'}</button></article>}
           {device.firmware_family !== 'hikvision' && <article className="control-card comm-key-card"><span><Icon name="shield" /></span><div>
             <h3>COMM Key recovery</h3>
             <p>
-              State <strong>{commKeyState?.management_state || 'LOADING'}</strong> · applied revision {commKeyState?.applied_revision ?? 0} · desired revision {commKeyState?.desired_revision ?? 0}
-              {commKeyState?.last_verified_at ? ` · verified ${relativeTime(commKeyState.last_verified_at)}` : ''}.
+              {commKeyState || parts.key !== 'failed' ? <>State <strong>{commKeyState?.management_state || 'LOADING'}</strong> · applied revision {commKeyState?.applied_revision ?? '—'} · desired revision {commKeyState?.desired_revision ?? '—'}</> : emptyPart('key', '')}
+              {commKeyState?.last_verified_at ? ` · verified ${relativeTime(commKeyState.last_verified_at)}` : ''}{(commKeyState || parts.key !== 'failed') && '.'}
               {commKeyState?.capabilities.recovery_staging ? ' This operation will remain staged until COMM Key-capable Zone Lite firmware connects.' : ''}
               {commKeyState && !commKeyState.enabled ? ' Management is currently disabled by the production feature gate.' : ''}
             </p>
@@ -545,13 +642,14 @@ export function DeviceDrawer({
                 <option value="ESP_ONLY">ESP connector only</option>
                 <option value="ESP_AND_TERMINAL" disabled={!commKeyState?.capabilities.esp_and_terminal}>ESP and certified ZKT terminal</option>
               </select></label>
-              {!commKeyState?.capabilities.esp_and_terminal && <p>Remote terminal rotation unavailable: {(commKeyState?.capabilities.esp_and_terminal_block_reason || 'CAPABILITY_NOT_AVAILABLE').replaceAll('_', ' ').toLowerCase()}.</p>}
+              {!commKeyState?.capabilities.esp_and_terminal && <p>{commKeyState ? `Remote terminal rotation unavailable: ${(commKeyState.capabilities.esp_and_terminal_block_reason || 'CAPABILITY_NOT_AVAILABLE').replaceAll('_', ' ').toLowerCase()}.` : 'Remote terminal rotation: not known yet.'}</p>}
               <label>New COMM Key<input type="password" inputMode="numeric" autoComplete="new-password" value={newCommKey} onChange={(event) => setNewCommKey(event.target.value)} /></label>
               <label>Expected ZKT serial<input value={commKeySerial} onChange={(event) => setCommKeySerial(event.target.value.trim())} /></label>
               {!device.zkt?.serial && <p>The entered serial will be recorded as a provisional, read-only recovery expectation. Firmware must authenticate to the ZKT and prove this exact serial before applying the key.</p>}
               <label>Operational reason<input value={commKeyReason} onChange={(event) => setCommKeyReason(event.target.value)} /></label>
               <label>Type <strong>CHANGE {device.connector_id} {commKeySerial || '<serial>'}</strong><input value={commKeyConfirmation} onChange={(event) => setCommKeyConfirmation(event.target.value)} /></label>
               <label>Confirm administrator password<input type="password" autoComplete="current-password" value={commKeyPassword} onChange={(event) => setCommKeyPassword(event.target.value)} /></label>
+              {refusalBox('key')}
               <button className="button destructive" disabled={busy || !commKeyState?.enabled} onClick={() => void changeCommKey()}>{commKeyState?.capabilities.recovery_staging ? 'Stage secure recovery' : 'Queue secure recovery'}</button>
             </div>}
             {commKeyState?.managed && commKeyState.reveal_enabled && <div className="comm-key-reveal">
@@ -561,12 +659,14 @@ export function DeviceDrawer({
                 <label>Reveal reason<input value={revealReason} onChange={(event) => setRevealReason(event.target.value)} /></label>
                 <label>Type <strong>REVEAL {device.connector_id}</strong><input value={revealConfirmation} onChange={(event) => setRevealConfirmation(event.target.value)} /></label>
                 <label>Confirm administrator password<input type="password" autoComplete="current-password" value={revealPassword} onChange={(event) => setRevealPassword(event.target.value)} /></label>
+                {refusalBox('reveal')}
                 <button className="button secondary" disabled={busy} onClick={() => void revealCommKey()}>Reveal for 15 seconds</button>
               </>}
             </div>}
           </div></article>}
-          {device.firmware_family !== 'hikvision' && !backup && <article className="control-card pattern-blocked"><span><Icon name="power" /></span><div><h3>Restart ZKT terminal</h3><p>Issues an authenticated protocol restart. Active enrollment leases block this operation.</p><label>Reason<input value={reason} onChange={(event) => setReason(event.target.value)} /></label><label>Confirm administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label></div><button className="button destructive" disabled={busy} onClick={() => void restart()}>{busy ? 'Queuing…' : 'Restart terminal'}</button></article>}
-          {device.active_command && <CommandProgress command={device.active_command} onCancel={cancelCommand} />}
+          {device.firmware_family !== 'hikvision' && !backup && <article className="control-card pattern-blocked"><span><Icon name="power" /></span><div><h3>Restart ZKT terminal</h3><p>Issues an authenticated protocol restart. Active enrollment leases block this operation.</p><label>Reason<input value={reason} onChange={(event) => setReason(event.target.value)} /></label><label>Confirm administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>{refusalBox('restart')}</div><button className="button destructive" disabled={busy} onClick={() => void restart()}>{busy ? 'Queuing…' : 'Restart terminal'}</button>{offline && <p className="restart-offline-note">This ESP is offline: the restart is dropped if it does not come back within 2 minutes.</p>}</article>}
+          {shownCommand && <CommandProgress command={shownCommand} onCancel={cancelCommand} />}
+          {laterCommand && <CommandProgress command={laterCommand} onCancel={cancelCommand} />}
           <article className="control-card pattern-blocked remove-device-card" aria-labelledby="remove-device-card-title">
             <span><Icon name="trash" /></span>
             <div>
@@ -584,7 +684,7 @@ export function DeviceDrawer({
         onClose={() => setResolveTarget(null)}
         onResolved={afterOperatorAction}
       />}
-      {spareConfirmOpen && <SpareConfirmDialog device={device} busy={spareBusy} onConfirm={() => void updateSpareState()} onClose={() => setSpareConfirmOpen(false)} />}
+      {spareConfirmOpen && <SpareConfirmDialog device={device} busy={spareBusy} refusal={refusalBox('spare')} onConfirm={() => void updateSpareState(true)} onClose={() => setSpareConfirmOpen(false)} />}
       {removeTarget && <RemoveDeviceDialog device={removeTarget} onClose={() => setRemoveTarget(null)} onRemoved={(result) => afterRemoval(removeTarget, result)} />}
       {clearErrorOpen && health?.device_error?.code && <DeviceErrorClearDialog
         connectorId={device.connector_id}

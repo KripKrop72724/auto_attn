@@ -356,8 +356,14 @@ export const SKIP_GROUP_WORDS: Record<SkipGroup, { title: string; why: string; t
   },
 }
 
-/** An older server has no HR tick at all: its check-ins of the HR group can't be sent from the dashboard. */
-export const HR_TODO_NO_TICK = "Ask HR who checked in and give HR's answer to IT. These check-ins can't be sent from here."
+/**
+ * What to do with the HR group when the server offers no "HR confirmed" tick
+ * (switched off, or an older server): its check-ins can't be sent from the dashboard at all.
+ */
+export const HR_TODO_NO_TICK = "These check-ins can't be sent from the dashboard. Ask HR who checked in and give HR's answer to IT."
+
+/** The HR group's "what to do": the tick-and-send steps only where the server offers the tick. */
+export const hrGroupTodo = (hrRelease: boolean) => (hrRelease ? SKIP_GROUP_WORDS.HR.todo : HR_TODO_NO_TICK)
 
 const SKIP_GROUP_OF: Record<string, SkipGroup> = {
   CNIC_CHOICE_REQUIRED: 'DECIDE',

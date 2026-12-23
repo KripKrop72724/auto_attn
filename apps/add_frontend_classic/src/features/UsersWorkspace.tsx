@@ -3,21 +3,23 @@ import {
 } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import './UsersWorkspace.css'
-import { api, ApiError, queryString } from '../api'
+import { api, ApiError, passwordRejected, queryString } from '../api'
 import {
-  CommandProgress, Dialog, Metric, PageHeader, StatusBadge, dateTime,
-  idempotency, identityConflictText, relativeTime, statusPattern, terminalCommandStates, useToast,
+  CommandProgress, Dialog, Metric, PageHeader, StatusBadge, USER_CHANGES, dateTime,
+  idempotency, identityConflictText, leaseEnded, leaseEndText, outOfTimeText, relativeTime, statusPattern, terminalCommandStates, useToast,
   type HistoricalIdentityDialogState, type IdentityResolutionDialogState, type UserDialogState,
 } from '../App'
 import { Icon } from '../Icon'
 import { AnchoredLayer } from '../AnchoredLayer'
-import { humanizeStatus } from '../status'
-import { formatCnic } from '../lib/cnic'
+import { humanizeStatus, nextStepAfter } from '../status'
+import { formatCnic, typedCnicDigits } from '../lib/cnic'
 import { isSpareDevice, pickerDevices, spareDeviceCount } from '../lib/devicePickers'
 import { useThrottledRunner } from '../lib/throttle'
+import { zoneBeside } from '../lib/zoneText'
+import { useRemembered } from '../pageMemory'
 import type {
-  Command, Device, DeviceUser, HistoricalIdentityReport, IdentityConflictReport,
-  IdentityIntegrity, PeopleSearchResponse, UserDeletionJob,
+  Command, Device, DeviceUser, HistoricalIdentityCandidate, HistoricalIdentityReport, IdentityConflictReport,
+  IdentityIntegrity, Lease, PeopleSearchResponse, PeopleSearchRow, UserDeletionJob,
 } from '../types'
 import {
   BulkDeletionDialog, BulkDeletionProgress, HistoricalIdentityResolutionDialog,
@@ -53,6 +55,21 @@ const isBulkSelectionEligible = (user: DeviceUser) =>
 const requestError = (reason: unknown, fallback: string) =>
   reason instanceof Error ? reason.message : fallback
 
+// How a finished request is told to the person who asked for it.
+const wasCancelled = (status: string) => status.startsWith('CANCEL')
+const commandResult = (row: Command) => {
+  const name = humanizeStatus(row.type)
+  if (row.status === 'SUCCEEDED') return `${name} is done. The machine confirmed it.${nextStepAfter(row.type)}`
+  if (wasCancelled(row.status)) return `${name} was cancelled. Nothing was changed on the machine.`
+  // Not confirmed in time is not the same as failed: the machine may still have done it.
+  if (row.error_code === 'COMMAND_EXPIRED') return `${name}: ${outOfTimeText(row)}`
+  const reason = row.error_message?.trim()
+  const next = row.type === 'REFRESH_USERS' ? 'Press Sync from terminal again.'
+    : USER_CHANGES.has(row.type) ? 'Press Sync from terminal and check before you try again.'
+      : 'Check the machine before you try again.'
+  return [`${name} did not work.`, reason && (/[.!?]$/.test(reason) ? reason : `${reason}.`), next].filter(Boolean).join(' ')
+}
+
 const isAbort = (reason: unknown) => reason instanceof DOMException && reason.name === 'AbortError'
 
 // The server takes at most 500 users per validation and per deletion job
@@ -60,11 +77,47 @@ const isAbort = (reason: unknown) => reason instanceof DOMException && reason.na
 const MAX_BULK_DELETE = 500
 const bulkLimitText = `One deletion job can remove at most ${MAX_BULK_DELETE} users. Delete this batch first, then select the rest.`
 
+// While one of these runs, the server refuses every further change on the machine
+// (MUTATING_COMMANDS in service.py). A plain sync is not one of them.
+const CHANGING_COMMANDS = new Set([
+  'CREATE_USER', 'UPDATE_USER', 'DELETE_USER', 'GRANT_TEMP_ADMIN', 'REVOKE_TEMP_ADMIN',
+  'RESTART_ZKT', 'ESP_REBOOT', 'APPLY_CONFIG', 'PIN_TERMINAL_SERIAL',
+])
+
+// What happens to the held punches on one backlog card. ADD sends them by itself when exactly one
+// person with this user ID and a CNIC is on the machine. Punches that carry saved HR details or a
+// confirmation are only sent by a person.
+const backlogHelp = (candidate: HistoricalIdentityCandidate) => !candidate.operator_actionable
+  ? 'Nothing to press here. ADD sends these punches by itself when it is sure whose they are.'
+  : candidate.resolution_path === 'ACTIVE_USER_ENRICHMENT'
+    ? 'This person has no CNIC yet. Add the CNIC; ADD then sends these punches by itself.'
+    : candidate.resolution_path === 'CURRENT_IDENTITY_EVIDENCE'
+      ? 'This person has a CNIC now, so ADD sends these punches by itself. If you confirm them here, they wait for your approval first.'
+      : 'Only HR can say whose punches these are. After saving they stay held until this user ID is on the machine again.'
+
+// A finished box that was closed stays closed on this computer; a newer one shows again.
+type ClosableBox = 'deletion' | 'change'
+const closedBoxKey = (box: ClosableBox, connectorId: string) => `add-closed-${box}:${connectorId}`
+const isClosedBox = (box: ClosableBox, connectorId: string, id: string) => {
+  try { return window.localStorage.getItem(closedBoxKey(box, connectorId)) === id } catch { return false }
+}
+const rememberClosedBox = (box: ClosableBox, connectorId: string, id: string) => {
+  try { window.localStorage.setItem(closedBoxKey(box, connectorId), id) } catch { /* it comes back at the next read */ }
+}
 // Live updates arrive every 30 s, on window focus and on any fleet command.
 // A background directory refresh runs at most this often.
 const BACKGROUND_REFRESH_MS = 10_000
 
 const CNIC_SEARCH_INCOMPLETE = 'This CNIC is on many devices and the search may be incomplete. Search by name or user ID instead.'
+
+/** Where a CNIC is when the open terminal does not have it. Reserve boards keep old lists and are left out. */
+const cnicElsewhere = (rows: PeopleSearchRow[], devices: Device[]) => {
+  const places = rows.filter((row) => !row.is_spare).map((row) =>
+    `${devices.find((device) => device.connector_id === row.connector_id)?.display_name || row.friendly_name || 'another terminal'} (user ${row.user_id})`)
+  return places.length
+    ? `ADD did not find this CNIC on this terminal. It is on ${places.slice(0, 3).join(', ')}${places.length > 3 ? ' and other terminals' : ''}. Press Change terminal above to go there.`
+    : ''
+}
 
 // A backup (-DUP) ESP reads the same terminal as its main device but may not
 // write to it; the server refuses writes with BACKUP_READ_ONLY. The payload
@@ -95,6 +148,7 @@ function TerminalPicker({
   devices,
   selectedDeviceId,
   detail,
+  loading = false,
   open,
   onOpenChange,
   onSelect,
@@ -102,6 +156,7 @@ function TerminalPicker({
   devices: Device[]
   selectedDeviceId: string
   detail?: Device
+  loading?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
   onSelect: (id: string) => void
@@ -153,15 +208,15 @@ function TerminalPicker({
       <div className="terminal-picker-current">
         <span className="terminal-picker-icon"><Icon name="server" /></span>
         <div>
-          <strong>{selected?.display_name || 'Choose a terminal'}</strong>
-          <span>{selected ? [selected.zone_name, selected.zkt?.serial || 'Serial pending', terminalName, selected.zkt?.ip_address].filter(Boolean).join(' · ') : 'Search the authorized national fleet by name, zone, or serial'}</span>
+          <strong title={selected?.display_name}>{selected?.display_name || (loading ? 'Loading the chosen terminal…' : 'Choose a terminal')}</strong>
+          <span>{selected ? [zoneBeside(selected.display_name, selected.zone_name), selected.zkt?.serial || 'Serial pending', terminalName, selected.zkt?.ip_address].filter(Boolean).join(' · ') : loading ? 'Please wait a moment.' : 'Search the authorized national fleet by name, zone, or serial'}</span>
         </div>
         {selected && <dl className="terminal-picker-facts">
           <div><dt>Snapshot</dt><dd>{selected.zkt?.snapshot_complete ? 'Complete' : 'Pending'}</dd></div>
           <div><dt>Last contact</dt><dd>{relativeTime(selected.last_seen_at)}</dd></div>
         </dl>}
         {selected && <StatusBadge state={isSpareDevice(selected) ? 'SPARE' : selected.state} live={!isSpareDevice(selected) && selected.connected} />}
-        <button ref={triggerRef} className={`button ${selected ? 'secondary' : 'primary'}`} type="button" aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? 'authorized-terminal-options' : undefined} onClick={() => onOpenChange(!open)}><Icon name="search" /> {selected ? 'Change terminal' : 'Select terminal'}</button>
+        <button ref={triggerRef} className={`button ${selected || loading ? 'secondary' : 'primary'}`} type="button" aria-expanded={open} aria-haspopup="listbox" aria-controls={open ? 'authorized-terminal-options' : undefined} onClick={() => onOpenChange(!open)}><Icon name="search" /> {selected || loading ? 'Change terminal' : 'Select terminal'}</button>
       </div>
       {open && (
         <AnchoredLayer
@@ -185,12 +240,13 @@ function TerminalPicker({
                 onKeyDown={(event) => moveOptionFocus(event, index)}
                 onClick={() => { closePicker(false); onSelect(device.connector_id) }}
               >
-                <span><strong>{device.display_name}</strong><small>{device.zone_name} · {device.zkt?.serial || 'Serial pending'}</small></span>
+                <span><strong title={device.display_name}>{device.display_name}</strong><small>{[zoneBeside(device.display_name, device.zone_name), device.zkt?.serial || 'Serial pending'].filter(Boolean).join(' · ')}</small></span>
                 <span><StatusBadge state={isSpareDevice(device) ? 'SPARE' : device.state} /><small>{device.zkt?.user_count == null ? 'Users pending' : `${device.zkt.user_count.toLocaleString()} users`} · {relativeTime(device.last_seen_at)}</small></span>
                 {device.connector_id === selectedDeviceId ? <Icon name="check" /> : <Icon name="chevron" />}
               </button>
             ))}
-            {!shown.length && <div className="empty-state compact"><Icon name="search" /><p>{hiddenSpareMatches
+            {!devices.length && <div className="empty-state compact is-loading"><Icon name="refresh" /><p>Loading terminals…</p></div>}
+            {devices.length > 0 && !shown.length && <div className="empty-state compact"><Icon name="search" /><p>{hiddenSpareMatches
               ? `No active terminals match. ${hiddenSpareMatches.toLocaleString()} spare ${hiddenSpareMatches === 1 ? 'device matches' : 'devices match'}: tick Show spare devices to see ${hiddenSpareMatches === 1 ? 'it' : 'them'}.`
               : 'No authorized terminals match this search.'}</p></div>}
           </div>
@@ -212,6 +268,7 @@ function UserActionMenu({
   onEdit,
   onLease,
   onPastCnics,
+  pastCnicsNote,
   onDelete,
 }: {
   user: DeviceUser
@@ -223,7 +280,9 @@ function UserActionMenu({
   deleteReason: string
   onEdit: () => void
   onLease: () => void
-  onPastCnics: () => void
+  /** Missing when it cannot be used here; the note then says why. */
+  onPastCnics?: () => void
+  pastCnicsNote: string
   onDelete: () => void
 }) {
   const [open, setOpen] = useState(false)
@@ -240,13 +299,27 @@ function UserActionMenu({
       {open && <AnchoredLayer anchorRef={triggerRef} className="user-action-layer" mobileSheet preferredWidth={290} onDismiss={(reason) => { setOpen(false); if (reason === 'escape') triggerRef.current?.focus() }}>
         <div className="user-action-menu-panel" role="group" aria-label={`Actions for ${user.display_name}`}>
           <button type="button" aria-label={`Enrollment access for ${user.display_name}`} disabled={!canLease} onClick={() => runAction(onLease)}><Icon name="shield" /><span><strong>Enrollment access</strong><small>{canLease ? 'Grant a 10-minute administrator lease' : leaseReason}</small></span></button>
-          <button type="button" aria-label={`Past CNICs of ${user.display_name}`} disabled={!user.cnic_available} onClick={() => runAction(onPastCnics)}><Icon name="clock" /><span><strong>Past CNICs…</strong><small>{user.cnic_available ? 'Correct punches saved under an older CNIC' : 'Add a CNIC for this person first.'}</small></span></button>
+          <button type="button" aria-label={`Past CNICs of ${user.display_name}`} disabled={!onPastCnics} onClick={() => { if (onPastCnics) runAction(onPastCnics) }}><Icon name="clock" /><span><strong>Past CNICs…</strong><small>{pastCnicsNote}</small></span></button>
           <button type="button" className="danger-action" aria-label={`Delete ${user.display_name}`} disabled={!canDelete} onClick={() => runAction(onDelete)}><Icon name="trash" /><span><strong>Delete user</strong><small>{canDelete ? 'Preserves attendance and identity history' : deleteReason}</small></span></button>
         </div>
       </AnchoredLayer>}
     </div>
   )
 }
+
+/** “Hamza Awan (User 2)”, so nobody ends the wrong person's access. */
+const leasePerson = (lease: Lease) =>
+  [lease.user_display_name, lease.user_id && `(User ${lease.user_id})`].filter(Boolean).join(' ')
+
+// The names only give a hint; HR decides whether it is one person.
+const cnicGroupWords: Record<string, string> = {
+  EXACT_NAME_MATCH: 'Same name',
+  POSSIBLE_NAME_VARIANT: 'Names look alike. Check with HR',
+  MIXED_NAMES_HIGH_RISK: 'Different names. Check with HR first',
+  CONFIRM_SAME_EMPLOYEE: 'Probably one person added twice. If HR agrees, confirm it.',
+  HR_IDENTITY_REVIEW: 'Ask HR whose CNIC this is, then correct the wrong one.',
+}
+const groupWords = (code: string) => cnicGroupWords[code] || code.replaceAll('_', ' ')
 
 function LeaseRevokeDialog({
   device,
@@ -270,7 +343,7 @@ function LeaseRevokeDialog({
     try {
       const response = await api<{ command: Command }>(`/api/v1/admin-leases/${lease.lease_id}/revoke`, { method: 'POST', body: '{}' })
       onCommand(response.command)
-      toast.notice('Enrollment access revocation is queued and will be verified on the terminal.')
+      toast.notice('Saved. The access ends when the machine confirms it.')
       onClose()
     } catch (reason) {
       setError(requestError(reason, 'Enrollment access could not be revoked.'))
@@ -279,12 +352,12 @@ function LeaseRevokeDialog({
     }
   }
   return (
-    <Dialog titleId="revoke-enrollment-access-title" title="Revoke enrollment access" description="End the temporary administrator lease before its automatic expiry." onClose={onClose}>
+    <Dialog titleId="revoke-enrollment-access-title" title="Revoke enrollment access" description="End the temporary administrator lease before its automatic expiry." onClose={() => { if (!busy) onClose() }}>
       <div className="dialog-body">
-        <div className="destructive-copy pattern-blocked"><Icon name="shield" /><div><h3>{device.display_name}</h3><p>Lease state {lease.state.replaceAll('_', ' ')} · expires {relativeTime(lease.expires_at)}</p><p>The terminal will verify that the user returned to regular access.</p></div></div>
+        <div className="destructive-copy pattern-blocked"><Icon name="shield" /><div><h3>{device.display_name}</h3><p>{leasePerson(lease) && <><strong>{leasePerson(lease)}</strong> · </>}Lease state {lease.state.replaceAll('_', ' ')} · {leaseEndText(lease.expires_at, lease.state)}</p><p>The terminal will verify that the user returned to regular access.</p></div></div>
         <label>Type “REVOKE ACCESS”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" /></label>
         {error && <div className="message pattern-blocked" role="alert"><Icon name="alert" />{error}</div>}
-        <footer className="dialog-actions"><button className="button secondary" type="button" onClick={onClose}>Cancel</button><button className="button destructive" type="button" disabled={busy || confirmation !== 'REVOKE ACCESS'} onClick={() => void revoke()}>{busy ? 'Queuing revocation…' : 'Revoke access'}</button></footer>
+        <footer className="dialog-actions"><button className="button secondary" type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="button destructive" type="button" disabled={busy || confirmation !== 'REVOKE ACCESS'} onClick={() => void revoke()}>{busy ? 'Queuing revocation…' : 'Revoke access'}</button></footer>
       </div>
     </Dialog>
   )
@@ -332,6 +405,7 @@ function TerminalSerialConfirmationDialog({
         : 'Terminal serial confirmation is queued and will continue when the ADD device reconnects.')
       onClose()
     } catch (reason) {
+      if (passwordRejected(reason)) setPassword('')
       setError(requestError(reason, 'Terminal serial confirmation could not be queued.'))
     } finally {
       setBusy(false)
@@ -343,7 +417,7 @@ function TerminalSerialConfirmationDialog({
       titleId="confirm-terminal-serial-title"
       title={migratedBindingWithoutPin ? 'Verify migrated terminal binding' : 'Confirm physical terminal'}
       description="Authorize the observed terminal serial with your ADD administrator password."
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose() }}
     >
       <form className="dialog-body terminal-confirmation-dialog" onSubmit={(event) => { event.preventDefault(); void confirm() }}>
         <div className="terminal-confirmation-evidence pattern-waiting">
@@ -366,7 +440,7 @@ function TerminalSerialConfirmationDialog({
         {!device.connected && <div className="message pattern-waiting"><Icon name="refresh" /><span>The ADD device is offline. Keep it powered and connected; this authorization remains queued for up to 10 minutes.</span></div>}
         <label>ADD administrator password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" autoFocus /></label>
         {error && <div className="message pattern-blocked" role="alert"><Icon name="alert" />{error}</div>}
-        <footer className="dialog-actions"><button className="button secondary" type="button" onClick={onClose}>Cancel</button><button className="button primary" type="submit" disabled={!password || busy}>{busy ? 'Authorizing…' : 'Confirm terminal serial'}</button></footer>
+        <footer className="dialog-actions"><button className="button secondary" type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="button primary" type="submit" disabled={!password || busy}>{busy ? 'Authorizing…' : 'Confirm terminal serial'}</button></footer>
       </form>
     </Dialog>
   )
@@ -390,25 +464,42 @@ export function UsersView({
   const requestedUserId = new URLSearchParams(window.location.search).get('user_id')?.trim() || ''
   const selectedFromFleet = devices.find((device) => device.connector_id === selectedDeviceId)
   const [deviceDetail, setDeviceDetail] = useState<Device | null>(null)
-  const selected = deviceDetail?.connector_id === selectedDeviceId ? deviceDetail : selectedFromFleet
+  // The fleet list hears every contact; the full answer for one machine is read about once a minute.
+  // Take the contact facts from the newer answer, so the card and the list below it always agree.
+  const selected = useMemo(() => {
+    if (deviceDetail?.connector_id !== selectedDeviceId) return selectedFromFleet
+    if (!selectedFromFleet || !(Date.parse(selectedFromFleet.snapshot_at || '') > Date.parse(deviceDetail.snapshot_at || ''))) return deviceDetail
+    const { state, connected, last_seen_at } = selectedFromFleet
+    return { ...deviceDetail, state, connected, last_seen_at }
+  }, [deviceDetail, selectedDeviceId, selectedFromFleet])
   const [section, setSection] = useState<UsersSection>('directory')
   const [pickerOpen, setPickerOpen] = useState(!selectedDeviceId)
   const [rows, setRows] = useState<DeviceUser[]>([])
   const [integrity, setIntegrity] = useState<IdentityIntegrity | null>(null)
   const [conflictReport, setConflictReport] = useState<IdentityConflictReport | null>(null)
   const [historicalReport, setHistoricalReport] = useState<HistoricalIdentityReport | null>(null)
-  const [deletionJob, setDeletionJob] = useState<UserDeletionJob | null>(null)
+  const [latestDeletionJob, setDeletionJob] = useState<UserDeletionJob | null>(null)
+  // A late answer about another machine never shows on this machine's page.
+  const deletionJob = latestDeletionJob?.connector_id === selectedDeviceId ? latestDeletionJob : null
   const [nextCursor, setNextCursor] = useState<number | null>(null)
-  const [query, setQuery] = useState(requestedUserId)
-  const [cnicQuery, setCnicQuery] = useState('')
-  const [identity, setIdentity] = useState('ALL')
-  const [role, setRole] = useState('ALL')
+  // Back brings the search and the filters back. In memory only, like the CNIC in it.
+  const [query, setQuery] = useRemembered('users.query', requestedUserId)
+  const [cnicInput, setCnicInput] = useRemembered('users.cnic', '')
+  const [cnicLeft, setCnicLeft] = useState(false)
+  // Only a complete CNIC is a filter. While it is being typed the list, the other filters and live updates go on as usual.
+  const cnicQuery = cnicInput.length === 13 ? cnicInput : ''
+  const cnicUnfinished = Boolean(cnicInput) && !cnicQuery
+  const [identity, setIdentity] = useRemembered('users.identity', 'ALL')
+  const [role, setRole] = useRemembered('users.role', 'ALL')
+  const openedFor = useRef(`${selectedDeviceId} ${requestedUserId}`)
   const [loadingDirectory, setLoadingDirectory] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [loadingDiagnostics, setLoadingDiagnostics] = useState(false)
   const [directoryError, setDirectoryError] = useState('')
   const [cnicNotice, setCnicNotice] = useState('')
   const [diagnosticErrors, setDiagnosticErrors] = useState<Partial<Record<DiagnosticKey, string>>>({})
+  // A machine is chosen, but neither the device list nor the machine itself has arrived yet.
+  const loadingSelected = Boolean(selectedDeviceId) && !selected && !devices.length && !diagnosticErrors.device
   const [dialog, setDialog] = useState<UserDialogState>(null)
   const [resolutionDialog, setResolutionDialog] = useState<IdentityResolutionDialogState>(null)
   const [historicalDialog, setHistoricalDialog] = useState<HistoricalIdentityDialogState>(null)
@@ -417,6 +508,7 @@ export function UsersView({
   const [revokeLeaseOpen, setRevokeLeaseOpen] = useState(false)
   const [serialConfirmationOpen, setSerialConfirmationOpen] = useState(false)
   const [command, setCommand] = useState<Command | null>(null)
+  const [closedChange, setClosedChange] = useState('')
   // CNIC changes: past attendance being corrected after a person's CNIC changed.
   const cnicChanges = useCnicChanges(selectedDeviceId, revision)
   const refreshCnicChanges = cnicChanges.refresh
@@ -433,6 +525,9 @@ export function UsersView({
   const backgroundRequest = useRef<AbortController | null>(null)
   const rowsRef = useRef<DeviceUser[]>([])
   rowsRef.current = rows
+  // Read by findByCnic. As a dependency, every fleet update would load the list again.
+  const devicesRef = useRef(devices)
+  devicesRef.current = devices
   // A refresh asked for while a load is in flight runs once that load settles.
   const pendingRefresh = useRef<'full' | 'light' | null>(null)
   const nextCursorRef = useRef<number | null>(null)
@@ -441,6 +536,7 @@ export function UsersView({
   const [directoryReady, setDirectoryReady] = useState(false)
   const [enrichingKey, setEnrichingKey] = useState('')
   const [pollRetry, setPollRetry] = useState(0)
+  const [deletionRetry, setDeletionRetry] = useState(0)
   const syncRequest = useRef<{ device: string; key: string } | null>(null)
   const diagnosticsRequest = useRef<AbortController | null>(null)
   const knownUsers = useRef<Map<string, DeviceUser>>(new Map())
@@ -448,7 +544,8 @@ export function UsersView({
   activeTerminalId.current = selectedDeviceId
   const selectEligibleRowsRef = useRef<HTMLInputElement>(null)
   const revisionRef = useRef(revision)
-  const openedRequestedUser = useRef('')
+  // Remembered too: Back to a page that an Attendance link opened must not open the person again.
+  const [openedRequestedUser, setOpenedRequestedUser] = useRemembered('users.openedLink', '')
   const tabsRef = useRef<HTMLDivElement>(null)
   const userTableRef = useRef<HTMLDivElement>(null)
   const userVirtualizer = useVirtualizer({
@@ -459,7 +556,14 @@ export function UsersView({
     enabled: rows.length >= 200,
   })
 
-  const cnicError = cnicQuery && !/^\d{13}$/.test(cnicQuery) ? 'Exact CNIC must contain 13 digits.' : ''
+  // The filter the rows on screen belong to.
+  const directoryFilter = JSON.stringify([selectedDeviceId, query, cnicQuery, identity, role])
+  const rowsFilter = useRef('')
+  // A CNIC typed or pasted in the main search box (with or without dashes) is
+  // looked up like one in the CNIC box. A user ID from the address is not.
+  const typedCnic = query.replace(/[\s-]/g, '')
+  const queryIsCnic = /^\d{13}$/.test(typedCnic) && query !== requestedUserId
+  const cnicLookup = cnicQuery || (queryIsCnic ? typedCnic : '')
 
   // The directory's `device` is a slim fleet row. Only GET /devices/{id}
   // carries the running command, enrollment lease and health, so a directory
@@ -500,10 +604,10 @@ export function UsersView({
   // An exact CNIC never goes into a URL (URLs land in the proxy and API access
   // logs). The people search takes it in a POST body and returns the user IDs
   // on each device; the rows are then read by user ID.
-  const findByCnic = useCallback(async (signal: AbortSignal): Promise<UsersDirectoryResponse & { incomplete: boolean }> => {
+  const findByCnic = useCallback(async (signal: AbortSignal): Promise<UsersDirectoryResponse & { notice: string }> => {
     const search = await api<PeopleSearchResponse>('/api/v2/people/search', {
       method: 'POST',
-      body: JSON.stringify({ q: cnicQuery }),
+      body: JSON.stringify({ q: cnicLookup, connector_id: selectedDeviceId }),
       signal,
     })
     const searchRows = search.rows || []
@@ -513,7 +617,8 @@ export function UsersView({
     // The people search is capped fleet-wide. A CNIC enrolled on many devices
     // may be cut off before this terminal: say so instead of "no match".
     const incomplete = !userIds.length && Boolean(search.limit) && searchRows.length >= Number(search.limit)
-    const text = query.trim().toLowerCase()
+    const notice = incomplete ? CNIC_SEARCH_INCOMPLETE : cnicElsewhere(search.elsewhere || [], devicesRef.current)
+    const text = queryIsCnic ? '' : query.trim().toLowerCase()
     const matchesQuery = (row: DeviceUser) => !text
       || `${row.display_name} ${row.user_id} ${row.uid}`.toLowerCase().includes(text)
     const found = new Map<string, DeviceUser>()
@@ -529,16 +634,12 @@ export function UsersView({
         cursor = response.next_cursor
       }
     }
-    return { rows: [...found.values()], next_cursor: null, device: last?.device, identity_integrity: last?.identity_integrity, incomplete }
-  }, [cnicQuery, fetchUsersPage, query, selectedDeviceId])
+    return { rows: [...found.values()], next_cursor: null, device: last?.device, identity_integrity: last?.identity_integrity, notice }
+  }, [cnicLookup, fetchUsersPage, query, queryIsCnic, selectedDeviceId])
 
   // Explicit load: the first page for new filters (replace) or the next page (append).
   const loadDirectory = useCallback(async (cursor?: number, append = false) => {
-    if (!selectedDeviceId || cnicError) {
-      if (!selectedDeviceId) { setRows([]); setIntegrity(null); setNextCursor(null) }
-      if (cnicError) setDirectoryError(cnicError)
-      return
-    }
+    if (!selectedDeviceId) { setRows([]); setIntegrity(null); setNextCursor(null); return }
     backgroundRequest.current?.abort()
     backgroundRequest.current = null
     if (!append) {
@@ -562,7 +663,7 @@ export function UsersView({
     else setLoadingDirectory(true)
     setDirectoryError('')
     try {
-      const response = cnicQuery && !append
+      const response = cnicLookup && !append
         ? await findByCnic(controller.signal)
         : await fetchUsersPage(query, cursor, 200, controller.signal)
       if (controller.signal.aborted || owner.current !== controller) return
@@ -573,13 +674,15 @@ export function UsersView({
       const known = new Set(current.map((row) => row.user_key))
       rowsRef.current = append ? [...current, ...response.rows.filter((row) => !known.has(row.user_key))] : response.rows
       setRows(rowsRef.current)
-      if (!append) setCnicNotice('incomplete' in response && response.incomplete ? CNIC_SEARCH_INCOMPLETE : '')
+      if (!append) setCnicNotice('notice' in response ? String(response.notice) : '')
       setNextCursor(response.next_cursor ?? null)
       if (response.identity_integrity) setIntegrity(response.identity_integrity)
       mergeDirectoryDevice(response.device)
-      if (!append) setDirectoryReady(true)
+      if (!append) { rowsFilter.current = directoryFilter; setDirectoryReady(true) }
     } catch (reason) {
       if (isAbort(reason) || owner.current !== controller) return
+      // The rows on screen answer the previous filter; do not leave them under the new one.
+      if (!append && rowsFilter.current !== directoryFilter) { rowsRef.current = []; setRows([]); setNextCursor(null) }
       setDirectoryError(requestError(reason, 'The terminal directory could not be loaded.'))
     } finally {
       if (owner.current === controller) {
@@ -593,7 +696,7 @@ export function UsersView({
         }
       }
     }
-  }, [cnicError, cnicQuery, fetchUsersPage, findByCnic, mergeDirectoryDevice, pruneSelection, query, selectedDeviceId])
+  }, [cnicLookup, directoryFilter, fetchUsersPage, findByCnic, mergeDirectoryDevice, pruneSelection, query, selectedDeviceId])
 
   // Background refresh: re-read the rows already on screen in place. Loaded
   // pages, scroll position and selection stay; only a filter or terminal
@@ -601,7 +704,7 @@ export function UsersView({
   // every loaded row. "light" (live updates) reads one page and merges it,
   // so a big loaded list does not cost a full directory scan per page.
   const refreshDirectoryInPlace = useCallback(async (mode: 'full' | 'light' = 'full') => {
-    if (!selectedDeviceId || cnicError) return
+    if (!selectedDeviceId) return
     // A reset or "Load more" in flight is never cancelled: run this after it.
     if (directoryRequest.current || appendRequest.current) {
       if (pendingRefresh.current !== 'full') pendingRefresh.current = mode
@@ -614,12 +717,12 @@ export function UsersView({
       let collected: DeviceUser[] = []
       let next: number | null = null
       let last: UsersDirectoryResponse | null = null
-      let incomplete = false
-      if (cnicQuery) {
+      let notice = ''
+      if (cnicLookup) {
         const found = await findByCnic(controller.signal)
         last = found
         collected = found.rows
-        incomplete = found.incomplete
+        notice = found.notice
       } else if (mode === 'light') {
         const loaded = rowsRef.current
         const response = await fetchUsersPage(query, undefined, Math.min(500, Math.max(200, loaded.length)), controller.signal)
@@ -657,9 +760,10 @@ export function UsersView({
       pruneSelection(collected)
       rowsRef.current = collected
       setRows(collected)
+      rowsFilter.current = directoryFilter
       setNextCursor(next)
       setDirectoryError('')
-      if (cnicQuery) setCnicNotice(incomplete ? CNIC_SEARCH_INCOMPLETE : '')
+      if (cnicLookup) setCnicNotice(notice)
       if (last?.identity_integrity) setIntegrity(last.identity_integrity)
       mergeDirectoryDevice(last?.device)
     } catch (reason) {
@@ -669,7 +773,7 @@ export function UsersView({
     } finally {
       if (backgroundRequest.current === controller) backgroundRequest.current = null
     }
-  }, [cnicError, cnicQuery, fetchUsersPage, findByCnic, mergeDirectoryDevice, pruneSelection, query, selectedDeviceId])
+  }, [cnicLookup, directoryFilter, fetchUsersPage, findByCnic, mergeDirectoryDevice, pruneSelection, query, selectedDeviceId])
   refreshInPlaceRef.current = refreshDirectoryInPlace
 
   const loadDiagnostics = useCallback(async () => {
@@ -678,20 +782,26 @@ export function UsersView({
     const controller = new AbortController()
     diagnosticsRequest.current = controller
     setLoadingDiagnostics(true)
-    setDiagnosticErrors({})
+    // A note stays until its own request has an answer: the page must not jump at every live update.
+    const clearFailure = (key: DiagnosticKey) => setDiagnosticErrors((current) => (current[key] ? { ...current, [key]: undefined } : current))
+    // ADD answers again. Every answer starts the wait for the next check anew, so a long wait would never end.
+    const hurryDeletionCheck = () => setDeletionRetry((value) => Math.min(value, 1))
     const setFailure = (key: DiagnosticKey, reason: unknown, fallback: string) => {
       if (controller.signal.aborted) return
       setDiagnosticErrors((current) => ({ ...current, [key]: requestError(reason, fallback) }))
     }
     const tasks = [
-      api<Device>(`/api/v1/devices/${selectedDeviceId}`, { signal: controller.signal }).then((value) => { if (!controller.signal.aborted) setDeviceDetail(value) }).catch((reason) => setFailure('device', reason, 'Terminal status is temporarily unavailable.')),
-      api<IdentityConflictReport>(`/api/v2/devices/${selectedDeviceId}/identity-conflicts`, { signal: controller.signal }).then((value) => { if (!controller.signal.aborted) setConflictReport(value) }).catch((reason) => setFailure('identity', reason, 'Identity review could not be loaded.')),
-      api<HistoricalIdentityReport>(`/api/v2/devices/${selectedDeviceId}/historical-identities`, { signal: controller.signal }).then((value) => { if (!controller.signal.aborted) setHistoricalReport(value?.totals ? value : null) }).catch((reason) => setFailure('history', reason, 'Historical identity backlog could not be loaded.')),
-      api<{ job: UserDeletionJob | null }>(`/api/v2/devices/${selectedDeviceId}/user-deletion-jobs/latest`, { signal: controller.signal }).then((value) => { if (!controller.signal.aborted) setDeletionJob(value.job) }).catch((reason) => setFailure('deletion', reason, 'Deletion-job status could not be loaded.')),
+      api<Device>(`/api/v1/devices/${selectedDeviceId}`, { signal: controller.signal }).then((value) => { if (!controller.signal.aborted) { setDeviceDetail(value); clearFailure('device') } }).catch((reason) => setFailure('device', reason, 'Terminal status is temporarily unavailable.')),
+      api<IdentityConflictReport>(`/api/v2/devices/${selectedDeviceId}/identity-conflicts`, { signal: controller.signal }).then((value) => { if (!controller.signal.aborted) { setConflictReport(value); clearFailure('identity') } }).catch((reason) => setFailure('identity', reason, 'Identity review could not be loaded.')),
+      api<HistoricalIdentityReport>(`/api/v2/devices/${selectedDeviceId}/historical-identities`, { signal: controller.signal }).then((value) => { if (!controller.signal.aborted) { setHistoricalReport(value?.totals ? value : null); clearFailure('history') } }).catch((reason) => setFailure('history', reason, 'Historical identity backlog could not be loaded.')),
+      api<{ job: UserDeletionJob | null }>(`/api/v2/devices/${selectedDeviceId}/user-deletion-jobs/latest`, { signal: controller.signal }).then((value) => { if (!controller.signal.aborted) { setDeletionJob(value.job && isClosedBox('deletion', value.job.connector_id, value.job.job_id) ? null : value.job); hurryDeletionCheck(); clearFailure('deletion') } }).catch((reason) => setFailure('deletion', reason, 'Deletion-job status could not be loaded.')),
     ]
     await Promise.allSettled(tasks)
     if (diagnosticsRequest.current === controller) setLoadingDiagnostics(false)
   }, [selectedDeviceId])
+
+  // The Retry buttons take the note away at once, so the press is seen.
+  const retryDiagnostics = () => { setDiagnosticErrors({}); void loadDiagnostics() }
 
   const refreshWorkspace = useCallback(async () => {
     // A finished edit may have recorded a CNIC change: read those too, without waiting on them.
@@ -723,12 +833,19 @@ export function UsersView({
     setConflictReport(null)
     setHistoricalReport(null)
     setDeletionJob(null)
+    setDeletionRetry(0)
     setDeviceDetail(null)
     setNextCursor(null)
-    setQuery(requestedUserId)
-    setCnicQuery('')
-    setIdentity('ALL')
-    setRole('ALL')
+    // Another machine or another linked person starts empty; the first opening keeps what Back brought.
+    const opened = `${selectedDeviceId} ${requestedUserId}`
+    if (openedFor.current !== opened) {
+      setQuery(requestedUserId)
+      setCnicInput('')
+      setIdentity('ALL')
+      setRole('ALL')
+      setOpenedRequestedUser('')
+    }
+    openedFor.current = opened
     setDirectoryError('')
     setDirectoryReady(false)
     setDiagnosticErrors({})
@@ -745,8 +862,7 @@ export function UsersView({
     setCnicChangeFocus(null)
     setCommand(null)
     setEnrichingKey('')
-    openedRequestedUser.current = ''
-  }, [liveRefresh, requestedUserId, selectedDeviceId])
+  }, [liveRefresh, requestedUserId, selectedDeviceId, setCnicInput, setIdentity, setOpenedRequestedUser, setQuery, setRole])
 
   useEffect(() => {
     const timeout = window.setTimeout(() => void loadDirectory(), 250)
@@ -782,20 +898,31 @@ export function UsersView({
     const timeout = window.setTimeout(async () => {
       try {
         const response = await api<{ job: UserDeletionJob }>(`/api/v2/user-deletion-jobs/${deletionJob.job_id}`)
+        // Another machine was chosen meanwhile: leave its page, ticks and list alone.
+        if (response.job.connector_id !== activeTerminalId.current) return
+        setDeletionRetry(0)
         const finished = !['QUEUED', 'RUNNING', 'CANCEL_REQUESTED'].includes(response.job.status)
         setDeletionJob(response.job)
         if (finished) {
           setSelectedUserKeys(new Set())
-          await Promise.all([refreshWorkspace(), refreshFleet()])
           if (response.job.status === 'SUCCEEDED') toast.notice('Every selected user was deleted and verified; attendance was preserved.')
-          else toast.error(`Bulk deletion ended as ${response.job.status}. Review the per-user result.`)
+          else {
+            const { requested, succeeded } = response.job.counts
+            const text = `${succeeded.toLocaleString()} of ${requested.toLocaleString()} users were deleted. The names of the others are in the box at the top of this page.`
+            if (wasCancelled(response.job.status)) toast.notice(text)
+            else toast.error(text)
+          }
+          await Promise.all([refreshWorkspace(), refreshFleet()])
         }
       } catch (reason) {
-        toast.error(requestError(reason, 'Unable to refresh deletion progress.'))
+        if (deletionJob.connector_id !== activeTerminalId.current) return
+        // Keep following the job: a failed check is asked again, only the first one is told.
+        if (deletionRetry === 0) toast.error(requestError(reason, 'Unable to refresh deletion progress. Retrying.'))
+        setDeletionRetry((value) => value + 1)
       }
-    }, 1600)
+    }, deletionRetry ? Math.min(15_000, 1600 * 2 ** Math.min(deletionRetry, 4)) : 1600)
     return () => window.clearTimeout(timeout)
-  }, [deletionJob, refreshFleet, refreshWorkspace, toast])
+  }, [deletionJob, deletionRetry, refreshFleet, refreshWorkspace, toast])
 
   // The command this page started wins while it runs. Once it ends, a newer
   // command the server reports for this terminal takes over.
@@ -803,6 +930,25 @@ export function UsersView({
   const trackedCommand = command && (!terminalCommandStates.has(command.status) || !detailCommand || detailCommand.command_id === command.command_id || terminalCommandStates.has(detailCommand.status))
     ? command
     : detailCommand || command
+  // The list can arrive after the time limit of the order: then the sync is done, not failed.
+  const listArrivedAt = selected?.zkt?.identity_snapshot_received_at || ''
+  const lateSync = trackedCommand?.type === 'REFRESH_USERS' && trackedCommand.status === 'EXPIRED'
+    && Boolean(selected?.zkt?.snapshot_complete)
+    && Date.parse(listArrivedAt) > Date.parse(trackedCommand.created_at)
+  // A change of a person that ended without success is told again after a reload, until it is closed here.
+  const lastEndedChange = selected?.ended_user_command || null
+  const endedChange = lastEndedChange && lastEndedChange.command_id !== closedChange
+    && !isClosedBox('change', selectedDeviceId, lastEndedChange.command_id) ? lastEndedChange : null
+  const shownCommand = trackedCommand && lateSync
+    ? { ...trackedCommand, status: 'SUCCEEDED', completed_at: listArrivedAt, error_code: null, error_message: null }
+    : trackedCommand || endedChange
+  const closeCommand = (row: Command) => {
+    if (USER_CHANGES.has(row.type)) {
+      rememberClosedBox('change', selectedDeviceId, row.command_id)
+      setClosedChange(row.command_id)
+    }
+    setCommand(null)
+  }
   useEffect(() => {
     if (!trackedCommand || terminalCommandStates.has(trackedCommand.status)) return
     const timeout = window.setTimeout(async () => {
@@ -814,8 +960,8 @@ export function UsersView({
         if (terminalCommandStates.has(updated.status)) {
           setDeviceDetail((current) => (current?.active_command?.command_id === updated.command_id ? { ...current, active_command: null } : current))
           await Promise.all([refreshWorkspace(), refreshFleet()])
-          if (updated.status === 'SUCCEEDED') toast.notice(`${updated.type.replaceAll('_', ' ')} completed and was verified.`)
-          else toast.error(updated.error_message || `${updated.type.replaceAll('_', ' ')} ended as ${updated.status}.`)
+          if (updated.status === 'SUCCEEDED' || wasCancelled(updated.status)) toast.notice(commandResult(updated))
+          else toast.error(commandResult(updated))
         }
       } catch (reason) {
         // Keep following the command: a failed status check is retried.
@@ -826,6 +972,7 @@ export function UsersView({
     return () => window.clearTimeout(timeout)
   }, [pollRetry, refreshFleet, refreshWorkspace, selectedDeviceId, toast, trackedCommand])
   useEffect(() => { setPollRetry(0) }, [trackedCommand?.command_id, trackedCommand?.status])
+  const addingUser = Boolean(trackedCommand && trackedCommand.type === 'CREATE_USER' && !terminalCommandStates.has(trackedCommand.status))
 
   const cancelCommand = async (row: Command) => {
     try {
@@ -843,9 +990,9 @@ export function UsersView({
       const response = await api<Command>(`/api/v1/devices/${selectedDeviceId}/users/refresh`, { method: 'POST', body: JSON.stringify({ idempotency_key: syncRequest.current.key }) })
       syncRequest.current = null
       setCommand(response)
-      toast.notice('Terminal user synchronization is queued and durably tracked.')
+      toast.notice('Asked the machine for its user list. This page updates by itself when the answer arrives.')
     } catch (reason) {
-      toast.error(requestError(reason, 'Terminal user synchronization could not be queued.'))
+      toast.error(requestError(reason, 'The machine could not be asked for its user list. Try again.'))
     }
   }
 
@@ -867,6 +1014,9 @@ export function UsersView({
   // the reason map below explains that without calling it a backup.
   const isBackup = Boolean(backupOf)
   const backupMainName = backupOf?.name || 'its main device'
+  // Past punches are corrected from the main device only: a backup's people list can be
+  // older, and there a CNIC that was already corrected would look like the older one.
+  const openMainDevice = backupOf?.connectorId ? () => onSelectDevice(backupOf.connectorId!) : undefined
   const baseWritable = !isBackup && Boolean(selected?.zkt?.snapshot_complete && (selected.zkt.certification_state === 'CERTIFIED' || (selected.firmware_family === 'hikvision' && ['PROFILE_PILOT', 'PROFILE_EXCEPTION'].includes(selected.zkt.certification_state))))
   const migratedBindingWithoutPin = Boolean(
     selected?.zkt?.serial
@@ -875,9 +1025,20 @@ export function UsersView({
     && selected.zkt.confirmed_serial === selected.zkt.serial
     && selected.zkt.serial_confirmed_by === 'MIGRATED_PREEXISTING',
   )
+  // A confirmation request is still on its way.
+  const confirmingTerminal = [command, detailCommand].some((item) => item?.type === 'PIN_TERMINAL_SERIAL' && !terminalCommandStates.has(item.status))
+  // It was cancelled or ran out: nothing is on its way any more, so offer the button again.
+  // null = details are loaded and nothing is active; undefined = not loaded yet.
+  // The server accepts it only for the same serial number (nothing is confirmed yet after a replacement).
+  const confirmationLost = selected?.zkt?.terminal_binding_state === 'PENDING_DEVICE_ACK'
+    && selected.active_command === null
+    && !(command?.type === 'PIN_TERMINAL_SERIAL' && command.status === 'SUCCEEDED')
+    && selected.zkt.expected_serial === selected.zkt.serial
+    && (!selected.zkt.confirmed_serial || selected.zkt.confirmed_serial === selected.zkt.serial)
   const terminalBindingNeedsAction = Boolean(
-    selected?.zkt?.serial
-    && (selected.zkt.terminal_binding_state === 'SERIAL_CONFIRMATION_REQUIRED'
+    selected?.zkt?.serial && !confirmingTerminal
+    && (confirmationLost
+      || selected.zkt.terminal_binding_state === 'SERIAL_CONFIRMATION_REQUIRED'
       || ['TERMINAL_SERIAL_CONFIRMATION_REQUIRED', 'TERMINAL_SERIAL_PIN_FAILED'].includes(selected.zkt.writes_disabled_reason || '')
       || migratedBindingWithoutPin),
   )
@@ -892,13 +1053,22 @@ export function UsersView({
   const canGrantLease = baseWritable && capabilities.admin_lease === true && !selected?.active_lease
   const canDeleteProfile = baseWritable && capabilities.delete_user === true
   const activeDeletionJob = Boolean(deletionJob && ['QUEUED', 'RUNNING', 'CANCEL_REQUESTED'].includes(deletionJob.status))
+  const changeRunning = Boolean(trackedCommand && CHANGING_COMMANDS.has(trackedCommand.type) && !terminalCommandStates.has(trackedCommand.status))
+  // Why the server would refuse a change right now, said in the open window instead of after the password.
+  const blockedReason = (user?: DeviceUser) => activeDeletionJob
+    ? 'People are being deleted from this machine right now. You can press the button when that is finished.'
+    : changeRunning
+      ? 'This machine is still working on the last change. You can press the button when that is finished.'
+      : selected?.active_lease && (!user || selected.active_lease.user_id === user.user_id)
+        ? `${user ? 'This person' : 'Somebody'} has temporary administrator access on this machine. Revoke it or wait until it ends.`
+        : ''
   const actionReasonCode = isBackup ? 'BACKUP_READ_ONLY' : selected?.zkt?.writes_disabled_reason || ''
   const actionReason = ({
     TERMINAL_SERIAL_CONFIRMATION_REQUIRED: 'Confirm the physical terminal before managing its users.',
     TERMINAL_SERIAL_PENDING_DEVICE_ACK: 'Terminal binding is waiting for verified device acknowledgement.',
     TERMINAL_SERIAL_PIN_FAILED: 'The previous terminal confirmation was not verified. Review the serial and retry.',
     STABILITY_CERTIFICATION_PENDING: 'Terminal binding succeeded; safety observations are still in progress.',
-    HIKVISION_WRITE_QUALIFICATION_PENDING: 'Terminal identity is verified. Hikvision profile controls are awaiting firmware support and device qualification; repeating serial verification will not enable them.',
+    HIKVISION_WRITE_QUALIFICATION_PENDING: 'ADD cannot change people on this Hikvision machine yet. Write the name on the machine as Name-1234567890123 (CNIC without dashes), then press Sync from terminal.',
     FULL_USER_SNAPSHOT_REQUIRED: 'A complete terminal user snapshot is required before user writes can begin.',
     USER_SNAPSHOT_TRUNCATED: 'The latest terminal user snapshot was incomplete. Synchronize the terminal and retry.',
     LEGACY_28_BYTE_RECORD: 'This terminal record format does not support certified user editing.',
@@ -913,7 +1083,7 @@ export function UsersView({
   // One rule for the Edit button, the Attendance "Add CNIC" link and backlog enrichment.
   const userEditReason = (user: DeviceUser) => user.current_command_state
     ? `Another change (${humanizeStatus(user.current_command_state).toLowerCase()}) is still running for this user. Wait for it to finish.`
-    : user.read_only ? 'This record is read-only.' : !canEditProfile ? editCapabilityReason : ''
+    : !canEditProfile ? editCapabilityReason : user.read_only ? 'This record is read-only.' : ''
   const leaseCapabilityReason = !baseWritable ? actionReason : capabilities.admin_lease !== true ? 'This terminal does not advertise certified temporary enrollment access.' : ''
   const deleteCapabilityReason = !baseWritable ? actionReason : capabilities.delete_user !== true ? 'This terminal does not advertise the certified delete-user capability.' : ''
   const eligibleRows = rows.filter(isBulkSelectionEligible)
@@ -976,7 +1146,7 @@ export function UsersView({
       if (validation.changed) {
         const removed = selectedUsers.length - validation.users.length
         toast.notice(removed > 0
-          ? `${removed} selected user${removed === 1 ? '' : 's'} no longer eligible and was removed. Review the refreshed selection.`
+          ? `${removed} selected user${removed === 1 ? '' : 's'} can no longer be deleted and ${removed === 1 ? 'was' : 'were'} taken off the selection. Review the refreshed selection.`
           : 'Selected users changed on the terminal. Review the refreshed details before continuing.')
       }
       setBulkDialogOpen(true)
@@ -1000,12 +1170,21 @@ export function UsersView({
         && selectedVisibleUsers.length < eligibleRows.length
     }
   }, [eligibleRows.length, selectedVisibleUsers.length])
-  const identityComplete = integrity?.with_cnic ?? rows.filter((row) => row.identity_complete).length
+  // with_cnic also counts unsolved doubles; the list filter 'CNIC complete' does not.
+  const identityComplete = integrity
+    ? Math.max(0, integrity.with_cnic - (integrity.unresolved_duplicate_users ?? 0))
+    : rows.filter((row) => row.identity_complete).length
   const identityTotal = integrity?.total_users ?? selected?.zkt?.user_count ?? rows.length
-  const completeness = identityTotal ? Math.round(identityComplete * 100 / identityTotal) : 0
+  const completeness = identityTotal ? Math.floor(identityComplete * 100 / identityTotal) : 0
   const identitiesNeedingAttention = (integrity?.missing_cnic ?? 0) + (integrity?.unresolved_duplicate_users ?? 0)
   const historyCount = historicalReport?.totals.unresolved_events ?? 0
   const identityCount = conflictReport?.unresolved_groups ?? 0
+  // A number that ADD does not know yet is a dash, never a 0.
+  const countsReady = Boolean(integrity) || rows.length > 0
+  const totalText = integrity || selected?.zkt?.user_count != null || rows.length ? identityTotal.toLocaleString() : '–'
+  const historyText = historicalReport ? historyCount.toLocaleString() : '–'
+  const identityText = conflictReport ? identityCount.toLocaleString() : '–'
+  const notLoaded = (key: DiagnosticKey) => loadingDiagnostics && !diagnosticErrors[key] ? 'LOADING' : 'NOT LOADED'
   const activeFilters = [
     query && { key: 'query', label: `Search: ${query}` },
     cnicQuery && { key: 'cnic', label: `Exact CNIC: ${formatCnic(cnicQuery)}` },
@@ -1015,11 +1194,15 @@ export function UsersView({
 
   const clearFilter = (key: string) => {
     if (key === 'query') setQuery('')
-    if (key === 'cnic') setCnicQuery('')
+    if (key === 'cnic') setCnicInput('')
     if (key === 'identity') setIdentity('ALL')
     if (key === 'role') setRole('ALL')
   }
-  const clearFilters = () => { setQuery(''); setCnicQuery(''); setIdentity('ALL'); setRole('ALL') }
+  const clearFilters = () => { setQuery(''); setCnicInput(''); setIdentity('ALL'); setRole('ALL') }
+  // “199 of 199” must not read as the whole machine while more people can be loaded.
+  const moreToLoad = !nextCursor ? ''
+    : activeFilters.length ? ' · more people are not loaded yet'
+      : ` · only ${rows.length.toLocaleString()} of ${identityTotal.toLocaleString()} people are loaded`
   const toggleUser = (userKey: string, checked: boolean) => {
     if (checked && !selectedUserKeys.has(userKey) && selectedUserKeys.size >= MAX_BULK_DELETE) {
       toast.error(bulkLimitText)
@@ -1085,9 +1268,9 @@ export function UsersView({
   // Attendance "Add CNIC" opens /users/<terminal>?user_id=<id>. Open the edit
   // form only when the user can be edited; otherwise say why.
   useEffect(() => {
-    if (!requestedUserId || openedRequestedUser.current === requestedUserId || !selected) return
+    if (!requestedUserId || openedRequestedUser === requestedUserId || !selected) return
     if (!directoryReady || loadingDirectory) return
-    openedRequestedUser.current = requestedUserId
+    setOpenedRequestedUser(requestedUserId)
     setSection('directory')
     if (isBackup) {
       toast.error(`This is a backup ESP. Add the CNIC for user ${requestedUserId} on ${backupMainName}.`)
@@ -1095,7 +1278,7 @@ export function UsersView({
     }
     const requested = rows.find((row) => row.user_id === requestedUserId)
     if (!requested) {
-      toast.error(`User ${requestedUserId} is not on ${selected.display_name}. The user may have been deleted or may use a different user ID. Sync from terminal, or search for the employee by name.`)
+      toast.error(`User ${requestedUserId} is not on ${selected.display_name}. To send the held punches, add the person again on the machine itself with user ID ${requestedUserId}, then press Sync from terminal here. ADD does not give a used ID to a new person.`)
       return
     }
     const reason = userEditReason(requested)
@@ -1149,22 +1332,22 @@ export function UsersView({
         <div className="user-directory-cell user-person" data-label="Identity">
           <label className="user-select-hit"><input className="user-select" type="checkbox" aria-label={`Select ${user.display_name} for bulk deletion`} checked={selectedUserKeys.has(user.user_key)} disabled={!rowCanDelete || validatingSelection} onChange={(event) => toggleUser(user.user_key, event.target.checked)} /><span className="sr-only">Select user</span></label>
           <span className="avatar">{user.display_name.slice(0, 2).toUpperCase()}</span>
-          <span><strong>{user.display_name}</strong><small>{user.identity_conflict_code ? identityConflictText(user) : formatCnic(user.cnic_masked) || (user.cnic_format_suspect ? 'CNIC typed in an unsupported format · confirm with HR, then edit' : 'CNIC missing · punches blocked until enriched')}</small></span>
+          <span><strong title={user.display_name}>{user.display_name}</strong><small>{user.identity_conflict_code ? identityConflictText(user) : formatCnic(user.cnic_masked) || (user.cnic_format_suspect ? 'CNIC typed in an unsupported format · confirm with HR, then edit' : 'CNIC missing · punches blocked until enriched')}</small></span>
         </div>
         <div className="user-directory-cell" data-label="Terminal record"><strong>User {user.user_id}</strong><small>UID {user.uid} · version {user.row_version}</small><code>{user.machine_name_preview || 'No machine preview'}</code></div>
         <div className="user-directory-cell user-state-stack" data-label="Role and state">{user.privilege === 14 ? <StatusBadge state="ADMINISTRATOR" /> : <strong>Regular user</strong>}{user.current_command_state ? <StatusBadge state={user.current_command_state} /> : <small>{user.shift_worker ? 'Shift worker' : 'Standard worker'}</small>}</div>
         <div className="user-directory-cell" data-label="Last synchronized"><strong>{relativeTime(user.observed_at)}</strong><small>{dateTime(user.observed_at)}</small></div>
-        <UserActionMenu user={user} canEdit={rowCanEdit} canLease={rowCanLease} canDelete={rowCanDelete} editReason={editReason} leaseReason={leaseReason} deleteReason={deleteReason} onEdit={() => setDialog({ mode: 'edit', user })} onLease={() => setDialog({ mode: 'lease', user })} onPastCnics={() => setPastCnicsUser(user)} onDelete={() => setDialog({ mode: 'delete', user })} />
+        <UserActionMenu user={user} canEdit={rowCanEdit} canLease={rowCanLease} canDelete={rowCanDelete} editReason={editReason} leaseReason={leaseReason} deleteReason={deleteReason} onEdit={() => setDialog({ mode: 'edit', user })} onLease={() => setDialog({ mode: 'lease', user })} onPastCnics={isBackup ? openMainDevice : user.cnic_available ? () => setPastCnicsUser(user) : undefined} pastCnicsNote={isBackup ? openMainDevice ? `Opens ${backupMainName}, where this is done.` : actionReason : user.cnic_available ? 'Correct punches saved under an older CNIC' : 'Add a CNIC for this person first.'} onDelete={() => setDialog({ mode: 'delete', user })} />
       </article>
     )
   }
 
   const directoryPanel = (
     <section className="panel user-directory-panel">
-      <header className="panel-header"><div><h2>Terminal directory</h2><p>{rows.length.toLocaleString()} loaded · changes apply only to {selected?.display_name}</p></div><div className="directory-header-actions"><button className="button secondary" type="button" onClick={() => void refreshWorkspace()}><Icon name="refresh" /> Refresh view</button><button className="button secondary" type="button" disabled={!selected?.connected || Boolean(trackedCommand && !terminalCommandStates.has(trackedCommand.status))} title={!selected?.connected ? 'The terminal must be connected to synchronize.' : undefined} onClick={() => void syncFromTerminal()}><Icon name="server" /> Sync from terminal</button></div></header>
+      <header className="panel-header"><div><h2>Terminal directory</h2><p>{rows.length.toLocaleString()} loaded · changes apply only to {selected?.display_name}</p></div><div className="directory-header-actions"><button className="button secondary" type="button" onClick={() => void refreshWorkspace()}><Icon name="refresh" /> Refresh view</button><button className="button secondary" type="button" disabled={!selected?.connected || Boolean(trackedCommand && !terminalCommandStates.has(trackedCommand.status))} title={!selected?.connected ? 'The terminal must be connected to synchronize.' : trackedCommand && !terminalCommandStates.has(trackedCommand.status) ? 'This machine is still working. Wait until that is finished.' : undefined} onClick={() => void syncFromTerminal()}><Icon name="server" /> Sync from terminal</button></div></header>
       <div className="users-directory-toolbar">
         <label className="search-field"><span className="sr-only">Search user name, user ID, or UID</span><Icon name="search" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search name, user ID, or UID" /></label>
-        <label><span className="sr-only">Exact CNIC search</span><input inputMode="numeric" autoComplete="off" value={cnicQuery} onChange={(event) => setCnicQuery(event.target.value.replace(/\D/g, '').slice(0, 13))} placeholder="Exact 13-digit CNIC" aria-invalid={Boolean(cnicError)} /></label>
+        <label className="users-cnic-field"><span className="sr-only">Exact CNIC search</span><input inputMode="numeric" autoComplete="off" value={cnicInput} onFocus={() => setCnicLeft(false)} onBlur={() => setCnicLeft(true)} onChange={(event) => setCnicInput(typedCnicDigits(event.target.value))} placeholder="Exact 13-digit CNIC" aria-invalid={cnicUnfinished && cnicLeft} aria-describedby={cnicUnfinished ? 'users-cnic-count' : undefined} />{cnicUnfinished && <small id="users-cnic-count" aria-hidden="true">{cnicInput.length} of 13 digits</small>}</label>
         <label><span className="sr-only">Identity completeness</span><select value={identity} onChange={(event) => setIdentity(event.target.value)}><option value="ALL">All identities</option><option value="COMPLETE">CNIC complete</option><option value="MISSING">CNIC missing or unresolved</option><option value="CONFLICT">CNIC conflict</option><option value="RESOLVED_ALIAS">Verified aliases</option></select></label>
         <label><span className="sr-only">User role</span><select value={role} onChange={(event) => setRole(event.target.value)}><option value="ALL">All roles</option><option value="0">Regular users</option><option value="14">Administrators</option></select></label>
       </div>
@@ -1172,8 +1355,8 @@ export function UsersView({
       {cnicNotice && <div className="message pattern-waiting" role="status"><Icon name="alert" /><span>{cnicNotice}</span></div>}
       {directoryError && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{directoryError}</span><button className="button secondary" type="button" onClick={() => void loadDirectory()}>Retry directory</button></div>}
       <div className="users-selection-row">
-        <label><input ref={selectEligibleRowsRef} type="checkbox" checked={allVisibleEligibleSelected} disabled={!canDeleteProfile || activeDeletionJob || validatingSelection || !eligibleRows.length} onChange={(event) => toggleEligibleRows(event.target.checked)} /><span>Select eligible users in this view</span></label>
-        <small>{selectionSummary}</small>
+        <label><input ref={selectEligibleRowsRef} type="checkbox" checked={allVisibleEligibleSelected} disabled={!canDeleteProfile || activeDeletionJob || loadingDirectory || cnicUnfinished || validatingSelection || !eligibleRows.length} onChange={(event) => toggleEligibleRows(event.target.checked)} /><span>Select eligible users in this view</span></label>
+        <small>{selectionSummary}{moreToLoad}</small>
         <span>Administrators, read-only rows, and active operations are always excluded.</span>
       </div>
       <div ref={userTableRef} className={`user-directory-table ${rows.length >= 200 ? 'is-virtualized' : ''}`} aria-busy={loadingDirectory} aria-label="Selected terminal users">
@@ -1181,7 +1364,7 @@ export function UsersView({
         {loadingDirectory && !rows.length && <div className="users-loading-list" role="status">{Array.from({ length: 5 }, (_, index) => <span key={index}><i /><i /><i /></span>)}</div>}
         {rows.length < 200 && rows.map((user) => renderUserRow(user))}
         {rows.length >= 200 && <div className="virtual-user-rows" style={{ height: userVirtualizer.getTotalSize() }}>{userVirtualizer.getVirtualItems().map((item) => renderUserRow(rows[item.index], { position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${item.start}px)` }, item.index))}</div>}
-        {!loadingDirectory && !rows.length && !directoryError && <div className="empty-state"><Icon name="users" /><h3>No users match this directory view.</h3><p>{activeFilters.length ? 'Clear filters or search another identity.' : 'The selected terminal has no ADD-managed users.'}</p>{activeFilters.length > 0 && <button className="button secondary" type="button" onClick={clearFilters}>Clear filters</button>}</div>}
+        {!loadingDirectory && !rows.length && !directoryError && <div className="empty-state"><Icon name="users" /><h3>No users match this directory view.</h3><p>{activeFilters.length ? 'Clear filters or search another identity.' : 'The selected terminal has no ADD-managed users.'}</p>{addingUser && <p>A person you just added appears here after the machine has confirmed.</p>}{activeFilters.length > 0 && <button className="button secondary" type="button" onClick={clearFilters}>Clear filters</button>}</div>}
       </div>
       {nextCursor && <div className="load-more"><button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadDirectory(nextCursor, true)}>{loadingMore ? 'Loading more users…' : 'Load more terminal users'}</button><small>{rows.length.toLocaleString()} users loaded · selection persists across searches and loaded pages</small></div>}
     </section>
@@ -1189,46 +1372,54 @@ export function UsersView({
 
   const identityPanel = (
     <section className="panel users-review-panel">
-      <header className="panel-header"><div><h2>Exact-CNIC identity review</h2><p>Review duplicate terminal identities without merging users, fingerprints, UIDs, or attendance.</p></div><StatusBadge state={identityCount ? 'REVIEW REQUIRED' : 'RESOLVED'} /></header>
-      {diagnosticErrors.identity && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{diagnosticErrors.identity}</span><button className="button secondary" type="button" onClick={() => void loadDiagnostics()}>Retry review</button></div>}
-      {loadingDiagnostics && !conflictReport && <div className="empty-state compact"><Icon name="refresh" /><p>Loading identity evidence…</p></div>}
-      {conflictReport?.groups.map((group) => <article key={group.group_token} className={`identity-review-card pattern-${group.status === 'UNRESOLVED' ? 'blocked' : 'confirmed'}`}><header><div><strong>{formatCnic(group.cnic_masked) || 'CNIC not readable'}</strong><small>{group.classification.replaceAll('_', ' ')}</small></div><StatusBadge state={group.status} /></header><div className="identity-review-members">{group.members.map((member) => <div key={member.user_key}><span className="avatar">{member.display_name.slice(0, 2).toUpperCase()}</span><span><strong>{member.display_name}</strong><small>User {member.user_id} · UID {member.uid}</small></span><span><strong>{member.punch_evidence.captured_count.toLocaleString()} captured</strong><small>{member.punch_evidence.last_captured_at ? `Last ${dateTime(member.punch_evidence.last_captured_at)}` : 'No punches in ADD evidence'}</small></span></div>)}</div><footer><small>{group.status === 'UNRESOLVED' ? group.recommended_action.replaceAll('_', ' ') : group.resolution_reason}</small><button className={`button ${group.status === 'UNRESOLVED' ? 'secondary' : 'text-button'}`} type="button" onClick={() => setResolutionDialog({ mode: group.status === 'UNRESOLVED' ? 'resolve' : 'revoke', group })}><Icon name={group.status === 'UNRESOLVED' ? 'shield' : 'alert'} />{group.status === 'UNRESOLVED' ? 'Review same-employee alias' : 'Revoke resolution'}</button></footer></article>)}
-      {!loadingDiagnostics && !diagnosticErrors.identity && !conflictReport?.groups.length && <div className="empty-state"><Icon name="shield" /><h3>No exact-CNIC groups need review.</h3><p>The selected terminal’s current identity snapshot is clear.</p></div>}
+      <header className="panel-header"><div><h2>Exact-CNIC identity review</h2><p>Review duplicate terminal identities without merging users, fingerprints, UIDs, or attendance.</p></div><StatusBadge state={!conflictReport ? notLoaded('identity') : identityCount ? 'REVIEW REQUIRED' : 'RESOLVED'} /></header>
+      {diagnosticErrors.identity && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{diagnosticErrors.identity}</span><button className="button secondary" type="button" onClick={retryDiagnostics}>Retry review</button></div>}
+      {loadingDiagnostics && !conflictReport && !diagnosticErrors.identity && <div className="empty-state compact is-loading"><Icon name="refresh" /><p>Loading identity evidence…</p></div>}
+      {conflictReport?.groups.map((group) => <article key={group.group_token} className={`identity-review-card pattern-${group.status === 'UNRESOLVED' ? 'blocked' : 'confirmed'}`}><header><div><strong>{formatCnic(group.cnic_masked) || 'CNIC not readable'}</strong><small>{groupWords(group.classification)}</small></div><StatusBadge state={group.status} /></header><div className="identity-review-members">{group.members.map((member) => <div key={member.user_key}><span className="avatar">{member.display_name.slice(0, 2).toUpperCase()}</span><span><strong>{member.display_name}</strong><small>User {member.user_id} · UID {member.uid}</small></span><span><strong>{member.punch_evidence.captured_count.toLocaleString()} captured</strong><small>{member.punch_evidence.last_captured_at ? `Last ${dateTime(member.punch_evidence.last_captured_at)}` : 'No punches in ADD evidence'}</small></span></div>)}</div><footer><small>{group.status === 'UNRESOLVED' ? groupWords(group.recommended_action) : group.resolution_reason}</small><button className={`button ${group.status === 'UNRESOLVED' ? 'secondary' : 'text-button'}`} type="button" onClick={() => setResolutionDialog({ mode: group.status === 'UNRESOLVED' ? 'resolve' : 'revoke', group })}><Icon name={group.status === 'UNRESOLVED' ? 'shield' : 'alert'} />{group.status === 'UNRESOLVED' ? 'Review same-employee alias' : 'Revoke resolution'}</button></footer></article>)}
+      {conflictReport && !diagnosticErrors.identity && !conflictReport.groups.length && <div className="empty-state"><Icon name="shield" /><h3>No exact-CNIC groups need review.</h3><p>The selected terminal’s current identity snapshot is clear.</p></div>}
     </section>
   )
 
   const historicalPanel = (
     <section className="panel users-review-panel">
-      <header className="panel-header"><div><h2>Historical identity backlog</h2><p>{historyCount.toLocaleString()} events remain fail-closed until exact authoritative evidence is supplied.</p></div><StatusBadge state={historyCount ? 'HR EVIDENCE REQUIRED' : 'RESOLVED'} /></header>
-      {diagnosticErrors.history && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{diagnosticErrors.history}</span><button className="button secondary" type="button" onClick={() => void loadDiagnostics()}>Retry backlog</button></div>}
-      {loadingDiagnostics && !historicalReport && <div className="empty-state compact"><Icon name="refresh" /><p>Loading preserved attendance cohorts…</p></div>}
-      <div className="historical-review-grid">{[...(historicalReport?.rows || []), ...(historicalReport?.unassigned_groups || [])].map((candidate) => <article key={candidate.source_user_key || candidate.group_token} className="historical-review-card pattern-blocked"><header><div><strong>{candidate.display_name}</strong><small>User {candidate.user_id} · UID {candidate.uid || 'missing'}{candidate.row_version == null ? ' · exact event cohort' : ` · version ${candidate.row_version}`}</small></div><StatusBadge state={candidate.resolution_path.replaceAll('_', ' ')} /></header><div className="historical-review-facts"><span><strong>{candidate.event_count.toLocaleString()}</strong><small>Preserved events</small></span><span><strong>{candidate.blocked_count.toLocaleString()}</strong><small>Identity blocked</small></span><span><strong>{candidate.quarantined_count.toLocaleString()}</strong><small>Quarantined</small></span></div><p>{candidate.operator_actionable ? 'Identity evidence can be reviewed here. Held punches still require manual approval in Force release attendance.' : 'This cohort remains fail-closed until its identity conflict or reuse review is resolved.'}</p><button className="button secondary" type="button" disabled={!candidate.operator_actionable || Boolean(enrichingKey && enrichingKey === candidate.active_user_key)} onClick={() => { if (candidate.resolution_path === 'ACTIVE_USER_ENRICHMENT') void openEnrichment(candidate); else setHistoricalDialog({ candidate }) }}><Icon name="shield" />{candidate.resolution_path === 'ACTIVE_USER_ENRICHMENT' ? enrichingKey && enrichingKey === candidate.active_user_key ? 'Opening current user…' : 'Enrich current user' : candidate.resolution_path === 'CURRENT_IDENTITY_EVIDENCE' ? 'Verify against current identity' : 'Enter verified HR evidence'}</button></article>)}</div>
-      {!loadingDiagnostics && !diagnosticErrors.history && !historyCount && <div className="empty-state"><Icon name="shield" /><h3>No preserved attendance awaits identity evidence.</h3><p>Historical identity delivery is clear for this terminal.</p></div>}
+      <header className="panel-header"><div><h2>Historical identity backlog</h2><p>{!historicalReport ? notLoaded('history') === 'LOADING' ? 'Counting the punches that wait…' : 'The number of waiting punches could not be loaded.' : historyCount === 1 ? '1 punch is held until it is clear whose it is.' : `${historyCount.toLocaleString()} punches are held until it is clear whose they are.`}</p></div><StatusBadge state={!historicalReport ? notLoaded('history') : historyCount ? 'PUNCHES HELD' : 'RESOLVED'} /></header>
+      {diagnosticErrors.history && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{diagnosticErrors.history}</span><button className="button secondary" type="button" onClick={retryDiagnostics}>Retry backlog</button></div>}
+      {loadingDiagnostics && !historicalReport && !diagnosticErrors.history && <div className="empty-state compact is-loading"><Icon name="refresh" /><p>Loading preserved attendance cohorts…</p></div>}
+      <div className="historical-review-grid">{[...(historicalReport?.rows || []), ...(historicalReport?.unassigned_groups || [])].map((candidate) => <article key={candidate.source_user_key || candidate.group_token} className="historical-review-card pattern-blocked"><header><div><strong>{candidate.display_name}</strong><small>User {candidate.user_id} · UID {candidate.uid || 'missing'}{candidate.row_version == null ? ' · exact event cohort' : ` · version ${candidate.row_version}`}</small></div><StatusBadge state={candidate.resolution_path.replaceAll('_', ' ')} /></header><div className="historical-review-facts"><span><strong>{candidate.event_count.toLocaleString()}</strong><small>Preserved events</small></span><span><strong>{candidate.blocked_count.toLocaleString()}</strong><small>Identity blocked</small></span><span><strong>{candidate.quarantined_count.toLocaleString()}</strong><small>Quarantined</small></span></div><p>{backlogHelp(candidate)}</p><button className="button secondary" type="button" disabled={!candidate.operator_actionable || Boolean(enrichingKey && enrichingKey === candidate.active_user_key)} onClick={() => { if (candidate.resolution_path === 'ACTIVE_USER_ENRICHMENT') void openEnrichment(candidate); else setHistoricalDialog({ candidate }) }}><Icon name="shield" />{candidate.resolution_path === 'ACTIVE_USER_ENRICHMENT' ? enrichingKey && enrichingKey === candidate.active_user_key ? 'Opening current user…' : 'Enrich current user' : candidate.resolution_path === 'CURRENT_IDENTITY_EVIDENCE' ? 'Verify against current identity' : 'Enter verified HR evidence'}</button></article>)}</div>
+      {historicalReport && !diagnosticErrors.history && !historyCount && <div className="empty-state"><Icon name="shield" /><h3>No preserved attendance awaits identity evidence.</h3><p>Historical identity delivery is clear for this terminal.</p></div>}
     </section>
   )
+
+  // The server turns an ended access into REVOKING within seconds; this page hears about it a little later.
+  const currentLease = selected?.active_lease
+  const leaseState = currentLease?.state === 'ACTIVE' && leaseEnded(currentLease.expires_at) ? 'REVOKING' : currentLease?.state
+  // After a failed revoke the person stays administrator until the end time: say that, not “Overdue”.
+  const leaseTitle = leaseState === 'OVERDUE' && currentLease?.expires_at && !leaseEnded(currentLease.expires_at)
+    ? 'Still active, the revoke did not work'
+    : humanizeStatus(leaseState)
 
   return (
     <div className="users-workspace">
       <PageHeader title="Users" description="Terminal identities for one selected device. Every change is scoped to that terminal and audited." action={selected && <div className="page-action-stack"><button className="button primary" type="button" disabled={!canCreate} title={!canCreate ? createReason : undefined} aria-describedby={!canCreate ? 'create-user-disabled-reason' : undefined} onClick={() => setDialog({ mode: 'create' })}><Icon name="userPlus" /> Add user</button>{!canCreate && <small id="create-user-disabled-reason">{createReason}</small>}</div>} />
-      <TerminalPicker devices={devices} selectedDeviceId={selectedDeviceId} detail={selected} open={pickerOpen} onOpenChange={setPickerOpen} onSelect={onSelectDevice} />
-      {!selected ? !pickerOpen && <section className="panel empty-state users-select-empty"><Icon name="users" /><h2>Choose a terminal to manage its users</h2><p>Every change, lease, and identity review applies to exactly one authorized terminal.</p></section> : <>
+      <TerminalPicker devices={devices} selectedDeviceId={selectedDeviceId} detail={selected} loading={loadingSelected} open={pickerOpen} onOpenChange={setPickerOpen} onSelect={onSelectDevice} />
+      {!selected ? !pickerOpen && (loadingSelected ? <section className="panel empty-state is-loading users-select-empty" role="status"><Icon name="refresh" /><h2>Loading this terminal…</h2></section> : <section className="panel empty-state users-select-empty"><Icon name="users" /><h2>Choose a terminal to manage its users</h2><p>Every change, lease, and identity review applies to exactly one authorized terminal.</p></section>) : <>
         {isBackup && <section className="capability-banner pattern-waiting" aria-label="Backup ESP" role="note"><Icon name="shield" /><div><strong>{backupOf?.name ? `This is a backup ESP. Manage users on its main device ${backupOf.name}.` : 'This is a backup ESP. Manage users on its main device.'}</strong><span>Both ESPs read the same terminal. Only the main device may change its users, so changes are switched off here.</span></div>{backupOf?.connectorId && <button className="button secondary" type="button" onClick={() => onSelectDevice(backupOf.connectorId!)}><Icon name="server" /> Open main device</button>}</section>}
         {writeException && <section className="capability-banner pattern-waiting" aria-label="Terminal write exception"><Icon name="shield" /><div><strong>{capabilities.write_exception_permanent ? 'Permanent device write exception' : capabilities.write_exception_pending_firmware ? 'Permanent write approval · firmware update pending' : 'Temporary write exception'}</strong><span>{capabilities.write_exception_permanent ? 'No automatic expiry. Applies only to this device and terminal.' : `Expires ${dateTime(String(capabilities.write_exception_expires_at))}.${capabilities.write_exception_pending_firmware ? ' Install BLD1 permanent firmware to remove this limit.' : ''}`} This model is not qualified. Administrator-role changes remain disabled.</span></div><StatusBadge state="PROFILE_EXCEPTION" /></section>}
-        {selected.firmware_family === 'hikvision' && selected.zkt?.terminal_binding_state === 'CONFIRMED' && <section className="capability-banner pattern-confirmed" aria-label="Terminal identity verified"><Icon name="check" /><div><strong>Terminal identity verified</strong><span>Serial <code>{selected.zkt.serial}</code> is bound to this ESP. No further terminal confirmation is required.</span></div><StatusBadge state="CONFIRMED" /></section>}
+        {selected.firmware_family === 'hikvision' && selected.zkt?.terminal_binding_state === 'CONFIRMED' && <section className="capability-banner pattern-confirmed" aria-label="Terminal identity verified"><Icon name="check" /><div><strong>Terminal identity verified</strong><span>Serial <code>{selected.zkt.serial}</code> is confirmed.</span></div><StatusBadge state="CONFIRMED" /></section>}
         {terminalBindingNeedsAction ? <section className="terminal-confirmation-card pattern-waiting" aria-labelledby="terminal-confirmation-heading"><span className="terminal-confirmation-symbol"><Icon name="shield" /></span><div className="terminal-confirmation-card-copy"><p className="eyebrow">ONE-TIME TERMINAL SAFETY CHECK</p><h2 id="terminal-confirmation-heading">Confirm this physical terminal</h2><p>ADD has authenticated the device and observed ZKT serial <code>{selected.zkt?.serial}</code>. An administrator can bind it here with the normal ADD password—no provisioning session is required.</p><div className="terminal-confirmation-meta"><span><Icon name="server" />{selected.zkt?.model || (selected.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'ZKT terminal')}</span><span><Icon name={selected.connected ? 'check' : 'alert'} />{selected.connected ? 'Ready for verification' : 'Offline · confirmation will queue'}</span></div></div><div className="terminal-confirmation-card-action"><StatusBadge state="ACTION REQUIRED" /><button className="button primary" type="button" onClick={() => setSerialConfirmationOpen(true)}><Icon name="shield" /> Confirm terminal serial</button><small>User writes stay read-only until device acknowledgement.</small></div></section>
           : terminalBindingPending ? <section className="terminal-confirmation-card is-pending pattern-waiting" aria-label="Terminal serial confirmation pending"><span className="terminal-confirmation-symbol"><Icon name="refresh" /></span><div className="terminal-confirmation-card-copy"><p className="eyebrow">TERMINAL BINDING IN PROGRESS</p><h2>Waiting for device acknowledgement</h2><p>Authorization was accepted. ADD will unlock user writes only after the ESP stores serial <code>{selected.zkt?.serial}</code> and the terminal passes its stability checks.</p></div><div className="terminal-confirmation-card-action"><StatusBadge state={selected.connected ? 'VERIFYING' : 'WAITING FOR DEVICE'} live={selected.connected} /><small>{selected.connected ? 'Verification is being tracked below.' : 'Keep the ADD device powered and connected.'}</small></div></section>
             : !baseWritable && !isBackup && <div className="capability-banner pattern-waiting"><Icon name="shield" /><div><strong>User writes are unavailable.</strong><span>{actionReason}</span></div><StatusBadge state={selected.zkt?.certification_state || 'READ ONLY'} /></div>}
-        {diagnosticErrors.device && <div className="capability-banner pattern-waiting"><Icon name="alert" /><div><strong>Live terminal status is temporarily unavailable.</strong><span>{diagnosticErrors.device}</span></div><button className="button secondary" type="button" onClick={() => void loadDiagnostics()}>Retry</button></div>}
-        {selected.active_lease && <div className={`active-lease-banner pattern-${statusPattern(selected.active_lease.state)}`}><span className="command-symbol"><Icon name="shield" /></span><div><p className="eyebrow">TEMPORARY ENROLLMENT ACCESS</p><h3>{humanizeStatus(selected.active_lease.state)}</h3><p>{selected.active_lease.expires_at ? `Expires ${relativeTime(selected.active_lease.expires_at)} · ${dateTime(selected.active_lease.expires_at)}` : 'Waiting for a verified terminal expiry.'}{selected.active_lease.last_error ? ` · ${selected.active_lease.last_error}` : ''}</p></div><button className="button destructive" type="button" disabled={selected.active_lease.state === 'REVOKING'} onClick={() => setRevokeLeaseOpen(true)}>Revoke access</button></div>}
-        {trackedCommand && <CommandProgress command={trackedCommand} onCancel={cancelCommand} />}
-        {deletionJob && <BulkDeletionProgress job={deletionJob} onCancel={cancelDeletionJob} />}
+        {diagnosticErrors.device && <div className="capability-banner pattern-waiting"><Icon name="alert" /><div><strong>Live terminal status is temporarily unavailable.</strong><span>{diagnosticErrors.device}</span></div><button className="button secondary" type="button" onClick={retryDiagnostics}>Retry</button></div>}
+        {selected.active_lease && <div className={`active-lease-banner pattern-${statusPattern(leaseState)}`}><span className="command-symbol"><Icon name="shield" /></span><div><p className="eyebrow">TEMPORARY ENROLLMENT ACCESS</p><h3>{leaseTitle}</h3><p>{leasePerson(selected.active_lease) && <><strong>{leasePerson(selected.active_lease)}</strong> · </>}{leaseEndText(selected.active_lease.expires_at, selected.active_lease.state)}{selected.active_lease.expires_at ? ` · ${dateTime(selected.active_lease.expires_at)}` : ''}{selected.active_lease.last_error ? ` · ${selected.active_lease.last_error}` : ''}</p></div><button className="button destructive" type="button" disabled={selected.active_lease.state === 'REVOKING'} onClick={() => setRevokeLeaseOpen(true)}>Revoke access</button></div>}
+        {shownCommand && <CommandProgress command={shownCommand} onCancel={cancelCommand} onDismiss={() => closeCommand(shownCommand)} />}
+        {deletionJob && <BulkDeletionProgress job={deletionJob} onCancel={cancelDeletionJob} onDismiss={() => { rememberClosedBox('deletion', deletionJob.connector_id, deletionJob.job_id); setDeletionJob(null) }} />}
         <CnicChangeProgress changes={cnicChanges} onOpenJob={(jobId) => openCnicChanges({ jobId })} onOpenList={(filter) => openCnicChanges({ filter })} />
 
-        <section className="metric-grid users-metrics" aria-label="Selected terminal user indicators"><Metric label="Terminal users" value={identityTotal.toLocaleString()} detail={`${rows.length.toLocaleString()} loaded in this view`} icon="users" /><Metric label="CNIC complete" value={`${completeness}%`} detail={`${identityComplete.toLocaleString()} of ${identityTotal.toLocaleString()} identities`} icon="check" tone={completeness === 100 ? 'positive' : 'warning'} /><Metric label="Identity attention" value={identitiesNeedingAttention.toLocaleString()} detail="Missing CNIC or unresolved duplicate" icon="alert" tone={identitiesNeedingAttention ? 'warning' : 'positive'} /><Metric label="Preserved backlog" value={historyCount.toLocaleString()} detail="Events awaiting identity evidence" icon="shield" tone={historyCount ? 'warning' : 'positive'} /></section>
+        <section className="metric-grid users-metrics" aria-label="Selected terminal user indicators"><Metric label="Terminal users" value={totalText} detail={`${rows.length.toLocaleString()} loaded in this view`} icon="users" /><Metric label="CNIC complete" value={countsReady && identityTotal ? `${completeness}%` : '–'} detail={countsReady ? `${identityComplete.toLocaleString()} of ${identityTotal.toLocaleString()} identities` : 'Not loaded yet'} icon="check" tone={!countsReady || !identityTotal ? 'neutral' : completeness === 100 ? 'positive' : 'warning'} /><Metric label="Identity attention" value={countsReady ? identitiesNeedingAttention.toLocaleString() : '–'} detail="Missing CNIC or unresolved duplicate" icon="alert" tone={!countsReady ? 'neutral' : identitiesNeedingAttention ? 'warning' : 'positive'} /><Metric label="Preserved backlog" value={historyText} detail="Events awaiting identity evidence" icon="shield" tone={!historicalReport ? 'neutral' : historyCount ? 'warning' : 'positive'} /></section>
 
         <div ref={tabsRef} className="section-tabs users-section-tabs" role="tablist" aria-label="User workspace sections">{userSections.map((item) => {
           // CNIC changes shows a count only when something waits for the operator.
-          const count = item.id === 'directory' ? identityTotal.toLocaleString() : item.id === 'identity' ? identityCount.toLocaleString() : item.id === 'history' ? historyCount.toLocaleString() : cnicChanges.needsYou.count ? `${cnicChanges.needsYou.count.toLocaleString()}${cnicChanges.needsYou.more ? '+' : ''}` : ''
+          const count = item.id === 'directory' ? totalText : item.id === 'identity' ? identityText : item.id === 'history' ? historyText : cnicChanges.needsYou.count ? `${cnicChanges.needsYou.count.toLocaleString()}${cnicChanges.needsYou.more ? '+' : ''}` : ''
           return <button key={item.id} id={`users-tab-${item.id}`} role="tab" type="button" aria-selected={section === item.id} aria-controls={`users-panel-${item.id}`} tabIndex={section === item.id ? 0 : -1} className={section === item.id ? 'active' : ''} onClick={() => selectSection(item.id)} onKeyDown={handleTabKey}><Icon name={item.icon} /><span>{item.label}</span>{count && <strong title={item.id === 'cnic' ? 'Waiting for a decision or needing a look' : undefined}>{count}</strong>}</button>
         })}</div>
         <div id={`users-panel-${section}`} role="tabpanel" aria-labelledby={`users-tab-${section}`}>{section === 'directory' ? directoryPanel : section === 'identity' ? identityPanel : section === 'history' ? historicalPanel : <CnicChangesSection connectorId={selectedDeviceId} changes={cnicChanges} focus={cnicChangeFocus} onFocusApplied={forgetCnicChangeFocus} toast={toast} />}</div>
@@ -1236,8 +1427,8 @@ export function UsersView({
         {selectedUsers.length > 0 && <aside className="bulk-selection-bar" aria-live="polite"><div><span className="bulk-selection-count">{selectedUsers.length}</span><span><strong>{selectedUsers.length} user{selectedUsers.length === 1 ? '' : 's'} selected</strong>{overBulkLimit ? <small id="bulk-delete-limit" role="alert">Too many users selected. {bulkLimitText}</small> : <small>Only eligible loaded regular users · up to {MAX_BULK_DELETE} per deletion job · attendance remains immutable</small>}</span></div><div><button className="button secondary" type="button" disabled={validatingSelection} onClick={() => setSelectedUserKeys(new Set())}>Clear selection</button><button className="button destructive" type="button" disabled={!canDeleteProfile || activeDeletionJob || validatingSelection || overBulkLimit} aria-describedby={overBulkLimit ? 'bulk-delete-limit' : undefined} onClick={() => void openBulkDeletionDialog()}><Icon name="trash" /> {validatingSelection ? 'Validating…' : 'Delete selected'}</button></div></aside>}
       </>}
 
-      {dialog && selected && <UserOperationDialog state={dialog} device={selected} onClose={() => setDialog(null)} onCommand={setCommand} toast={toast} />}
-      {bulkDialogOpen && selected && selectedUsers.length > 0 && <BulkDeletionDialog users={selectedUsers} device={selected} onRevalidate={async () => {
+      {dialog && selected && <UserOperationDialog state={dialog} device={selected} blockedReason={blockedReason(dialog.mode === 'edit' || dialog.mode === 'delete' ? dialog.user : undefined)} onClose={() => setDialog(null)} onCommand={setCommand} onStale={() => void refreshDirectoryInPlace('full')} toast={toast} />}
+      {bulkDialogOpen && selected && selectedUsers.length > 0 && <BulkDeletionDialog users={selectedUsers} device={selected} blockedReason={blockedReason()} onRevalidate={async () => {
         const validation = await revalidateSelection(selectedUsers)
         if (!validation.users.length) {
           setBulkDialogOpen(false)

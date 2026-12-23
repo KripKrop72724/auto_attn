@@ -158,7 +158,7 @@ describe('Alerts queues', () => {
     fireEvent.click(submit)
 
     expect(await within(dialog).findByText(/The device still reports this condition/)).toBeTruthy()
-    expect(within(dialog).getByText('The latest evidence still asserts this condition.')).toBeTruthy()
+    expect(within(dialog).queryByText('The latest evidence still asserts this condition.')).toBeNull()
     expect(within(dialog).getByText('Clears when every required delivery worker reports running with a fresh tick.')).toBeTruthy()
     // A refusal keeps what was typed so the operator can retry without retyping.
     expect(password.value).toBe('local-step-up')

@@ -59,8 +59,6 @@ const scopeIds = (preview: CleanupPreview) => (preview.suggested_first_scope || 
   .map((target) => typeof target === 'string' ? target : target?.connector_id)
   .filter((id): id is string => typeof id === 'string' && Boolean(id))
 
-const sameSet = <T,>(left: Set<T>, right: Set<T>) => left.size === right.size && [...left].every((item) => right.has(item))
-
 function firmwareBoot(firmware?: string | null, boot?: string | null) {
   const parts = [firmware ? `Firmware ${firmware.replace(/^zone-lite-/i, '')}` : null, boot ? `boot ${boot.slice(0, 8)}` : null].filter(Boolean)
   return parts.length ? parts.join(' · ') : 'Not recorded'
@@ -110,6 +108,7 @@ export function HealthCleanupDialog({
   const [search, setSearch] = useState('')
   const [preview, setPreview] = useState<CleanupPreview | null>(null)
   const [previewScope, setPreviewScope] = useState<string[] | null>(null)
+  const [previewChoice, setPreviewChoice] = useState('')
   const [selectedAlerts, setSelectedAlerts] = useState<Set<number>>(new Set())
   const [selectedFixes, setSelectedFixes] = useState<Set<string>>(new Set())
   const [reason, setReason] = useState('')
@@ -123,6 +122,8 @@ export function HealthCleanupDialog({
   const deviceName = (connectorId: string, effect?: CleanupConnectorEffect) =>
     effect?.display_name || names.get(connectorId) || connectorId
 
+  // Which choice of step 1 the list in step 2 belongs to.
+  const choice = scope === 'CHOSEN' ? `CHOSEN:${[...chosen].sort().join(',')}` : scope
   const runPreview = async () => {
     const connectorIds = scope === 'ALL' ? null : scope === 'SUGGESTED' ? suggested : chosen
     setBusy('preview')
@@ -135,8 +136,9 @@ export function HealthCleanupDialog({
       })
       setPreview(value)
       setPreviewScope(connectorIds)
-      setSelectedAlerts(new Set(alertRows(value).filter(preselected).map((row) => row.alert_id)))
-      setSelectedFixes(new Set(errorFixCandidates(value)))
+      setPreviewChoice(choice)
+      setSelectedAlerts(new Set(alertRows(value).filter(preselected).slice(0, MAX_ALERTS).map((row) => row.alert_id)))
+      setSelectedFixes(new Set(errorFixCandidates(value).slice(0, MAX_ERROR_FIXES)))
       setTyped('')
       key.current = idempotency('device-health-cleanup')
       const serverScope = scopeIds(value)
@@ -154,18 +156,22 @@ export function HealthCleanupDialog({
   const alertIds = rows.filter((row) => selectedAlerts.has(row.alert_id)).map((row) => row.alert_id).sort((left, right) => left - right)
   const fixIds = fixCandidates.filter((id) => selectedFixes.has(id)).sort()
   const affectedDevices = new Set([...rows.filter((row) => selectedAlerts.has(row.alert_id)).map((row) => row.connector_id), ...fixIds])
-  // The preview's phrase covers its default selection; any other selection
-  // is described the same way from what is checked.
-  const expected = preview && preview.typed_confirmation && sameSet(selectedAlerts, defaultAlerts) && sameSet(selectedFixes, new Set(fixCandidates))
-    ? preview.typed_confirmation
-    : cleanupConfirmation(alertIds.length, affectedDevices.size)
-  const selectionProblem = !alertIds.length && !fixIds.length
+  // The phrase always counts what is ticked; the server checks the same numbers.
+  const expected = cleanupConfirmation(alertIds.length, affectedDevices.size)
+  const outdated = Boolean(preview) && choice !== previewChoice
+  const outdatedNote = 'This list is for the devices you chose before. Run the preview again to see the new choice.'
+  const selectionProblem = outdated ? outdatedNote : !alertIds.length && !fixIds.length
     ? 'Select at least one alert or device error.'
     : alertIds.length > MAX_ALERTS
       ? `Select at most ${MAX_ALERTS} alerts per apply.`
       : fixIds.length > MAX_ERROR_FIXES ? `Select at most ${MAX_ERROR_FIXES} device errors per apply.` : ''
+  const groupNote = defaultAlerts.size > MAX_ALERTS
+    ? `${defaultAlerts.size} alerts are ready for clean-up. ADD takes at most ${MAX_ALERTS} at one time and has ticked the first ${MAX_ALERTS}. Apply these, then run the preview again for the rest.`
+    : fixCandidates.length > MAX_ERROR_FIXES
+      ? `${fixCandidates.length} device errors are ready. ADD takes at most ${MAX_ERROR_FIXES} at one time and has ticked the first ${MAX_ERROR_FIXES}. Apply these, then run the preview again for the rest.`
+      : ''
   const canApply = Boolean(preview) && !result && !busy && !selectionProblem
-    && reason.trim().length >= 10 && typed === expected && Boolean(password)
+    && reason.trim().length >= 10 && typed.trim() === expected && Boolean(password)
 
   const apply = async (event: FormEvent) => {
     event.preventDefault()
@@ -185,7 +191,7 @@ export function HealthCleanupDialog({
           alert_ids: alertIds,
           error_fix_connector_ids: fixIds,
           reason: reason.trim(),
-          typed_confirmation: typed,
+          typed_confirmation: typed.trim(),
           password: secret,
           idempotency_key: key.current,
         }),
@@ -198,7 +204,7 @@ export function HealthCleanupDialog({
       if (error instanceof ApiError && error.code === 'IDEMPOTENCY_KEY_REUSED') key.current = idempotency('device-health-cleanup')
       const known = error instanceof ApiError && error.code ? applyRefusals[error.code] : undefined
       setFailure(known && error instanceof ApiError
-        ? { code: error.code, summary: known, details: error.message && error.message !== known ? [error.message] : [], stage: 'apply' }
+        ? { code: error.code, summary: known, details: [], stage: 'apply' }
         : { ...explainOperatorError(error, 'The cleanup could not be applied.'), stage: 'apply' })
     } finally {
       setBusy(null)
@@ -249,7 +255,7 @@ export function HealthCleanupDialog({
                 />
                 <span><strong>{device.display_name}</strong><small>{device.zone_id} · {device.hardware_id}</small></span>
               </label>)}
-              {!pickable.length && <p className="device-alerts-empty">No devices match this search.</p>}
+              {!pickable.length && <p className="device-alerts-empty">{devices.length ? 'No devices match this search.' : 'The device list is not loaded yet.'}</p>}
             </div>
           </>}
           <div className="health-cleanup-step-actions">
@@ -263,7 +269,9 @@ export function HealthCleanupDialog({
 
         {preview && <section aria-labelledby="health-cleanup-preview-title">
           <h3 id="health-cleanup-preview-title">2. Review the preview</h3>
-          <p>{rows.length} candidate alert{rows.length === 1 ? '' : 's'} on {groupIds.length} device{groupIds.length === 1 ? '' : 's'} · {alertIds.length} selected · {preview.blocked.length} blocked · {preview.skipped.length} skipped · preview expires {dateTime(preview.expires_at)} · digest <span className="mono-value">{preview.digest.slice(0, 12)}</span></p>
+          <p>{rows.length} candidate alert{rows.length === 1 ? '' : 's'} on {groupIds.length} device{groupIds.length === 1 ? '' : 's'}{result ? '' : ` · ${alertIds.length} selected`} · {preview.blocked.length} blocked · {preview.skipped.length} skipped · preview expires {dateTime(preview.expires_at)} · digest <span className="mono-value">{preview.digest.slice(0, 12)}</span></p>
+          {groupNote && !result && !outdated && <div className="message pattern-waiting" role="status"><Icon name="alert" />{groupNote}</div>}
+          {outdated && !busy && <div className="message pattern-waiting" role="status"><Icon name="alert" />{outdatedNote}</div>}
           <div className="health-cleanup-devices">
             {groupIds.map((connectorId) => {
               const effect = effects.get(connectorId)
@@ -282,7 +290,7 @@ export function HealthCleanupDialog({
                   {Boolean(effect?.residuals?.length) && <p>Creates {effect?.residuals?.map((code) => humanizeStatus(code)).join(', ')} as a gating residual.</p>}
                 </header>
                 {fixCandidates.includes(connectorId) && <label className="health-cleanup-fix">
-                  <input type="checkbox" checked={selectedFixes.has(connectorId)} onChange={(event) => setSelectedFixes((current) => toggle(current, connectorId, event.target.checked))} />
+                  <input type="checkbox" disabled={Boolean(result) || busy === 'apply'} checked={selectedFixes.has(connectorId)} onChange={(event) => setSelectedFixes((current) => toggle(current, connectorId, event.target.checked))} />
                   <span>Set the stored device error on {name} from {errorLabel(effect?.last_error_before)} to the derived {errorLabel(effect?.last_error_after)}</span>
                 </label>}
                 {deviceRows.length > 0 && <div className="health-cleanup-table" role="region" aria-label={`Candidate alerts on ${name}`} tabIndex={0}>
@@ -300,7 +308,7 @@ export function HealthCleanupDialog({
                     </thead>
                     <tbody>
                       {deviceRows.map((row) => <tr key={row.alert_id}>
-                        <td><input type="checkbox" checked={selectedAlerts.has(row.alert_id)} aria-label={`Resolve alert ${row.alert_id} ${humanizeStatus(row.code)}`} onChange={(event) => setSelectedAlerts((current) => toggle(current, row.alert_id, event.target.checked))} /></td>
+                        <td><input type="checkbox" disabled={Boolean(result) || busy === 'apply'} checked={selectedAlerts.has(row.alert_id)} aria-label={`Resolve alert ${row.alert_id} ${humanizeStatus(row.code)}`} onChange={(event) => setSelectedAlerts((current) => toggle(current, row.alert_id, event.target.checked))} /></td>
                         <td>
                           {classLabels[normalizedStatus(row.class).toUpperCase()] || humanizeStatus(row.class)}
                           {isReview(row) && <span className="health-cleanup-tag pattern-notice">Review before selecting</span>}
@@ -332,7 +340,7 @@ export function HealthCleanupDialog({
         {preview && !result && <form className="health-cleanup-form" onSubmit={(event) => void apply(event)} aria-labelledby="health-cleanup-apply-title">
           <h3 id="health-cleanup-apply-title">3. Apply</h3>
           <p>Each selected alert is resolved as CLEANUP without moving its last-seen time, and every alert, device and the summary are written to the audit log. A condition that is still real is raised again from fresh evidence.</p>
-          {selectionProblem && <p role="status">{selectionProblem}</p>}
+          {(selectionProblem || groupNote) && <p role="status">{selectionProblem || groupNote}</p>}
           <label>Audited reason<textarea value={reason} maxLength={500} placeholder="At least 10 characters" onChange={(event) => setReason(event.target.value)} /></label>
           <label>Type <strong>{expected}</strong><input value={typed} autoComplete="off" onChange={(event) => setTyped(event.target.value)} /></label>
           <label>Administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
@@ -349,6 +357,7 @@ export function HealthCleanupDialog({
           <div className="operator-failure">
             <strong>Cleanup applied{result.replayed ? ' (replayed from the stored summary)' : ''}.</strong>
             <p>Audit request <span className="mono-value">{result.request_id || key.current}</span>{result.resolved_alert_ids ? ` · ${result.resolved_alert_ids.length} alert${result.resolved_alert_ids.length === 1 ? '' : 's'} resolved` : ''}{result.residual_alert_ids?.length ? ` · ${result.residual_alert_ids.length} residual${result.residual_alert_ids.length === 1 ? '' : 's'} created` : ''}.</p>
+            {groupNote && <p>Run the preview again for the rest.</p>}
             <p>The next heartbeat from each device re-derives its health from fresh evidence.</p>
           </div>
         </div>}

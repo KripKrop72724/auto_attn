@@ -2529,3 +2529,42 @@ def test_source_dependency_snapshot_recertification_rejects_real_identity_change
         assert job.error_code == "TARGET_DRIFT"
         assert item_count == 0
     assert classified == []
+
+
+def test_release_states_count_the_source_ledger_only_when_no_blocker_decides(
+    repair_store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A held page asks for many machines: the fleet-wide backlog is read once,
+    and a machine's whole record ledger is counted only when it can change the lock."""
+    sessions, _connector_id, user_key, event_uid = repair_store
+    with sessions() as session:
+        user = session.scalar(select(DeviceUser).where(DeviceUser.user_key == user_key))
+        event = session.scalar(
+            select(AttendanceEvent).where(AttendanceEvent.event_uid == event_uid)
+        )
+        assert user is not None and event is not None
+        user.display_name = "Dr Farzana"
+        event.ords_status = "BLOCKED_IDENTITY"
+        session.flush()
+        reads = {"certificate": 0, "backlog": 0}
+        real_certificate, real_backlog = repair._source_certificate, repair._live_ords_backlog
+
+        def certificate(*args, **kwargs):
+            reads["certificate"] += 1
+            return real_certificate(*args, **kwargs)
+
+        def backlog(*args, **kwargs):
+            reads["backlog"] += 1
+            return real_backlog(*args, **kwargs)
+
+        monkeypatch.setattr(repair, "_source_certificate", certificate)
+        monkeypatch.setattr(repair, "_live_ords_backlog", backlog)
+
+        assert repair.attendance_release_states(session, [event])[event.id]["release_state"] == "ELIGIBLE"
+        assert reads == {"certificate": 1, "backlog": 1}
+
+        # A blocker already decides the lock: the ledger is not counted.
+        monkeypatch.setattr(settings, "attendance_repair_preview_enabled", False)
+        state = repair.attendance_release_states(session, [event])[event.id]
+        assert (state["release_state"], state["release_lock_reason"]) == ("LOCKED", "PREVIEW_DISABLED")
+        assert reads == {"certificate": 1, "backlog": 2}

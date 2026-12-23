@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { Icon } from '../Icon'
 import { LOGO_SRC } from '../classic'
 
-export default function Login({ onLogin }: { onLogin: (username: string, password: string) => Promise<void> }) {
+export default function Login({ onLogin, notice = '' }: { onLogin: (username: string, password: string) => Promise<void>; notice?: string }) {
   const [error, setError] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const schema = z.object({ username: z.string().trim().min(1, 'Username is required.'), password: z.string().min(1, 'Password is required.') })
@@ -29,6 +29,7 @@ export default function Login({ onLogin }: { onLogin: (username: string, passwor
         <img src={LOGO_SRC} alt="State Life Insurance Corporation" />
         <h1 id="login-title">Attendance Device Dashboard</h1>
         <p className="supporting">Sign in to the national device operations console.</p>
+        {notice && <div className="message pattern-waiting" role="status"><Icon name="info" /> {notice}</div>}
         <div className="login-field">
           <label htmlFor="login-username">Username</label>
           <input

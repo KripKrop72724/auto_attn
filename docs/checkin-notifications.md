@@ -20,7 +20,7 @@ The CNIC is the exact CNIC Oracle holds for that punch, sent as a JSON number
 from a confirmation that proves what Oracle stored (ADD's own accepted POST, or
 a content check). When Oracle only confirmed that the punch ID exists
 (membership checks, "already exists", the terminal's own delivery) ADD uses its
-saved CNIC, and sends nothing ("Not sent · CNIC uncertain") if the terminal's
+saved CNIC, and sends nothing ("Phone: not sent · CNIC uncertain") if the terminal's
 captured CNIC or the CNIC ADD would have sent differs from it.
 Notifications never delay or change Oracle delivery: a failed notification
 leaves the punch and its Oracle status untouched.
@@ -34,7 +34,7 @@ leaves the punch and its Oracle status untouched.
    `deploy.ps1` exactly like `ADD_ORDS_PASSWORD`; it is stored in the protected
    `.env.add` and redacted from failure diagnostics.
 3. Without the secret the deployment still succeeds and the feature shows
-   **Not configured** (nothing is sent; punches get "Not sent · not configured").
+   **Not configured** (nothing is sent; punches get "Phone: not sent · not configured").
    A key must not contain a single quote (the deployment refuses such values).
 
 ADD runs inside the organisation network, so the primary URL is the
@@ -70,7 +70,7 @@ Optional smoke test with your own CNIC before or after going ALL:
    in full; an entry added before CNICs were shown keeps only its last four
    digits until it is added again), reason "Pilot with my own CNIC", password → Save.
 2. Punch on any terminal. Within seconds of Oracle's confirmation the pill on
-   that punch turns **Notified hh:mm** and your phone receives the message.
+   that punch turns **Phone: notified hh:mm** and your phone receives the message.
 3. Settings → Mode **All zones**, reason "Owner approved all zones" → Save.
 
 Punch policy: **Every punch** (default) or **First punch of the day** (PKT).
@@ -78,25 +78,25 @@ Punch policy: **Every punch** (default) or **First punch of the day** (PKT).
 ## Anti-spam rules
 
 * Only punches confirmed by Oracle after this feature started can notify.
-  Earlier punches have no notification row and show "Not sent · before feature".
+  Earlier punches have no notification row and show "Phone: not sent · before feature".
   The attendance table is never backfilled.
 * A punch whose Oracle confirmation arrives more than 12 hours after the punch
-  time (`ADD_CHECKIN_NOTIFY_STALE_WINDOW_HOURS`) is "Not sent · old punch":
+  time (`ADD_CHECKIN_NOTIFY_STALE_WINDOW_HOURS`) is "Phone: not sent · old punch":
   backlog releases, history replays and reconciliations never notify.
-  Invalid or future punch times are "Not sent · invalid time".
+  Invalid or future punch times are "Phone: not sent · invalid time".
 * Repeat punches by the same CNIC within 2 minutes
   (`ADD_CHECKIN_NOTIFY_COALESCE_SECONDS`) produce one message; the others show
-  "Not sent · grouped".
+  "Phone: not sent · grouped".
 
 ## Reading the pill
 
 | Pill | Meaning |
 |------|---------|
-| Notified hh:mm | The HRM service accepted the request at that time (PKT). |
-| Pending | Queued; sends within seconds. |
-| Retrying | The request never reached the HRM service (DNS, connection, TLS) or the service declined it without processing (HTTP 401, 403, 408, 425, 429, 503); retried with backoff for up to 6 hours. |
-| Failed | The HRM service refused it (another HTTP 4xx or `success: false`), 6 hours of retries ran out, or **the outcome is unknown** (a timeout, a reset after sending, or another 5xx): the employee may already have the message, so ADD never repeats it automatically. Click it for the reason; within 12 hours of the punch an administrator can **Retry notification** (the dialog warns that an unknown outcome may send it twice). |
-| Not sent · reason | Deliberately not sent: before feature, old punch, invalid time, no CNIC, CNIC uncertain (Oracle may hold a different CNIC than ADD's saved one), grouped, not first of day, outside pilot, disabled, not configured, or awaiting Oracle. |
+| Phone: notified hh:mm | The HRM service accepted the request at that time (PKT). |
+| Phone: pending | Queued; sends within seconds. |
+| Phone: retrying | The request never reached the HRM service (DNS, connection, TLS) or the service declined it without processing (HTTP 401, 403, 408, 425, 429, 503); retried with backoff for up to 6 hours. |
+| Phone: failed | The HRM service refused it (another HTTP 4xx or `success: false`), 6 hours of retries ran out, or **the outcome is unknown** (a timeout, a reset after sending, or another 5xx): the employee may already have the message, so ADD never repeats it automatically. Click it for the reason; within 12 hours of the punch an administrator can **Retry notification** (the dialog warns that an unknown outcome may send it twice). |
+| Phone: not sent · reason | Deliberately not sent: before feature, old punch, invalid time, no CNIC, CNIC uncertain (Oracle may hold a different CNIC than ADD's saved one), grouped, not first of day, outside pilot, disabled, not configured, or awaiting Oracle. |
 
 Filter by these states with **Filters → Phone notification**. The strip above
 the list shows the mode, health and the last 24 hours' counts.
@@ -130,5 +130,5 @@ outcome is unknown is never repeated automatically. The only way an employee
 can receive a duplicate message is ADD stopping while a request is in flight
 (sent, answer not yet saved): that one punch is sent again after its lease
 expires. Switching to **Off** also stops a batch already being sent: requests
-not yet started are put back and then recorded as "Not sent · disabled".
+not yet started are put back and then recorded as "Phone: not sent · disabled".
 Logs never contain the key or a full CNIC (only `*****-****123-4`).

@@ -1,7 +1,8 @@
 import { useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { api, ApiError, SESSION_CHANGED_CODE } from '../api'
-import { Dialog, idempotency, type useToast } from '../App'
+import { api, ApiError, passwordRejected } from '../api'
+import { Dialog, idempotency, withPktTimes, type useToast } from '../App'
 import { Icon } from '../Icon'
+import { plainWords } from '../lib/offlineReason'
 import { humanizeStatus } from '../status'
 import type { Alert, AlertResolveResponse, DeviceErrorClearResponse, DeviceErrorState } from '../types'
 import './DeviceHealth.css'
@@ -18,16 +19,20 @@ export interface OperatorFailure {
 const refusals: Record<string, string> = {
   ALERT_NOT_ACTIVE: 'This alert is no longer active: new evidence or another administrator already resolved it.',
   ALERT_CONDITION_CURRENT: 'The device still reports this condition, so it cannot be resolved by hand. ADD resolves it when the condition clears.',
-  ALERT_WORKFLOW_OWNED: 'This alert belongs to its own review workflow, which resolves it. Close it from that workflow instead.',
+  ALERT_WORKFLOW_OWNED: 'This alert cannot be closed by hand here. ADD closes it by itself when its cause is settled.',
   IDEMPOTENCY_KEY_REUSED: 'This request key was already used for a different action. A new key is ready; submit again.',
   DEVICE_ERROR_CHANGED: 'The stored device error changed after this page loaded. Close this dialog and review the device again.',
   DEVICE_ERROR_STILL_BACKED: 'An active alert still backs this device error, so it stays until that alert resolves.',
 }
 
-// A 403 is a rejected password (or step-up). A changed session is also a 403,
-// but the password was never checked, so it is kept for the retry.
-const passwordRejected = (error: unknown) =>
-  error instanceof ApiError && error.status === 403 && error.code !== SESSION_CHANGED_CODE
+// For these codes the server says which of several reasons applies; its general sentences only repeat ours.
+const serverSaysWhy = new Set(['ALERT_CONDITION_CURRENT', 'ALERT_WORKFLOW_OWNED'])
+const generalReasons = new Set([
+  'The latest evidence still asserts this condition.',
+  'Its own review workflow resolves this alert.',
+  'Not over yet. ADD closes it by itself when it is over.',
+  'Closes by itself when it is over. If it stays, tell IT.',
+])
 
 export function explainOperatorError(error: unknown, fallback: string): OperatorFailure {
   if (!(error instanceof ApiError)) {
@@ -35,7 +40,7 @@ export function explainOperatorError(error: unknown, fallback: string): Operator
   }
   const known = error.code ? refusals[error.code] : undefined
   const details: string[] = []
-  if (known && error.message && error.message !== known) details.push(error.message)
+  if (known && error.code && serverSaysWhy.has(error.code) && error.message && !generalReasons.has(error.message)) details.push(error.message)
   const extra = error.detail || {}
   if (error.code === 'ALERT_CONDITION_CURRENT' && typeof extra.clear_condition === 'string') {
     details.push(extra.clear_condition)
@@ -150,7 +155,7 @@ export function AlertResolveDialog({
   onClose,
   onResolved,
 }: {
-  alert: Pick<Alert, 'id' | 'code' | 'message'>
+  alert: Pick<Alert, 'id' | 'code' | 'message' | 'plain_title' | 'plain_detail'>
   deviceName?: string | null
   toast: Toast
   onClose: () => void
@@ -184,7 +189,9 @@ export function AlertResolveDialog({
       <article className="info-copy pattern-waiting">
         <Icon name="shield" />
         <div>
-          <h3>{alert.message}</h3>
+          <h3>{plainWords(alert.plain_title) || withPktTimes(alert.message)}</h3>
+          {alert.plain_detail && <p>{plainWords(alert.plain_detail)}</p>}
+          {alert.plain_title && <p>{withPktTimes(alert.message)}</p>}
           <p>Your reason is recorded in the audit log. Resolving never moves the alert’s last-seen time; if the device reports the condition again, ADD opens a new alert.</p>
           {alert.code === 'ESP_DURABILITY_FAULT' && <p>Storage evidence: resolving leaves Preservation unverified open as a gating warning until firmware that reports storage diagnostics verifies storage.</p>}
         </div>

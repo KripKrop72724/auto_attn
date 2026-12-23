@@ -19,6 +19,7 @@ const serverEvents = [
   'attendance', 'alert', 'users', 'reconciliation', 'command', 'log', 'firmware', 'provisioning', 'device',
   'identity_snapshot', 'identity_conflict', 'historical_identity',
   'historical_event_group_identity', 'backend_error', 'resync',
+  'identity_alias', 'historical_directory_identity', 'historical_current_identity', 'attendance_repair',
   // Mixed-version deployment: recognize wire names until every ADD instance
   // publishes canonical topics.
   'heartbeat', 'attendance_batch', 'command_update', 'user_snapshot',
@@ -31,7 +32,7 @@ const serverEvents = [
 
 export const normalizeTopic = (name: string): RealtimeTopic => {
   if (name === 'heartbeat') return 'device'
-  if (['attendance_batch', 'oracle_receipt_batch', 'hikvision_observation'].includes(name)) return 'attendance'
+  if (['attendance_batch', 'oracle_receipt_batch', 'hikvision_observation', 'attendance_repair'].includes(name)) return 'attendance'
   if (name === 'command_update') return 'command'
   if (['user_snapshot', 'hikvision_profile_page', 'cnic_change'].includes(name)) return 'users'
   if (name.startsWith('reconcile_') || name.startsWith('source_') || ['queue_evidence', 'hikvision_history_page'].includes(name)) return 'reconciliation'
@@ -47,15 +48,32 @@ export const normalizeTopic = (name: string): RealtimeTopic => {
 // time.
 export const RESYNC_SAFETY_NET_MS = 60_000
 const STALE_AFTER_MS = 30_000
+// lastSyncAt is read only in two hover texts, and every new value redraws the
+// open page, so it moves on in steps. The stale check keeps its own lastSuccess.
+const SHOWN_TIME_STEP_MS = 10_000
+
+/** The machine a message names, or '' when it names none. */
+const messageMachine = (event: Event) => {
+  try {
+    const value = JSON.parse(String((event as MessageEvent).data)) as { connector_id?: unknown } | null
+    return typeof value?.connector_id === 'string' ? value.connector_id : ''
+  } catch {
+    return ''
+  }
+}
 
 export function useRealtime(
   enabled: boolean,
   onTopics: (topics: ReadonlySet<RealtimeTopic>) => void,
+  /** True for a message about a machine the open page does not show: it then refreshes nothing. */
+  skip?: (topic: RealtimeTopic, connectorId: string) => boolean,
 ) {
   const [state, setState] = useState<RealtimeState>('connecting')
   const [lastSyncAt, setLastSyncAt] = useState<Date | null>(null)
   const callbackRef = useRef(onTopics)
   callbackRef.current = onTopics
+  const skipRef = useRef(skip)
+  skipRef.current = skip
 
   useEffect(() => {
     if (!enabled) return
@@ -65,13 +83,22 @@ export function useRealtime(
     // The screens load themselves when they open; the first safety-net
     // resync is due a minute later.
     let lastResync = lastSuccess
+    // Because of that, the very first answer of the live link adds no second round.
+    const startedAt = lastSuccess
+    let opened = false
+    let greeting = false
+    let shownAt = -Infinity
     let flushTimer = 0
     let stream: EventSource | null = null
     const pending = new Set<RealtimeTopic>()
 
     const flush = () => {
+      window.clearTimeout(flushTimer)
       flushTimer = 0
       if (!active || !pending.size) return
+      // Nobody looks at a hidden tab: keep its news until it is shown again. The once-a-minute
+      // safety refresh ('resync') still runs, so the sign-in stays alive as before.
+      if (document.visibilityState === 'hidden' && !pending.has('resync')) return
       callbackRef.current(new Set(pending))
       pending.clear()
     }
@@ -92,15 +119,30 @@ export function useRealtime(
           // connection may update transport evidence or schedule a refresh.
           if (!active || stream !== candidate) return
           lastSuccess = Date.now()
-          setLastSyncAt(new Date(lastSuccess))
+          if (Math.abs(lastSuccess - shownAt) >= SHOWN_TIME_STEP_MS) {
+            shownAt = lastSuccess
+            setLastSyncAt(new Date(lastSuccess))
+          }
           setState('live')
           if (topic === 'resync') lastResync = lastSuccess
           if (topic) enqueue(topic)
         }
-        candidate.onopen = () => markHealthy('resync')
+        candidate.onopen = () => {
+          greeting = !opened && Date.now() - startedAt < 5_000
+          opened = true
+          markHealthy(greeting ? undefined : 'resync')
+        }
         candidate.onmessage = () => markHealthy('resync')
         serverEvents.forEach((eventName) => {
-          candidate.addEventListener(eventName, () => markHealthy(normalizeTopic(eventName)))
+          candidate.addEventListener(eventName, (event) => {
+            const topic = normalizeTopic(eventName)
+            // The server greets every new link with 'resync'. Only that greeting is skipped,
+            // never a later one: a later 'resync' means that news was lost.
+            const greeted = greeting && eventName === 'resync'
+            greeting = false
+            const machine = messageMachine(event)
+            markHealthy(greeted || (machine && skipRef.current?.(topic, machine)) ? undefined : topic)
+          })
         })
         candidate.addEventListener('keepalive', () => markHealthy())
         candidate.onerror = () => {
@@ -130,7 +172,7 @@ export function useRealtime(
     setState('connecting')
     setLastSyncAt(null)
     connect()
-    const onVisible = () => { if (document.visibilityState === 'visible') resync() }
+    const onVisible = () => { if (document.visibilityState === 'visible') { resync(); flush() } }
     window.addEventListener('focus', resync)
     document.addEventListener('visibilitychange', onVisible)
     const staleTimer = window.setInterval(() => {

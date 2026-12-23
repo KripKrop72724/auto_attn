@@ -2008,6 +2008,11 @@ export interface DirectOrdsPreviewRow {
    * An entry is the word "unreadable" when a saved record cannot be read.
    */
   other_cnics_masked?: string[]
+  /**
+   * Other people on record for this user ID around the punch whose CNIC ADD
+   * never had: the names it kept of them ("name not kept" when none). Absent from an older server.
+   */
+  unknown_holder_names?: string[]
   evidence_signals?: PunchTimeEvidenceSignal[]
   current_cnic_masked: string | null
   uid_matches_current: boolean

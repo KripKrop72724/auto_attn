@@ -61,7 +61,7 @@ describe('public status page', () => {
     vi.stubGlobal('EventSource', Stream)
     render(<PublicStatus />)
     await screen.findByRole('region', { name: 'Life' })
-    expect(screen.getByRole('status').textContent).toContain('Connecting')
+    expect(screen.getByRole('status').textContent).toBe('Live') // the figures are fresh, whichever way they came
 
     const recovered = snapshot({
       online: 3, offline: 0,
@@ -76,7 +76,7 @@ describe('public status page', () => {
     within(screen.getByRole('region', { name: 'Life' })).getByText('All online')
 
     act(() => { Stream.latest.onerror?.() })
-    expect(screen.getByRole('status').textContent).toContain('Reconnecting')
+    expect(screen.getByRole('status').textContent).toBe('Live') // a short break changes nothing while the figures are fresh
   })
 
   it('says so when status cannot be loaded', async () => {

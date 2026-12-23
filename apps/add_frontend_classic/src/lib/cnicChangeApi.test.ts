@@ -152,7 +152,7 @@ describe('CNIC change API', () => {
     vi.stubGlobal('fetch', vi.fn(async () => response({ detail: { code: 'CNIC_UNCHANGED', message: 'This person already has this CNIC.' } }, 409)))
     await expect(previewCnicChange('connector-one', 'user-one', '3520212345678')).resolves.toEqual({
       total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: null, old_cnic_in_hr: null,
-      other_devices: [], oracle_ready: null, same_cnic: true, active_job: null,
+      taken_by: [], other_devices: [], oracle_ready: null, same_cnic: true, active_job: null,
     })
     // Every other refusal is still a refusal.
     vi.stubGlobal('fetch', vi.fn(async () => response({ detail: { code: 'CNIC_INVALID', message: 'A CNIC has exactly 13 digits.' } }, 422)))
@@ -304,7 +304,7 @@ describe('CNIC change API', () => {
     // The signed token goes back exactly as it came.
     expect(past.rows).toEqual([{
       group_token: 'signed-token-1764830000000', cnic_masked: '35202-1234567-8', count: 212,
-      first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan',
+      first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan', other_name: null,
     }])
     expect(past.current_cnic_masked).toBe('35202-1234567-1')
 
@@ -314,7 +314,7 @@ describe('CNIC change API', () => {
     ])
     expect(bare).toEqual({
       current_cnic_masked: null,
-      rows: [{ group_token: '1764830000.abc', cnic_masked: '35202-1234567-8', count: 40, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: null }],
+      rows: [{ group_token: '1764830000.abc', cnic_masked: '35202-1234567-8', count: 40, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: null, other_name: null }],
     })
     expect(normalizePastCnics({ items: [{ group_token: 't', cnic_masked: '35202-1234567-8', count: 2 }] }).rows).toHaveLength(1)
     expect(normalizePastCnics([])).toEqual({ current_cnic_masked: null, rows: [] })

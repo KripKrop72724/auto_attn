@@ -126,7 +126,7 @@ describe('Selected-terminal users workspace', () => {
     render(<UsersHarness selectedDevice={hik} />)
     expect(await screen.findByRole('region', { name: 'Terminal identity verified' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Confirm terminal serial/i })).toBeNull()
-    expect(screen.getAllByText(/repeating serial verification will not enable them/i).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/ADD cannot change people on this Hikvision machine yet/i).length).toBeGreaterThan(0)
     expect((screen.getByRole('button', { name: /Add user/i }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByText(/Hikvision terminal/)).toBeTruthy()
   })
@@ -262,7 +262,7 @@ describe('Selected-terminal users workspace', () => {
     expect(within(metrics).getByText('CNIC complete').closest('article')?.textContent).toContain('50%')
     expect(within(metrics).getByText('Identity attention').closest('article')?.textContent).toContain('1')
     expect(screen.getByRole('tab', { name: /Directory2/i })).toBeTruthy()
-    expect(screen.getByRole('tab', { name: /Identity Review0/i })).toBeTruthy()
+    expect(await screen.findByRole('tab', { name: /Identity Review0/i })).toBeTruthy()
     expect(screen.getByText('Running')).toBeTruthy()
 
     const add = screen.getByRole('button', { name: 'Add user' }) as HTMLButtonElement
@@ -385,7 +385,7 @@ describe('Selected-terminal users workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: /Delete 2 users safely/i }))
 
     expect(await screen.findByText(/selected users changed while this confirmation was open/i)).toBeTruthy()
-    expect(screen.getByRole('heading', { name: /Delete 1 terminal users/i })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: /Delete 1 terminal user$/i })).toBeTruthy()
     expect(within(screen.getByRole('dialog')).queryByText(/Ayesha Khan/)).toBeNull()
     expect(within(screen.getByRole('dialog')).getByText(/Bilal Ahmed/)).toBeTruthy()
     expect(validationCalls).toBe(2)
@@ -427,7 +427,7 @@ describe('Selected-terminal users workspace', () => {
     fireEvent.change(screen.getByLabelText(/Audit reason/i), { target: { value: 'Remove obsolete terminal identity' } })
     fireEvent.change(screen.getByLabelText(/Type “DELETE 1 USERS FROM 1”/i), { target: { value: 'DELETE 1 USERS FROM 1' } })
     fireEvent.change(screen.getByLabelText(/Confirm administrator password/i), { target: { value: 'correct-password' } })
-    fireEvent.click(screen.getByRole('button', { name: /Delete 1 users safely/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Delete 1 user safely/i }))
 
     await waitFor(() => expect(creationBodies).toHaveLength(1))
     expect(creationBodies[0]?.targets).toEqual([{ user_key: ayesha.user_key, expected_version: 4 }])
@@ -506,7 +506,7 @@ describe('Selected-terminal users workspace', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Sync from terminal/i }))
     await waitFor(() => expect(fetchMock.mock.calls.some(([input, init]) => String(input).includes('/users/refresh') && init?.method === 'POST')).toBe(true))
-    expect(await screen.findByText(/terminal user synchronization is queued/i)).toBeTruthy()
+    expect(await screen.findByText(/Asked the machine for its user list/i)).toBeTruthy()
   })
 
   it('lets an ADD administrator confirm an initial terminal serial from the selected device', async () => {
@@ -819,6 +819,8 @@ describe('Users workspace regressions', () => {
     window.history.replaceState(null, '', '/users/connector-one?user_id=4242')
     render(<UsersHarness />)
     expect((await screen.findByRole('alert')).textContent).toMatch(/User 4242 is not on SLICTOWER · 3rd Floor/)
+    // ADD refuses a user ID that was used before, so the only way named is the one that works.
+    expect(screen.getByRole('alert').textContent).toMatch(/add the person again on the machine itself with user ID 4242, then press Sync from terminal/)
     expect(screen.queryByRole('heading', { name: 'Edit device user' })).toBeNull()
   })
 
@@ -895,7 +897,7 @@ describe('Users workspace regressions', () => {
     render(<EditDialogHarness target={user({ display_name: 'ALI KHAN', cnic_masked: '35202-1234567-1', cnic: '3520212345671', machine_name_preview: 'ALI KHAN-3520212345671' })} />)
     // Before anything is typed: the exact name the terminal holds, and the saved CNIC beside the empty field.
     expect(screen.getByText('ALI KHAN-3520212345671')).toBeTruthy()
-    expect(screen.getByText(/^22 \/ 24 UTF-8 bytes · stored CNIC kept$/)).toBeTruthy()
+    expect(screen.getByText(/^22 of 24 places used · stored CNIC kept$/)).toBeTruthy()
     const cnicField = screen.getByLabelText(/^Replacement CNIC \(leave blank to preserve\)/) as HTMLInputElement
     expect(cnicField.value).toBe('')
     expect(cnicField.closest('label')?.textContent).toContain('Current CNIC 35202-1234567-1')
@@ -903,7 +905,7 @@ describe('Users workspace regressions', () => {
     fireEvent.click(screen.getByLabelText(/Shift worker/))
     // 24 bytes: 8 for the name, "-S-" and the 13 digits of the CNIC (never its dashes).
     expect(screen.getByText('MUHAMMAD-S-3520212345671')).toBeTruthy()
-    expect(screen.getByText(/24 \/ 24 UTF-8 bytes · stored CNIC kept · the name is shortened/)).toBeTruthy()
+    expect(screen.getByText(/24 of 24 places used · stored CNIC kept · after the next sync only this short name stays/)).toBeTruthy()
     expect(screen.queryByText('ALI KHAN-3520212345671')).toBeNull()
     // Nothing says the CNIC is hidden, and nothing is starred.
     expect(document.body.textContent).not.toMatch(/masked|write-only|never returned|\*/i)
@@ -913,7 +915,7 @@ describe('Users workspace regressions', () => {
     render(<EditDialogHarness target={user({ display_name: 'ALI KHAN', cnic_masked: '35202-1234567-1', cnic: undefined, machine_name_preview: 'ALI KHAN-3520212345671' })} />)
     fireEvent.click(screen.getByLabelText(/Shift worker/))
     expect(screen.getByText('ALI KHAN-S-3520212345671')).toBeTruthy()
-    expect(screen.getByText(/^24 \/ 24 UTF-8 bytes · stored CNIC kept$/)).toBeTruthy()
+    expect(screen.getByText(/^24 of 24 places used · stored CNIC kept$/)).toBeTruthy()
   })
 
   it('keeps the name an older dashboard sent when the saved CNIC still comes behind stars', () => {

@@ -1,5 +1,6 @@
 import type { FirmwareDiagnostics } from '../types'
 import { useEffect, useState } from 'react'
+import { dateTime, relativeTime } from '../App'
 import { captureLatencyLabel } from './captureLatency'
 
 const bytes = (value?: number | null) => value == null ? 'Not reported' : `${(value / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} KiB`
@@ -55,17 +56,20 @@ const exceptionDetails: Record<string, string> = {
 }
 const code = (value?: string | null) => value ? value.replaceAll('_', ' ').toLowerCase() : ''
 
-export function FirmwareHealth({ diagnostics, observedAt, bootId, imageDigest }: {
+export function FirmwareHealth({ diagnostics, observedAt, bootId, imageDigest, clockSkew = 0 }: {
   diagnostics?: FirmwareDiagnostics | null
   observedAt?: string | null
   bootId?: string | null
   imageDigest?: string | null
+  /** Server clock minus this computer's clock: a wrong PC clock must not age a report. */
+  clockSkew?: number
 }) {
-  const [now, setNow] = useState(Date.now)
+  const [clock, setClock] = useState(Date.now)
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    const timer = window.setInterval(() => setClock(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [])
+  const now = clock + clockSkew
   const observed = observedAt ? Date.parse(observedAt) : NaN
   const sameBoot = Boolean(diagnostics?.boot_id && bootId && diagnostics.boot_id === bootId)
   const fresh = sameBoot && Number.isFinite(observed) && now - observed >= -1000 && now - observed <= 45_000
@@ -122,8 +126,8 @@ export function FirmwareHealth({ diagnostics, observedAt, bootId, imageDigest }:
     {!diagnostics ? <p>This firmware has not reported preservation diagnostics.</p> : <>
       {!fresh && <p>Values below are the last report and do not confirm current health.</p>}
       <dl>
-        <div><dt>Telemetry received</dt><dd>{observedAt ? new Date(observedAt).toLocaleString() : 'Not reported'}{Number.isFinite(observed) ? ` · ${Math.max(0, Math.floor((now - observed) / 1000))} seconds ago` : ''}</dd></div>
-        <div><dt>Telemetry sampled</dt><dd>{diagnostics.sampled_at || 'Not reported'}</dd></div>
+        <div><dt>Telemetry received</dt><dd>{Number.isFinite(observed) ? `${dateTime(observedAt)} · ${relativeTime(new Date(observed - clockSkew).toISOString())}` : 'Not reported'}</dd></div>
+        <div><dt>Telemetry sampled</dt><dd>{diagnostics.sampled_at && Number.isFinite(Date.parse(diagnostics.sampled_at)) ? dateTime(diagnostics.sampled_at) : diagnostics.sampled_at || 'Not reported'}</dd></div>
         <div><dt>Boot identity</dt><dd>{diagnostics.boot_id || bootId || 'Not reported'}{!sameBoot ? ' · Boot identity is unverified' : ''}</dd></div>
         <div><dt>Current boot evidence</dt><dd>{currentBootReported ? 'Fresh report from this boot' : 'Unverified'}</dd></div>
         <div><dt>Reported running image</dt><dd>{ota?.running_version || 'Not reported'}{ota?.running_partition ? ` · ${ota.running_partition}` : ''}</dd></div>

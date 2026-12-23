@@ -3,11 +3,12 @@
 Read side only. The stored ``ords_status`` codes are never renamed and the
 delivery worker never reads these groups; they only decide which chip a row
 shows and which rows a status filter returns. The sets come from
-``ords_states`` so a status counted as "waiting" here is exactly a status
-the delivery worker and reconciliation still treat as active.
+``ords_states``. The daily check whether Oracle still holds a confirmed punch
+counts as "sent" here: the confirmation stays until Oracle says the punch is
+missing, and only then is it queued again.
 
 * ``sent``: the HR system (Oracle) confirmed it.
-* ``waiting``: on its way (queued, sending, being re-checked).
+* ``waiting``: on its way (queued, sending, receipt not proven yet).
 * ``not_matched``: held because the person is not known safely yet.
 * ``set_aside``: kept but not sent (impossible time, damaged record,
   machine not confirmed, two people on one Employee ID).
@@ -28,6 +29,7 @@ from zk_add.models import AttendanceEvent
 from zk_add.ords_states import (
     ORDS_ACKNOWLEDGED_STATUSES,
     ORDS_IDENTITY_HELD_STATUSES,
+    ORDS_MEMBERSHIP_REVERIFY_STATUSES,
     ORDS_RECONCILIATION_PENDING_STATUSES,
 )
 
@@ -46,8 +48,9 @@ REFUSED_STATUSES = frozenset({"QUARANTINED_ORDS_REJECTED"})
 TRYING_AGAIN_STATUSES = frozenset({"FAILED_RETRYABLE", "RETRYING"})
 
 DELIVERY_GROUPS: dict[DeliveryGroup, frozenset[str]] = {
-    "sent": ORDS_ACKNOWLEDGED_STATUSES,
-    "waiting": ORDS_RECONCILIATION_PENDING_STATUSES,
+    # The daily re-check keeps the Oracle confirmation, so the punch is still sent.
+    "sent": ORDS_ACKNOWLEDGED_STATUSES | ORDS_MEMBERSHIP_REVERIFY_STATUSES,
+    "waiting": ORDS_RECONCILIATION_PENDING_STATUSES - ORDS_MEMBERSHIP_REVERIFY_STATUSES,
     "not_matched": ORDS_IDENTITY_HELD_STATUSES,
     "set_aside": SET_ASIDE_STATUSES,
     # Plus every status outside the sets above.

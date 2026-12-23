@@ -1,10 +1,12 @@
 """Observe auth responses while the real dependency's commit is still blocked."""
 import asyncio
+from datetime import timedelta
 from http.cookies import SimpleCookie
 import json
 import threading
 
 import pytest
+from fastapi import Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -12,7 +14,8 @@ from zk_add import web
 from zk_add.db import Base, create_database_engine
 from zk_add.models import AdminSession, AuditChainHead, AuditEvent
 from zk_add.protocol import token_hash
-from zk_add.security import ADMIN_COOKIE, create_admin_session
+from zk_add.security import ADMIN_COOKIE, admin_context, create_admin_session
+from zk_add.time_utils import ensure_utc, utc_now
 
 
 @pytest.mark.parametrize("operation", ["login", "logout"])
@@ -132,3 +135,26 @@ def test_auth_success_is_not_sent_before_durable_session_and_audit(
         web.app.dependency_overrides.clear()
         web.app.dependency_overrides.update(previous)
         engine.dispose()
+
+
+@pytest.mark.parametrize("age, saved", [(50, False), (70, True)])
+def test_sign_in_time_is_saved_at_once_or_not_at_all(tmp_path, age, saved):
+    # A page's background read must not keep the sign-in row locked until its
+    # answer is out: a button press on the event loop would wait for that row,
+    # and the answer would wait for the event loop.
+    engine = create_database_engine(f"sqlite:///{tmp_path / 'auth.db'}")
+    Base.metadata.create_all(engine, tables=[AdminSession.__table__])
+    sessions = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+    with sessions() as db:
+        raw, row = create_admin_session(
+            db, username="synthetic-admin", ip_address=None, user_agent="test",
+        )
+        row.last_seen_at = before = utc_now() - timedelta(seconds=age)
+        db.commit()
+        row_id = row.id
+    request = Request({"type": "http", "headers": [(b"cookie", f"{ADMIN_COOKIE}={raw}".encode())]})
+    with sessions() as db, sessions() as other:
+        assert admin_context(request, db).row_id == row_id
+        assert not db.dirty
+        assert (ensure_utc(other.get(AdminSession, row_id).last_seen_at) > before) is saved
+    engine.dispose()

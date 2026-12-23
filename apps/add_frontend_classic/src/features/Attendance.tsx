@@ -13,10 +13,14 @@ import {
 } from 'react'
 import './Attendance.css'
 import { api } from '../api'
-import { PageHeader, statusPattern } from '../App'
+import { PageHeader, dateTime } from '../App'
 import { Icon } from '../Icon'
 import { pickerDevices } from '../lib/devicePickers'
+import { windowLimit } from '../lib/pagedWindow'
+import { OFFLINE_REASONS, notInUseYet } from '../lib/offlineReason'
+import { groupFor } from '../lib/redundancy'
 import { useThrottledRunner } from '../lib/throttle'
+import { useRemembered } from '../pageMemory'
 import type { RealtimeState } from '../realtime'
 import type { AttendanceEvent, CheckinNotificationOverview, CheckinNotificationStatus, Device } from '../types'
 import { AttendanceList, VIRTUAL_FROM } from './attendance/AttendanceList'
@@ -24,11 +28,11 @@ import { AttendanceRow } from './attendance/AttendanceRow'
 import { FilterBar, type FilterUpdate } from './attendance/FilterBar'
 import { FilterChips, noCount, punchCount, type MatchCount } from './attendance/FilterChips'
 import {
-  attendanceConnectorIds, attendanceTimeBounds, buildAttendanceQuery, emptyFilters, expandConnectorIds, filterChips,
-  filterNotes, filtersFromSearch, filtersQueryKey, onlyUnsent, pktDay, sameAddress, writeFiltersToSearch,
+  attendanceConnectorIds, attendanceTimeBounds, buildAttendanceQuery, cannotSendWords, emptyFilters, expandConnectorIds, filterChips,
+  filterNotes, filtersFromSearch, filtersQueryKey, isMachineText, onlyUnsent, pktDay, sameAddress, writeFiltersToSearch,
   type AttendanceFilters, type FilterChip,
 } from './attendance/filters'
-import { canSelectRow, isConfirmed, rowPerson } from './attendance/rowModel'
+import { canSelectRow, isConfirmed, rowCountedAs, rowNeedsLook } from './attendance/rowModel'
 import { AttendanceReleaseHistory } from './AttendanceRelease'
 import { CheckinNotifySummary, notifyStatusLabels } from './CheckinNotification'
 import { DirectOrdsSend } from './DirectOrdsSend'
@@ -58,6 +62,24 @@ type Toast = { notice: (message: string) => void; error: (message: string) => vo
 
 /** Realtime events arrive in bursts; the live list reads at most once per this interval. */
 export const LIVE_REFRESH_MS = 2500
+/**
+ * Punches arrive from the whole fleet all the time. A live refresh reads only
+ * the punches newer than the newest one listed, which is cheap whatever the
+ * filters. The whole newest page is read again at most this often: it brings
+ * the Oracle, release and phone state of the rows already shown up to date
+ * (ADD's own Oracle deliveries send no live event), and any punch saved with a
+ * lower id after the list had read past it. Refresh, a send and a release read
+ * the whole page at once.
+ */
+export const FULL_PAGE_REFRESH_MS = 15_000
+/** New punches wait behind "Show newest" while the list was used this recently, so no row moves under the mouse. */
+const HANDS_ON_MS = 30_000
+/** How often punches that wait are looked at again, so they come in soon after the list is left alone. */
+const WAITING_CHECK_MS = 5000
+/** One list read gives at most this many punches (the server's limit). */
+const LIST_READ_CAP = 500
+/** An automatic read that fails this fast is tried once more before the red box appears. */
+const QUICK_FAILURE_MS = 15_000
 /** The phone-notification summary is a heavier query; live refreshes repeat it at most this often. */
 const NOTIFY_SUMMARY_REFRESH_MS = 60_000
 /** The number of matching punches is counted again at most this often while punches keep arriving. */
@@ -66,17 +88,21 @@ const COUNT_REFRESH_MS = 20_000
 const COUNT_AFTER_ACTION_MS = 5000
 /** A read that found nothing and was not finished is continued by itself this many times before the person is asked. */
 export const SEARCH_ROUNDS = 4
-/** A page left open keeps at most this many punches; older ones stay one "Load older events" away. */
+/** A page left open keeps at most this many punches, unless the person loaded more by hand; older ones stay one "Load older events" away. */
 export const LIVE_ROW_CAP = 1000
 /** "Select all matching" reaches at most this many punches; the server sends no more ids than this. */
 export const SELECTION_LIMIT = 5000
+/** Punches that come by themselves are told to a screen reader at most this often. */
+const SPEAK_NEWS_MS = 60_000
+const newEvents = (count: number) => `${count.toLocaleString()} new event${count === 1 ? '' : 's'}`
 
 const mergeByEventUid = (...lists: AttendanceEvent[][]) => {
   const rows = new Map<string, AttendanceEvent>()
   lists.flat().forEach((row) => {
     if (!rows.has(row.event_uid)) rows.set(row.event_uid, row)
   })
-  return [...rows.values()]
+  // Newest first, as the server lists them.
+  return [...rows.values()].sort((left, right) => right.id - left.id)
 }
 
 /**
@@ -156,7 +182,7 @@ function AllAttendanceEvents({
     return memory.current && sameAddress(memory.current, fromAddress) ? memory.current : fromAddress
   })
   const [resetKey, setResetKey] = useState(0)
-  const [pageSize, setPageSize] = useState(100)
+  const [pageSize, setPageSize] = useRemembered('attendance.rows', 100)
   const pageSizeRef = useRef(pageSize)
   // Every ticked punch by id: the loaded ones and, after "Select all matching", the ones beyond them.
   const [selected, setSelected] = useState<Set<number>>(new Set())
@@ -194,14 +220,22 @@ function AllAttendanceEvents({
   // A live event that arrived while a first page was loading: read once more after it lands.
   const refreshAfterFirstPage = useRef(false)
   const lastSummaryAt = useRef(0)
+  const lastFullPageAt = useRef(0)
   const lastCountAt = useRef(0)
+  const lastNewsAt = useRef(0)
   const countTimer = useRef<number | null>(null)
   const revealNext = useRef(false)
+  // A send or release in progress: the rows on screen are brought up to date, but new punches wait as they do for a live event.
+  const followNext = useRef(false)
   const summaryNext = useRef(false)
+  const handsOnAt = useRef(0)
+  const failedRefreshes = useRef(0)
   const topSentinel = useRef<HTMLDivElement>(null)
   const filterTop = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const stickyRef = useRef<HTMLDivElement>(null)
+  // The punches whose details are open. A long list takes rows out of the page and builds them again: these open again.
+  const [openedDetails] = useState(() => new Set<string>())
   // Scrolling waits for the rows it scrolls to: each is asked for here and done once they are in the page.
   const [newestRequest, setNewestRequest] = useState(0)
   const [landedQuery, setLandedQuery] = useState(0)
@@ -219,6 +253,13 @@ function AllAttendanceEvents({
   const commitPending = (next: AttendanceEvent[], cursor: number | null) => {
     pendingRef.current = next; setPendingRows(next)
     pendingCursorRef.current = cursor; setPendingCursor(cursor)
+  }
+  /** The highest id on screen or waiting behind "Show newest"; null when nothing is listed. */
+  const newestListedId = () => {
+    let newest = 0
+    for (const row of rowsRef.current) if (row.id > newest) newest = row.id
+    for (const row of pendingRef.current) if (row.id > newest) newest = row.id
+    return newest > 0 ? newest : null
   }
   // A Load older read belongs to the cursor it started from: when the list moves
   // to another cursor, that read is dropped so it cannot open a silent gap.
@@ -248,9 +289,10 @@ function AllAttendanceEvents({
   )
   const queryParamsRef = useRef(queryParams)
   queryParamsRef.current = queryParams
-  const requestPath = (cursor?: number, summary = true, limit = pageSizeRef.current) => {
+  const requestPath = (cursor?: number, summary = true, limit = pageSizeRef.current, after?: number) => {
     const params = queryParamsRef.current()
     if (cursor) params.set('cursor', String(cursor))
+    if (after != null) params.set('after', String(after))
     params.set('limit', String(limit))
     if (!summary && !cursor) params.set('notify_summary', 'false')
     return `/api/v1/attendance?${params.toString()}`
@@ -261,7 +303,8 @@ function AllAttendanceEvents({
     replacedBoards: (id) => Math.max(0, attendanceConnectorIds(devices, id).length - 1),
     notifyLabel: (status: CheckinNotificationStatus) => notifyStatusLabels[status],
   }), [devices, filters])
-  const notes = useMemo(() => filterNotes(filters), [filters])
+  const noneFound = match.status === 'ready' && match.count === 0
+  const notes = useMemo(() => filterNotes(filters, noneFound), [filters, noneFound])
   const filtered = chips.length > 0
   const filteredRef = useRef(filtered)
   filteredRef.current = filtered
@@ -317,6 +360,7 @@ function AllAttendanceEvents({
     idsRequest.current?.abort()
     firstPageLoading.current = true
     refreshAfterFirstPage.current = false
+    failedRefreshes.current = 0
     // Punches queued for the old query are not this query's news.
     commitPending([], null)
     setLoading(true)
@@ -338,6 +382,7 @@ function AllAttendanceEvents({
       const response = await api<AttendanceResponse>(requestPath(), { signal: controller.signal })
       if (owner !== generation.current) return
       lastSummaryAt.current = Date.now()
+      lastFullPageAt.current = lastSummaryAt.current
       commitRows(response.rows)
       commitNextCursor(response.next_cursor ?? null)
       commitPending([], null)
@@ -350,7 +395,7 @@ function AllAttendanceEvents({
       // No row yet and the server had not finished looking: that is not "nothing matches".
       keepLooking = response.rows.length === 0 && response.next_cursor != null
       if (refreshAfterFirstPage.current) {
-        // A punch can be saved after the server read this page: read the newest page once more.
+        // A punch can be saved after the server read this page: read what is new once more.
         refreshAfterFirstPage.current = false
         firstPageLoading.current = false
         refreshRunner.schedule()
@@ -378,18 +423,27 @@ function AllAttendanceEvents({
     void loadFirstPage(owner)
   }
 
-  /** Reads the newest page of the current query and merges it without losing or skipping punches. */
+  /**
+   * Reads what is new in the current query and merges it without losing or
+   * skipping punches. A live event reads only the punches above the newest one
+   * listed; the whole newest page is read on Refresh, during a send or a
+   * release, when nothing is listed to read above, and otherwise once it is
+   * FULL_PAGE_REFRESH_MS old.
+   */
   const refreshTask = async () => {
     const reveal = revealNext.current
+    const follow = followNext.current
     const wantSummary = summaryNext.current
     revealNext.current = false
+    followNext.current = false
     summaryNext.current = false
-    // Paused: only an explicit refresh reads. A first page in flight is not
+    // Paused: only an explicit refresh or a send in progress reads. A first page in flight is not
     // cancelled; the refresh waits and runs once that page has landed.
-    if (!liveRef.current && !reveal) return
+    if (!liveRef.current && !reveal && !follow) return
     if (firstPageLoading.current) {
       refreshAfterFirstPage.current = true
       if (reveal) revealNext.current = true
+      if (follow) followNext.current = true
       if (wantSummary) summaryNext.current = true
       return
     }
@@ -399,39 +453,100 @@ function AllAttendanceEvents({
       return
     }
     const owner = generation.current
-    const summary = wantSummary || Date.now() - lastSummaryAt.current >= NOTIFY_SUMMARY_REFRESH_MS
+    const now = Date.now()
+    // Only a whole newest page carries the phone summary: when it is due, so is the page.
+    const summary = wantSummary || now - lastSummaryAt.current >= NOTIFY_SUMMARY_REFRESH_MS
+    const fullDue = summary || now - lastFullPageAt.current >= FULL_PAGE_REFRESH_MS
+    const newest = newestListedId()
+    // Nothing listed and ADD had not finished looking: there is no newest punch
+    // to read above, and the whole page is a search to the end of the server's
+    // budget. A live event does not start one before it is due.
+    if (!reveal && !follow && !fullDue && newest == null && nextCursorRef.current != null) return
+    let full = reveal || follow || fullDue || newest == null
+    // A person asked, or a send is running: read as many punches as are loaded, so every loaded row is checked.
+    const limit = reveal || follow ? windowLimit(rowsRef.current.length, pageSizeRef.current, LIST_READ_CAP) : pageSizeRef.current
     const controller = new AbortController()
     refreshRequest.current = controller
-    setRefreshing(true)
     try {
-      const response = await api<AttendanceResponse>(requestPath(undefined, summary), { signal: controller.signal })
+      const read = (after?: number) => api<AttendanceResponse>(requestPath(undefined, summary, limit, after), { signal: controller.signal })
+      let response = await read(full ? undefined : newest ?? undefined)
       if (owner !== generation.current || controller.signal.aborted) return
+      if (!full && (response.rows.length >= limit || response.next_cursor != null || response.partial)) {
+        // More new punches than one page, or ADD did not finish looking above
+        // the newest one: read the whole newest page, which never joins a gap.
+        full = true
+        response = await read()
+        if (owner !== generation.current || controller.signal.aborted) return
+      }
       setError('')
+      failedRefreshes.current = 0
+      if (full) lastFullPageAt.current = Date.now()
       if (summary) lastSummaryAt.current = Date.now()
       if (response.status_options) keepStatusOptions(response.status_options)
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
-      const added = mergeRefresh(response, reveal || topVisibleRef.current)
+      // New punches go in only while the list runs, its start is in view (or still below the screen) and nobody is using it.
+      const showNow = reveal || (liveRef.current && topVisibleRef.current && !handsOnList())
+      const added = mergeRefresh(response, showNow, full && (showNow || follow), reveal)
       setLastUpdatedAt(new Date())
       // The Refresh button always counts again. So does the refresh a send or a
       // release asks for: it changed how many match. New punches count again now and then.
       if (wantSummary) loadCount(owner, false)
-      else if (reveal) countAfterAction(owner)
+      else if (reveal || follow) countAfterAction(owner)
       else if (added && Date.now() - lastCountAt.current >= COUNT_REFRESH_MS) loadCount(owner, false)
     } catch (reason) {
       if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
+      failedRefreshes.current += 1
+      // One automatic read that failed quickly is tried again in a moment. A lasting fault, or a refresh somebody pressed, is shown.
+      if (!reveal && failedRefreshes.current === 1 && Date.now() - now < QUICK_FAILURE_MS) {
+        if (follow) followNext.current = true
+        refreshRunner.schedule()
+        return
+      }
       setError(reason instanceof Error ? reason.message : 'Live attendance could not be refreshed.')
     } finally {
-      if (refreshRequest.current === controller) {
-        refreshRequest.current = null
-        setRefreshing(false)
-      }
+      if (refreshRequest.current === controller) refreshRequest.current = null
     }
   }
 
-  /** Merges a newest page into the list. Answers whether it brought punches the list did not know. */
-  const mergeRefresh = (response: AttendanceResponse, showNow: boolean) => {
-    const current = rowsRef.current
-    const queued = pendingRef.current
+  /** A window is open, or an opened punch is on the screen: somebody reads, so no row may move now. */
+  const somebodyReads = () => document.querySelector('.dialog-panel') !== null
+    || Array.from(rootRef.current?.querySelectorAll('.attendance-event-details[open]') ?? []).some((details) => {
+      // The row, not the details: details laid out with display: contents have no box of their own.
+      const row = (details.closest('.attendance-event') ?? details).getBoundingClientRect()
+      return row.bottom >= 0 && row.top <= window.innerHeight
+    })
+  const handsOn = () => { handsOnAt.current = Date.now() }
+  /** Somebody used the list in the last half minute, or reads an opened punch or a window: no row may move now. */
+  const handsOnList = () => Date.now() - handsOnAt.current < HANDS_ON_MS || somebodyReads()
+
+  /** News that nobody asked for is spoken now and then, not with every punch. */
+  const speakNews = (text: string) => {
+    if (Date.now() - lastNewsAt.current < SPEAK_NEWS_MS) return
+    lastNewsAt.current = Date.now()
+    setAnnouncement(text)
+  }
+
+  /**
+   * Merges a newest page into the list. Answers whether it brought punches the list did not know.
+   * `drop`: this is the whole newest page. It holds every matching punch down to its cursor, so a
+   * listed punch it leaves out was sent or changed and no longer belongs in this list.
+   * `asked`: a person asked for it, so the result is always spoken.
+   */
+  const mergeRefresh = (response: AttendanceResponse, reveal: boolean, drop: boolean, asked: boolean) => {
+    const inPage = new Set(response.rows.map((row) => row.event_uid))
+    const stays = (row: AttendanceEvent) => !drop || inPage.has(row.event_uid) || (response.next_cursor != null && row.id < response.next_cursor)
+    const current = rowsRef.current.filter(stays)
+    const queued = pendingRef.current.filter(stays)
+    const gone = new Set(rowsRef.current.filter((row) => !stays(row)).map((row) => row.id))
+    if (gone.size) setSelected((ticked) => ([...ticked].some((id) => gone.has(id)) ? new Set([...ticked].filter((id) => !gone.has(id))) : ticked))
+    // Nothing is left on screen that could move: show the page at once.
+    const showNow = reveal || !current.length
+    if (drop && pendingCursorRef.current != null) {
+      // Where waiting punches left, the page reaches further down. Once it meets the punches on screen
+      // (or the end of all), nothing is missing between them and the queue any more.
+      const met = response.next_cursor == null || current.some((row) => inPage.has(row.event_uid))
+      pendingCursorRef.current = met ? null : Math.min(pendingCursorRef.current, response.next_cursor ?? 0)
+    }
     const known = new Set([...current, ...queued].map((row) => row.event_uid))
     const unseen = response.rows.filter((row) => !known.has(row.event_uid))
     // A new punch that can still be sent is not ticked: the selection is no longer "every matching punch".
@@ -451,7 +566,7 @@ function AllAttendanceEvents({
       } else {
         commitRows(refreshedCurrent)
         commitPending(response.rows, response.next_cursor)
-        setAnnouncement(`More than ${response.rows.length} new attendance events are ready to review.`)
+        speakNews(`More than ${newEvents(response.rows.length)} are ready to review.`)
       }
       return true
     }
@@ -461,29 +576,56 @@ function AllAttendanceEvents({
         commitRows(mergeByEventUid(unseen, refreshedQueued))
         commitNextCursor(pendingCursorRef.current)
       } else {
-        const capped = capNewest(mergeByEventUid(unseen, refreshedQueued, refreshedCurrent), rowCap)
+        const capped = capNewest(mergeByEventUid(unseen, refreshedQueued, refreshedCurrent), Math.max(rowCap, current.length))
         commitRows(capped.rows)
         if (capped.cursor != null) commitNextCursor(capped.cursor)
+        else if (drop) {
+          // Where punches left, older ones moved up into the page: "Load older events" goes on below them.
+          const end = response.next_cursor
+          if (end == null) commitNextCursor(null)
+          else if (!pageRequest.current && nextCursorRef.current != null && end < nextCursorRef.current) commitNextCursor(end)
+        }
       }
       const added = unseen.length + refreshedQueued.length
       commitPending([], null)
-      setAnnouncement(added ? `${added} new attendance events added.` : 'Live attendance is up to date.')
+      const text = added ? `${newEvents(added)} added.` : 'Live attendance is up to date.'
+      if (asked) setAnnouncement(text)
+      else if (added) speakNews(text)
     } else {
       commitRows(refreshedCurrent)
-      const capped = capNewest(mergeByEventUid(unseen, refreshedQueued), rowCap)
-      commitPending(capped.rows, capped.cursor ?? pendingCursorRef.current)
-      setAnnouncement(unseen.length ? `${unseen.length} new attendance events are ready to review.` : 'Live attendance is up to date.')
+      // Punches below the list's end only moved up because others left: they are under Load older events, not new.
+      const end = nextCursorRef.current
+      const news = end == null ? unseen : unseen.filter((row) => row.id >= end)
+      const capped = capNewest(mergeByEventUid(news, refreshedQueued), rowCap)
+      const cursor = capped.cursor ?? pendingCursorRef.current
+      commitPending(capped.rows, cursor)
+      const waiting = capped.rows.length
+      if (waiting) speakNews(`${cursor == null ? '' : 'More than '}${newEvents(waiting)} ${waiting === 1 ? 'is' : 'are'} ready to review.`)
     }
     return unseen.length > 0
   }
 
   const refreshRunner = useThrottledRunner(refreshTask, LIVE_REFRESH_MS)
   /** An explicit refresh: runs now (or right after the one in flight). */
-  const refreshNow = useCallback((options: { reveal?: boolean; summary?: boolean } = {}) => {
+  const refreshNow = useCallback((options: { reveal?: boolean; follow?: boolean; summary?: boolean } = {}) => {
     if (options.reveal) revealNext.current = true
+    if (options.follow) followNext.current = true
     if (options.summary) summaryNext.current = true
     return refreshRunner.runNow()
   }, [refreshRunner])
+  /** The Refresh button. Only a press changes its word: the live reads every few seconds stay silent. */
+  const pressRefresh = () => {
+    setRefreshing(true)
+    void refreshNow({ reveal: true, summary: true }).finally(() => setRefreshing(false))
+  }
+  /** "Retry" in the red box. With punches on screen it reads again like Refresh, so a second failure leaves them there. */
+  const retryList = () => {
+    if (!rowsRef.current.length) { replaceFeed(); return }
+    // As with a new list: "Finding every matching punch…" must not stay on for ever.
+    idsRequest.current?.abort()
+    setSelectAll((current) => (current.status === 'loading' ? selectAllIdle : current))
+    pressRefresh()
+  }
 
   const loadOlder = async (limit = pageSizeRef.current) => {
     const from = nextCursorRef.current
@@ -609,10 +751,23 @@ function AllAttendanceEvents({
 
   useEffect(() => {
     if (!topSentinel.current || typeof IntersectionObserver === 'undefined') return
-    const observer = new IntersectionObserver(([entry]) => setTopVisible(entry.isIntersecting), { threshold: 0.7 })
+    // The list start still below the screen counts as "at the top": nobody reads the rows yet, so new punches may go straight in.
+    const observer = new IntersectionObserver(([entry]) => setTopVisible(entry.isIntersecting), {
+      root: topSentinel.current.closest('.app-workspace'), rootMargin: '0px 0px 1000000px 0px', threshold: 0.7,
+    })
     observer.observe(topSentinel.current)
     return () => observer.disconnect()
   }, [])
+
+  // Punches that waited while somebody used the list come in soon after, also when no further punch arrives.
+  const punchesWait = pendingRows.length > 0
+  useEffect(() => {
+    if (!punchesWait || !live || !topVisible) return
+    const timer = window.setInterval(() => { if (!handsOnList()) refreshRunner.schedule() }, WAITING_CHECK_MS)
+    return () => window.clearInterval(timer)
+    // handsOnList reads refs and the page itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [punchesWait, live, topVisible, refreshRunner])
 
   // "Show newest": once the new rows are in the page, go to them. A long list
   // is virtual and places its rows as the page moves, which cuts a slow scroll
@@ -724,11 +879,11 @@ function AllAttendanceEvents({
       commitRows(queued)
       commitNextCursor(pendingCursorRef.current)
     } else {
-      const capped = capNewest(mergeByEventUid(queued, rowsRef.current), rowCap)
+      const capped = capNewest(mergeByEventUid(queued, rowsRef.current), Math.max(rowCap, rowsRef.current.length))
       commitRows(capped.rows)
       if (capped.cursor != null) commitNextCursor(capped.cursor)
     }
-    setAnnouncement(`${queued.length} new attendance events added.`)
+    setAnnouncement(`${newEvents(queued.length)} added.`)
     commitPending([], null)
     setNewestRequest((value) => value + 1)
   }
@@ -766,6 +921,39 @@ function AllAttendanceEvents({
     () => pickerDevices(devices).map(({ connector_id, display_name, zone_name }) => ({ connector_id, display_name, zone_name })),
     [devices],
   )
+  // The text search never looks at machine names: the empty list says so when the typed text is one.
+  const typedMachineName = useMemo(
+    () => machines.some((machine) => !filters.device_ids.includes(machine.connector_id) && isMachineText(machine, filters.q)),
+    [filters.device_ids, filters.q, machines],
+  )
+  // Chosen machines that cannot send now: the main device and every backup are offline.
+  const offlineNotes = useMemo(() => {
+    const until = attendanceTimeBounds(filters.range, filters).to_time
+    const offline = filters.device_ids.flatMap((id) => {
+      const device = devices.find((row) => row.connector_id === id)
+      if (!device) return []
+      const { main, backups } = groupFor(device, devices)
+      const boards = main ? [main, ...backups] : backups
+      if (!boards.every((board) => board.public_status?.status === 'offline')) return []
+      // A board that is not in use yet does not say since when the place is offline.
+      const used = boards.filter((board) => !notInUseYet(board.public_status?.reason_code))
+      const since = (used.length ? used : boards).map((board) => board.public_status?.since || '').sort().at(-1) || ''
+      // A past range that ended before the machine went offline is not empty because of that.
+      if (since && until && Date.parse(until) <= Date.parse(since)) return []
+      const reason = used.length ? '' : boards[0].public_status?.reason_code || ''
+      return [{ name: device.display_name, since, reason }]
+    })
+    const names = (list: typeof offline) => `${list.slice(0, 3).map((machine) => machine.name).join(', ')}${list.length > 3 ? ` and ${list.length - 3} more` : ''}`
+    const down = offline.filter((machine) => !machine.reason)
+    const notes = down.length === 1
+      ? [`${down[0].name} is offline${down[0].since ? ` since ${dateTime(down[0].since)}` : ''}, so ADD has no newer punches from it yet.`]
+      : down.length ? [`${names(down)} are offline, so ADD has no newer punches from them yet.`] : []
+    // Not in use yet: the sentence of the status page instead.
+    for (const code of new Set(offline.map((machine) => machine.reason).filter(Boolean))) {
+      notes.push(`${names(offline.filter((machine) => machine.reason === code))}: ${OFFLINE_REASONS[code].sentence}`)
+    }
+    return notes
+  }, [devices, filters])
 
   const selectableRows = useMemo(() => rows.filter(canSelectRow), [rows])
   const selectedRows = useMemo(() => rows.filter((row) => selected.has(row.id)), [rows, selected])
@@ -822,7 +1010,8 @@ function AllAttendanceEvents({
     setSingleSend(row)
     setSingleSendRequest((value) => value + 1)
   }, [])
-  const refreshDirectProgress = useCallback(() => { void refreshNow({ reveal: true }) }, [refreshNow])
+  // A send in progress brings the rows on screen up to date; it does not put waiting punches in.
+  const refreshDirectProgress = useCallback(() => { void refreshNow({ follow: true }) }, [refreshNow])
   const refreshNotifications = useCallback(() => { void refreshNow({ reveal: true, summary: true }) }, [refreshNow])
 
   const loaded = useMemo(() => {
@@ -830,13 +1019,16 @@ function AllAttendanceEvents({
     let held = 0
     let attention = 0
     rows.forEach((row) => {
-      const person = rowPerson(row)
-      if (isConfirmed(row)) confirmed += 1
-      else if (statusPattern(row.ords_status) === 'blocked') held += 1
-      if (!person.name || !person.cnic || row.clock_quality !== 'OK') attention += 1
+      const counted = rowCountedAs(row)
+      if (counted === 'confirmed') confirmed += 1
+      else if (counted === 'held') held += 1
+      if (rowNeedsLook(row)) attention += 1
     })
     return { confirmed, held, waiting: rows.length - confirmed - held, attention }
   }, [rows])
+  // Nothing has been read yet, or the read failed: a zero would look like a fact.
+  const countsUnknown = rows.length === 0 && (loading || Boolean(error))
+  const shown = (value: number) => (countsUnknown ? '—' : value.toLocaleString())
   // More match than the screen holds: offer every one of them, but only for a
   // filtered list. Without a filter that would be every unsent punch ADD has.
   const moreMatch = nextCursor != null || (match.status === 'ready' && (match.count == null || match.count > rows.length))
@@ -846,10 +1038,12 @@ function AllAttendanceEvents({
   // has not confirmed. The button names the number only when the filters leave
   // no sent punch in the list, so the two cannot differ.
   const matchWords = !onlyUnsent(filters) ? ' matching not yet in Oracle' : matchKnown != null ? ` ${matchKnown.toLocaleString()} matching` : ' matching'
+  // Nothing in this list can be ticked: the button stays in its place, grey, and the send bar says why.
+  const cannotSend = loading || !rows.length || selectableRows.length ? '' : matchKnown === 0 ? 'No matching punch is left to send.' : cannotSendWords(filters)
   const offScreen = selected.size - selectedRows.length
   const inOracle = selectAll.status === 'done' && matchKnown != null ? matchKnown - selected.size : 0
   const connectionLabel = {
-    connecting: 'Connecting', live: 'Realtime connected', reconnecting: 'Reconnecting', stale: 'Cached connection',
+    connecting: 'Connecting', live: 'Realtime connected', reconnecting: 'Reconnecting', stale: 'Updates delayed',
   }[realtimeState]
 
   const pktClock = (value: Date) => value.toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour: 'numeric', minute: '2-digit' })
@@ -870,6 +1064,7 @@ function AllAttendanceEvents({
         onReviewMachine={onReviewMachine}
         onNotifyChanged={refreshNotifications}
         toast={toast}
+        openedDetails={openedDetails}
       />
     )
   }
@@ -885,7 +1080,7 @@ function AllAttendanceEvents({
           onChange={(event) => toggleOnScreen(event.target.checked)}
         /> Select all on screen ({selectableRows.length.toLocaleString()})
       </label>
-      {offerAll && <button className="text-button" type="button" disabled={selectAll.status === 'loading'} onClick={() => void selectAllMatching()}>{selectAll.status === 'loading' ? 'Finding every matching punch…' : `Select all${matchWords}`}</button>}
+      {offerAll && <button className="text-button" type="button" disabled={selectAll.status === 'loading' || !!cannotSend} onClick={() => void selectAllMatching()}>{selectAll.status === 'loading' ? 'Finding every matching punch…' : `Select all${matchWords}`}</button>}
     </div>
   )
 
@@ -893,11 +1088,13 @@ function AllAttendanceEvents({
     <div ref={rootRef} className="attendance-all-events">
       <section className="panel attendance-feed-panel" onFocus={revealFocused}>
         <header className="panel-header attendance-feed-header">
-          <div><h2>Live attendance</h2><p>{live ? lastUpdatedAt ? `Latest received first · updated ${pktClock(lastUpdatedAt)} PKT` : 'Latest received first · connecting' : 'Paused · new punches wait until you resume'}. Punch facts never change.</p></div>
+          <div><h2>Live attendance</h2><p>{error
+            ? <span className="attention-copy">ADD could not read the punches just now{rows.length > 0 && lastUpdatedAt ? ` · last updated ${pktClock(lastUpdatedAt)} PKT` : ''}.</span>
+            : <>{live ? lastUpdatedAt ? `Latest received first · updated ${pktClock(lastUpdatedAt)} PKT` : 'Latest received first · connecting' : 'Paused · new punches wait until you resume'}. Punch facts never change.</>}</p></div>
           <div className="attendance-live-actions">
-            <span className={`attendance-live-state ${live ? 'is-live' : 'is-paused'}`} title={realtimeLastSyncAt ? `Realtime last synchronized ${realtimeLastSyncAt.toLocaleString('en-PK', { timeZone: 'Asia/Karachi' })} PKT` : connectionLabel}><i /> {live ? connectionLabel : 'Updates paused'}</span>
+            <span className={`attendance-live-state ${!live ? 'is-paused' : realtimeState === 'live' ? 'is-live' : 'is-waiting'}`} title={realtimeLastSyncAt ? `Realtime last synchronized ${realtimeLastSyncAt.toLocaleString('en-PK', { timeZone: 'Asia/Karachi' })} PKT` : connectionLabel}><i /> {live ? connectionLabel : 'Updates paused'}</span>
             <button className="button secondary" type="button" onClick={toggleLive}><Icon name={live ? 'pause' : 'pulse'} /> {live ? 'Pause' : 'Resume'}</button>
-            <button className="button secondary" type="button" onClick={() => void refreshNow({ reveal: true, summary: true })}><Icon name="refresh" /> {refreshing ? 'Refreshing…' : 'Refresh'}</button>
+            <button className="button secondary" type="button" onClick={pressRefresh}><Icon name="refresh" /> {refreshing ? 'Refreshing…' : 'Refresh'}</button>
           </div>
         </header>
 
@@ -908,13 +1105,13 @@ function AllAttendanceEvents({
         {/* A sticky bar has no fixed place to scroll to; this marks where it starts. */}
         <div ref={filterTop} className="attendance-filter-top" aria-hidden="true" />
         <div ref={stickyRef} className="attendance-sticky">
-          <FilterBar filters={filters} devices={devices} machines={machines} statusOptions={statusOptions} resetKey={resetKey} onChange={updateFilters} onClear={clearFilters} />
+          <FilterBar filters={filters} noneFound={noneFound} devices={devices} machines={machines} statusOptions={statusOptions} resetKey={resetKey} onChange={updateFilters} onClear={clearFilters} />
           {pendingRows.length > 0 && <button className="attendance-new-events" type="button" onClick={revealPending}><Icon name="pulse" /> {pendingCursor != null ? `More than ${pendingRows.length.toLocaleString()} new events` : `${pendingRows.length.toLocaleString()} new event${pendingRows.length === 1 ? '' : 's'}`} · Show newest</button>}
         </div>
         <FilterChips chips={chips} notes={notes} match={match} focusRequest={chipFocusRequest} onRemove={removeChip} onClear={clearFilters} onEmptied={focusSearch} />
 
-        {error && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" type="button" onClick={replaceFeed}>Retry</button></div>}
-        <DirectOrdsSend selected={selectedRows} selectedIds={selectedIds} single={singleSend} clearSelection={clearSelection} refresh={refreshDirectProgress} openRequest={singleSendRequest} selectControl={selectControl} />
+        {error && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" type="button" disabled={refreshing} onClick={retryList}>{refreshing ? 'Trying…' : 'Retry'}</button></div>}
+        <DirectOrdsSend selected={selectedRows} selectedIds={selectedIds} single={singleSend} clearSelection={clearSelection} refresh={refreshDirectProgress} openRequest={singleSendRequest} selectControl={selectControl} emptyHint={cannotSend} toast={toast} />
         {(selectAll.status === 'done' || selectAll.status === 'failed' || offScreen > 0) && (
           <p className={`attendance-selection-note ${selectAll.status === 'failed' ? 'attention-copy' : ''}`} role="status">
             {selectAll.status === 'failed'
@@ -936,13 +1133,13 @@ function AllAttendanceEvents({
         <div ref={topSentinel} className="attendance-top-sentinel" aria-hidden="true" />
 
         <section className="attendance-loaded" aria-label="Loaded attendance results">
-          <span><strong>{rows.length.toLocaleString()}</strong> on screen</span>
-          <span><strong>{loaded.confirmed.toLocaleString()}</strong> confirmed by Oracle</span>
-          <span><strong>{loaded.waiting.toLocaleString()}</strong> on the way</span>
-          <span><strong>{loaded.held.toLocaleString()}</strong> held or set aside</span>
-          <span className={loaded.attention ? 'attention-copy' : undefined}><strong>{loaded.attention.toLocaleString()}</strong> need a look <small>(no name, no CNIC, or a clock that was not verified)</small></span>
+          <span><strong>{shown(rows.length)}</strong> on screen</span>
+          <span><strong>{shown(loaded.confirmed)}</strong> confirmed by Oracle</span>
+          <span><strong>{shown(loaded.waiting)}</strong> on the way</span>
+          <span><strong>{shown(loaded.held)}</strong> held or set aside</span>
+          <span className={loaded.attention ? 'attention-copy' : undefined}><strong>{shown(loaded.attention)}</strong> need a look <small>(no name, no CNIC on the punch, or a wrong clock)</small></span>
         </section>
-        <div className={`attendance-event-list ${loading && rows.length ? 'is-loading' : ''}`} aria-busy={loading || refreshing} aria-label="Live attendance events">
+        <div className={`attendance-event-list ${loading && rows.length ? 'is-loading' : ''}`} aria-busy={loading || refreshing} aria-label="Live attendance events" onPointerMove={handsOn} onPointerDown={handsOn} onWheel={handsOn} onKeyDown={handsOn}>
           <div className="attendance-event-head" aria-hidden="true"><span /><span>Employee</span><span>Event</span><span>Machine</span><span>Capture</span><span>Oracle delivery</span><span /></div>
           {loading && !rows.length && <AttendanceSkeleton />}
           <AttendanceList rows={rows} renderRow={renderRow} />
@@ -963,6 +1160,8 @@ function AllAttendanceEvents({
               <h3>{filtered ? 'No punches match these filters' : 'No attendance events yet'}</h3>
               {filtered
                 ? <>
+                  {typedMachineName && <p>This is a machine name. Choose the machine in “All machines” to see its punches.</p>}
+                  {offlineNotes.map((note) => <p key={note}>{note}</p>)}
                   <p>{notes[0] || 'Remove a filter to see more punches.'}</p>
                   <ul aria-label="Filters in force">{chips.map((chip) => <li key={chip.key}><button className="button secondary small" type="button" onClick={() => removeFromEmptyState(chip)}><Icon name="x" /> Remove “{chip.label}”</button></li>)}</ul>
                   <button className="button secondary" type="button" onClick={() => removeFromEmptyState(null)}>Clear all filters</button>
@@ -1028,7 +1227,7 @@ export function AttendanceView({
     if (next !== 'needs-review') params.delete('force_run')
     if (values?.connectorId) params.set('device_id', values.connectorId)
     if (values?.jobId) params.set('release_job', values.jobId)
-    window.history.pushState(null, '', `${window.location.pathname}?${params}`)
+    window.history.pushState(window.history.state, '', `${window.location.pathname}?${params}`)
     setReviewConnectorId(values?.connectorId || null)
     setReleaseJobId(values?.jobId || null)
     setMode(next)
@@ -1073,8 +1272,8 @@ export function AttendanceView({
 
   const descriptions: Record<AttendanceViewMode, string> = {
     'all-events': 'Every punch from every terminal, latest received first, with its Oracle delivery outcome.',
-    'needs-review': 'Release verified punches held for identity, and review records that need more evidence.',
-    'release-history': 'Approvals, Oracle receipts, retries, downstream proof, and every per-punch outcome.',
+    'needs-review': 'Release verified punches held for identity, and review records that need more evidence. Punches that wait for an answer from HR are under All events, in “Punches ADD could not release by itself”.',
+    'release-history': 'Old releases only. What you send by hand is under All events, in “Saved Oracle send runs”. Force releases are under Needs review, in “Saved checks and release runs”.',
   }
 
   return (

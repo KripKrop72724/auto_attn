@@ -363,7 +363,12 @@ def _hil_target_admits(release: FirmwareRelease, target: HilTarget, connector: C
     return bld9_k50.admits(target, connector) or fsdmain_283.target_admits(release, target, connector)
 
 
-def _permitted_hil_targets(session: Session, release: FirmwareRelease) -> list[HilTarget] | None:
+_UNDECIDED = object()
+
+
+def _permitted_hil_targets(session: Session, release: FirmwareRelease,
+                           nationwide: Any = _UNDECIDED) -> list[HilTarget] | None:
+    """``nationwide``: this release's schedule() when the caller has just worked it out."""
     from zk_add.bridge_observation import EVENTS as BRIDGE_EVENTS, ready_event_matches
     raw = (release.manifest or {}).get("_hil_targets")
     if raw is None:
@@ -410,7 +415,8 @@ def _permitted_hil_targets(session: Session, release: FirmwareRelease) -> list[H
     ):
         raise ValueError("Ordered HIL targets do not match the configured exact scope.")
     from zk_add.zkt_hil_schedule import schedule
-    nationwide = schedule(session, release)
+    if nationwide is _UNDECIDED:
+        nationwide = schedule(session, release)
     if nationwide is not None:
         if nationwide["hold"]:
             raise ValueError("Nationwide HIL scope held: " + nationwide["hold"])
@@ -767,6 +773,7 @@ def _campaign_scope(
     release_public_id: str,
     zone_id: str,
 ) -> tuple[FirmwareRelease, list[Connector], list[Connector], list[tuple[Connector, str]]]:
+    _VERIFIED_IMAGES.pop(release_public_id, None)  # starting an update reads its image again in full
     sync_release_store(session)
     release = session.scalar(
         select(FirmwareRelease).where(
@@ -820,6 +827,9 @@ def _campaign_scope(
             reason = "HIL_TARGET_ZONE_MISMATCH"
         if bridge_target:
             reason = _factory_3fl_bridge_exclusion(connector, bridge_target) or reason
+        if not reason and _versions_match(connector.firmware_version, release.version):
+            # The board refuses its own version without a report, so the campaign would stay open for ever.
+            reason = "ALREADY_ON_THIS_VERSION"
         if not reason:
             reason = _storage_predecessor_exclusion(session, release, connector)
         if reason:
@@ -1003,6 +1013,34 @@ def _verify_manifest(manifest: dict, signature_b64: str) -> None:
                       padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
 
 
+# Published images never change, so one is read and hashed again only when its
+# file (size or time) or its signed manifest changes, or an update with it starts.
+_VERIFIED_IMAGES: dict[str, tuple[tuple, str]] = {}  # release_id -> (marks, SHA-256)
+
+
+def _verified_image(release_id: str, manifest: dict, image: Path) -> str:
+    """The SHA-256 of a published image after every check of its bytes."""
+    status = image.stat()
+    marks = (str(image), status.st_size, status.st_mtime_ns, json.dumps(manifest, sort_keys=True))
+    known = _VERIFIED_IMAGES.get(release_id)
+    if known is not None and known[0] == marks:
+        return known[1]
+    image_bytes = image.read_bytes()
+    digest = hashlib.sha256(image_bytes).hexdigest()
+    if not hmac.compare_digest(digest, str(manifest["image_sha256"])) or image.stat().st_size != int(manifest["image_size"]):
+        raise RuntimeError(f"Firmware release {release_id} failed immutable artifact verification.")
+    if manifest.get("version") in {"2.6.16", "2.6.17", "2.6.18", "2.6.19", "2.6.20", "2.6.21", "2.6.22", "2.6.23"}:
+        from zk_add.zkt_bridge_contract import validate_bridge_image
+        validate_bridge_image(image_bytes, manifest["version"])
+    if manifest.get("version") == "2.7.0":
+        from zk_add.zkt_writer_contract import validate_writer_image
+        validate_writer_image(image_bytes, manifest)
+    if manifest.get("version") in RECOVERY_RELEASE_IDS:
+        validate_recovery_image(image_bytes, manifest["version"])
+    _VERIFIED_IMAGES[release_id] = (marks, digest)
+    return digest
+
+
 def sync_release_store(session: Session) -> None:
     if not (settings.firmware_ota_enabled or settings.firmware_hil_enabled):
         return
@@ -1020,18 +1058,7 @@ def sync_release_store(session: Session) -> None:
         validate_storage_contract(manifest, str(manifest.get("version", "")))
         image_name = os.path.basename(str(manifest["image_name"]))
         image = manifest_path.parent / image_name
-        image_bytes = image.read_bytes()
-        digest = hashlib.sha256(image_bytes).hexdigest()
-        if not hmac.compare_digest(digest, str(manifest["image_sha256"])) or image.stat().st_size != int(manifest["image_size"]):
-            raise RuntimeError(f"Firmware release {release_id} failed immutable artifact verification.")
-        if manifest.get("version") in {"2.6.16", "2.6.17", "2.6.18", "2.6.19", "2.6.20", "2.6.21", "2.6.22", "2.6.23"}:
-            from zk_add.zkt_bridge_contract import validate_bridge_image
-            validate_bridge_image(image_bytes, manifest["version"])
-        if manifest.get("version") == "2.7.0":
-            from zk_add.zkt_writer_contract import validate_writer_image
-            validate_writer_image(image_bytes, manifest)
-        if manifest.get("version") in RECOVERY_RELEASE_IDS:
-            validate_recovery_image(image_bytes, manifest["version"])
+        digest = _verified_image(release_id, manifest, image)
         application_digest = str(manifest.get("application_sha256") or "")
         if application_digest and (
             len(application_digest) != 64 or application_digest != application_digest.lower() or
@@ -1379,19 +1406,22 @@ CAMPAIGN_CONTROL_REASONS = {"pause": "Paused with one click", "resume": "Resumed
 
 
 def complete_if_succeeded(session: Session, campaign: FirmwareCampaign | None) -> bool:
-    """Mark an ACTIVE or PAUSED campaign COMPLETED once every deployment SUCCEEDED.
+    """Mark an ACTIVE or PAUSED campaign COMPLETED once every device's newest deployment SUCCEEDED.
 
     Nothing is left to offer, so COMPLETED frees the zone for the next
     campaign. COMPLETED stays valid HIL, bridge and acceptance evidence
     everywhere ACTIVE is (those checks accept both). A campaign with no
-    deployment, or with any deployment that did not succeed, is unchanged.
+    deployment, or with any device whose newest deployment did not succeed,
+    is unchanged.
     The caller holds the deployment locks (the order of record_progress).
     """
     if campaign is None or campaign.status not in {"ACTIVE", "PAUSED"}:
         return False
-    statuses = list(session.scalars(select(FirmwareDeployment.status).where(
-        FirmwareDeployment.campaign_id == campaign.id)))
-    if not statuses or any(status != "SUCCEEDED" for status in statuses):
+    # A retry is a second row of the same device: only each device's newest row counts.
+    newest = {row.connector_id: row.status for row in session.execute(
+        select(FirmwareDeployment.connector_id, FirmwareDeployment.status)
+        .where(FirmwareDeployment.campaign_id == campaign.id).order_by(FirmwareDeployment.id))}
+    if not newest or any(status != "SUCCEEDED" for status in newest.values()):
         return False
     locked = session.scalar(select(FirmwareCampaign).where(FirmwareCampaign.id == campaign.id)
                             .with_for_update().execution_options(populate_existing=True))
@@ -1423,7 +1453,7 @@ def control_campaign(session: Session, *, campaign_public_id: str, action: str,
         FirmwareCampaign.campaign_id == campaign_public_id))
     if campaign_row is None:
         raise LookupError("Firmware campaign not found.")
-    session.scalars(select(Connector.id).where(Connector.id.in_(
+    started = session.scalars(select(Connector.id).where(Connector.id.in_(
         select(FirmwareDeployment.connector_id).where(
             FirmwareDeployment.campaign_id == campaign_row,
             FirmwareDeployment.status.in_(["OFFERED", "DOWNLOADING"]))))
@@ -1435,7 +1465,10 @@ def control_campaign(session: Session, *, campaign_public_id: str, action: str,
     if action not in CAMPAIGN_CONTROL_STATES:
         raise ValueError("Unknown firmware campaign control.")
     if campaign.status not in CAMPAIGN_CONTROL_SOURCES[action]:
-        raise ValueError(f"A {campaign.status.lower()} firmware campaign cannot be {CAMPAIGN_CONTROL_VERBS[action]}.")
+        state = campaign.status.lower()
+        already = f" It is already {state}." if campaign.status == CAMPAIGN_CONTROL_STATES[action] else ""
+        raise ValueError(f"{'An' if state[0] in 'aeiou' else 'A'} {state} firmware campaign cannot be "
+                         f"{CAMPAIGN_CONTROL_VERBS[action]}.{already}")
     if action == "resume":
         release = session.get(FirmwareRelease, campaign.release_id)
         if release is None or release.state not in {"AVAILABLE", "HIL_ONLY"}:
@@ -1444,6 +1477,15 @@ def control_campaign(session: Session, *, campaign_public_id: str, action: str,
                 FirmwareCampaign.zone_id == campaign.zone_id, FirmwareCampaign.id != campaign.id,
                 FirmwareCampaign.status.in_(["ACTIVE", "PAUSED"])).limit(1)) is not None:
             raise ValueError("This zone already has another active or paused firmware campaign.")
+        # With no device waiting or updating, a resume would install nothing. A
+        # HIL-only campaign may still resume for a device that succeeded: its
+        # acceptance checks need the campaign ACTIVE.
+        left = {"PENDING", *ACTIVE_DEPLOYMENT_STATES, *({"SUCCEEDED"} if release.state == "HIL_ONLY" else set())}
+        if session.scalar(select(FirmwareDeployment.id).where(
+                FirmwareDeployment.campaign_id == campaign.id,
+                FirmwareDeployment.status.in_(left)).limit(1)) is None:
+            raise ValueError("Nothing is left to install here. To try again, press Update firmware and choose this "
+                             "zone, or Retry in Inspect deployments if it is offered.")
     failed = 0
     if action in {"pause", "cancel"}:
         from zk_add.ota_interruption import fail_held_downloads
@@ -1461,6 +1503,10 @@ def control_campaign(session: Session, *, campaign_public_id: str, action: str,
                 FirmwareDeployment.campaign_id == campaign.id,
                 FirmwareDeployment.status.in_(["PENDING", "OFFERED", "DOWNLOADING"]))):
             deployment.status = "CANCELLED"
+            # Nothing runs on this ESP any more. Only the rows locked above are written.
+            connector = session.get(Connector, deployment.connector_id) if deployment.connector_id in started else None
+            if connector is not None and connector.ota_state == "UPDATING":
+                connector.ota_state = "OTA_READY" if capability_is_eligible(connector) else "OTA_BLOCKED"
     return campaign, failed
 
 
@@ -1595,7 +1641,9 @@ def record_progress(
         complete_if_succeeded(session, campaign)
     connector.ota_state = ("OTA_READY" if state == "SUCCEEDED" else
                            "ROLLBACK_REQUIRED" if state == "ROLLED_BACK" else
-                           "UPDATING" if state in ACTIVE_DEPLOYMENT_STATES else connector.ota_state)
+                           "UPDATING" if state in ACTIVE_DEPLOYMENT_STATES else
+                           # Nothing runs any more: the same mark as service.fail_ota_deployment.
+                           "OTA_BLOCKED" if state == "FAILED" else connector.ota_state)
     return deployment
 
 
@@ -1730,7 +1778,7 @@ def _serialize_release(row: FirmwareRelease, session: Session) -> dict[str, Any]
     if row.state == "HIL_ONLY" and (row.manifest or {}).get("_hil_targets") is not None:
         try:
             nationwide = schedule(session, row)
-            permitted = _permitted_hil_targets(session, row)
+            permitted = _permitted_hil_targets(session, row, nationwide)
             allowed_targets = [target.model_dump() for target in permitted or []]
             next_target = allowed_targets[0] if allowed_targets else None
         except ValueError as exc:
@@ -2088,6 +2136,10 @@ def _serialize_campaign(
     waiting = None
     if campaign.status == "ACTIVE" and not any(row["status"] in ACTIVE_DEPLOYMENT_STATES for row in deployments):
         queued = next((row for row in deployments if row["status"] == "PENDING"), None)
+        if queued is not None and not queued["error_code"] and not session.scalar(
+                select(Connector.connected).where(Connector.connector_id == queued["connector_id"])):
+            # An offline device never asks for its offer, so no hold is on record for it.
+            queued["error_code"] = "NATIONWIDE_TARGET_OFFLINE"
         if queued is not None and queued["error_code"]:
             waiting = {"connector_id": queued["connector_id"], "display_name": queued["display_name"],
                        "code": queued["error_code"], "message": queued["error_message"]}

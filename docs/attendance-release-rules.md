@@ -242,6 +242,11 @@ it is fixed (`last_error_code` stays `BATCH_FAILED`).
 * `backlog.remaining_estimate` ("Still to release"): the backlog without what
   was checked and not sent, what is queued and what another approval holds,
   plus what is queued or waiting for Oracle.
+* `backlog.old` and `progress.old`: true when the last good count is older than
+  five count intervals (at least five minutes). The numbers stay, with
+  `counted_at` beside them, but no speed or finish time is worked out from
+  them; when they are old after a failed count, the last error reads `COUNT_BUSY`
+  until a count succeeds.
 
 Top level: `hr_confirmed_release_allowed` (true or false) says whether this
 ADD offers the "HR confirmed" release. When it is false the `HR` group
@@ -256,4 +261,5 @@ SKIPPED items since the cutoff) is kept for the attendance list filter that
 already builds on it.
 
 Tests: `tests/unit/test_unknown_identity_auto_release.py`,
-`tests/unit/test_unknown_identity_auto_release_retry.py`.
+`tests/unit/test_unknown_identity_auto_release_retry.py`,
+`tests/unit/test_auto_release_old_counts.py`.

@@ -182,7 +182,8 @@ def people_summary(db: Session, integrity_for) -> dict:
     return {"rows": rows, "computed_at": utc_now()}
 
 
-def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[dict]:
+def search_people(db: Session, *, q: str | None, cnic_hash: str | None,
+                  connector_id: str | None = None) -> list[dict]:
     """At most 20 people across every device by name, Employee ID or CNIC (hash).
 
     Each row carries the person's CNIC in full (None when none is saved or it
@@ -191,11 +192,18 @@ def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[
     Removed boards are skipped. A backup ESP reads its main device's terminal,
     so its copy of a person the main device also lists (same user ID) is
     dropped, and its other people rank after the main devices' people.
+    With ``connector_id`` only that device's own list is read, a backup's too;
+    13 digits then also match a user ID of 13 digits.
     """
     statement = active_users().join(ZKTDevice, ZKTDevice.id == DeviceUser.zkt_device_id).join(
         Connector, Connector.id == ZKTDevice.connector_id).where(
         Connector.active.is_(True), Connector.removed_at.is_(None))
-    if cnic_hash is not None:
+    if connector_id is not None:
+        statement = statement.where(Connector.connector_id == connector_id)
+    if cnic_hash is not None and connector_id is not None:
+        statement = statement.where(or_(DeviceUser.cnic_lookup_hash == cnic_hash,
+                                        DeviceUser.user_id == re.sub(r"[\s-]", "", q or "")))
+    elif cnic_hash is not None:
         statement = statement.where(DeviceUser.cnic_lookup_hash == cnic_hash)
     else:
         text = (q or "").strip()
@@ -210,7 +218,8 @@ def search_people(db: Session, *, q: str | None, cnic_hash: str | None) -> list[
             select(ZKTDevice).where(ZKTDevice.id.in_(list(zkt_ids) or [-1])).options(selectinload(ZKTDevice.connector))
         )
     }
-    users = _without_backup_copies(db, users, connectors)
+    if connector_id is None:
+        users = _without_backup_copies(db, users, connectors)
     text = (q or "").strip().casefold()
 
     def rank(user: DeviceUser) -> tuple:

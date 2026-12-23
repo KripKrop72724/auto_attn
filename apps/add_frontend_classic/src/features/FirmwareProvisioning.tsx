@@ -25,6 +25,7 @@ import {
 import { Icon } from '../Icon'
 import type { FirmwareSection } from '../types'
 import { withBase } from '../classic'
+import { useDevices } from '../deviceData'
 
 type Toast = ReturnType<typeof useToast>
 
@@ -291,12 +292,17 @@ export default function FirmwareProvisioning({
   const [sessionCursor, setSessionCursor] = useState<number | null>(null)
   const [sessionTotal, setSessionTotal] = useState(0)
   const [historyLoading, setHistoryLoading] = useState(false)
-  const [zoneSuggestions, setZoneSuggestions] = useState<
-    { zone_id: string; zone_name: string }[]
-  >([])
+  // The list ADD already holds; asking for it again held up the whole page.
+  const devices = useDevices()
+  const zoneSuggestions = useMemo(
+    () => Array.from(new Map(devices.map((item) => [item.zone_id, item])).values()),
+    [devices],
+  )
   const [current, setCurrent] = useState<ProvisioningSession | null>(null)
   const [newSessionRequested, setNewSessionRequested] = useState(false)
   const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [releaseCheck, setReleaseCheck] = useState<'checking' | 'none' | 'failed'>('checking')
   const [busy, setBusy] = useState(false)
   const [liveRefreshFailed, setLiveRefreshFailed] = useState(false)
   const [clock, setClock] = useState(() => Date.now())
@@ -340,21 +346,24 @@ export default function FirmwareProvisioning({
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [appRefresh, setAppRefresh] = useState(0)
   const headingRef = useRef<HTMLHeadingElement>(null)
+  const [receiptOpened, setReceiptOpened] = useState(0)
   const platform = useMemo(platformChoice, [])
   const physicalUnsupported =
     platform === null || /Mobi|iPhone|iPad|Android/i.test(navigator.userAgent)
+  // An iPad presents itself as a Mac; only a Mac has no touch screen.
+  const onTablet = platform === 'macos-arm64' && (navigator.maxTouchPoints || 0) > 1
   const navigationBlocker = useBlocker(
     Boolean(current && writingStates.has(current.state)),
   )
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (background = false) => {
+    setLoadFailed(false)
     try {
-      const [rawCapabilities, rawCompanions, rawSessions, rawDevices] =
+      const [rawCapabilities, rawCompanions, rawSessions] =
         await Promise.all([
           api<unknown>(`/api/v1/provisioning/capabilities?firmware_family=${firmwareFamily}`),
           api<unknown>('/api/v1/provisioning/companions'),
           api<unknown>('/api/v1/provisioning/sessions?mine_only=true&limit=25'),
-          api<unknown>('/api/v1/devices?limit=200'),
         ])
       const nextCapabilities = capabilitiesSchema.parse(rawCapabilities)
       const nextCompanions = z
@@ -362,6 +371,9 @@ export default function FirmwareProvisioning({
         .parse(rawCompanions).rows
       const sessionResponse = sessionListSchema.parse(rawSessions)
       const nextSessions = sessionResponse.rows
+      // The first good answer opens the page, also after a failed one: a running
+      // set-up that is read below belongs to the opening and must not move it.
+      if (capabilities === null) setLoading(true)
       // A vendor change while this was loading has its own request.
       if (familyRef.current === firmwareFamily) {
         setCapabilities(nextCapabilities)
@@ -373,18 +385,6 @@ export default function FirmwareProvisioning({
       setSessions(nextSessions)
       setSessionCursor(sessionResponse.next_cursor ?? null)
       setSessionTotal(sessionResponse.filtered_total ?? nextSessions.length)
-      const deviceRows = z
-        .object({
-          rows: z.array(
-            z.object({ zone_id: z.string(), zone_name: z.string() }),
-          ),
-        })
-        .parse(rawDevices).rows
-      setZoneSuggestions(
-        Array.from(
-          new Map(deviceRows.map((item) => [item.zone_id, item])).values(),
-        ),
-      )
       if (platform && nextCapabilities.enabled) {
         try {
           setCompanionRelease(
@@ -394,8 +394,11 @@ export default function FirmwareProvisioning({
               ),
             ),
           )
-        } catch {
-          setCompanionRelease(null)
+        } catch (error) {
+          // A package already on show stays unless ADD says there is none.
+          const missing = error instanceof ApiError && error.status === 404
+          if (missing) setCompanionRelease(null)
+          setReleaseCheck(missing ? 'none' : 'failed')
         }
       }
       const active = nextSessions.find(
@@ -411,15 +414,14 @@ export default function FirmwareProvisioning({
         if (detail.companion_id) setSelectedCompanionId(detail.companion_id)
       }
     } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : 'Provisioning status could not be loaded.',
-      )
+      setLoadFailed(true)
+      // A reload that ADD started by itself uses the yellow note on this page.
+      if (background) setLiveRefreshFailed(true)
+      else toast.error(error instanceof Error ? error.message : 'Provisioning status could not be loaded.')
     } finally {
       setLoading(false)
     }
-  }, [current, newSessionRequested, platform, toast, username, firmwareFamily])
+  }, [capabilities, current, newSessionRequested, platform, toast, username, firmwareFamily])
 
   const refreshCurrent = useCallback(async () => {
     if (!current) return
@@ -438,8 +440,11 @@ export default function FirmwareProvisioning({
     }
   }, [current?.session_id]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const loadedRevision = useRef(revision)
   useEffect(() => {
-    void load()
+    const background = loadedRevision.current !== revision
+    loadedRevision.current = revision
+    void load(background)
   }, [revision]) // eslint-disable-line react-hooks/exhaustive-deps
   // Choosing another terminal vendor re-reads that vendor's capabilities.
   // A failed request never leaves the previous vendor's bundle on show as
@@ -466,9 +471,12 @@ export default function FirmwareProvisioning({
   }, [firmwareFamily, capabilitiesRetry]) // eslint-disable-line react-hooks/exhaustive-deps
   const vendorName = firmwareFamily === 'hikvision' ? 'Hikvision' : 'ZKT'
   const bundleCurrent = capabilitiesFamily === firmwareFamily
+  // Nothing is known yet: the page says "Checking", never "switched off".
+  const unknown = capabilities === null
+  const firstLoadFailed = unknown && loadFailed
   const bundleCheckFailed =
-    capabilities !== null && !bundleCurrent && capabilitiesFailedFamily === firmwareFamily
-  const checkingBundle = capabilities !== null && !bundleCurrent && !bundleCheckFailed
+    !bundleCurrent && (firstLoadFailed || capabilitiesFailedFamily === firmwareFamily)
+  const checkingBundle = !bundleCurrent && !bundleCheckFailed
   useEffect(() => {
     if (!current || terminalStates.has(current.state)) return
     // SSE drives normal updates. This narrow fallback polls only live companion
@@ -476,9 +484,14 @@ export default function FirmwareProvisioning({
     const timer = window.setInterval(() => void refreshCurrent(), 5_000)
     return () => window.clearInterval(timer)
   }, [current?.session_id, current?.state, refreshCurrent])
+  // Opening the page never moves it. Only a new step or an opened old set-up does.
+  const stepKey = `${provisioningActiveStep(current?.state)}:${receiptOpened}`
+  const shownStep = useRef<string | null>(null)
   useEffect(() => {
-    headingRef.current?.focus()
-  }, [provisioningActiveStep(current?.state)])
+    if (loading || unknown) return
+    if (shownStep.current !== null && shownStep.current !== stepKey) headingRef.current?.focus()
+    shownStep.current = stepKey
+  }, [loading, unknown, stepKey])
   useEffect(() => {
     const critical = Boolean(current && writingStates.has(current.state))
     if (!critical) return
@@ -534,6 +547,12 @@ export default function FirmwareProvisioning({
     if (!selectedCompanionId && readyCompanions.length === 1)
       setSelectedCompanionId(readyCompanions[0].companion_id)
   }, [current?.companion_id, readyCompanions, selectedCompanionId])
+  const tryAgain = () => {
+    // The button goes away while ADD answers: keep the keyboard on this card.
+    headingRef.current?.focus()
+    setLoading(true)
+    void load()
+  }
   const start = async () => {
     if (!online) return
     setBusy(true)
@@ -727,6 +746,7 @@ export default function FirmwareProvisioning({
         ),
       )
       setNewSessionRequested(false)
+      setReceiptOpened((value) => value + 1)
     } catch (error) {
       toast.error(
         error instanceof Error
@@ -903,27 +923,29 @@ export default function FirmwareProvisioning({
         aria-label="Provisioning readiness"
       >
         <article
-          className={`pattern-${capabilities?.enabled ? 'confirmed' : 'blocked'}`}
+          className={`pattern-${unknown ? 'notice' : capabilities.enabled ? 'confirmed' : 'blocked'}`}
         >
           <Icon name="power" />
           <span>
             <strong>Provisioning gate</strong>
             <small>
-              {capabilities?.enabled
-                ? 'Enabled for guarded physical work'
-                : 'Disabled by production policy'}
+              {unknown
+                ? firstLoadFailed ? 'Could not be checked' : 'Checking…'
+                : capabilities.enabled
+                  ? 'Enabled for guarded physical work'
+                  : 'Disabled by production policy'}
             </small>
           </span>
-          <StatusBadge state={capabilities?.enabled ? 'ENABLED' : 'DISABLED'} />
+          <StatusBadge state={unknown ? firstLoadFailed ? 'UNKNOWN' : 'CHECKING' : capabilities.enabled ? 'ENABLED' : 'DISABLED'} />
         </article>
         <article
-          className={`pattern-${physicalUnsupported ? 'waiting' : 'confirmed'}`}
+          className={`pattern-${physicalUnsupported || onTablet ? 'waiting' : 'confirmed'}`}
         >
           <Icon name="terminal" />
           <span>
             <strong>Operator platform</strong>
             <small>
-              {physicalUnsupported
+              {physicalUnsupported || onTablet
                 ? 'Use Windows x64 or Apple-Silicon macOS'
                 : platform === 'windows-x64'
                   ? 'Windows 10/11 x64 supported'
@@ -931,11 +953,11 @@ export default function FirmwareProvisioning({
             </small>
           </span>
           <StatusBadge
-            state={physicalUnsupported ? 'VIEW ONLY' : 'SUPPORTED'}
+            state={physicalUnsupported || onTablet ? 'VIEW ONLY' : 'SUPPORTED'}
           />
         </article>
         <article
-          className={`pattern-${capabilities?.latest_bundle && !bundleCheckFailed ? 'confirmed' : 'blocked'}`}
+          className={`pattern-${checkingBundle ? 'notice' : capabilities?.latest_bundle && !bundleCheckFailed ? 'confirmed' : 'blocked'}`}
         >
           <Icon name="shield" />
           <span>
@@ -954,31 +976,33 @@ export default function FirmwareProvisioning({
             <button
               type="button"
               className="button secondary"
-              onClick={() => setCapabilitiesRetry((value) => value + 1)}
+              onClick={() => unknown ? void load() : setCapabilitiesRetry((value) => value + 1)}
             >
               Retry
             </button>
           ) : (
             <StatusBadge
-              state={capabilities?.latest_bundle?.state || 'UNAVAILABLE'}
+              state={checkingBundle ? 'CHECKING' : capabilities?.latest_bundle?.state || 'UNAVAILABLE'}
             />
           )}
         </article>
         <article
-          className={`pattern-${online ? 'confirmed' : readyCompanions.length ? 'waiting' : 'blocked'}`}
+          className={`pattern-${unknown ? 'notice' : online ? 'confirmed' : readyCompanions.length ? 'waiting' : 'blocked'}`}
         >
           <Icon name="wifi" />
           <span>
             <strong>Provisioning companion</strong>
             <small>
-              {online
-                ? `${online.platform} ${online.application_version} selected`
-                : readyCompanions.length
-                  ? 'Choose an online paired companion'
-                  : 'No operator-owned companion is ready'}
+              {unknown
+                ? firstLoadFailed ? 'Could not be checked' : 'Looking for a companion that is ready…'
+                : online
+                  ? `${online.platform} ${online.application_version} selected`
+                  : readyCompanions.length
+                    ? 'Choose an online paired companion'
+                    : 'No operator-owned companion is ready'}
             </small>
           </span>
-          <StatusBadge state={online ? 'READY' : 'NOT READY'} />
+          <StatusBadge state={unknown ? firstLoadFailed ? 'UNKNOWN' : 'CHECKING' : online ? 'READY' : 'NOT READY'} />
         </article>
       </section>
       <p className="sr-only" aria-live="polite">
@@ -986,7 +1010,7 @@ export default function FirmwareProvisioning({
           ? `Provisioning state ${humanizeProvisioningState(current.state)}, ${current.progress} percent complete.`
           : 'No active provisioning session.'}
       </p>
-      {liveRefreshFailed && (
+      {liveRefreshFailed && !unknown && (
         <div className="info-copy pattern-waiting" role="status">
           <Icon name="alert" />
           <div>
@@ -1036,7 +1060,30 @@ export default function FirmwareProvisioning({
           ))}
         </ol>
         <main className="provisioning-main">
-          {!capabilities?.enabled && (
+          {unknown && (
+            <section
+              className={`provisioning-state pattern-${firstLoadFailed ? 'blocked' : 'notice'}`}
+              role={firstLoadFailed ? 'alert' : 'status'}
+            >
+              <Icon name={firstLoadFailed ? 'alert' : 'clock'} />
+              <div>
+                <h2 tabIndex={-1} ref={headingRef}>
+                  {firstLoadFailed ? 'This page could not be loaded' : 'Checking…'}
+                </h2>
+                <p>
+                  {firstLoadFailed
+                    ? 'ADD did not answer. Nothing was changed.'
+                    : 'ADD is checking whether boards can be prepared here.'}
+                </p>
+                {firstLoadFailed && (
+                  <button type="button" className="button secondary" onClick={tryAgain}>
+                    <Icon name="refresh" /> Try again
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+          {capabilities && !capabilities.enabled && (
             <section className="provisioning-state pattern-blocked">
               <Icon name="shield" />
               <div>
@@ -1045,9 +1092,8 @@ export default function FirmwareProvisioning({
                   Physical provisioning is disabled
                 </h2>
                 <p>
-                  Existing OTA and fleet operations remain available. Enable
-                  provisioning only after companion packages and an immutable
-                  factory bundle pass HIL.
+                  Preparing boards from this page is switched off on this server.
+                  Ask IT.
                 </p>
               </div>
             </section>
@@ -1177,8 +1223,8 @@ export default function FirmwareProvisioning({
                   Connect the provisioning companion
                 </h2>
                 <p>
-                  The native companion owns USB and irreversible eFuse
-                  operations. It never receives fleet-root or ORDS credentials.
+                  Only for IT staff who prepare a board from this page. Everyone
+                  else: use the State Life Device Installer above.
                 </p>
                 <div className="companion-install">
                   <Icon name="terminal" />
@@ -1189,11 +1235,13 @@ export default function FirmwareProvisioning({
                         : 'macOS Apple Silicon'}
                       {companionRelease ? ` · ${companionRelease.version}` : ''}
                     </strong>
-                    <p>
-                      The package is not OS code-signed. ADD verifies its
-                      Ed25519 release manifest and publishes the exact SHA-256.
-                    </p>
-                    {companionRelease && <code>{companionRelease.sha256}</code>}
+                    {companionRelease && (
+                      <p>To check the downloaded file, compare its SHA-256 with this code.</p>
+                    )}
+                    {(companionRelease || releaseCheck === 'checking') && (
+                      <code>{companionRelease?.sha256 ?? 'Checking…'}</code>
+                    )}
+                    {onTablet && <p>This program runs only on a Windows or Mac computer. Open this page there to install it.</p>}
                   </div>
                   {companionRelease ? (
                     <a
@@ -1204,7 +1252,11 @@ export default function FirmwareProvisioning({
                     </a>
                   ) : (
                     <button className="button primary" disabled>
-                      No verified package
+                      {releaseCheck === 'checking'
+                        ? 'Checking package…'
+                        : releaseCheck === 'failed'
+                          ? 'Package could not be checked'
+                          : 'No verified package'}
                     </button>
                   )}
                 </div>
@@ -1984,7 +2036,7 @@ export default function FirmwareProvisioning({
           <StatusBadge
             state={
               current?.hardware_classification ||
-              (online ? 'COMPANION READY' : 'COMPANION OFFLINE')
+              (unknown ? firstLoadFailed ? 'UNKNOWN' : 'CHECKING' : online ? 'COMPANION READY' : 'COMPANION OFFLINE')
             }
           />
           <dl>
@@ -1993,7 +2045,7 @@ export default function FirmwareProvisioning({
               <dd>
                 {online
                   ? `${online.platform} · ${online.application_version}`
-                  : 'Not connected'}
+                  : unknown ? '—' : 'Not connected'}
               </dd>
             </div>
             <div>
@@ -2001,7 +2053,7 @@ export default function FirmwareProvisioning({
               <dd>
                 {current?.bundle?.version ||
                   capabilities?.latest_bundle?.version ||
-                  'Unavailable'}
+                  (unknown ? firstLoadFailed ? '—' : 'Checking…' : 'Unavailable')}
               </dd>
             </div>
             <div>

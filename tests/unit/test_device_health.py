@@ -87,6 +87,7 @@ def test_acknowledge_keeps_alert_open_and_records_actor(db):
     assert body["state"] == "OPEN"
     assert body["acknowledged_at"] is not None
     assert body["acknowledged_by"] == "StateHealthAdmin"
+    db.rollback()  # saved before the answer, not by get_db after it
     db.refresh(row)
     assert row.state == "OPEN" and row.details["acknowledgement_note"] == "seen"
     audits = db.scalars(select(AuditEvent).where(AuditEvent.action == "ALERT_ACKNOWLEDGED")).all()

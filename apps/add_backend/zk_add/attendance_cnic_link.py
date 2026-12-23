@@ -1,6 +1,6 @@
 """Ledger classification for punches without a saved CNIC: is one known from the synced user?"""
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, literal, or_, select, union_all
 
 from zk_add.models import AttendanceEvent, DeviceUser
 
@@ -85,6 +85,23 @@ def held_synced_cnic_expression():
         user_count == 1,
         synced_cnic,
     )
+
+
+def held_synced_punches(*columns):
+    """Subquery: every punch of ``held_synced_cnic_expression``, read one held status at a time.
+
+    For figures over the whole table. The held-punch index
+    (``ix_add_attendance_release_queue``) covers one of the two statuses, so a
+    statement that names both cannot use it: PostgreSQL then reads every punch
+    of every machine user who has a CNIC. The status is written into the SQL
+    (not a parameter), so a prepared statement finds the index too.
+    """
+    return union_all(*[
+        select(*columns).where(
+            AttendanceEvent.ords_status == literal(status, literal_execute=True), held_synced_cnic_expression(),
+        )
+        for status in UNKNOWN_SYNCED_HELD_STATUSES
+    ]).subquery()
 
 
 # The name the list filter (``unknown_synced_cnic``), the one-click release and

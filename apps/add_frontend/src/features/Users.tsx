@@ -208,7 +208,7 @@ export function UserOperationDialog({
       } else {
         const response = await api<{ command: Command }>(`/api/v1/devices/${device.connector_id}/admin-leases`, {
           method: 'POST',
-          body: JSON.stringify({ uid: state.user.uid, password, idempotency_key: idempotency('enrollment-lease') }),
+          body: JSON.stringify({ uid: state.user.uid, user_id: state.user.user_id, password, idempotency_key: idempotency('enrollment-lease') }),
         })
         onCommand(response.command, { name: state.user.display_name, userKey: state.user.user_key, retry: { dialog: state } })
         toast.notice(PERSON_DIALOG.toastLease(state.user.display_name))

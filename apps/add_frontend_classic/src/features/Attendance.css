@@ -5,6 +5,7 @@
 .attendance-live-state { min-height: 32px; display: inline-flex; align-items: center; gap: 7px; margin-right: 4px; color: var(--text-secondary); font-size: 13px; font-weight: 500; white-space: nowrap; }
 .attendance-live-state i, .status-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--neutral-solid); }
 .attendance-live-state.is-live i, .status-dot.live { background: var(--positive-solid); box-shadow: 0 0 0 3px rgba(23, 178, 106, .16); }
+.attendance-live-state.is-waiting i { background: var(--warning-solid); box-shadow: 0 0 0 3px rgba(247, 144, 9, .18); }
 .attendance-live-state.is-paused { color: var(--warning); }
 .attendance-live-state.is-paused i { background: var(--warning-solid); }
 .attendance-feed-header { align-items: center; }
@@ -51,6 +52,8 @@
 .attendance-custom-range { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; animation: popover-enter var(--motion-content) var(--ease-corporate); }
 .attendance-custom-range label { display: grid; gap: 4px; margin: 0; color: var(--text-secondary); font-size: 12px; font-weight: 500; }
 .attendance-custom-range input { width: auto; min-width: 200px; }
+/* The year limit (max) makes Chrome keep room for four digits, not six: the room of the other two stays, so the boxes keep their width and place. */
+.attendance-custom-range input::-webkit-datetime-edit { padding-right: 2ch; }
 .attendance-custom-range .field-error { flex: 1 1 100%; margin: 0; }
 
 /* Popovers are portalled next to the dialogs, so the clipped panel never cuts them. */
@@ -121,7 +124,7 @@
 .attendance-event-list :is(input, button, a, summary), .attendance-pagination :is(select, button) { scroll-margin-top: calc(var(--attendance-sticky-height, 0px) + 12px); }
 .attendance-search-paused { flex: 1 1 100%; margin: 0; color: var(--text-secondary); font-size: 13px; }
 
-.attendance-direct-send { border-bottom: 1px solid var(--border); background: var(--surface); transition: background-color var(--motion-content) var(--ease-corporate); }
+.attendance-direct-send { scroll-margin-top: var(--attendance-sticky-height, 0px); border-bottom: 1px solid var(--border); background: var(--surface); transition: background-color var(--motion-content) var(--ease-corporate); }
 .attendance-direct-send.has-selection { background: var(--accent-subtle); }
 .attendance-direct-toolbar { min-height: 56px; display: flex; align-items: center; gap: 16px; padding: 8px 16px 8px 18px; }
 .attendance-select-all { display: inline-flex; flex: none; align-items: center; gap: 10px; margin: 0; padding-right: 16px; border-right: 1px solid var(--border); color: var(--text); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; }
@@ -154,6 +157,8 @@
 .attendance-direct-check fieldset label { display: flex; align-items: center; gap: 8px; font-weight: 400; overflow-wrap: anywhere; }
 .attendance-direct-history { margin: 0; padding: 0 18px 10px; }
 .attendance-direct-history p { margin: 4px 0 0; color: var(--text-tertiary); font-size: 13px; }
+.attendance-direct-history .text-button { text-align: left; white-space: normal; }
+.attendance-direct-history .text-button[aria-current="true"] { color: var(--text); font-weight: 600; }
 .attendance-direct-send .message { margin: 0 16px 12px; }
 .attendance-unknown-synced { border-bottom: 1px solid var(--border); background: var(--surface); }
 .attendance-unknown-synced.is-active { background: var(--accent-subtle); }
@@ -215,6 +220,8 @@
 .attendance-person > span:last-child { min-width: 0; }
 .attendance-status-stack { display: grid; justify-items: start; gap: 4px; }
 .attendance-status-stack .text-button { min-height: 28px; padding: 0; font-size: 13px; }
+.attendance-status-stack .status-badge { height: auto; min-height: 22px; padding-block: 2px; line-height: 1.3; text-align: left; white-space: normal; }
+.attendance-status-stack .status-badge > span { line-height: 1.3; white-space: normal; }
 .attention-copy { color: var(--warning) !important; }
 .attendance-event-details { position: relative; }
 .attendance-event-details > summary { width: 32px; height: 32px; display: grid; place-items: center; border-radius: var(--radius-sm); color: var(--text-tertiary); list-style: none; }
@@ -313,6 +320,8 @@
 .release-preview-digest small { color: var(--text-tertiary); font-size: 12px; }
 .release-preview-digest code { overflow-wrap: anywhere; font-size: 12px; }
 
+/* While a new filter loads, the previous rows stay, dimmed and out of reach. */
+.release-history-list.is-loading > .release-history-row { opacity: .55; pointer-events: none; }
 .release-history-row { width: 100%; display: grid; grid-template-columns: minmax(190px, 1fr) auto minmax(115px, .5fr) 16px; align-items: center; gap: 12px; padding: 12px 16px; border: 0; border-top: 1px solid var(--border); color: var(--text); background: var(--surface); text-align: left; }
 .release-history-row:hover { background: var(--surface-hover); }
 .release-history-row.is-selected { background: var(--accent-subtle); box-shadow: inset 3px 0 var(--accent); }
@@ -439,6 +448,8 @@
 @media (max-width: 760px), (max-height: 560px) {
   .attendance-sticky { position: static; }
   .attendance-new-events { position: fixed; z-index: 30; top: calc(var(--app-header-height) + 12px); }
+  /* The pill never covers "Clear selection", "Send …" and "Release … selected"; the app header (35) still does. */
+  .attendance-direct-send.has-selection .attendance-direct-actions, .attendance-unknown-synced .attendance-direct-actions { position: relative; z-index: 31; }
 }
 @media (max-width: 520px) {
   .attendance-event-details > div { grid-template-columns: minmax(0, 1fr); }

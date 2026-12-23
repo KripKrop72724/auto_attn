@@ -493,6 +493,19 @@ def _plural(count: int, words: str) -> str:
 # ------------------------------------------------------------------ preview
 
 
+# Queues with attendance on its way to ADD. The other queues hold Oracle
+# deliveries and receipts, which ADD does not wait for.
+_UNSENT_ATTENDANCE_QUEUES = frozenset(
+    {"live", "bulk", "segmented_live", "segmented_bulk", "hikvision_source"})
+
+
+def _holds_unsent_attendance(connector: Connector) -> bool:
+    """The board's last heartbeat still reported attendance it had not sent to ADD."""
+    queues = (connector.firmware_diagnostics or {}).get("queues") or []
+    return any(queue.get("name") in _UNSENT_ATTENDANCE_QUEUES and (queue.get("records") or 0) > 0
+               for queue in queues)
+
+
 def preview(session: Session, connector: Connector, *, now: datetime | None = None) -> dict:
     """Everything the operator should know before removing (or restoring) a board.
 
@@ -515,10 +528,17 @@ def preview(session: Session, connector: Connector, *, now: datetime | None = No
     warnings: list[dict] = []
     if connector.removed_at is None and (seen_recently or connector.connected):
         minutes = max(0, int((now - last_seen).total_seconds() // 60)) if last_seen else 0
+        ago = "less than a minute" if minutes < 1 else f"{minutes} minute{'s' if minutes != 1 else ''}"
         warnings.append({"code": "SEEN_RECENTLY", "message": (
-            f"This board talked to ADD {minutes} minute{'s' if minutes != 1 else ''} ago, so it is "
+            f"This board talked to ADD {ago} ago, so it is "
             "probably still powered. Removing it stops ADD accepting its data, but the board "
             "keeps reading the terminal until someone unplugs it or sets it up again.")})
+    if connector.removed_at is None and _holds_unsent_attendance(connector):
+        warnings.append({"code": "UNSENT_ON_BOARD", "message": (
+            "At its last contact this board still held records that had not reached ADD. "
+            "Check-ins can be among them. ADD cannot receive them after you remove the board. "
+            "Wait until it has sent them, or read the full history again from the terminal "
+            "with the new board (Reconciliation).")})
     if undelivered:
         warnings.append({"code": "UNDELIVERED_PUNCHES", "message": (
             f"{undelivered} punch{'es' if undelivered != 1 else ''} from this board "
@@ -718,7 +738,7 @@ def _cancel_work(session: Session, connector: Connector, *, now: datetime, actor
     otherwise queue new ones. kept_leases, when given, receives the lease counts.
     """
     from zk_add.attendance_repair import RepairError, control_repair_job
-    from zk_add.ota import FirmwareDownloadGrant, FirmwareEvent
+    from zk_add.ota import FirmwareCampaign, FirmwareDeployment, FirmwareDownloadGrant, FirmwareEvent
     from zk_add.reconciliation import control_reconciliation_job
     from zk_add.service import TERMINAL_USER_DELETION_ITEM_STATES, _finalize_user_deletion_job
 
@@ -790,6 +810,22 @@ def _cancel_work(session: Session, connector: Connector, *, now: datetime, actor
             FirmwareDownloadGrant.connector_id == connector.id,
             FirmwareDownloadGrant.expires_at > now)):
         grant.expires_at = now
+    session.flush()
+    # An update that was only for this board can never finish: close it. One that another
+    # device in ADD still needs (its retry included), or that succeeded once, stays as it is.
+    still_needed = select(FirmwareDeployment.campaign_id).join(
+        Connector, Connector.id == FirmwareDeployment.connector_id).where(or_(
+            FirmwareDeployment.status == "SUCCEEDED",
+            (Connector.id != connector.id) & Connector.removed_at.is_(None)))
+    for campaign in session.scalars(select(FirmwareCampaign).where(
+            FirmwareCampaign.status.in_(("ACTIVE", "PAUSED")),
+            FirmwareCampaign.id.in_(select(FirmwareDeployment.campaign_id).where(
+                FirmwareDeployment.connector_id == connector.id)),
+            FirmwareCampaign.id.not_in(still_needed))
+            .order_by(FirmwareCampaign.id).with_for_update().execution_options(populate_existing=True)):
+        campaign.status = "CANCELLED"
+        campaign.pause_reason = REMOVED_MESSAGE
+        campaign.updated_at = now
     session.flush()
 
     from zk_add.attendance_force_release import explain as force_explain
@@ -1014,13 +1050,24 @@ def _restore_locked(session: Session, connector: Connector, *, reason: str | Non
         session.flush()
 
     zkt = connector.zkt_device
+    # The -DUP board that took over when this main device was removed becomes
+    # its backup again now. The same name rule would do it at that board's next
+    # report, but a silent backup would leave the restored main device blocked.
+    if zkt is not None:
+        for row in redundancy.serial_conflicts(session, zkt):
+            other = session.get(Connector, row.connector_id)
+            if other is not None and redundancy.dup_base(other) is not None:
+                redundancy.link_by_name(session, other, actor=actor, ip_address=ip_address)
+        session.flush()
     requarantined: list[int] = []
     cleared_ids: list[int] = []
+    conflicts: list[ZKTDevice] = []
     if zkt is not None and zkt.serial:
         cleared_ids = redundancy.reevaluate_serial(session, zkt.serial)
         # An online claimant re-runs the duplicate check now, so a conflict
         # shows at once instead of at that board's next heartbeat.
-        for row in redundancy.serial_conflicts(session, zkt):
+        conflicts = redundancy.serial_conflicts(session, zkt)
+        for row in conflicts:
             other = session.get(Connector, row.connector_id)
             if other is not None and row.online:
                 auto_certify_zkt(session, other, row)
@@ -1034,7 +1081,9 @@ def _restore_locked(session: Session, connector: Connector, *, reason: str | Non
         **removal_fields(connector),
         "hardware_id": connector.hardware_id,
         "restored_credentials": len(restored),
-        "duplicate_serial_quarantine": bool(requarantined),
+        # Also true when the other board is silent: then both are quarantined
+        # at the next heartbeat of the restored board.
+        "duplicate_serial_quarantine": bool(conflicts),
         "cleared_quarantine": [_brief(session.get(Connector, pk)) for pk in cleared_ids],
         "replayed": False,
     }

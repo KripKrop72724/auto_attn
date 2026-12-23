@@ -27,6 +27,8 @@
 .unknown-auto-release-bar > div { height: 8px; overflow: hidden; border-radius: 999px; background: var(--surface-sunken); }
 .unknown-auto-release-bar > div > span { display: block; height: 100%; border-radius: inherit; background: var(--positive-solid); transition: width var(--motion-content, .3s) var(--ease-corporate, ease); }
 .unknown-auto-release-bar small { color: var(--text-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
+/* A phone has no free space on this line: there the words on the card say it. */
+@media (max-width: 760px) { .unknown-auto-release-uncounted { display: none; } }
 
 .unknown-auto-release-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 0; }
 .unknown-auto-release-stats > div { min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--surface-subtle); }

@@ -71,7 +71,18 @@ preview mode.
 - **Permanent review** includes unknown states, invalid UIDs, source
   conflicts, missing terminal provenance, and ORDS payload rejection. Inspect
   evidence or mark it reviewed through the existing audited source-evidence
-  controls; it is never automatically retried.
+  controls; it is never automatically retried. One exception: punches held
+  only because their terminal was not confirmed yet
+  (`QUARANTINED_MISSING_TERMINAL_PROVENANCE`) go back to the queue with the
+  first complete list of people after that same terminal serial is confirmed
+  (boards send one every 15 minutes), and only when the list of people has not
+  changed since the punch, the punch carries a CNIC of its own and that list
+  names the same person for the user number. They wait in the background lane,
+  so live punches always go first. The sender repeats every check. All others
+  stay held for a person to decide: a punch with another or no serial, a punch
+  from before the last change of the list (for example a test finger while the
+  machine was set up), and a punch whose number belongs to somebody else on the
+  new machine. A punch without any CNIC becomes `BLOCKED_IDENTITY`.
 
 ## API workflow
 

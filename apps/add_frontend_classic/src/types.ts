@@ -68,6 +68,10 @@ export interface HealthReason {
   binding: 'OBSERVED' | 'INFERRED_CURRENT' | 'INFERRED_PREVIOUS' | string | null
   latch: HealthLatch | null
   evidence_summary: string | null
+  // Ready plain words of the server (problem_words.py). Older backends omit them.
+  plain_title?: string | null
+  plain_detail?: string | null
+  next_step?: string | null
   // A full sentence, for example "Clears when the terminal link reconnects."
   clear_condition: string | null
   operator: HealthOperatorPolicy
@@ -96,6 +100,9 @@ export interface HealthPrimaryReason {
   tier: string | null
   message: string
   since: string | null
+  plain_title?: string | null
+  plain_detail?: string | null
+  next_step?: string | null
 }
 
 // GET /api/v1/devices rows carry the summary; GET /api/v1/devices/{id} adds the
@@ -518,6 +525,8 @@ export interface HikvisionHealth {
 
 export interface Device {
   snapshot_at?: string
+  /** Server clock minus this computer's clock when the row arrived. Set by the browser (deviceData.ts), not sent by ADD. */
+  clock_skew_ms?: number
   boot_id?: string | null
   firmware_family?: 'zkt' | 'hikvision'
   terminal_vendor?: 'zkt' | 'hikvision'
@@ -550,9 +559,13 @@ export interface Device {
   is_spare?: boolean
   zkt: ZktDevice | null
   active_command?: Command | null
+  /** The last change of a person, when it was dropped or failed in the last three days. */
+  ended_user_command?: Command | null
   active_lease?: Lease | null
   terminal_link?: TerminalLink | null
   health?: DeviceHealth | null
+  /** The status page's answer for this device: online or offline, since when and why. Null for spare devices. */
+  public_status?: { status: string; since?: string | null; reason_code?: string | null } | null
   /** Main/backup (-DUP) pairing. Older backends omit it: treat as standalone. */
   redundancy?: DeviceRedundancy | null
   /** Set only on removed devices (ISO time, actor, reason, MAC before removal). */
@@ -710,6 +723,7 @@ export interface Overview {
     membership_reverify: number
     oldest_backlog_at: string | null
     last_attempt_at: string | null
+    oldest_live_waiting_at?: string | null
     missing_outbox?: number
     held_without_outbox?: number
     review_without_outbox?: number
@@ -1564,6 +1578,8 @@ export interface PeopleSearchRow {
 
 export interface PeopleSearchResponse {
   rows: PeopleSearchRow[]
+  /** Asked for one device and nobody is on it: the same search over all devices. Absent from an older server. */
+  elsewhere?: PeopleSearchRow[]
   limit?: number | null
 }
 
@@ -2282,6 +2298,10 @@ export interface Alert {
   severity: string
   state: string
   message: string
+  // Ready plain words of the server (problem_words.py). Older backends omit them.
+  plain_title?: string | null
+  plain_detail?: string | null
+  next_step?: string | null
   details: Record<string, unknown>
   first_seen_at: string
   last_seen_at: string
@@ -2289,10 +2309,18 @@ export interface Alert {
   acknowledged_by?: string | null
   resolved_at: string | null
   resolution?: AlertResolution | null
+  /** Sent with active alerts: may an operator resolve it, and if not, why. */
+  operator?: HealthOperatorPolicy | null
+  /** The punches HR must check, oldest first. Only on the two alerts that ask for it. */
+  punches?: { total: number; rows: AlertPunch[] } | null
 }
+
+export interface AlertPunch { event_id: number; display_name: string | null; user_id: string; device_event_time: string; in_oracle: boolean }
 
 export interface Lease {
   lease_id: string
+  user_id?: string | null
+  user_display_name?: string | null
   state: string
   requested_at: string
   granted_at: string | null
@@ -2303,6 +2331,7 @@ export interface Lease {
 
 export interface Command {
   command_id: string
+  user_id?: string | null
   type: string
   status: string
   created_at: string
@@ -2314,6 +2343,8 @@ export interface Command {
   result?: Record<string, unknown>
   error_code?: string | null
   error_message?: string | null
+  /** One person of a deletion of several people. Absent from an older server. */
+  bulk_deletion?: boolean
 }
 
 export interface ConnectionEvent {
@@ -2433,6 +2464,8 @@ export interface CnicChangePreview {
   old_cnic_in_hr: boolean | null
   /** Other machines where a user still has the old CNIC. */
   other_devices: Array<{ connector_id: string | null; device_name: string }>
+  /** People on this machine who already have the typed CNIC: saving it is refused. */
+  taken_by: Array<{ user_id: string; display_name: string }>
   oracle_ready: boolean | null
   /**
    * True when the typed CNIC is the one already saved; null when the answer did
@@ -2456,6 +2489,8 @@ export interface PastCnicGroup {
   last_at: string | null
   /** The name on those punches. */
   display_name: string | null
+  /** A second name, when those punches carry more than one. */
+  other_name: string | null
 }
 
 export interface PastCnicList {

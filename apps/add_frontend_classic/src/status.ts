@@ -21,11 +21,28 @@ export function humanizeStatus(state: unknown) {
   }).join(' ')
 }
 
+// ADD writes only the name, the number and the role. The face or fingerprint is always added at the machine itself.
+export const nextStepAfter = (commandType: string) =>
+  commandType === 'CREATE_USER' ? ' Now add the face or fingerprint at the machine. Until then this person cannot punch.' : ''
+
+// Whole words only ("_" and " " count as the same). Parts such as REVIEW or REQUIRED
+// also stand in good or neutral words ('Completed with review', 'Not required').
+const wholeWords: Record<string, StatusPattern> = {
+  // It stopped or failed: a person must look.
+  'REVIEW REQUIRED': 'blocked', 'NEEDS ATTENTION': 'blocked', 'NEEDS REVIEW': 'blocked',
+  UNRESOLVED: 'blocked', 'ROLLED BACK': 'blocked', BLOCKED: 'blocked', OVERDUE: 'blocked',
+  // Still open, or ADD goes on by itself.
+  'ACTION REQUIRED': 'waiting', 'COMPLETED WITH ATTENTION': 'waiting', 'PUNCHES HELD': 'waiting',
+  SUSPECT: 'waiting', 'RETRY WAIT': 'waiting', CONNECTING: 'waiting', DISCOVERING: 'waiting',
+}
+
 export const statusPattern = (state: unknown): StatusPattern => {
   const normalized = normalizedStatus(state).toUpperCase()
   // Checked before the substring rules: WARNING would otherwise render this
   // online tier with the same amber pattern as DEGRADED.
   if (normalized === 'ONLINE_WITH_WARNINGS') return 'notice'
+  const whole = wholeWords[normalized.replaceAll('_', ' ')]
+  if (whole) return whole
   if (
     [
       'ONLINE', 'SUCCEEDED', 'CERTIFIED', 'ACTIVE', 'OK', 'RESOLVED', 'COMPLETE', 'COMPLETED', 'AVAILABLE', 'ACKNOWLEDGED',
@@ -70,6 +87,23 @@ const terminalLinkPatterns: Record<string, StatusPattern> = {
 export const terminalLinkPattern = (state: unknown): StatusPattern =>
   terminalLinkPatterns[normalizedStatus(state).toUpperCase()] || 'notice'
 
+const terminalLinkLabels: Record<string, string> = {
+  CONNECTED: 'Terminal connected',
+  STABILIZING: 'Terminal stabilizing',
+  MAINTENANCE: 'Terminal maintenance',
+  STARTING: 'Terminal starting',
+  RECONNECTING: 'Terminal reconnecting',
+  DISCONNECTED: 'Terminal disconnected',
+  FLAPPING: 'Terminal flapping',
+  ERROR: 'Terminal error',
+  UNKNOWN: 'Terminal unknown',
+}
+
+export const terminalLinkLabel = (state: unknown) => {
+  const status = normalizedStatus(state).toUpperCase()
+  return terminalLinkLabels[status] || `Terminal ${humanizeStatus(status).toLowerCase()}`
+}
+
 export const terminalLinkNeedsAttention = (state: unknown) =>
   ['DISCONNECTED', 'FLAPPING', 'ERROR'].includes(normalizedStatus(state).toUpperCase())
 
@@ -84,3 +118,6 @@ export const alertStatePattern = (alert: { state?: unknown; severity?: unknown; 
 
 export const firmwareLabel = (version?: string | null) =>
   version ? version.replace(/^zone-lite-/i, 'Zone Lite ') : 'Unknown'
+
+/** 1 user, 2 users, 1,234 users. */
+export const plural = (count: number, word: string) => `${count.toLocaleString()} ${word}${count === 1 ? '' : 's'}`

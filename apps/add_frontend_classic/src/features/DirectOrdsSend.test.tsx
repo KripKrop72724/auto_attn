@@ -999,7 +999,7 @@ describe('the send dialog', () => {
     if (!details.open) { details.open = true; fireEvent(details, new Event('toggle')) }
     const saved = await screen.findByRole('button', { name: /2 punches · 2 confirmed/ })
     // The automatic releaser's own runs would crowd this list out.
-    expect(add.calls.filter((call) => call.path.startsWith(`${ROOT}?`)).map((call) => call.path)).toEqual([`${ROOT}?exclude_automatic=true`])
+    expect(add.calls.filter((call) => call.path.startsWith(`${ROOT}?`)).map((call) => call.path)).toEqual([`${ROOT}?exclude_automatic=true&limit=30`])
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => (String(input).includes('/items')
       ? response({ rows: [

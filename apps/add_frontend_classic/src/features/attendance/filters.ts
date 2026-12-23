@@ -4,6 +4,7 @@
 // be tested directly.
 
 import { formatCnic } from '../../lib/cnic'
+import { bare } from '../../lib/deviceSearch'
 import { humanizeStatus } from '../../status'
 import type { CheckinNotificationStatus, Device } from '../../types'
 import { HOLD_GROUP_ORDER, holdGroupWords, holdWords, type HoldGroup } from '../holdReasons'
@@ -123,6 +124,10 @@ export const MANUAL_OPTIONS: Array<Option<Exclude<ManualChoice, ''>>> = [
 export const captureLabel = (source: string) =>
   sourceLabels[source] || source.replaceAll('_', ' ').toLowerCase().replace(/^./, (value) => value.toUpperCase())
 
+/** The clock of a punch in the words of the Clock filter. */
+export const clockLabel = (quality: string) =>
+  CLOCK_OPTIONS.find((option) => option.value === quality)?.label || `Clock ${quality.replaceAll('_', ' ').toLowerCase()}`
+
 export const punchLabel = (punch: string | null) => {
   if (punch === '0') return 'Check in'
   if (punch === '1') return 'Check out'
@@ -197,6 +202,9 @@ export function attendanceTimeBounds(
 
 const PKT_INPUT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/
 const validPktInput = (value: string) => PKT_INPUT.test(value) && !Number.isNaN(new Date(`${value}:00+05:00`).getTime())
+/** The date box reports a whole date after the first digit of the year: 0002, 0020, 0202, then 2026. */
+export const yearUnfinished = (value: string) => Boolean(value) && value < '1000'
+export const YEAR_ERROR = 'Check the date: the year needs four digits.'
 
 /** A typed PKT time the way a chip shows it: "12 Aug 2026, 10:00". */
 export function pktInputLabel(value: string) {
@@ -208,6 +216,7 @@ export function pktInputLabel(value: string) {
 
 /** Why a typed custom range cannot be used; '' when it can. */
 export function customRangeError(from: string, to: string) {
+  if ([from, to].some((value) => value && !validPktInput(value))) return YEAR_ERROR
   return from && to && from > to ? 'The From time must be earlier than or equal to the To time.' : ''
 }
 
@@ -227,10 +236,13 @@ export type SearchIntent =
 export function searchIntent(raw: string): SearchIntent {
   const text = raw.trim().replace(/\s+/g, ' ')
   if (!text) return { kind: 'empty' }
-  if (/^[\d\s-]+$/.test(text)) {
-    const digits = text.replace(/\D/g, '')
+  // Word and WhatsApp write long dashes, and people paste the word CNIC together with the number.
+  const number = text.replace(/[\u2010-\u2015\u2212]/g, '-').replace(/^cnic\s*(?:number|no\.?)?\s*[:#-]?\s*/i, '')
+  if (/^[\d\s-]+$/.test(number)) {
+    const digits = number.replace(/\D/g, '')
     if (digits.length === 13) return { kind: 'cnic', cnic: digits }
-    if (digits.length >= 6 && digits.length <= 12) return { kind: 'number', text }
+    if (digits.length >= 6 && digits.length <= 12) return { kind: 'number', text: number }
+    if (digits.length > 13) return { kind: 'text', text: number }
   }
   return text.length < 2 ? { kind: 'short', text } : { kind: 'text', text }
 }
@@ -245,6 +257,21 @@ export function withSearch(filters: AttendanceFilters, raw: string): AttendanceF
 
 /** The text the search box shows for the filters in force. */
 export const searchText = (filters: Pick<AttendanceFilters, 'q' | 'cnic'>) => filters.cnic ? formatCnic(filters.cnic) : filters.q
+
+/**
+ * Whether searched text reads as a machine's name or a part of it: every typed
+ * word starts a word of the name ("lahore 01"), or the name was typed without
+ * its dashes ("bwp02"). A word inside another one does not count: "ali" is a
+ * person, not LF-ZONE-SAHIWALI. Nor does a bare number: that is a user ID.
+ */
+export function isMachineText(machine: { display_name: string; zone_name?: string | null }, text: string): boolean {
+  const spaced = (value: string) => value.toLowerCase().replace(/[\s_\-:·&]+/g, ' ').trim()
+  const typed = spaced(text)
+  if (typed.length < 2 || !/\p{L}/u.test(typed)) return false
+  const name = ` ${spaced(`${machine.display_name} ${machine.zone_name || ''}`)}`
+  return typed.split(' ').every((word) => name.includes(` ${word}`))
+    || (/\d/.test(typed) && bare(text).length >= 4 && bare(machine.display_name).includes(bare(text)))
+}
 
 // --- Small list helpers ----------------------------------------------------
 
@@ -446,7 +473,8 @@ export function writeFiltersToSearch(filters: AttendanceFilters, base: string | 
   many(URL_KEYS.person, filters.people.filter((person) => addressSafe(person.user_id)).map(personKey))
   if (filters.division) params.set(URL_KEYS.division, filters.division)
   many(URL_KEYS.device, filters.device_ids)
-  if (filters.range !== 'latest') params.set(URL_KEYS.range, filters.range)
+  // "Custom" with both boxes empty lists every date and is read back as "Any date": it is not written.
+  if (filters.range !== 'latest' && (filters.range !== 'custom' || filters.from_time || filters.to_time)) params.set(URL_KEYS.range, filters.range)
   if (filters.range === 'custom') {
     if (filters.from_time) params.set(URL_KEYS.from, filters.from_time)
     if (filters.to_time) params.set(URL_KEYS.to, filters.to_time)
@@ -574,8 +602,10 @@ const HELD_CODES = ['BLOCKED_IDENTITY', 'WAITING_FOR_SNAPSHOT']
 /**
  * One plain line for each combination that cannot do what it looks like. The
  * request is still sent as chosen; the line says why the list may be empty.
+ * `noneFound`: the count says that no punch matches. Only then is the last note true: for the server a machine and its
+ * backups or old boards are one place, although their ids differ.
  */
-export function filterNotes(filters: AttendanceFilters): string[] {
+export function filterNotes(filters: AttendanceFilters, noneFound = false): string[] {
   const notes: string[] = []
   const identity = new Set(filters.identity)
   if (identity.has('held_synced') && identity.has('saved')) {
@@ -599,7 +629,8 @@ export function filterNotes(filters: AttendanceFilters): string[] {
   // The automatic release checks only held punches whose machine user has a
   // CNIC. Most punches that wait for a fix in Users were never checked by it,
   // although their rows say the same "Why held".
-  const fix = filters.hold.find((value) => holdChoiceGroup(value) === 'FIX')
+  // People who share a CNIC all have one: the automatic release does check their punches.
+  const fix = filters.hold.find((value) => holdChoiceGroup(value) === 'FIX' && value !== 'IDENTITY_CONFLICT_UNRESOLVED')
   if (fix) {
     notes.push(`“${holdChoiceLabel(fix)}” lists only the punches the automatic release has checked. To list every held punch of a person with no CNIC, tick Status “${optionLabel(DELIVERY_GROUP_OPTIONS, 'not_matched')}” with Identity “${optionLabel(IDENTITY_OPTIONS, 'not_linked')}” instead.`)
   }
@@ -608,7 +639,7 @@ export function filterNotes(filters: AttendanceFilters): string[] {
     const who = filters.people.length === 1 ? personLabel(filters.people[0]) : `${filters.people.length} chosen people`
     notes.push(`The search looks only inside the punches of ${who}. Remove that chip to search everyone.`)
   }
-  if (filters.people.length > 0 && filters.device_ids.length > 0 && !filters.people.some((person) => filters.device_ids.includes(person.connector_id))) {
+  if (noneFound && filters.people.length > 0 && filters.device_ids.length > 0 && !filters.people.some((person) => filters.device_ids.includes(person.connector_id))) {
     notes.push(`${filters.people.length === 1 ? personLabel(filters.people[0]) : 'The chosen people'} ${filters.people.length === 1 ? 'is' : 'are'} on another machine than the ${filters.device_ids.length === 1 ? 'one' : 'ones'} chosen. Nothing can match: remove one of the two.`)
   }
   return notes
@@ -623,3 +654,15 @@ export const onlyUnsent = (filters: AttendanceFilters) =>
   filters.hold.length > 0 || filters.hold_review ||
   (filters.identity.length === 1 && filters.identity[0] === 'held_synced') ||
   (filters.delivery_groups.length > 0 && !filters.delivery_groups.includes('sent'))
+
+/**
+ * What to say when no punch of these filters can be sent from this page, or
+ * '' when one may be. Technical reasons are left out: some of those punches
+ * can be sent again.
+ */
+export const cannotSendWords = (filters: AttendanceFilters) => {
+  if (filters.delivery_groups.length > 0 && filters.delivery_groups.every((group) => group === 'sent')) return 'These punches are already in Oracle.'
+  const held = filters.hold.length > 0 && filters.hold.every((value) => ['FIX', 'NEVER'].includes(holdChoiceGroup(value) ?? ''))
+  const noCnic = filters.identity.length > 0 && filters.identity.every((kind) => kind === 'not_linked')
+  return held || noCnic ? 'These punches cannot be sent from here. The box under each punch says what to do.' : ''
+}

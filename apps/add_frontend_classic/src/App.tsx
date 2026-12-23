@@ -23,15 +23,20 @@ import { Icon } from './Icon'
 import { dashboardRoute, firmwareSection, routeDeviceId, routePath } from './routing'
 import { useRealtime, type RealtimeTopic } from './realtime'
 import { formatCnic } from './lib/cnic'
+import { offlineReason, plainWords } from './lib/offlineReason'
 import { useThrottledRunner } from './lib/throttle'
 import {
-  backupsOf, countDevicesAndBackups, devicesAndBackupsLabel, isBackup, isDeviceOnline, orderWithBackups, runningOnBackup,
+  backupsOf, countDevicesAndBackups, devicesAndBackupsLabel, groupFor, isBackup, orderWithBackups, runningOnBackup, stateWord,
 } from './lib/redundancy'
 import { formatMetricsTime } from './lib/metricsTime'
+import { zoneBeside } from './lib/zoneText'
+import { steadyTime } from './lib/steadyOrder'
+import { nextStep } from './features/problemWords'
+import { PageMemory } from './pageMemory'
 import { autoReleaseHeadline, useUnknownAutoReleaseStatus } from './features/unknownAutoRelease'
 import {
-  firmwareLabel, humanizeStatus, isOnlineState, normalizedStatus, statusPattern, terminalLinkNeedsAttention,
-  terminalLinkPattern, type StatusPattern,
+  firmwareLabel, humanizeStatus, isOnlineState, nextStepAfter, normalizedStatus, statusPattern, terminalLinkLabel,
+  terminalLinkNeedsAttention, terminalLinkPattern, type StatusPattern,
 } from './status'
 import type {
   Alert,
@@ -90,7 +95,7 @@ export type ReconciliationDialogState =
   | { mode: 'control'; job: ReconciliationJob; action: 'pause' | 'resume' | 'cancel' | 'retry' }
   | null
 
-export const terminalCommandStates = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED'])
+export const terminalCommandStates = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'CANCELED', 'EXPIRED'])
 export const drawerTabs: DrawerTab[] = ['overview', 'logs', 'alerts', 'control']
 export { statusPattern } from './status'
 
@@ -103,9 +108,17 @@ export const dateTime = (value?: string | null) =>
       }).format(new Date(value))
     : '—'
 
-export const relativeTime = (value?: string | null) => {
+// Alert sentences from the server carry times like 2026-12-23T07:46:32+00:00; show them as Pakistan time.
+const ISO_TIME = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})/g
+export const withPktTimes = (text: string) =>
+  text.replace(ISO_TIME, (value) => Number.isNaN(Date.parse(value)) ? value : dateTime(value))
+
+// `ahead` is for moments still to come (an expiry, the next try). Anything else has
+// already happened: a computer clock up to 5 minutes slow must not turn it into "in 2 minutes".
+export const relativeTime = (value?: string | null, ahead = false) => {
   if (!value) return 'Never seen'
   const seconds = Math.round((new Date(value).getTime() - Date.now()) / 1000)
+  if (!ahead && seconds > 0 && seconds < 300) return 'now'
   const formatter = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
   if (Math.abs(seconds) < 60) return formatter.format(seconds, 'second')
   const minutes = Math.round(seconds / 60)
@@ -115,7 +128,19 @@ export const relativeTime = (value?: string | null) => {
   return formatter.format(Math.round(hours / 24), 'day')
 }
 
+/** The end of a temporary access in words. relativeTime() is made for "last seen". */
+export const leaseEnded = (expiresAt?: string | null) => Boolean(expiresAt && Date.parse(expiresAt) <= Date.now())
+export const leaseEndText = (expiresAt?: string | null, state?: string) => !expiresAt
+  // Revoked before the terminal answered: the access may have begun all the same, so do not say it has not.
+  ? `${state === 'REVOKING' || state === 'OVERDUE' ? '' : 'Not started yet. '}Waiting for the terminal to confirm.`
+  : leaseEnded(expiresAt)
+    ? `Time ended ${relativeTime(expiresAt)}. Waiting for the terminal to confirm.`
+    : `Expires ${relativeTime(expiresAt, true)}`
+
 export const pktInputToUtc = (value: string) => value ? new Date(`${value}:00+05:00`).toISOString() : ''
+
+// For the middle of a sentence: 'last contact 3 hours ago', 'last contact never'.
+export const lastContact = (value?: string | null) => value ? relativeTime(value) : 'never'
 
 export const pktTodayBounds = (now = new Date()) => {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -207,29 +232,12 @@ export function StatusBadge({
   const label = status.replaceAll('_', ' ')
   const pattern = statusPattern(status)
   return (
-    <span className={`status-badge pattern-${pattern}`} data-pattern={pattern} aria-label={`Status: ${label}`} title={label}>
+    <span className={`status-badge pattern-${pattern}`} data-pattern={pattern} aria-label={`Status: ${label}`} title={humanizeStatus(status)}>
       <Icon name={statusIcon[pattern]} />
       <span>{humanizeStatus(status)}</span>
-      {live && <i aria-hidden="true" />}
+      {live && status.toUpperCase() !== 'OFFLINE' && <i aria-hidden="true" />}
     </span>
   )
-}
-
-const terminalLinkLabels: Record<string, string> = {
-  CONNECTED: 'Terminal connected',
-  STABILIZING: 'Terminal stabilizing',
-  MAINTENANCE: 'Terminal maintenance',
-  STARTING: 'Terminal starting',
-  RECONNECTING: 'Terminal reconnecting',
-  DISCONNECTED: 'Terminal disconnected',
-  FLAPPING: 'Terminal flapping',
-  ERROR: 'Terminal error',
-  UNKNOWN: 'Terminal unknown',
-}
-
-export const terminalLinkLabel = (state: unknown) => {
-  const status = normalizedStatus(state).toUpperCase()
-  return terminalLinkLabels[status] || `Terminal ${humanizeStatus(status).toLowerCase()}`
 }
 
 // The ESP lifecycle badge and this terminal-link badge are deliberately separate.
@@ -278,26 +286,40 @@ export function primaryHealthReason(health?: DeviceHealth | null) {
 }
 
 export function healthReasonLine(
-  reason: { code: string; tier: string | null; message: string; since: string | null },
+  reason: { code: string; tier: string | null; message: string; since: string | null; plain_title?: string | null },
   now = Date.now(),
 ) {
   const tier = normalizedStatus(reason.tier).toUpperCase()
   const prefix = tierWords[tier] || (reason.tier ? humanizeStatus(reason.tier) : '')
   const elapsed = elapsedSince(reason.since, now)
-  return `${prefix ? `${prefix}: ` : ''}${reason.message || humanizeStatus(reason.code)}${elapsed ? ` · ${elapsed}` : ''}`
+  const message = plainWords(reason.plain_title) || reason.message || humanizeStatus(reason.code)
+  return `${prefix ? `${prefix}: ` : ''}${elapsed ? `${message.replace(/\.$/, '')} · ${elapsed}` : message}`
 }
 
 export function useToast() {
   const [toast, setToast] = useState<ToastState>(null)
   useEffect(() => {
     if (!toast) return
-    const timeout = window.setTimeout(() => setToast(null), toast.kind === 'error' ? 8000 : 5000)
+    const timeout = window.setTimeout(() => setToast(null), Math.min(20_000, Math.max(toast.kind === 'error' ? 8000 : 5000, toast.text.length * 70)))
     return () => window.clearTimeout(timeout)
   }, [toast])
   const notice = useCallback((text: string) => setToast({ kind: 'notice', text }), [])
   const error = useCallback((text: string) => setToast({ kind: 'error', text }), [])
   const dismiss = useCallback(() => setToast(null), [])
   return useMemo(() => ({ toast, notice, error, dismiss }), [dismiss, error, notice, toast])
+}
+
+// The second press of a double click must not reach what lies under a window that has just opened or closed.
+const SECOND_PRESS_MS = 600
+let windowClosedAt = -SECOND_PRESS_MS
+const isSecondPress = (since: number) => performance.now() - since < SECOND_PRESS_MS
+// The menu and "Sign out" hold back only a press at the spot of the press before it: a press somewhere else is meant.
+const SAME_SPOT_PX = 40
+let lastPresses: Array<{ x: number; y: number }> = []
+document.addEventListener('pointerdown', (event) => { lastPresses = [...lastPresses.slice(-1), { x: event.clientX, y: event.clientY }] }, true)
+const reachedBehindWindow = () => {
+  const [before, now] = lastPresses
+  return isSecondPress(windowClosedAt) && (!now || Math.hypot(now.x - before.x, now.y - before.y) < SAME_SPOT_PX)
 }
 
 let modalLockDepth = 0
@@ -310,6 +332,7 @@ let rootWasInert = false
 function lockApplicationForModal() {
   const root = document.getElementById('root')
   if (modalLockDepth === 0) {
+    windowClosedAt = -SECOND_PRESS_MS
     lockedWorkspace = document.querySelector<HTMLElement>('.app-workspace')
     lockedWorkspaceOverflow = lockedWorkspace?.style.overflow || ''
     lockedWorkspaceScrollTop = lockedWorkspace?.scrollTop || 0
@@ -335,6 +358,7 @@ function lockApplicationForModal() {
       if (!rootWasInert) root.removeAttribute('inert')
     }
     lockedWorkspace = null
+    windowClosedAt = performance.now()
   }
 }
 
@@ -362,11 +386,16 @@ export function Dialog({
   const panel = useRef<HTMLDivElement>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  const openedAt = useRef(0)
+  // Set once something is typed or ticked in this window: a press beside it then no longer closes it.
+  // A password alone does not count: the browser often fills it in by itself.
+  const edited = useRef(false)
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
     const releaseModalLock = lockApplicationForModal()
     const token = Symbol('dialog')
     openDialogs.push(token)
+    openedAt.current = performance.now()
     const node = panel.current
     const focusable = () =>
       Array.from(
@@ -396,7 +425,21 @@ export function Dialog({
       }
     }
     document.addEventListener('keydown', handle)
+    // A refusal appears at the end of the window, often behind its button bar: bring it into view.
+    const refusals = new MutationObserver((changes) => {
+      for (const change of changes) {
+        // A second refusal often only changes the words of the message that is already there.
+        const places: Array<Node | null> = change.type === 'characterData' ? [change.target.parentElement] : Array.from(change.addedNodes)
+        for (const place of places) {
+          if (!(place instanceof HTMLElement)) continue
+          const message = place.closest<HTMLElement>('[role="alert"]') || place.querySelector<HTMLElement>('[role="alert"]')
+          if (message?.closest('.dialog-body')) message.scrollIntoView?.({ block: 'center' })
+        }
+      }
+    })
+    if (node) refusals.observe(node, { childList: true, characterData: true, subtree: true })
     return () => {
+      refusals.disconnect()
       const position = openDialogs.indexOf(token)
       if (position >= 0) openDialogs.splice(position, 1)
       window.cancelAnimationFrame(focusFrame)
@@ -406,9 +449,21 @@ export function Dialog({
     }
   }, [returnFocusRef])
   return createPortal(
-    <div className="dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}>
+    <div
+      className="dialog-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target !== event.currentTarget) return
+        event.preventDefault() // the typing place stays where it is
+        if (!isSecondPress(openedAt.current) && !edited.current) onClose()
+      }}
+    >
       <div
         ref={panel}
+        onInput={(event) => {
+          const field = event.target as HTMLInputElement
+          if (field.type !== 'password' && panel.current?.contains(field)) edited.current = true
+        }}
         className={`dialog-panel ${className}`}
         role="dialog"
         aria-modal="true"
@@ -456,15 +511,15 @@ export function PageHeader({
 
 export type MetricTone = 'neutral' | 'positive' | 'warning' | 'critical'
 
-export function Metric({ label, value, detail, icon, tone = 'neutral', onClick }: { label: string; value: string | number; detail: string; icon: Parameters<typeof Icon>[0]['name']; tone?: MetricTone; onClick?: () => void }) {
+export function Metric({ label, value, detail, icon, tone = 'neutral', title, onClick }: { label: string; value: string | number; detail: string; icon: Parameters<typeof Icon>[0]['name']; tone?: MetricTone; title?: string; onClick?: () => void }) {
   const content = <div>
       <p><Icon name={icon} />{label}</p>
       <strong>{typeof value === 'number' ? value.toLocaleString() : value}</strong>
       <small>{detail}</small>
     </div>
   return onClick
-    ? <button type="button" className={`metric-card metric-${tone} metric-link`} onClick={onClick} aria-label={`${label}: ${value}. ${detail}`}>{content}</button>
-    : <article className={`metric-card metric-${tone}`}>{content}</article>
+    ? <button type="button" className={`metric-card metric-${tone} metric-link`} title={title} onClick={onClick} aria-label={`${label}: ${value}. ${detail}`}>{content}</button>
+    : <article className={`metric-card metric-${tone}`} title={title}>{content}</article>
 }
 
 // The server may serve cached overview metrics; say how old they are. Older
@@ -485,6 +540,9 @@ function UnknownReleaseMetric({ onOpen }: { onOpen: () => void }) {
   const headline = autoReleaseHeadline(data)
   return <Metric label="Automatic release" value={headline.value} detail={headline.detail} icon="refresh" tone={headline.tone} onClick={onOpen} />
 }
+
+const nameOrder = new Intl.Collator(undefined, { numeric: true })
+const byName = (left: Device, right: Device) => nameOrder.compare(left.display_name, right.display_name)
 
 export type FleetLoadError = { devices?: string; overview?: string }
 
@@ -521,6 +579,12 @@ function FleetView({
   const [sort, setSort] = useState<'name' | 'last-contact' | 'state'>('last-contact')
   const [mode, setMode] = useState<'map' | 'list'>('map')
   const [inventory, setInventory] = useState<'fleet' | 'spares' | 'removed'>('fleet')
+  const devicesPanel = useRef<HTMLElement>(null)
+  const [retrying, setRetrying] = useState(false)
+  const retry = async () => {
+    setRetrying(true)
+    try { await onRetry() } finally { setRetrying(false) }
+  }
   const activeDevices = devices.filter((device) => !device.is_spare)
   const spareDevices = devices.filter((device) => device.is_spare)
   const inventoryDevices = inventory === 'fleet' ? activeDevices : inventory === 'spares' ? spareDevices : []
@@ -533,23 +597,29 @@ function FleetView({
     || (filter === 'ATTENTION' ? !isOnlineState(device.state) || terminalDown(device)
       : filter === 'TERMINAL_LINK_DOWN' ? terminalDown(device)
         : device.state === filter)
+  const matchesSearch = (device: Device) =>
+    `${device.display_name} ${device.zone_name} ${device.zone_id} ${device.hardware_id} ${device.zkt?.serial || ''}`
+      .toLowerCase()
+      .includes(needle)
+  // Devices heard within the last two minutes keep their places, so no row slides under the mouse.
+  const contact = steadyTime(inventoryDevices, (device) => device.last_seen_at, 120_000)
   const sorted = inventoryDevices.filter(
-    (device) =>
-      matchesState(device) &&
-      `${device.display_name} ${device.zone_name} ${device.zone_id} ${device.hardware_id} ${device.zkt?.serial || ''}`
-        .toLowerCase()
-        .includes(needle),
+    (device) => matchesState(device) && matchesSearch(device),
   ).sort((left, right) => sort === 'name'
-    ? left.display_name.localeCompare(right.display_name)
+    ? byName(left, right)
     : sort === 'state'
-      ? left.state.localeCompare(right.state) || left.display_name.localeCompare(right.display_name)
-      : +new Date(right.last_seen_at || 0) - +new Date(left.last_seen_at || 0))
+      ? left.state.localeCompare(right.state) || byName(left, right)
+      : contact(right) - contact(left) || byName(left, right))
   // Each backup sits directly after its main device, whatever the sort.
   const shown = orderWithBackups(sorted)
   // Server counts: total, online and offline do not include backups.
   const total = overview?.total ?? 0
   const withWarnings = overview?.online_with_warnings || 0
   const online = (overview?.online || 0) + withWarnings
+  // The status page counts a place as online while its attendance arrives, also through its backup.
+  const publicKnown = activeDevices.some((device) => device.public_status)
+  const publicOnline = activeDevices.filter((device) => !isBackup(device)
+    && [device, ...backupsOf(device, activeDevices)].some((row) => row.public_status?.status === 'online')).length
   const availability = total ? Math.round((online / total) * 100) : 0
   const attention =
     (overview?.offline || 0) +
@@ -559,9 +629,20 @@ function FleetView({
   const terminalAttention = overview?.terminal_attention || 0
   // Acknowledged alerts stay OPEN; the queue counts only those still needing action.
   const needsAction = overview ? overview.open_unacknowledged_alerts ?? overview.open_alerts : 0
+  // Online boxes whose terminal link is down; the degraded and offline ones are already counted in attention.
+  const terminalOnly = activeDevices.filter((device) => !isBackup(device) && isOnlineState(device.state) && terminalDown(device)).length
+  const shownCounts = countDevicesAndBackups(shown)
+  const inventoryCounts = countDevicesAndBackups(inventoryDevices)
+  // The choice “Online” lists only devices without a warning; say how many more are online.
+  const moreOnline = inventory === 'fleet' && filter === 'ONLINE'
+    ? activeDevices.filter((device) => !isBackup(device) && device.state === 'ONLINE_WITH_WARNINGS' && matchesSearch(device)).length
+    : 0
   const delivery = overview?.ords_delivery
   const recovery = overview?.attendance_recovery?.delivery
-  const backlogStale = Boolean(delivery?.oldest_backlog_at && Date.now() - +new Date(delivery.oldest_backlog_at) > 15 * 60_000)
+  // Red only when a live punch has waited more than 15 minutes; held punches and old history may be old by design.
+  const sendingLate = Boolean(delivery?.oldest_live_waiting_at
+    && +new Date(overview?.metrics_computed_at || Date.now()) - +new Date(delivery.oldest_live_waiting_at) > 15 * 60_000)
+  const waitingToSend = (delivery?.pending ?? 0) + (delivery?.retrying ?? 0) + (delivery?.in_flight ?? 0)
   const metricsAsOf = overview ? metricsTime(overview) : null
   const backupsTotal = overview?.backups_total ?? activeCounts.backups
   const backupsOnline = overview?.backups_online
@@ -569,11 +650,27 @@ function FleetView({
   // Until the first overview arrives (or while it fails) the tiles show a
   // dash instead of made-up zeros.
   const metricsPending = !overview
+  // The live counts can come before the delivery figures.
+  const deliveryPending = !delivery
   const pendingDetail = error.overview ? 'Metrics unavailable · use Try again below' : 'Loading…'
   const devicesFailed = Boolean(error.devices) && !devices.length
+  // Before the first answer, and after a failed first load, the number of devices is not known: never show 0.
+  const countsUnknown = !devices.length && (loading || devicesFailed)
   const filtered = inventory !== 'removed' && (Boolean(needle) || (inventory === 'fleet' && filter !== 'ALL'))
   const clearFilters = () => { setQuery(''); setFilter('ALL') }
-  const showAttention = () => { setInventory('fleet'); setFilter('ATTENTION'); setMode('list') }
+  // The tile counts the whole fleet, so an old search must not hide devices. On a phone or a low
+  // window the list opens below the visible part: bring it into view, as the Users page does.
+  const showAttention = () => {
+    setInventory('fleet')
+    setQuery('')
+    setFilter('ATTENTION')
+    setMode('list')
+    window.requestAnimationFrame(() => {
+      const list = devicesPanel.current?.querySelector('.device-list')
+      if (list && list.getBoundingClientRect().top > window.innerHeight - 170) devicesPanel.current?.scrollIntoView?.({ block: 'start' })
+    })
+  }
+  const spareHint = 'When a spare is in use at a zone, open it and press “Return to active fleet”. Until then ADD does not report its problems.'
   return (
     <>
       <PageHeader
@@ -588,28 +685,28 @@ function FleetView({
           : undefined}
       />
       <div className="section-tabs fleet-inventory-tabs" role="tablist" aria-label="Device inventory">
-        <button role="tab" aria-selected={inventory === 'fleet'} className={inventory === 'fleet' ? 'active' : ''} onClick={() => setInventory('fleet')}><Icon name="grid" /> Active fleet <span className="tab-count">{devicesAndBackupsLabel(activeCounts.devices, activeCounts.backups)}</span></button>
-        <button role="tab" aria-selected={inventory === 'spares'} className={inventory === 'spares' ? 'active' : ''} onClick={() => setInventory('spares')}><Icon name="server" /> Spares <span className="tab-count">{spareDevices.length}</span></button>
+        <button role="tab" aria-selected={inventory === 'fleet'} className={inventory === 'fleet' ? 'active' : ''} onClick={() => setInventory('fleet')}><Icon name="grid" /> Active fleet <span className="tab-count">{countsUnknown ? '—' : devicesAndBackupsLabel(activeCounts.devices, activeCounts.backups)}</span></button>
+        <button role="tab" aria-selected={inventory === 'spares'} className={inventory === 'spares' ? 'active' : ''} onClick={() => setInventory('spares')}><Icon name="server" /> Spares <span className="tab-count">{countsUnknown ? '—' : spareDevices.length}</span></button>
         <button role="tab" aria-selected={inventory === 'removed'} className={inventory === 'removed' ? 'active' : ''} onClick={() => setInventory('removed')}><Icon name="trash" /> Removed</button>
       </div>
-      {inventory === 'removed' ? <Suspense fallback={<WorkspaceLoading label="Opening removed devices" />}><RemovedDevices toast={toast} onRestored={onRetry} /></Suspense> : <>
+      {inventory === 'removed' ? <Suspense fallback={<WorkspaceLoading label="Opening removed devices" />}><RemovedDevices toast={toast} onRestored={onRetry} fleetSize={devices.length} /></Suspense> : <>
       {inventory === 'fleet' ? <section className="metric-grid" aria-label="Fleet key indicators">
-        <Metric label="Fleet availability" value={metricsPending ? '—' : `${availability}%`} detail={metricsPending ? pendingDetail : `${online} of ${total} online${withWarnings ? ` (${withWarnings} with warnings)` : ''}${backupsTotal ? ` · ${backupsTotal} backup${backupsTotal === 1 ? '' : 's'}${backupsOnline != null ? `, ${backupsOnline} online` : ''}` : ''}`} icon="pulse" tone={metricsPending ? 'neutral' : availabilityTone(availability, total)} onClick={!metricsPending && (attention || terminalAttention || online < total) ? showAttention : undefined} />
+        <Metric label="Fleet availability" value={metricsPending ? '—' : `${availability}%`} detail={metricsPending ? pendingDetail : `${online} of ${total} online${withWarnings ? ` (${withWarnings} with warnings)` : ''}${publicKnown ? ` · ${publicOnline} on status page` : ''}${backupsTotal ? ` · ${backupsTotal} backup${backupsTotal === 1 ? '' : 's'}${backupsOnline != null ? `, ${backupsOnline} online` : ''}` : ''}`} icon="pulse" tone={metricsPending ? 'neutral' : availabilityTone(availability, total)} title="Fleet counts devices whose ESP works. The status page counts devices whose attendance reaches ADD." onClick={!metricsPending && (attention || terminalAttention || online < total) ? showAttention : undefined} />
         {sitesOnBackup > 0 && <Metric label="Sites running on backup" value={sitesOnBackup} detail="Main device offline; its backup is still sending attendance" icon="server" tone="warning" onClick={showAttention} />}
-        <Metric label="Operations queue" value={metricsPending ? '—' : needsAction} detail={metricsPending ? pendingDetail : `${attention} device${attention === 1 ? '' : 's'} degraded or offline${terminalAttention ? ` · ${terminalAttention} terminal link${terminalAttention === 1 ? '' : 's'} down` : ''}`} icon="alert" tone={needsAction ? 'warning' : 'neutral'} onClick={onNavigateAlerts} />
+        <Metric label="Operations queue" value={metricsPending ? '—' : needsAction} detail={metricsPending ? pendingDetail : `${needsAction === 1 ? 'alert' : 'alerts'} · ${attention} device${attention === 1 ? '' : 's'} degraded or offline${terminalOnly ? ` · ${terminalOnly} more link${terminalOnly === 1 ? '' : 's'} down` : ''}`} icon="alert" tone={needsAction ? 'warning' : 'neutral'} onClick={onNavigateAlerts} />
         <Metric
           label="ORDS delivery queue"
-          value={metricsPending ? '—' : delivery?.backlog ?? 0}
-          detail={metricsPending ? pendingDetail : `${delivery?.retrying ?? 0} retrying · ${delivery?.blocked_identity ?? 0} identity blocked · ${delivery?.quarantined ?? 0} quarantined`}
+          value={deliveryPending ? '—' : delivery?.backlog ?? 0}
+          detail={deliveryPending ? pendingDetail : `${waitingToSend.toLocaleString()} waiting${delivery?.retrying ? `, ${delivery.retrying.toLocaleString()} retrying` : ''} · ${(delivery?.blocked_identity ?? 0).toLocaleString()} identity blocked · ${(delivery?.quarantined ?? 0).toLocaleString()} quarantined`}
           icon="clock"
-          tone={(delivery?.retrying ?? 0) > 0 ? 'critical' : (delivery?.backlog ?? 0) > 0 && backlogStale ? 'warning' : 'neutral'}
+          tone={sendingLate ? 'critical' : 'neutral'}
         />
         <Metric
           label="Attendance recovery"
-          value={metricsPending ? '—' : recovery?.safe_retryable ?? 0}
-          detail={metricsPending ? pendingDetail : `${recovery?.identity_held ?? 0} held for identity · ${recovery?.permanent_review ?? 0} for review`}
+          value={deliveryPending ? '—' : recovery?.safe_retryable ?? 0}
+          detail={deliveryPending ? pendingDetail : `waiting · ${(recovery?.identity_held ?? 0).toLocaleString()} held for identity · ${(recovery?.permanent_review ?? 0).toLocaleString()} for review`}
           icon="refresh"
-          tone={(recovery?.safe_retryable ?? 0) > 0 ? 'warning' : 'neutral'}
+          tone={sendingLate || (recovery?.missing_outbox ?? 0) > 0 || (recovery?.stale_in_flight ?? 0) > 0 ? 'warning' : 'neutral'}
           onClick={onNavigateReconciliation}
         />
         <UnknownReleaseMetric onOpen={onNavigateUnknownRelease} />
@@ -617,18 +714,18 @@ function FleetView({
       </section> : <section className="spare-inventory-banner" aria-label="Spare inventory monitoring policy">
         <span className="spare-inventory-icon"><Icon name="shield" /></span>
         <div><h2>Ready when the active fleet needs a replacement</h2><p>Spare devices keep their telemetry and management access, but their offline state and alerts do not affect fleet availability or the operations queue.</p></div>
-        <div className="spare-inventory-count"><strong>{spareDevices.length}</strong><span>Spare device{spareDevices.length === 1 ? '' : 's'}</span></div>
+        <div className="spare-inventory-count"><strong>{countsUnknown ? '—' : spareDevices.length}</strong><span>Spare device{spareDevices.length === 1 ? '' : 's'}</span></div>
       </section>}
       {(error.devices || error.overview) && !devicesFailed && <div className="message pattern-waiting fleet-load-error" role="alert">
         <Icon name="alert" />
-        <div><strong>{error.devices ? 'Showing the last loaded devices. The latest refresh failed.' : 'Fleet metrics could not be loaded.'}</strong><p>{error.devices || error.overview}</p></div>
-        <button type="button" className="button secondary small" onClick={() => void onRetry()}>Try again</button>
+        <div><strong>{error.devices ? 'Showing the last loaded devices. The latest refresh failed.' : !overview ? 'Fleet metrics could not be loaded.' : deliveryPending ? 'Some numbers could not be loaded.' : 'Showing the last loaded numbers. The latest refresh failed.'}</strong><p>{error.devices || error.overview}</p></div>
+        <button type="button" className="button secondary small" disabled={retrying} onClick={() => void retry()}>{retrying ? 'Trying…' : 'Try again'}</button>
       </div>}
-      <section className="panel">
+      <section className="panel" ref={devicesPanel}>
         <header className="panel-header">
           <div>
             <h2>{inventory === 'fleet' ? 'Devices' : 'Spare devices'}</h2>
-            <p>{filtered ? `${shown.length} of ${inventoryDevices.length} shown` : inventory === 'fleet' ? `${devicesAndBackupsLabel(activeCounts.devices, activeCounts.backups)} · open a device for live logs and controls` : 'Open a device to return it to active service.'}</p>
+            <p>{countsUnknown ? (devicesFailed ? 'Not available · use Try again below' : 'Loading devices…') : filtered ? `${shownCounts.devices} of ${inventoryCounts.devices} device${inventoryCounts.devices === 1 ? '' : 's'}${shownCounts.backups ? ` · ${shownCounts.backups} backup${shownCounts.backups === 1 ? '' : 's'}` : ''} shown${moreOnline ? ` · ${moreOnline} more ${moreOnline === 1 ? 'is' : 'are'} online with warnings` : ''}${inventory === 'spares' ? ` · ${spareHint}` : ''}` : inventory === 'fleet' ? `${devicesAndBackupsLabel(activeCounts.devices, activeCounts.backups)} · open a device for live logs and controls` : spareHint}</p>
           </div>
           <div className="fleet-panel-actions">
             {inventory === 'fleet' && <span className="fleet-toolbar-note"><Icon name="shield" /> Secure auto-onboarding enabled</span>}
@@ -670,12 +767,14 @@ function FleetView({
             <Icon name="alert" />
             <h3>Could not load devices</h3>
             <p>{error.devices}</p>
-            <button type="button" className="button secondary small" onClick={() => void onRetry()}>Try again</button>
+            <button type="button" className="button secondary small" disabled={retrying} onClick={() => void retry()}>{retrying ? 'Trying…' : 'Try again'}</button>
           </div>
         ) : inventory === 'fleet' && mode === 'map' ? (
           <Suspense fallback={<div className="fleet-map-fallback" role="status"><Icon name="refresh" /> Preparing national map…</div>}>
             <FleetMap
               devices={shown}
+              allDevices={activeDevices}
+              filtered={filtered}
               loading={loading && !devices.length}
               onInspect={onInspect}
               onManageUsers={onManageUsers}
@@ -688,6 +787,7 @@ function FleetView({
             {shown.length > 0 && <div className="device-list-head" aria-hidden="true"><span>Device</span><span>Terminal</span><span>Activity</span><span>Firmware</span><span>Status</span></div>}
             {shown.map((device) => {
               const primary = !device.is_spare && device.health?.mode === 'ENFORCED' ? primaryHealthReason(device.health) : null
+              const reason = offlineReason(device)
               const backup = isBackup(device)
               const backups = backup ? [] : backupsOf(device, devices)
               const onBackup = !device.is_spare && runningOnBackup(device, devices)
@@ -696,18 +796,18 @@ function FleetView({
                 <button className="device-card-main" onClick={() => onInspect(device)} aria-label={`Inspect ${device.display_name}`}>
                   <span className="device-identity">
                     <strong>{device.display_name}{backup && <span className="device-chip">Backup</span>}</strong>
-                    <small>{device.zone_id} · {device.hardware_id}</small>
-                    {backups.map((row) => <small key={row.connector_id} className="device-backup-line">Backup: {row.display_name} · {isDeviceOnline(row) ? 'Online' : 'Offline'}</small>)}
+                    <small>{zoneBeside(device.display_name, device.zone_id) && `${device.zone_id} · `}{device.hardware_id}</small>
+                    {backups.map((row) => <small key={row.connector_id} className="device-backup-line">Backup: {row.display_name} · {stateWord(row)}</small>)}
                   </span>
-                  <span className="device-terminal"><strong>{device.zkt?.model || (device.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'Awaiting terminal')}</strong><small>{[device.zkt?.ip_address, device.zkt?.serial].filter(Boolean).join(' · ') || 'Identity pending'}</small></span>
-                  <span className="device-activity"><strong>{device.is_spare ? 'Reserve inventory' : deviceActivity(device)}</strong><small>{relativeTime(device.last_seen_at)}</small></span>
-                  <span className="device-firmware"><strong>{device.firmware_version ? firmwareLabel(device.firmware_version) : 'Firmware unknown'}</strong><small>{device.ota_capable ? humanizeStatus(device.ota_state || 'OTA_READY') : 'Manual updates'}</small></span>
+                  <span className="device-terminal" title={[device.zkt?.model, device.zkt?.ip_address, device.zkt?.serial].filter(Boolean).join(' · ') || undefined}><strong>{device.zkt?.model || (device.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'Awaiting terminal')}</strong><small>{[device.zkt?.ip_address, device.zkt?.serial].filter(Boolean).join(' · ') || 'Identity pending'}</small></span>
+                  <span className="device-activity" title={device.is_spare ? undefined : deviceActivity(device)}><strong>{device.is_spare ? ((device.connected || isOnlineState(device.state)) ? 'Online now' : 'Reserve inventory') : deviceActivity(device)}</strong><small>{relativeTime(device.last_seen_at)}</small></span>
+                  <span className="device-firmware"><strong>{device.firmware_version ? firmwareLabel(device.firmware_version) : 'Firmware unknown'}</strong><small>{!device.ota_capable ? 'Manual updates' : ['OTA_BLOCKED', 'ROLLBACK_REQUIRED'].includes(device.ota_state || '') ? 'Last update failed' : normalizedStatus(device.state).toUpperCase() === 'OFFLINE' && (device.ota_state || 'OTA_READY') === 'OTA_READY' ? 'Last known version' : humanizeStatus(device.ota_state || 'OTA_READY')}</small></span>
                   <span className="device-status-stack">
                     <StatusBadge state={device.is_spare ? 'SPARE' : onBackup ? 'RUNNING_ON_BACKUP' : device.state} live={!device.is_spare && device.connected} />
                     {!device.is_spare && showsTerminalLinkBadge(device.terminal_link) && <TerminalLinkBadge link={device.terminal_link} />}
                   </span>
                   <Icon name="chevron" />
-                  {primary && <span className={`device-health-line pattern-${healthTierPattern(primary.tier)}`}>{healthReasonLine(primary)}</span>}
+                  {(reason || primary) && <span className={`device-health-line pattern-${reason ? 'blocked' : healthTierPattern(primary!.tier)}`} title={primary ? [reason && plainWords(primary.plain_title), plainWords(primary.plain_detail), nextStep(primary), `${primary.code}: ${primary.message}`].filter(Boolean).join('\n') : undefined}>{reason ? [`${reason.heading}. ${reason.sentence.replace(/\.$/, '')}`, elapsedSince(reason.since)].filter(Boolean).join(' · ') : healthReasonLine(primary!)}</span>}
                 </button>
                 <div className="device-card-actions">
                   {!backup && <button className="icon-button" onClick={() => onManageUsers(device)} aria-label={`Manage users on ${device.display_name}`} title="Manage users"><Icon name="users" /></button>}
@@ -730,26 +830,79 @@ function FleetView({
   )
 }
 
+// Changes of a person. ADD drops them when the machine cannot be reached in time.
+export const USER_CHANGES = new Set(['CREATE_USER', 'UPDATE_USER', 'DELETE_USER', 'GRANT_TEMP_ADMIN'])
+
+/**
+ * What became of a request whose time ran out. The box and the short message
+ * use the same words: never sent means that nothing was done; sent means that
+ * the machine may still have done it.
+ */
+export function outOfTimeText(command: Command) {
+  const type = normalizedStatus(command.type)
+  if (!command.dispatched_at) {
+    if (!USER_CHANGES.has(type)) return 'The machine could not be reached in time. Nothing was done.'
+    return 'The machine could not be reached in time, so ADD dropped this change. Nothing was changed on the machine. Do it again when it is online.'
+  }
+  if (USER_CHANGES.has(type)) return 'The machine did not confirm in time, so ADD stopped. Check the person in the list and do it again if needed.'
+  if (type === 'REFRESH_USERS') return 'The machine did not answer in time. The list can still arrive. Try again only if it has not come after some minutes.'
+  return 'The machine did not answer in time. Check the machine before you try again.'
+}
+
+// What the box says about a change. The first line that fits wins.
+function commandNote(command: Command) {
+  const status = normalizedStatus(command.status)
+  const reference = `Reference ${command.command_id.slice(0, 8)}`
+  // A cancelled request never ran (server and ESP both check that), so this is always true.
+  if (['CANCELLED', 'CANCELED'].includes(status)) return `Nothing was changed on the machine. ${reference}`
+  if (command.error_code === 'COMMAND_EXPIRED') return outOfTimeText(command)
+  const reason = command.error_message || (command.error_code ? humanizeStatus(command.error_code) : '')
+  if (['WAITING_FOR_DEVICE', 'WAITING_FOR_ZKT'].includes(status)) {
+    const why = status === 'WAITING_FOR_DEVICE' ? 'The machine is offline.' : reason || 'The machine does not answer.'
+    const until = command.expires_at ? `ADD tries until ${dateTime(command.expires_at)}, then it stops trying.` : ''
+    return [/[.!?]$/.test(why) ? why : `${why}.`, 'ADD has saved this request.', until].filter(Boolean).join(' ')
+  }
+  // The server keeps the last error of an order until the order ends.
+  if (reason && ['QUEUED', 'DISPATCHED', 'ACKNOWLEDGED', 'RUNNING'].includes(status)) return 'There was a problem before. ADD is trying again now.'
+  if (reason) return reason
+  if (status === 'ACKNOWLEDGED') return 'The machine has received the order. It is not finished yet.'
+  if (status === 'SUCCEEDED') return `The machine confirmed it.${nextStepAfter(normalizedStatus(command.type))} ${reference}`
+  if (['FAILED', 'EXPIRED'].includes(status)) return `No reason was given. ${reference}`
+  return `ADD has saved this request and follows it. ${reference}`
+}
+
 export function CommandProgress({
   command,
   onCancel,
+  onDismiss,
 }: {
   command: Command
   onCancel: (command: Command) => Promise<void>
+  onDismiss?: () => void
 }) {
   const status = normalizedStatus(command.status)
   const commandType = normalizedStatus(command.type)
-  const canCancel = !['RUNNING', 'CANCEL_REQUESTED', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'EXPIRED'].includes(status)
-  const pattern = statusPattern(status)
+  const canCancel = !['RUNNING', 'CANCEL_REQUESTED', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'CANCELED', 'EXPIRED'].includes(status)
+  // Received is not finished: only this box shows it in yellow, alerts use the same word for something else.
+  const pattern = status === 'ACKNOWLEDGED' ? 'waiting' : statusPattern(status)
+  const finished = terminalCommandStates.has(status)
+  const about = [
+    command.user_id ? `User ${command.user_id}` : '',
+    finished && command.completed_at ? `Finished ${dateTime(command.completed_at)}` : '',
+  ].filter(Boolean).join(' · ')
+  const [cancelling, setCancelling] = useState(false)
   return (
-    <section className={`command-progress pattern-${pattern}`} aria-live="polite">
+    <section className={`command-progress pattern-${pattern}${finished && onDismiss ? ' can-dismiss' : ''}`} aria-live="polite">
       <span className="command-symbol"><Icon name={status === 'SUCCEEDED' ? 'check' : status === 'FAILED' ? 'alert' : statusIcon[pattern]} /></span>
       <div>
         <p className="eyebrow">{commandType.replaceAll('_', ' ')}</p>
         <h3>{humanizeStatus(status)}</h3>
-        <p>{command.error_message || (command.error_code ? humanizeStatus(command.error_code) : `Command ${command.command_id.slice(0, 8)} is durably tracked.`)}</p>
+        <p>{commandNote(command)}</p>
+        {command.bulk_deletion && canCancel && <p><strong>To stop the others too, press “Cancel untouched users” on the Users page.</strong></p>}
+        {about && <p>{about}</p>}
       </div>
-      {canCancel && <button className="button secondary" onClick={() => void onCancel(command)}>Cancel before execution</button>}
+      {finished && onDismiss && <button className="icon-button" type="button" aria-label="Close this finished change" title="Close" onClick={onDismiss}><Icon name="x" /></button>}
+      {canCancel && <button className="button secondary" disabled={cancelling} onClick={() => { setCancelling(true); void onCancel(command).finally(() => setCancelling(false)) }}>{cancelling ? 'Cancelling…' : 'Cancel before execution'}</button>}
     </section>
   )
 }
@@ -763,10 +916,11 @@ const FirmwareProvisioning = lazy(() => import('./features/FirmwareProvisioning'
 const AttendanceView = lazy(() => import('./features/Attendance').then((module) => ({ default: module.AttendanceView })))
 const AlertsView = lazy(() => import('./features/Monitoring').then((module) => ({ default: module.AlertsView })))
 
-export function formatAlertDiagnostics(details: Record<string, unknown>): string {
+// `shown` is what the card already prints; those facts are not printed a second time.
+export function formatAlertDiagnostics(details: Record<string, unknown>, shown: { code?: string; message?: string } = {}): string {
   const facts: string[] = []
   const category = details.failure_category
-  if (typeof category === 'string' && /^[A-Z0-9_]{1,80}$/.test(category)) {
+  if (typeof category === 'string' && category !== shown.code && /^[A-Z0-9_]{1,80}$/.test(category)) {
     facts.push(`Category ${category}`)
   }
   const httpStatus = details.http_status
@@ -782,9 +936,8 @@ export function formatAlertDiagnostics(details: Record<string, unknown>): string
     facts.push(`${affectedUsers} affected users`)
   }
   const evidence = record(details.evidence)
-  if (typeof evidence?.summary === 'string' && evidence.summary.trim()) {
-    facts.push(`Evidence: ${evidence.summary.trim().slice(0, 300)}`)
-  }
+  const summary = typeof evidence?.summary === 'string' ? evidence.summary.trim().slice(0, 300) : ''
+  if (summary && !shown.message?.includes(summary)) facts.push(`Evidence: ${summary}`)
   const firmware = token(details.firmware_version, /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/)
   const boot = token(details.boot_id, /^[A-Za-z0-9-]{1,64}$/)
   if (firmware || boot) facts.push([firmware && `Firmware ${firmware}`, boot && `boot ${boot.slice(0, 8)}`].filter(Boolean).join(' · '))
@@ -840,6 +993,8 @@ export function resolutionSummary(kind: string, actor?: string | null) {
 // refresh the heavier overview, throttled to once per FLEET_OVERVIEW_REFRESH_MS
 // on the Fleet page and once per BACKGROUND_OVERVIEW_REFRESH_MS elsewhere.
 export const DEVICE_REFRESH_MS = 3_000
+// Other pages only show names and states, so their list may be a little older.
+export const BACKGROUND_DEVICE_REFRESH_MS = 15_000
 export const FLEET_OVERVIEW_REFRESH_MS = 15_000
 export const BACKGROUND_OVERVIEW_REFRESH_MS = 60_000
 
@@ -854,10 +1009,16 @@ function DashboardApp() {
   const previousScrollContext = useRef<{ key: string; context: string } | null>(null)
   const [authState, setAuthState] = useState<'loading' | 'anonymous' | 'authenticated'>('loading')
   const [username, setUsername] = useState('')
+  const [openingNote, setOpeningNote] = useState('Opening Attendance Device Dashboard…')
+  // True from a confirmed sign-in until the person signs out or ADD ends the session.
+  const signedIn = useRef(false)
+  const [signInNote, setSignInNote] = useState('')
   const devices = useDevices()
   const deviceRequest = useRef(0)
   const overviewRequest = useRef(0)
   const [overview, setOverview] = useState<Overview | null>(null)
+  const fullOverviewLoaded = useRef(false)
+  const lastOpenAlerts = useRef<number | null>(null)
   const [fleetError, setFleetError] = useState<FleetLoadError>({})
   const [devicesLoaded, setDevicesLoaded] = useState(false)
   // Ids this tab removed itself: it already said so, the list effect stays quiet.
@@ -868,9 +1029,20 @@ function DashboardApp() {
     identity: 0, firmware: 0, provisioning: 0, device: 0, backend_error: 0, resync: 0,
   })
   const [selectedDeviceId, setSelectedDeviceId] = useState('')
+  const selectedDeviceRef = useRef(selectedDeviceId)
+  selectedDeviceRef.current = selectedDeviceId
   const [drawer, setDrawer] = useState<Device | null>(null)
   const toast = useToast()
   const view = dashboardRoute(location.pathname)
+  useEffect(() => { windowClosedAt = -SECOND_PRESS_MS }, [])
+  // Search and filters per Back step, beside the scroll place. Emptied at sign-out.
+  const pageMemories = useRef(new Map<string, Map<string, unknown>>())
+  const lastPage = useRef<{ view: View; memory: Map<string, unknown> } | null>(null)
+  // The tabs of Firmware and of Attendance are one page: another tab must not empty the filters of the others.
+  const pageMemory = pageMemories.current.get(location.key)
+    ?? new Map<string, unknown>((view === 'firmware' || view === 'attendance') && lastPage.current?.view === view ? lastPage.current.memory : [])
+  pageMemories.current.set(location.key, pageMemory)
+  lastPage.current = { view, memory: pageMemory }
   const rememberWorkspaceScroll = useCallback(() => {
     const workspace = workspaceRef.current
     if (workspace) workspaceScrollPositions.current.set(location.key, workspace.scrollTop)
@@ -989,10 +1161,18 @@ function DashboardApp() {
   // device list, while the overview aggregates the whole attendance and ORDS
   // backlog and is far heavier on a busy server. Background refreshes never
   // touch the loading state, so a live page does not flicker.
+  // One message when an outage starts. After that the top bar and the yellow
+  // box on Fleet carry it, until a load works again.
+  const outageTold = useRef(false)
   const reportFleetError = useCallback((reason: unknown) => {
-    if (reason instanceof ApiError && reason.status === 401) setAuthState('anonymous')
-    else toast.error(reason instanceof Error ? reason.message : 'Unable to refresh fleet.')
+    if (reason instanceof ApiError && reason.status === 401) { setAuthState('anonymous'); return }
+    if (outageTold.current) return
+    outageTold.current = true
+    toast.error(reason instanceof Error ? reason.message : 'Unable to refresh fleet.')
   }, [toast.error])
+  useEffect(() => {
+    if (!fleetError.devices && !fleetError.overview) outageTold.current = false
+  }, [fleetError])
 
   const refreshDevices = useCallback(async () => {
     const request = ++deviceRequest.current
@@ -1018,10 +1198,24 @@ function DashboardApp() {
 
   const refreshOverview = useCallback(async () => {
     const request = ++overviewRequest.current
+    // The full answer waits for the delivery figures and can be refused. Until it has
+    // come once, the live counts alone fill the Alerts number and the device tiles.
+    if (!fullOverviewLoaded.current) {
+      void api<Overview>('/api/v1/overview?sections=fleet')
+        .then((counts) => { if (request === overviewRequest.current && !fullOverviewLoaded.current) setOverview(counts) })
+        .catch(() => undefined)
+    }
     try {
       const counts = await queryClient.fetchQuery({ queryKey: ['overview'], queryFn: ({ signal }) => api<Overview>('/api/v1/overview', { signal }), staleTime: 0 })
       if (request !== overviewRequest.current) return
+      fullOverviewLoaded.current = true
       setOverview(counts)
+      // The Alerts list must not stay behind the red number in the menu.
+      const openAlerts = counts.open_unacknowledged_alerts ?? counts.open_alerts ?? 0
+      if (lastOpenAlerts.current !== null && lastOpenAlerts.current !== openAlerts) {
+        setRevisions((current) => ({ ...current, alert: current.alert + 1 }))
+      }
+      lastOpenAlerts.current = openAlerts
       setFleetError((current) => current.overview ? { ...current, overview: undefined } : current)
     } catch (reason) {
       if (request === overviewRequest.current) {
@@ -1037,7 +1231,10 @@ function DashboardApp() {
   // just the alert count, so the overview refreshes at most once a minute.
   const viewRef = useRef(view)
   viewRef.current = view
-  const deviceRefresh = useThrottledRunner(refreshDevices, DEVICE_REFRESH_MS)
+  const deviceRefresh = useThrottledRunner(
+    refreshDevices,
+    () => viewRef.current === 'fleet' ? DEVICE_REFRESH_MS : BACKGROUND_DEVICE_REFRESH_MS,
+  )
   const overviewRefresh = useThrottledRunner(
     refreshOverview,
     () => viewRef.current === 'fleet' ? FLEET_OVERVIEW_REFRESH_MS : BACKGROUND_OVERVIEW_REFRESH_MS,
@@ -1057,7 +1254,8 @@ function DashboardApp() {
   }, [deviceRefresh, overviewRefresh])
 
   const handleRealtimeTopics = useCallback((topics: ReadonlySet<RealtimeTopic>) => {
-    setRevisions((current) => {
+    // A device message alone changes no counter that a page reads; the device list is refreshed below.
+    if (topics.size > 1 || !topics.has('device')) setRevisions((current) => {
       const next = { ...current }
       topics.forEach((topic) => {
         next[topic] += 1
@@ -1074,35 +1272,84 @@ function DashboardApp() {
     // 'device', so the Fleet tiles and the Alerts badge follow the list. The
     // runner bounds this to one overview read per 15 s on Fleet, 60 s elsewhere.
     if (topics.has('device') || topics.has('command') || topics.has('resync')) deviceRefresh.schedule()
-    if (topics.has('alert') || topics.has('resync') || topics.has('device')) overviewRefresh.schedule()
+    // A person acknowledged or resolved an alert: the number moves together with the list. Fleet keeps its 15 s limit.
+    if (topics.has('alert') && viewRef.current !== 'fleet') void overviewRefresh.runNow()
+    else if (topics.has('alert') || topics.has('resync') || topics.has('device')) overviewRefresh.schedule()
   }, [deviceRefresh, overviewRefresh])
-  const realtime = useRealtime(authState === 'authenticated', handleRealtimeTopics)
+  // Messages about people and identity only concern the Users page of that machine. A main device
+  // and its backup read one machine: the page of each also shows the CNIC changes of the other.
+  const skipOtherMachine = useCallback((topic: RealtimeTopic, connectorId: string) => {
+    if ((topic !== 'users' && topic !== 'identity') || connectorId === selectedDeviceRef.current) return false
+    const open = devices.find((device) => device.connector_id === selectedDeviceRef.current)
+    if (!open) return true
+    const { main, backups } = groupFor(open, devices)
+    return ![main, ...backups].some((device) => device?.connector_id === connectorId)
+  }, [devices])
+  const realtime = useRealtime(authState === 'authenticated', handleRealtimeTopics, skipOtherMachine)
 
-  useEffect(() => {
-    api<{ username: string; csrf_token: string }>('/api/v1/auth/session')
-      .then((session) => {
-        setCsrfToken(session.csrf_token)
-        setUsername(session.username)
-        setAuthState('authenticated')
-      })
-      .catch(() => setAuthState('anonymous'))
+  // Every good sign-in ends here: the first check and the sign-in page.
+  const enterSession = useCallback((session: { username: string; csrf_token: string }) => {
+    signedIn.current = true
+    setSignInNote('')
+    setCsrfToken(session.csrf_token)
+    setUsername(session.username)
+    setAuthState('authenticated')
   }, [])
+
+  // Only after a real sign out or when ADD has ended the session.
+  const leaveSession = useCallback(() => {
+    signedIn.current = false
+    setCsrfToken('')
+    setAuthState('anonymous')
+    invalidateFleetRequests()
+    deviceSnapshots.clear()
+    // The cleared list proves nothing: keep the missing-device check off
+    // until a fresh load after sign-in.
+    setDevicesLoaded(false)
+    setOverview(null)
+    setFleetError({})
+    fullOverviewLoaded.current = false
+    lastOpenAlerts.current = null
+    queryClient.clear()
+    pageMemories.current.clear()
+    lastPage.current = null
+  }, [invalidateFleetRequests])
+
+  // Only ADD's own answer 'not signed in' (401) leads to the sign-in page.
+  // While ADD restarts or is slow, the opening screen stays and asks again.
+  useEffect(() => {
+    let stopped = false
+    let retry = 0
+    const slow = window.setTimeout(() => setOpeningNote('Still opening. ADD is slow to answer…'), 10_000)
+    const check = () => {
+      api<{ username: string; csrf_token: string }>('/api/v1/auth/session')
+        .then((session) => {
+          if (stopped) return
+          window.clearTimeout(slow)
+          enterSession(session)
+        })
+        .catch((reason: unknown) => {
+          if (stopped) return
+          window.clearTimeout(slow)
+          if (reason instanceof ApiError && reason.status === 401) { setAuthState('anonymous'); return }
+          setOpeningNote('ADD is not answering yet. Trying again…')
+          retry = window.setTimeout(check, 3_000)
+        })
+    }
+    check()
+    return () => { stopped = true; window.clearTimeout(slow); window.clearTimeout(retry) }
+  }, [enterSession])
 
   useEffect(() => {
     const handleSessionExpired = () => {
-      setCsrfToken('')
-      setAuthState('anonymous')
-      invalidateFleetRequests()
-      deviceSnapshots.clear()
-      // The cleared list proves nothing: keep the missing-device check off
-      // until a fresh load after sign-in.
-      setDevicesLoaded(false)
-      queryClient.clear()
+      // The same event also fires on a first visit, on a wrong password and after Sign out: no note then.
+      if (signedIn.current) setSignInNote('Your sign-in has ended. Sign in again to go on where you were. Anything not saved must be entered again.')
+      leaveSession()
       setDrawer(null)
     }
     window.addEventListener('add:session-expired', handleSessionExpired)
     return () => window.removeEventListener('add:session-expired', handleSessionExpired)
-  }, [invalidateFleetRequests])
+  }, [leaveSession])
 
   // An alert action on the Alerts page (track C): bring the nav Alerts badge
   // up to date now instead of at the next background overview refresh.
@@ -1118,34 +1365,37 @@ function DashboardApp() {
     void refreshFleet()
   }, [authState, refreshFleet])
 
-  // Returning to the Fleet page brings its metrics up to date (immediately when
-  // the last overview is older than the Fleet interval).
+  // Returning to the Fleet page brings its devices and metrics up to date
+  // (immediately when the last answer is older than the Fleet interval).
   const previousView = useRef(view)
   useEffect(() => {
     if (previousView.current === view) return
     previousView.current = view
-    if (authState === 'authenticated' && view === 'fleet') overviewRefresh.schedule()
-  }, [authState, overviewRefresh, view])
+    if (authState !== 'authenticated' || view !== 'fleet') return
+    deviceRefresh.schedule()
+    overviewRefresh.schedule()
+  }, [authState, deviceRefresh, overviewRefresh, view])
 
   const login = async (loginUsername: string, password: string) => {
     const response = await api<{ username: string; csrf_token: string }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username: loginUsername, password }),
     })
-    setCsrfToken(response.csrf_token)
-    setUsername(response.username)
-    setAuthState('authenticated')
+    enterSession(response)
   }
 
   const logout = async () => {
-    try { await api('/api/v1/auth/logout', { method: 'POST', body: '{}' }) } finally {
-      setCsrfToken('')
-      setAuthState('anonymous')
-      invalidateFleetRequests()
-      deviceSnapshots.clear()
-      setDevicesLoaded(false)
-      queryClient.clear()
+    // The person leaves on purpose: an ended session needs no note now.
+    signedIn.current = false
+    try { await api('/api/v1/auth/logout', { method: 'POST', body: '{}' }) } catch (reason) {
+      // 401: the session had already ended. Anything else: still signed in.
+      if (!(reason instanceof ApiError && reason.status === 401)) {
+        signedIn.current = true
+        toast.error('Sign out did not work. You are still signed in. Try again.')
+        return
+      }
     }
+    leaveSession()
   }
 
   const manageUsers = (device: Device) => {
@@ -1155,8 +1405,14 @@ function DashboardApp() {
   }
 
   const inspectDevice = (device: Device) => {
+    // Read from the browser: a busy computer brings two presses before the page is drawn again,
+    // and then only the address knows that a device is already open.
+    const address = window.location.pathname
+    const again = address.startsWith(withBase('/fleet/'))
     setDrawer(device)
-    navigate(routePath('fleet', device.connector_id), { state: { fromFleet: true } })
+    // A second press, also one on another device, must not add a second Back step. The entry keeps
+    // what it says about where it was opened from: a saved link has no Fleet to go back to.
+    navigate(routePath('fleet', device.connector_id), { state: again && address === withBase(location.pathname) ? location.state : { fromFleet: true }, replace: again })
   }
 
   // Opened from the fleet: step back to that entry, so the history holds one
@@ -1192,22 +1448,35 @@ function DashboardApp() {
     navigate(id ? routePath('users', id) : '/users')
   }
 
-  if (authState === 'loading') return <main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><p>Opening Attendance Device Dashboard…</p></main>
-  if (authState === 'anonymous') return <Suspense fallback={<main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><p>Opening secure sign in…</p></main>}><Login onLogin={login} /></Suspense>
+  // A press on a success message closes it a moment later, so that the second
+  // press of a double click does not reach a button that lies under it.
+  const shownToast = useRef(toast.toast)
+  shownToast.current = toast.toast
+  const [leavingToast, setLeavingToast] = useState<ToastState>(null)
+  const closeNotice = () => {
+    const pressed = toast.toast
+    setLeavingToast(pressed)
+    window.setTimeout(() => { if (shownToast.current === pressed) toast.dismiss() }, 300)
+  }
+
+  if (authState === 'loading') return <main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><p role="status">{openingNote}</p></main>
+  if (authState === 'anonymous') return <Suspense fallback={<main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><p>Opening secure sign in…</p></main>}><Login onLogin={login} notice={signInNote} /></Suspense>
 
   return (
     <>
-      <AppShell workspaceRef={workspaceRef} username={username} route={view} openAlertCount={overview ? overview.open_unacknowledged_alerts ?? overview.open_alerts : 0} onNavigate={setView} onLogout={() => void logout()} realtimeState={realtime.state} lastSyncAt={realtime.lastSyncAt}>
+      <PageMemory.Provider value={pageMemory}>
+      <AppShell workspaceRef={workspaceRef} username={username} route={view} openAlertCount={overview ? overview.open_unacknowledged_alerts ?? overview.open_alerts : 0} onNavigate={(next) => { if (!reachedBehindWindow()) setView(next) }} onLogout={async () => { if (!reachedBehindWindow()) await logout() }} realtimeState={fleetError.devices && realtime.state === 'live' ? 'stale' : realtime.state} lastSyncAt={realtime.lastSyncAt}>
         {view === 'fleet' && <FleetView devices={devices} overview={overview} loading={loading} error={fleetError} onRetry={refreshFleet} toast={toast} onInspect={inspectDevice} onManageUsers={manageUsers} onNavigateAlerts={() => navigate('/alerts')} onNavigateReconciliation={() => navigate('/reconciliation?tab=recovery')} onNavigateUnknownRelease={() => navigate('/attendance')} />}
-        {view === 'users' && <Suspense fallback={<WorkspaceLoading label="Opening users" />}><UsersView devices={devices} selectedDeviceId={selectedDeviceId} onSelectDevice={selectUserDevice} revision={revisions.users + revisions.identity + revisions.command} toast={toast} refreshFleet={refreshFleet} /></Suspense>}
+        {view === 'users' && <Suspense fallback={<WorkspaceLoading label="Opening users" />}><UsersView devices={devices} selectedDeviceId={routeDeviceId(location.pathname, 'users') || selectedDeviceId} onSelectDevice={selectUserDevice} revision={revisions.users + revisions.identity + revisions.command} toast={toast} refreshFleet={refreshFleet} /></Suspense>}
         {view === 'attendance' && <Suspense fallback={<WorkspaceLoading label="Opening attendance" />}><AttendanceView devices={devices} revision={revisions.attendance} realtimeState={realtime.state} realtimeLastSyncAt={realtime.lastSyncAt} toast={toast} /></Suspense>}
         {view === 'reconciliation' && <Suspense fallback={<WorkspaceLoading label="Opening reconciliation" />}><ReconciliationView devices={devices} revision={revisions.reconciliation + revisions.attendance} toast={toast} /></Suspense>}
-        {view === 'firmware' && <Suspense fallback={<WorkspaceLoading label="Opening firmware" />}>{firmwareSection(location.search) === 'prepare' ? <FirmwareProvisioning revision={revisions.provisioning} toast={toast} username={username} onSection={(section) => navigate(`/firmware?tab=${section}`)} /> : <FirmwareView devices={devices} revision={revisions.firmware} toast={toast} section={firmwareSection(location.search)} onSection={(section) => navigate(`/firmware?tab=${section}`)} />}</Suspense>}
+        {view === 'firmware' && <Suspense fallback={<WorkspaceLoading label="Opening firmware" />}>{firmwareSection(location.search) === 'prepare' ? <FirmwareProvisioning revision={revisions.provisioning} toast={toast} username={username} onSection={(section) => navigate(`/firmware?tab=${section}`)} /> : <FirmwareView devices={devices} devicesLoaded={devicesLoaded} revision={revisions.firmware} toast={toast} section={firmwareSection(location.search)} onSection={(section) => navigate(`/firmware?tab=${section}`)} />}</Suspense>}
         {view === 'alerts' && <Suspense fallback={<WorkspaceLoading label="Opening alerts" />}><AlertsView devices={devices.filter((device) => !device.is_spare)} toast={toast} revision={revisions.alert} /></Suspense>}
       </AppShell>
+      </PageMemory.Provider>
       {drawer && <Suspense fallback={null}><DeviceDrawer key={drawer.connector_id} seed={drawer} revision={revisions.resync + revisions.command + revisions.alert} logRevision={revisions.log} custodyRevision={revisions.attendance + revisions.reconciliation} onClose={closeDevice} onManageUsers={manageUsers} onInventoryChanged={refreshFleet} onRemoved={deviceRemoved} onOpenDevice={openDeviceById} toast={toast} /></Suspense>}
       {toast.toast && createPortal(
-        <div className={`toast pattern-${toast.toast.kind === 'error' ? 'blocked' : 'confirmed'}`} role={toast.toast.kind === 'error' ? 'alert' : 'status'} aria-live={toast.toast.kind === 'error' ? 'assertive' : 'polite'}>
+        <div className={`toast pattern-${toast.toast.kind === 'error' ? 'blocked' : 'confirmed'}${leavingToast === toast.toast ? ' is-leaving' : ''}`} onClick={toast.toast.kind === 'notice' ? closeNotice : undefined} role={toast.toast.kind === 'error' ? 'alert' : 'status'} aria-live={toast.toast.kind === 'error' ? 'assertive' : 'polite'}>
           <Icon name={toast.toast.kind === 'error' ? 'alert' : 'check'} />
           <span>{toast.toast.text}</span>
           <button type="button" className="icon-button" onClick={toast.dismiss} aria-label="Dismiss notification"><Icon name="x" /></button>
@@ -1229,9 +1498,34 @@ function WorkspaceLoading({ label }: { label: string }) {
   return <div className="panel empty-state is-loading" role="status"><Icon name="refresh" /><h3>{label}…</h3></div>
 }
 
+// After an ADD update the page files this open tab still asks for are gone.
+const MISSING_PAGE_FILE = /dynamically imported module|importing a module script failed|unable to preload css/i
+
 function RouteErrorBoundary() {
   const error = useRouteError()
-  return <main className="boot-screen route-error" role="alert"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><h1>This workspace could not be opened</h1><p>{error instanceof Error ? error.message : 'The requested route is unavailable.'}</p><a className="button primary" href={withBase('/fleet')}>Return to Fleet</a></main>
+  const message = error instanceof Error ? error.message : ''
+  const fileMissing = MISSING_PAGE_FILE.test(message)
+  useEffect(() => {
+    // Load the same address again, once: the mark lives in this history entry, so it cannot loop.
+    const entry = (window.history.state ?? {}) as Record<string, unknown>
+    if (!fileMissing || entry.addReloadedOnce) return
+    let here = true
+    // Ask ADD first: without an answer a reload would only show the browser's own error page.
+    fetch(window.location.href, { cache: 'no-store' }).then((page) => {
+      if (!page.ok || !here) return
+      window.history.replaceState({ ...entry, addReloadedOnce: true }, '')
+      window.location.reload()
+    }).catch(() => undefined)
+    return () => { here = false }
+  }, [fileMissing])
+  return (
+    <main className="boot-screen route-error" role="alert">
+      <img src={LOGO_SRC} alt="State Life Insurance Corporation" />
+      <h1>{fileMissing ? 'This page could not be loaded' : 'This workspace could not be opened'}</h1>
+      <p>{fileMissing ? 'ADD may have been updated. Press “Return to Fleet” to go on.' : message || 'The requested route is unavailable.'}</p>
+      <a className="button primary" href={withBase('/fleet')}>Return to Fleet</a>
+    </main>
+  )
 }
 
 export default function App() {

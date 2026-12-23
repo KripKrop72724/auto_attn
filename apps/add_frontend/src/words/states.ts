@@ -406,6 +406,8 @@ export const STATE_WORDS: Record<Domain, Record<string, StateWord>> = {
     WAITING_FOR_ORACLE_CAPACITY: w('Waiting for earlier check-ins to finish sending', 'neutral', 'Earlier check-ins are still being sent to the HR system.'),
     HISTORY_BACKLOG_BACKPRESSURE: w('Waiting for earlier check-ins to finish sending', 'neutral', 'Earlier check-ins are still being sent to the HR system.'),
     HISTORY_BACKLOG_CREDIT_EXHAUSTED: w('Waiting for earlier check-ins to finish sending', 'neutral', 'Earlier check-ins are still being sent to the HR system.'),
+    WAITING_FOR_ITS_TURN: w('Waiting for its turn', 'neutral', 'Continues by itself when it is its turn.'),
+    INVALIDATED: w('No longer valid', 'neutral', 'This result is no longer valid.'),
     REVIEW_REQUIRED: w('Waiting for you', 'warning', 'Some records need a person to look at them.'),
     NEEDS_ATTENTION: w('Waiting for you', 'warning', 'A step failed; read the message and choose Try again or Stop.'),
     PAUSE_REQUESTED: w('Pausing', 'neutral', 'Pausing after the current step.'),

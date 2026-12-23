@@ -168,13 +168,43 @@ describe('Send by hand: what the dialog says about someone else on the Employee 
     expectPlainText(view.baseElement)
   })
 
+  it('names the other people on record with no CNIC, and dates the records without saying whose they are', async () => {
+    const hr: DirectOrdsPreviewRow = {
+      ...row, ...conflict, display_name: 'Ali Raza', current_cnic_masked: '90000-1234567-1',
+      cnic_choice_required: true, cnic_choices: ['HR_CONFIRMED_CURRENT'], hr_confirmation_required: true, decision_kind: 'CONFIRM_HR', decision_group: 'row|9',
+      unknown_holder_names: ['Sara Khan', ' Usman Tariq ', ''],
+      record_before_ended_at: '2026-10-08T09:00:00Z', record_after_started_at: '2026-10-10T09:00:00Z',
+    }
+    const { dialog, view } = await openDialog(() => saved(), [hr])
+    const region = within(dialog).getByRole('region', { name: 'HR must confirm who checked in' })
+    expect(region.textContent).toContain('other people on this Employee ID around the check-in time, with no CNIC on the dashboard: Sara Khan, Usman Tariq')
+    expect(region.textContent).toContain('other CNIC on record: 35202-1234777-1')
+    // The record after the check-in may have another CNIC: the dates name the records, never whose they are.
+    expect(region.textContent).toMatch(/the record before the check-in ended [^;.]+; the next record after it started /)
+    expect(region.textContent).not.toMatch(/today's CNIC was first recorded|the old CNIC's record/)
+    expectPlainText(view.baseElement)
+  })
+
+  it('names one other person on record in the singular, and only where the server sends names', async () => {
+    const hr: DirectOrdsPreviewRow = {
+      ...row, ...conflict, cnic_choice_required: true, cnic_choices: ['HR_CONFIRMED_CURRENT'], hr_confirmation_required: true,
+      decision_kind: 'CONFIRM_HR', decision_group: 'row|9', unknown_holder_names: ['Sara Khan'],
+    }
+    const { dialog } = await openDialog(() => saved(), [hr, { ...hr, event_id: 10, unknown_holder_names: undefined }])
+    const notes = within(within(dialog).getByRole('region', { name: 'HR must confirm who checked in' })).getAllByText(/^Sent with today's CNIC/)
+    expect(notes[0].textContent).toContain('another person on this Employee ID around the check-in time, with no CNIC on the dashboard: Sara Khan.')
+    expect(notes[1].textContent).not.toMatch(/with no CNIC on the dashboard/)
+  })
+
   it('tells the admin where to take the answer when the server offers no HR tick', async () => {
     // An older server, or the HR tick switched off: the check-in is refused outright.
-    const refused: DirectOrdsPreviewRow = { ...row, ...conflict, exclusion: 'CNIC_CONFLICT', exclusion_reason: "ADD's records show another CNIC." }
+    const refused: DirectOrdsPreviewRow = { ...row, ...conflict, exclusion: 'CNIC_CONFLICT', exclusion_reason: "ADD's records show another CNIC.", unknown_holder_names: ['Sara Khan'] }
     const { dialog, view } = await openDialog(() => saved(), [refused])
     const list = within(dialog).getByRole('region', { name: "Check-ins that can't be sent" })
     expect(list.textContent).toContain("Another CNIC or person used this Employee ID around that time. It can't be sent from here; ask HR who checked in and give HR's answer to IT. (")
     expect(list.textContent).toContain('other CNIC on record: 35202-1234777-1')
+    // The names to ask HR about are there too.
+    expect(list.textContent).toContain('another person on this Employee ID around the check-in time, with no CNIC on the dashboard: Sara Khan)')
     expect(within(dialog).queryByRole('region', { name: 'HR must confirm who checked in' })).toBeNull()
     // The fixed lines are still true here: nothing says a tick is offered.
     expect(within(dialog).getByText(/a check-in is sent only after HR confirmed who checked in\./)).toBeTruthy()

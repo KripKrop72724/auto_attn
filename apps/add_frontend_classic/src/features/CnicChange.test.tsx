@@ -568,8 +568,8 @@ describe('CNIC changes section', () => {
     const sent = posts(fetchMock, '/api/v2/cnic-changes/job-await/decision')[0].body
     expect(sent).toMatchObject({ action: 'UPDATE', from_date: '2026-03-01' })
     expect(sent.idempotency_key).toMatch(/^cnic-change-decision:/)
-    // The toast points to where the progress really is: this row, and the cards on the Users page.
-    expect((await screen.findByTestId('toast')).textContent).toBe('Past attendance for Sana Gul will be corrected. Progress shows in this row and at the top of the Users page.')
+    // The toast points to where the progress always shows: the cards on the Users page.
+    expect((await screen.findByTestId('toast')).textContent).toBe('Past attendance for Sana Gul will be corrected. Progress shows at the top of this page.')
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Same person: correct past attendance' })).toBeNull())
     const head = screen.getByRole('button', { name: /Sana Gul/, expanded: true })
     expect(head.textContent).toContain('Waiting to start')
@@ -591,10 +591,12 @@ describe('CNIC changes section', () => {
     await waitFor(() => expect(posts(fetchMock, '/api/v2/cnic-changes/job-await/decision')).toHaveLength(1))
     // A start date only matters when punches are corrected.
     expect(posts(fetchMock, '/api/v2/cnic-changes/job-await/decision')[0].body).toMatchObject({ action: 'KEEP', from_date: null })
-    // Both the toast and the row say how to correct it later, in case it was a slip.
-    expect((await screen.findByTestId('toast')).textContent).toBe('Past attendance for Sana Gul is left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.')
+    // The row, which stays, says how to correct it in case it was a slip, and only for the same person:
+    // for a different person it would move the old punches to the wrong one.
+    expect((await screen.findByTestId('toast')).textContent).toBe('Past attendance for Sana Gul is left as it is. The old punches stay with the person who had this ID before.')
     await waitFor(() => expect(screen.getByRole('button', { name: /Sana Gul/, expanded: true }).textContent).toContain('Left as it is'))
-    expect(within(screen.getByRole('region', { name: 'Details of the CNIC change for Sana Gul' })).getByText('Past attendance was left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: 'Details of the CNIC change for Sana Gul' })).getByText('The old punches stay with the person before. Same person after all? Open Past CNICs… from this person’s row in the Directory.')).toBeTruthy()
+    expect(document.body.textContent).not.toContain('To correct it later')
   })
 
   it('shows the punches that need a look in plain words, and the note for HR', async () => {
@@ -968,7 +970,7 @@ describe('CNIC changes in the Users workspace', () => {
     render(<Workspace />)
     const cards = await screen.findByRole('region', { name: 'CNIC changes in progress' })
     const tabs = screen.getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent?.replace(/[\d,+]+$/, ''))).toEqual(['Directory', 'Identity review', 'Historical backlog', 'CNIC changes'])
+    expect(tabs.map((tab) => tab.textContent?.replace(/[\d,+–]+$/, ''))).toEqual(['Directory', 'Identity review', 'Historical backlog', 'CNIC changes'])
     // One waits for a decision, one needs a look.
     await waitFor(() => expect(tabs[3].textContent).toBe('CNIC changes2'))
     const directory = await screen.findByRole('article', { name: /Hamid Khan, user 1034/ })
@@ -1030,7 +1032,7 @@ describe('CNIC change cards: what each one shows', () => {
 
   it.each([
     ['left as it is', finishedJob({ status: 'KEPT', decision: 'KEEP', progress_percent: 0, counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 } }),
-      'Past attendance was left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.'],
+      'The old punches stay with the person before. Same person after all? Open Past CNICs… from this person’s row in the Directory.'],
     ['replaced after 12 of 30 punches', finishedJob({ status: 'SUPERSEDED', progress_percent: 40, counts: { total: 30, updated: 12, already: 0, not_sent_yet: 0, attention: 0, remaining: 18 } }),
       'A newer CNIC change for this person replaced this one.'],
     ['finished with no punches to correct', finishedJob({ status: 'COMPLETED', progress_percent: 100, counts: { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 } }),
@@ -1481,6 +1483,21 @@ describe('CNIC changes section: staying true to the dashboard', () => {
     expect(toast.textContent).toBe('Past attendance for Sana Gul is already being corrected: this change was decided before. Pause the change if that is wrong.')
   })
 
+  it('names Past CNICs only for the same person when the change was already left as it is', async () => {
+    const kept = awaitingJob({ status: 'KEPT', status_text: 'Left as it is', decision: 'KEEP', finished_at: '2026-12-04T05:03:00Z', can: settled })
+    const { state } = stubApi({ all: [awaitingJob()], awaiting: [awaitingJob()] })
+    state.mutate = () => {
+      state.all = [kept]; state.awaiting = []
+      return response({ job: kept })
+    }
+    render(<SectionHarness />)
+    fireEvent.click(await screen.findByRole('button', { name: /Sana Gul/, expanded: false }))
+    fireEvent.click(screen.getByRole('button', { name: 'Same person: correct past attendance' }))
+    const toast = await screen.findByTestId('toast')
+    expect(toast.getAttribute('data-kind')).toBe('error')
+    expect(toast.textContent).toBe('Past attendance for Sana Gul was already left as it is. If it is the same person, open Past CNICs… from this person’s row in the Directory.')
+  })
+
   it('keeps a change opened from a card up to date after it is decided and its card is gone', async () => {
     useFakeClock()
     // Older than the first page of the list, so it is read by itself and shown first.
@@ -1745,7 +1762,7 @@ describe('CNIC changes: agreeing with what the dashboard sends', () => {
     const view = render(<CardsHarness />)
     await settle()
     const card = screen.getByRole('article', { name: 'Hamid Khan' })
-    expect(within(card).getByText(/^Past attendance was left as it is\./)).toBeTruthy()
+    expect(within(card).getByText(/^The old punches stay with the person before\./)).toBeTruthy()
     await settle(CNIC_CHANGE_FINISHED_VISIBLE_MS)
     expect(screen.queryByRole('article')).toBeNull()
     view.rerender(<CardsHarness revision={1} />)
@@ -1847,7 +1864,7 @@ describe('CNIC changes: agreeing with what the dashboard sends', () => {
     const cards = screen.getAllByRole('article')
     expect(cards).toHaveLength(1)
     expect(within(cards[0]).getByText('CNIC change finished')).toBeTruthy()
-    expect(within(cards[0]).getByText(/^Past attendance was left as it is\./)).toBeTruthy()
+    expect(within(cards[0]).getByText(/^The old punches stay with the person before\./)).toBeTruthy()
     expect(seen(cards[0])).toContain('35202-1234333-4')
     expect(seen(cards[0])).toContain('35202-1234555-6')
     expect(screen.queryByText('A newer CNIC change for this person replaced this one.')).toBeNull()
@@ -2075,7 +2092,7 @@ describe('CNIC changes: saying what the dashboard says about a change', () => {
   const ago = (ms: number) => new Date(Date.parse(NOW) - ms).toISOString()
   const none = { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 }
   const NOT_DECIDED = 'A newer CNIC change for this person replaced this one before it was decided. Its punches stay under the old CNIC. Use Past CNICs to correct them.'
-  const DIFFERENT_PERSON = 'A newer CNIC change says a different person now uses this ID, so this one stopped. 3 punches stay under the old CNIC. Oracle may already hold the new CNIC for some of them. They belong to the person who had this ID before. Do not use Past CNICs for them: it would move them to the person who has the ID now.'
+  const DIFFERENT_PERSON = 'A newer CNIC change says a different person now uses this ID, so this one stopped. 3 punches stay under the old CNIC. Oracle may already hold the new CNIC for some of them. They belong to the person who had this ID before. Do not use Past CNICs for them: it would move them to the person who has the ID now. Ask IT to correct them for the person who had this ID before, in the dashboard and in Oracle.'
 
   it('says in the open row what became of the punches of a replaced change', async () => {
     // Two changes on the machine in a row; the operator said "Same person" on the newer one.

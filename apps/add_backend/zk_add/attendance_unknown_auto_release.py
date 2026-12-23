@@ -78,7 +78,9 @@ from zk_add import attendance_direct_ords as direct
 from zk_add import attendance_force_release as force_release
 from zk_add import attendance_hold_reasons as hold_reasons
 from zk_add import attendance_safe_repair as safe_repair
-from zk_add.attendance_cnic_link import UNKNOWN_SYNCED_HELD_STATUSES, unknown_synced_cnic_expression
+from zk_add.attendance_cnic_link import (
+    UNKNOWN_SYNCED_HELD_STATUSES, held_synced_punches, unknown_synced_cnic_expression,
+)
 from zk_add.attendance_recovery import RecoveryError, _digest
 from zk_add.audit import append_audit
 from zk_add.crypto import decrypt_text, encrypt_text
@@ -106,7 +108,10 @@ SCAN_BUDGET = 5_000
 # Longest rest after a pass found nothing more to release (new punches are still read).
 SCAN_REST_SECONDS = 15 * 60
 # A count that failed this many times in a row waits 2**n count intervals (n capped).
-COUNT_BACKOFF_STEPS = 4
+COUNT_BACKOFF_STEPS = 2
+# Saved counts older than this many count intervals (at least 5 minutes) are old:
+# ``status`` says so and works out no speed from them.
+COUNT_OLD_INTERVALS = 5
 AUDIT_TARGET = "unknown_identity_auto_release"
 # The runs that save READY items, and the statuses in which each never acts on
 # them again: a Direct ORDS send completes only once no item is READY; a force
@@ -788,9 +793,7 @@ def refresh_counts(session, *, now=None, force: bool = False) -> bool:
     if session.get_bind().dialect.name == "postgresql":
         # Bounded like the dashboard's scans; SET LOCAL ends with the transaction.
         session.execute(text("SET LOCAL statement_timeout = '20s'"))
-    backlog = session.scalar(
-        select(func.count(AttendanceEvent.id)).where(unknown_synced_cnic_expression())
-    )
+    backlog = _count_backlog(session)
     cutoff = retry_cutoff(state, now)
     held_elsewhere, held_until = _count_held_elsewhere(session, now, cutoff)
     hour_ago = now - timedelta(hours=1)
@@ -804,9 +807,15 @@ def refresh_counts(session, *, now=None, force: bool = False) -> bool:
         by_status[status] = int(count)
         confirmed_last_hour += int(recent or 0)
     skipped, not_sent_in_backlog = _count_not_sent(session, cutoff)
+    if backlog is None:
+        # Only this figure is old now, with its own time; the others are saved below.
+        saved = {"count_failures": State.count_failures + 1, "last_error_code": "COUNT_BUSY", "last_error_at": now}
+    else:
+        saved = {"count_failures": 0, "backlog_count": backlog, "backlog_counted_at": now}
+        if state.last_error_code == "COUNT_BUSY":
+            saved.update(last_error_code=None, last_error_at=None)
     session.execute(update(State).where(State.id == 1).values(
-        backlog_count=int(backlog or 0), backlog_counted_at=now,
-        count_attempted_at=now, count_failures=0,
+        count_attempted_at=now, **saved,
         stats={
             "items_by_status": by_status,
             "confirmed_last_hour": confirmed_last_hour,
@@ -906,6 +915,22 @@ def _count_needs_review(session) -> int:
     return int(session.scalar(
         needs_review_checks(func.count(func.distinct(Item.attendance_event_id)))
     ) or 0)
+
+
+def _count_backlog(session) -> int | None:
+    """Every punch this releaser may still release; None when the database could not count it in time.
+
+    In a savepoint: a count that runs out of time loses only this figure.
+    """
+    try:
+        with session.begin_nested():
+            return int(session.scalar(
+                select(func.count()).select_from(held_synced_punches(AttendanceEvent.id))
+            ) or 0)
+    except OperationalError as exc:
+        if not database_busy(exc):
+            raise
+        return None
 
 
 def _count_held_elsewhere(session, now, cutoff):
@@ -1126,6 +1151,12 @@ def _skips(stats) -> tuple[list[dict], list[dict]]:
     return by_reason, by_group
 
 
+def _old(counted_at, now) -> bool:
+    """Whether a saved count is too old to be shown as the state of things now."""
+    interval = settings.unknown_identity_auto_release_count_interval_seconds
+    return counted_at is not None and _due(counted_at, now, max(300, COUNT_OLD_INTERVALS * interval))
+
+
 def _iso(value):
     return iso_utc(value) if value is not None else None
 
@@ -1151,7 +1182,17 @@ def status(session, *, now=None) -> dict:
     # Counts saved before 11 Dec 2026 have neither figure: the old ones stand in until the next count.
     not_sent = int(stats.get("not_sent_in_backlog", stats.get("skipped_recent") or 0) or 0)
     needs_review = int(stats.get("needs_review_open", by_status.get("NEEDS_REVIEW", 0)) or 0)
-    rate = round(confirmed_last_hour / 60, 2) if state is not None and state.stats_counted_at else None
+    progress_old = state is not None and _old(state.stats_counted_at, now)
+    backlog_old = state is not None and _old(state.backlog_counted_at, now)
+    error_code, error_at = (state.last_error_code, state.last_error_at) if state is not None else (None, None)
+    if error_code is None and (progress_old or backlog_old) and state.count_failures:
+        # The worker's next clean step clears the note of a failed count; it applies until a count succeeds.
+        error_code, error_at = "COUNT_BUSY", state.count_attempted_at
+    # "In the last hour" from an old count is not the last hour: no speed then, never 0/min.
+    rate = (
+        round(confirmed_last_hour / 60, 2)
+        if state is not None and state.stats_counted_at and not progress_old else None
+    )
     backlog = state.backlog_count if state is not None else None
     # Held punches another live approval holds READY are its to send, not this
     # releaser's; once a check counted there has expired they are its own again.
@@ -1193,6 +1234,7 @@ def status(session, *, now=None) -> dict:
         "backlog": {
             "count": backlog,
             "counted_at": _iso(state.backlog_counted_at) if state is not None else None,
+            "old": backlog_old,
             "remaining_estimate": remaining,
             "held_by_other_approval": None if backlog is None else held_elsewhere,
         },
@@ -1213,11 +1255,15 @@ def status(session, *, now=None) -> dict:
             "needs_review": needs_review,
             "checked_total": sum(int(value) for value in by_status.values()),
             "counted_at": _iso(state.stats_counted_at) if state is not None else None,
+            "old": progress_old,
             # Checks before this moment no longer count as tried ("check again", or a deploy).
             "retry_from": _iso(state.retry_from) if state is not None else None,
         },
         "rate_per_min": rate,
-        "eta_minutes": math.ceil(remaining / rate) if rate and remaining else (0 if remaining == 0 else None),
+        "eta_minutes": (
+            None if backlog_old else math.ceil(remaining / rate) if rate and remaining
+            else (0 if remaining == 0 else None)
+        ),
         "last_batch_at": _iso(state.last_batch_at) if state is not None else None,
         "last_batch_size": state.last_batch_size if state is not None else 0,
         "last_batch_job_id": state.last_batch_job_id if state is not None else None,
@@ -1227,7 +1273,7 @@ def status(session, *, now=None) -> dict:
         "min_interval_seconds": settings.unknown_identity_auto_release_min_interval_seconds,
         "in_flight_limit": limit,
         "backpressure": ready + waiting >= limit,
-        "last_error_code": state.last_error_code if state is not None else None,
-        "last_error_at": _iso(state.last_error_at) if state is not None else None,
+        "last_error_code": error_code,
+        "last_error_at": _iso(error_at),
         "server_time": iso_utc(now),
     }

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { ApiError } from '../api'
 import { dateTime, Dialog, idempotency } from '../App'
 import { Icon } from '../Icon'
-import { formatCnic } from '../lib/cnic'
+import { cnicDigitsOf, formatCnic } from '../lib/cnic'
 import {
   decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, isMovingCnicChange,
   isUnfinishedCnicChange, listCnicChanges, listPastCnics, oracleNotReadyWords, pauseCnicChange, resumeCnicChange,
@@ -27,6 +27,8 @@ export const CNIC_CHANGE_POLL_MS = 3_000
 export const CNIC_CHANGE_WAITING_POLL_MS = 30_000
 /** A change that just finished stays on screen this long unless it is dismissed. */
 export const CNIC_CHANGE_FINISHED_VISIBLE_MS = 60_000
+/** ... and then until the mouse, a finger and the keyboard have rested this long. */
+export const CNIC_CHANGE_FINISHED_QUIET_MS = 5_000
 /** At most this many changes get a card above the directory; the rest are one click away in the section. */
 export const CNIC_CHANGE_MAX_CARDS = 3
 // More changes than this waiting for a decision share one card.
@@ -62,6 +64,9 @@ const createdTime = (job: CnicChangeJob) => Date.parse(job.created_at || '') || 
 const awaitsDecision = (job: CnicChangeJob) => job.status === 'AWAITING_DECISION'
 /** The punches of this change were gone through: only then is it "100% corrected". */
 const wasCorrected = (job: CnicChangeJob) => job.status === 'COMPLETED' || job.status === 'COMPLETED_WITH_ATTENTION'
+/** The punches are corrected, but HR still has to add the new CNIC or to correct days. */
+const hrHasWork = (job: CnicChangeJob) => wasCorrected(job)
+  && (job.oracle.new_cnic_in_hr === false || (job.oracle.old_cnic_in_hr === true && job.oracle.old_employee_days > 0))
 /** The change reached its end within the last minute (by its own finish time). */
 const finishedJustNow = (job: CnicChangeJob, now: number) => {
   const at = Date.parse(job.finished_at || '')
@@ -203,6 +208,12 @@ export function useCnicChanges(connectorId: string, revision: number) {
     const read = await Promise.all(gone.slice(0, 3).map((job) =>
       fetchCnicChange(job.job_id).then((detail) => detail.job).catch(() => null)))
     if (connectorRef.current !== connector) return
+    // Now the finished card takes the place of the card that was kept (see load).
+    // A list read just before a change was started or tried again does not have it yet:
+    // that change has not ended, and its card stays.
+    const ended = new Set(gone.map((job) => job.job_id))
+    read.forEach((job) => { if (job && isUnfinishedCnicChange(job)) ended.delete(job.job_id) })
+    setActive((rows) => rows.filter((row) => !ended.has(row.job_id)))
     const done = [...read, fresh]
       .filter((job): job is CnicChangeJob => Boolean(job) && !isUnfinishedCnicChange(job as CnicChangeJob))
     // There is one card: the others are not brought up later in its place.
@@ -254,7 +265,6 @@ export function useCnicChanges(connectorId: string, revision: number) {
       const before = cardsRef.current
       const nextActive = activeList.rows.filter(isUnfinishedCnicChange)
       const nextAwaiting = awaitingList ? awaitingList.rows.filter(awaitsDecision) : null
-      setActive(nextActive)
       setActiveMore(activeList.more)
       if (awaitingList && nextAwaiting) setAwaiting({ rows: nextAwaiting, more: Boolean(awaitingList.next_cursor) })
       if (attentionList) setAttention({ ids: attentionList.rows.map((job) => job.job_id), more: Boolean(attentionList.next_cursor) })
@@ -264,7 +274,13 @@ export function useCnicChanges(connectorId: string, revision: number) {
       // Without a fresh "awaiting" answer, a change that waits for a decision is still here.
       ;(nextAwaiting || before.filter(awaitsDecision)).forEach((job) => statusNow.set(job.job_id, job.status))
       nextActive.forEach((job) => statusNow.set(job.job_id, job.status))
-      const gone = before.filter((job) => !statusNow.has(job.job_id))
+      // A finished change can be tried again, also in another window. Then it is at
+      // work again: the old "finished" card goes, and its next end gets a new one.
+      nextActive.forEach((job) => announced.current.delete(job.job_id))
+      setFinished((current) => (current && nextActive.some((job) => job.job_id === current.job_id) ? null : current))
+      const gone = before.filter((job) => !statusNow.has(job.job_id) && !announced.current.has(job.job_id))
+      // What just ended keeps its card until showFinished has read how it ended.
+      setActive(gone.length ? [...nextActive, ...gone] : nextActive)
       const moved = nextActive.some((job) => {
         const old = before.find((row) => row.job_id === job.job_id)
         return !old || old.status !== job.status || old.counts.attention !== job.counts.attention
@@ -294,7 +310,7 @@ export function useCnicChanges(connectorId: string, revision: number) {
         fresh = found[0] || null
         newest.current = { ids: new Set(recentList.rows.map((job) => job.job_id)), at: now }
       }
-      if (gone.length) void showFinished(gone, connector, fresh)
+      if (gone.length) await showFinished(gone, connector, fresh)
       else if (fresh) announce(fresh)
     } catch {
       if (connectorRef.current !== connector) return
@@ -358,7 +374,8 @@ export function useCnicChanges(connectorId: string, revision: number) {
 
   useEffect(() => {
     if (!connectorId || hidden) return
-    const wait = cnicChangePollDelay(cards)
+    // After a failed read there is always a next one, also when no change is moving.
+    const wait = cnicChangePollDelay(cards) ?? (failures ? CNIC_CHANGE_POLL_MS : null)
     if (wait === null) return
     // A failed read is tried again a little later each time, up to 15 s.
     const delay = failures ? Math.max(wait, Math.min(15_000, CNIC_CHANGE_POLL_MS * 2 ** Math.min(failures, 3))) : wait
@@ -367,11 +384,28 @@ export function useCnicChanges(connectorId: string, revision: number) {
   }, [cards, connectorId, failures, hidden, runner, settled])
 
   const finishedId = finished?.job_id
+  // A card that says what HR still has to do stays until it is closed.
+  const finishedStays = Boolean(finished && hrHasWork(finished))
   useEffect(() => {
-    if (!finishedId) return
-    const timer = window.setTimeout(() => setFinished(null), CNIC_CHANGE_FINISHED_VISIBLE_MS)
-    return () => window.clearTimeout(timer)
-  }, [finishedId])
+    if (!finishedId || finishedStays) return
+    // Everything below the card moves up when it leaves. So it waits while the
+    // page is in use: a press must never land on something else.
+    let used = 0
+    const use = () => { used = Date.now() }
+    const signs = ['pointermove', 'pointerdown', 'wheel', 'scroll', 'keydown']
+    signs.forEach((sign) => window.addEventListener(sign, use, { capture: true, passive: true }))
+    let timer = 0
+    const leave = () => {
+      const wait = used + CNIC_CHANGE_FINISHED_QUIET_MS - Date.now()
+      if (wait > 0) timer = window.setTimeout(leave, wait)
+      else setFinished(null)
+    }
+    timer = window.setTimeout(leave, CNIC_CHANGE_FINISHED_VISIBLE_MS)
+    return () => {
+      window.clearTimeout(timer)
+      signs.forEach((sign) => window.removeEventListener(sign, use, { capture: true }))
+    }
+  }, [finishedId, finishedStays])
 
   /** Takes a job the server just answered with: it shows at once, before the next read. */
   const adopt = useCallback((job: CnicChangeJob) => {
@@ -382,6 +416,7 @@ export function useCnicChanges(connectorId: string, revision: number) {
         return rows === current.rows ? current : { ...current, rows }
       })
       setFinished((current) => (current?.job_id === job.job_id ? null : current))
+      announced.current.delete(job.job_id)
     } else {
       setActive((rows) => withoutJob(rows, job.job_id))
       setAwaiting((current) => {
@@ -603,6 +638,24 @@ function ActionFailure({ job, changes }: { job: CnicChangeJob; changes: CnicChan
   return <p className="message pattern-blocked cnic-change-failure" role="alert"><Icon name="alert" /><span>{changes.failure.text}</span></p>
 }
 
+/** What HR still has to do. HR is asked while the change runs, so a finished change names the day of the answer. */
+function HrNotes({ job }: { job: CnicChangeJob }) {
+  const note = hrNote(job)
+  return (
+    <>
+      {note && <div className="message pattern-waiting cnic-change-note" role="note"><Icon name="alert" /><span>{note}</span></div>}
+      {job.oracle.new_cnic_in_hr === false && (
+        <div className="message pattern-waiting cnic-change-note" role="note">
+          <Icon name="alert" />
+          <span>{job.finished_at && !isUnfinishedCnicChange(job)
+            ? `On ${formatDay(job.finished_at)} HR did not have the new CNIC. The corrected punches wait in Oracle until HR adds it.`
+            : 'HR does not have the new CNIC yet. The corrected punches wait in Oracle until HR adds this CNIC.'}</span>
+        </div>
+      )}
+    </>
+  )
+}
+
 function CnicChangeCard({
   job,
   changes,
@@ -657,6 +710,7 @@ function CnicChangeCard({
         </p>
         {parts.length > 0 && <ul className="cnic-change-counts">{parts.map((part) => <li key={part}>{part}</li>)}</ul>}
         {!done && <WaitingReason job={job} changes={changes} run={run} />}
+        {hrHasWork(job) && <HrNotes job={job} />}
         <ActionFailure job={job} changes={changes} />
         {/* Read out when the status changes, not on every count. */}
         <p className="sr-only" role="status" aria-live="polite">{`${name}: ${headline}`}</p>
@@ -786,6 +840,52 @@ function FromDateField({ id, value, onChange }: { id: string; value: string; onC
   )
 }
 
+/** The first and the last day of a group of punches. */
+const punchDays = (group: PastCnicGroup) => {
+  const first = formatDay(group.first_at)
+  const last = formatDay(group.last_at)
+  return first && last && first !== last ? `${first} to ${last}` : first || last || 'Dates not known'
+}
+
+/** What the decision is about: how many punches are saved under the old CNIC, from when to when, and the name on them. */
+function OldCnicPunches({ job }: { job: CnicChangeJob }) {
+  const { connector_id: connectorId, old_cnic_masked: oldCnic } = job
+  const { user_key: userKey, display_name: name } = job.user
+  const [found, setFound] = useState<PastCnicGroup | 'counting' | 'none' | 'failed'>(connectorId && userKey ? 'counting' : 'failed')
+  useEffect(() => {
+    if (!connectorId || !userKey) return
+    const controller = new AbortController()
+    listPastCnics(connectorId, userKey, controller.signal)
+      .then(({ rows }) => {
+        if (controller.signal.aborted) return
+        // A CNIC that could not be read comes with stars: then "none" would not be certain.
+        const readable = [oldCnic, ...rows.map((row) => row.cnic_masked)].every((cnic) => cnicDigitsOf(cnic).length === 13)
+        setFound(rows.find((row) => row.cnic_masked === oldCnic) || (readable ? 'none' : 'failed'))
+      })
+      .catch(() => { if (!controller.signal.aborted) setFound('failed') })
+    return () => controller.abort()
+  }, [connectorId, oldCnic, userKey])
+  const group = typeof found === 'object' ? found : null
+  const these = group?.count === 1 ? 'this punch' : 'these punches'
+  return (
+    <p className="cnic-change-decision-count" aria-live="polite">
+      {found === 'counting' && 'Counting the punches saved under the old CNIC…'}
+      {found === 'failed' && 'The punches saved under the old CNIC could not be counted just now.'}
+      {found === 'none' && 'No punches are saved under the old CNIC.'}
+      {group && <>
+        <strong>{punchCount(group.count)}</strong> {group.count === 1 ? 'is' : 'are'} saved under the old CNIC, <span>{punchDays(group)}</span>.{' '}
+        {group.other_name
+          ? <>These punches carry more than one name: <strong>{group.other_name}</strong> and <strong>{group.display_name}</strong>.</>
+          : !group.display_name
+            ? `No name on ${these}.`
+            : !name || group.display_name === name
+              ? `Name on ${these}: ${group.display_name}.`
+              : <>The name on {these} is <strong>{group.display_name}</strong>, not {name}.</>}
+      </>}
+    </p>
+  )
+}
+
 function CnicChangeRow({
   job,
   open,
@@ -853,6 +953,12 @@ function CnicChangeRow({
 
   const decide = async (action: PastAttendanceChoice) => {
     if (working) return
+    // A date typed without its year reads as empty, and empty means every punch: let the browser point at it.
+    const startDate = document.getElementById(`cnic-change-from-${job.job_id}`) as HTMLInputElement | null
+    if (action === 'UPDATE' && startDate && !startDate.validity.valid) {
+      startDate.reportValidity()
+      return
+    }
     mark()
     const asked = action === 'UPDATE' ? fromDate || null : null
     const result = await changes.decide(job, action, asked)
@@ -865,7 +971,7 @@ function CnicChangeRow({
       return
     }
     if (action === 'UPDATE' && decided === 'KEEP') {
-      toast.error(`Past attendance for ${name} was already left as it is. To correct it, open Past CNICs… from this person’s row in the Directory.`)
+      toast.error(`Past attendance for ${name} was already left as it is. If it is the same person, open Past CNICs… from this person’s row in the Directory.`)
       return
     }
     const warning = action === 'UPDATE' ? startDateWarning(result.job, asked) : ''
@@ -874,15 +980,14 @@ function CnicChangeRow({
       return
     }
     toast.notice(action === 'UPDATE'
-      ? `Past attendance for ${name} will be corrected. Progress shows in this row and at the top of the Users page.`
-      : `Past attendance for ${name} is left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.`)
+      ? `Past attendance for ${name} will be corrected. Progress shows at the top of this page.`
+      : `Past attendance for ${name} is left as it is. The old punches stay with the person who had this ID before.`)
   }
 
   const who = job.source === 'TERMINAL' ? '' : job.created_by || ''
   // The badge and the colour say what the status line says: "Waiting for Oracle" while the change waits.
   const shown = shownStatus(job)
   const tone = statusTone(shown)
-  const note = hrNote(job)
   const stats: Array<[string, number]> = [
     ['Punches', job.counts.total],
     ['Changed in Oracle', job.counts.updated],
@@ -930,6 +1035,7 @@ function CnicChangeRow({
                 {/* The dashboard's own words where it sent them: they also say when "Same person"
                     finishes an earlier correction, or that an earlier one is not part of this decision. */}
                 <p>{job.detail_text || `The CNIC of ${name} was changed on the machine.`} Past attendance stays as it is until you decide.</p>
+                {job.user.user_key && <OldCnicPunches job={job} />}
               </div>
               <FromDateField id={`cnic-change-from-${job.job_id}`} value={fromDate} onChange={setFromDate} />
               <div className="cnic-change-decision-actions">
@@ -967,13 +1073,7 @@ function CnicChangeRow({
           {unfinished && <WaitingReason job={job} changes={changes} run={run} />}
           <ActionFailure job={job} changes={changes} />
 
-          {note && <div className="message pattern-waiting cnic-change-note" role="note"><Icon name="alert" /><span>{note}</span></div>}
-          {job.oracle.new_cnic_in_hr === false && (
-            <div className="message pattern-waiting cnic-change-note" role="note">
-              <Icon name="alert" />
-              <span>HR does not have the new CNIC yet. The corrected punches wait in Oracle until HR adds this CNIC.</span>
-            </div>
-          )}
+          <HrNotes job={job} />
 
           {attention > 0 && (
             <div className="cnic-change-attention">
@@ -1211,6 +1311,18 @@ export function CnicChangesSection({
     setTarget(null)
   }, [shown, target])
 
+  // An answered change can leave the list with the keyboard on it. The row that
+  // took its place gets the keyboard, or the heading when the list is empty.
+  const heading = useRef<HTMLHeadingElement>(null)
+  const focusedRow = useRef(-1)
+  useEffect(() => {
+    const at = focusedRow.current
+    if (at < 0 || (document.activeElement && document.activeElement !== document.body)) return
+    focusedRow.current = -1
+    const heads = document.querySelectorAll<HTMLElement>('.cnic-change-list .cnic-change-row-head')
+    ;(heads[Math.min(at, heads.length - 1)] || heading.current)?.focus({ preventScroll: true })
+  }, [shown])
+
   // The dashboard's own reason when it gave one; "switched off" when that is why.
   const oracleWords = oracleNotReadyWords(changes.summary)
 
@@ -1228,7 +1340,7 @@ export function CnicChangesSection({
     <section className="panel cnic-change-section">
       <header className="panel-header">
         <div>
-          <h2>CNIC changes</h2>
+          <h2 ref={heading} tabIndex={-1}>CNIC changes</h2>
           <p>When a person’s CNIC is changed, the punches saved under the old CNIC are corrected in the dashboard and in Oracle.</p>
         </div>
         <button className="button secondary" type="button" onClick={() => void changes.refresh()}><Icon name="refresh" /> Refresh</button>
@@ -1257,7 +1369,11 @@ export function CnicChangesSection({
         </div>
       )}
       {shown.length > 0 && (
-        <ul className="cnic-change-list">
+        <ul
+          className="cnic-change-list"
+          onFocus={(event) => { focusedRow.current = [...event.currentTarget.children].findIndex((row) => row.contains(event.target)) }}
+          onBlur={() => { focusedRow.current = -1 }}
+        >
           {shown.map((job) => (
             <CnicChangeRow key={job.job_id} job={job} open={expanded.has(job.job_id)} onToggle={() => toggle(job.job_id)} changes={changes} toast={toast} />
           ))}
@@ -1365,12 +1481,6 @@ export function PastCnicsDialog({
     setBusy(false)
   }
 
-  const range = (group: PastCnicGroup) => {
-    const first = formatDay(group.first_at)
-    const last = formatDay(group.last_at)
-    return first && last && first !== last ? `${first} to ${last}` : first || last || 'Dates not known'
-  }
-
   // With a start date the number of punches is not known here, so the date is named instead.
   const fromDay = formatCalendarDay(fromDate)
   const what = !chosen ? '' : fromDay ? `punches from ${fromDay}` : punchCount(chosen.count)
@@ -1416,8 +1526,8 @@ export function PastCnicsDialog({
                   <div>
                     <Cnic value={group.cnic_masked} spoken="CNIC" unknown="CNIC not known" />
                     <strong>{punchCount(group.count)}</strong>
-                    <small>{range(group)}</small>
-                    <small>{group.display_name ? `Name on these punches: ${group.display_name}` : 'No name on these punches'}</small>
+                    <small>{punchDays(group)}</small>
+                    <small>{group.other_name ? `More than one name on these punches: ${group.other_name} and ${group.display_name}` : group.display_name ? `Name on these punches: ${group.display_name}` : 'No name on these punches'}</small>
                   </div>
                   <button
                     ref={(node) => {
@@ -1457,10 +1567,12 @@ export function PastCnicsDialog({
               </ul>
             </div>
           </div>
-          {chosen.display_name && chosen.display_name !== user.display_name && (
+          {(chosen.other_name || (chosen.display_name && chosen.display_name !== user.display_name)) && (
             <div className="message pattern-waiting" role="note">
               <Icon name="alert" />
-              <span>The name on {chosen.count === 1 ? 'this punch' : 'these punches'} is <strong>{chosen.display_name}</strong>, not {user.display_name}. Go on only if it is the same person.</span>
+              <span>{chosen.other_name
+                ? <>These punches carry more than one name: <strong>{chosen.other_name}</strong> and <strong>{chosen.display_name}</strong>. Go on only if it is the same person, or pick a start date below.</>
+                : <>The name on {chosen.count === 1 ? 'this punch' : 'these punches'} is <strong>{chosen.display_name}</strong>, not {user.display_name}. Go on only if it is the same person.</>}</span>
             </div>
           )}
           <FromDateField id="past-cnics-from" value={fromDate} onChange={changeDate} />

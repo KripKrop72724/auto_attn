@@ -81,7 +81,7 @@ def _audit(session: Session, actor: str, action: str, campaign: FirmwareCampaign
 
 
 def _complete(session: Session, campaign: FirmwareCampaign) -> bool:
-    """Lock the deployments (record_progress order), then complete when all SUCCEEDED."""
+    """Lock the deployments (record_progress order), then complete when every device's newest row SUCCEEDED."""
     session.scalars(select(FirmwareDeployment.id).where(FirmwareDeployment.campaign_id == campaign.id)
                     .order_by(FirmwareDeployment.id).with_for_update()).all()
     session.flush()
@@ -147,6 +147,8 @@ def _create_zone(session: Session, *, release_public_id: str, zone_id: str, acto
     preview = preview_campaign_scope(session, release_public_id=release_public_id, zone_id=zone_id)
     if not preview["counts"]["eligible"]:
         reasons = sorted({row["reason"] for row in preview["excluded"]})
+        if reasons == ["ALREADY_ON_THIS_VERSION"]:
+            raise ValueError(f"Nothing to update: this zone already runs {preview['release']['version']}.")
         raise ValueError("No device in this zone is eligible for this release"
                          + (f" ({', '.join(reasons)})." if reasons else "."))
     warnings = preview["stability_warnings"]
@@ -310,7 +312,7 @@ def _delete(session: Session, campaign_ids: set[int]) -> int:
 def clear_history(session: Session, *, actor: str, now=None) -> dict[str, Any]:
     """The owner's "cancel and remove all old firmware attempts", in one call.
 
-    1. Each live campaign: every deployment SUCCEEDED -> COMPLETED. A device
+    1. Each live campaign: every device's newest deployment SUCCEEDED -> COMPLETED. A device
        mid-install (VERIFYING..RECONCILING) updated in the last 6 hours keeps
        its campaign running (cancelling would end the heartbeat's rollback
        watch). Anything else is cancelled through control_campaign.
@@ -328,7 +330,8 @@ def clear_history(session: Session, *, actor: str, now=None) -> dict[str, Any]:
         deployments = list(session.scalars(select(FirmwareDeployment).where(
             FirmwareDeployment.campaign_id == campaign.id).order_by(FirmwareDeployment.id)
             .execution_options(populate_existing=True)))
-        if deployments and all(row.status == "SUCCEEDED" for row in deployments):
+        newest = {row.connector_id: row.status for row in deployments}  # a retry is a later row of the same device
+        if newest and all(status == "SUCCEEDED" for status in newest.values()):
             try:
                 with session.begin_nested():
                     done = _complete(session, campaign)

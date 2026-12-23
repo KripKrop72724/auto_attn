@@ -1,4 +1,9 @@
-FROM python:3.12-slim AS runtime
+# Pinned to the image the production server last built with (23 Dec 2026), so
+# its build cache covers the package install below, as for Node in
+# apps/add_frontend/Dockerfile. When the tag moves upstream (it did on 23 Dec),
+# the server must download every package again, after its hour-long backup.
+# Move this digest only together with a deploy that is known to reach PyPI.
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

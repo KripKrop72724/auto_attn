@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import groupsFixture from './deliveryGroups.fixture.json'
 import { findPlainWordProblems } from '../../words/glossary'
 import {
-  arrivalWords, checkinKind, clockWords, cnicLabel, cnicOnMachine, explainReleaseLock, GROUP_CHIP, GROUP_ORDER, HR_TODO_NO_TICK, knownDeliveryCodes, nameFromMachine,
+  arrivalWords, checkinKind, clockWords, cnicLabel, cnicOnMachine, explainReleaseLock, GROUP_CHIP, GROUP_ORDER, HR_TODO_NO_TICK, hrGroupTodo, knownDeliveryCodes, nameFromMachine,
   NAME_FROM_MACHINE, neverSentSentence, NOTES, personName, PHONE_STATUS_WORDS, plainError, plainReason, rowCnic, rowGroup, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS,
   SKIP_WORDS, skipGroup, skipWords, statusNote, WHY_FILTERS, whyFilterLabel,
 } from './attendanceWords'
@@ -128,10 +128,12 @@ describe('attendance words', () => {
     }
     expect(SKIP_GROUP_WORDS.DECIDE.todo).toMatch(/select all and send/)
     expect(SKIP_GROUP_WORDS.HR.todo).toMatch(/^Ask HR who checked in\./)
-    // True whether the server offers the HR tick or not: tick where a check-in can be chosen, else IT gets the answer.
+    // Where the server offers the HR tick: tick where a check-in can be chosen, else IT gets the answer.
     expect(SKIP_GROUP_WORDS.HR.todo).toMatch(/where a check-in can be chosen, tick that HR confirmed it and send it by hand; where it can't, give HR's answer to IT\./)
-    // An older server has no tick at all, so nothing tells the admin to tick or send.
-    expect(HR_TODO_NO_TICK).toMatch(/^Ask HR who checked in and give HR's answer to IT\./)
+    expect(hrGroupTodo(true)).toBe(SKIP_GROUP_WORDS.HR.todo)
+    // The tick switched off, or an older server without it: it says plainly they can't be sent, and nothing tells the admin to tick or send.
+    expect(hrGroupTodo(false)).toBe(HR_TODO_NO_TICK)
+    expect(HR_TODO_NO_TICK).toBe("These check-ins can't be sent from the dashboard. Ask HR who checked in and give HR's answer to IT.")
     expect(HR_TODO_NO_TICK).not.toMatch(/tick|send them|send it/)
     plain(HR_TODO_NO_TICK)
     expect(SKIP_GROUP_WORDS.FIX.todo).toMatch(/People page/)

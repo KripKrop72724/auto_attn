@@ -142,7 +142,7 @@ def test_each_open_row_carries_the_same_close_rule_as_the_resolve_action(db):
     rows = {row["id"]: row for row in client.get("/api/v1/alerts").json()["rows"]}
     assert rows[workflow.id]["operator"] == {
         "resolvable": False, "refusal_code": "ALERT_WORKFLOW_OWNED",
-        "refusal": "Its own review workflow resolves this alert."}
+        "refusal": "Closes by itself when it is over. If it stays, tell IT."}
     assert rows[latched.id]["operator"]["refusal_code"] == "ALERT_CONDITION_CURRENT"
     assert "operator" not in rows[fixed.id]
     for alert in (workflow, latched):
@@ -181,7 +181,7 @@ def test_rows_carry_plain_words_type_and_attendance_flag(db):
     client, _headers = admin_client(db)
     rows = {row["code"]: row for row in client.get("/api/v1/alerts").json()["rows"]}
     drift = rows["ZKT_CLOCK_DRIFT"]
-    assert drift["plain_title"] == "Machine clock is 7 min slow"
+    assert drift["plain_title"] == "Machine clock is 7 minutes slow"
     assert drift["type"] == "machine" and drift["affects_attendance"] is True
     assert drift["message"] == "ZKT_CLOCK_DRIFT"  # the stored message is unchanged
     unknown = rows["SOMETHING_NEW"]

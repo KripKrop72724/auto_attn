@@ -596,12 +596,14 @@
         "COMPLETED_WITH_CORRECTIONS",
         "COMPLETED_WITH_IDENTITY_HOLDS",
         "COMPLETED_WITH_REVIEW",
+        "INVALIDATED",
         "PAUSED",
         "RECOVERING",
         "REVIEW_REQUIRED",
         "VERIFYING_ORACLE",
         "VERIFYING_SOURCE_CHANGE",
         "WAITING_FOR_DEVICE",
+        "WAITING_FOR_ITS_TURN",
         "WAITING_FOR_ORACLE_CAPACITY"
       ],
       "firmware": []

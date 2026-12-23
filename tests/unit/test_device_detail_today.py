@@ -81,6 +81,7 @@ def test_today_is_shared_for_15_seconds(db, monkeypatch):
 def test_device_detail_carries_today_and_the_public_status(db):
     connector = connector_fixture(db)
     connector.display_name = connector.zone_id = "ZONE-MULTAN-02"
+    connector.last_seen_at = utc_now()
     db.commit()
     _make_recovery_event(db, connector, event_number=1, ords_status="ACKED", device_event_time=utc_now())
     db.commit()

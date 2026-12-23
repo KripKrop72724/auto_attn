@@ -3,7 +3,7 @@ import { api, ApiError } from '../api'
 import { Dialog, idempotency } from '../App'
 import { Icon } from '../Icon'
 import { TechnicalDetails } from '../ui'
-import { checkins, HR_TODO_NO_TICK, longTime, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS, skipGroup, skipWords, type SkipGroup, type WhyFilter } from './attendance/attendanceWords'
+import { checkins, hrGroupTodo, longTime, rowTime, SKIP_GROUP_ORDER, SKIP_GROUP_WORDS, skipGroup, skipWords, type SkipGroup, type WhyFilter } from './attendance/attendanceWords'
 import { explainOperatorError, OperatorFailureMessage, type OperatorFailure } from './AlertResolveDialog'
 import {
   AUTO_RELEASE_PATH,
@@ -267,7 +267,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowSkipped }: 
             const why = entry.group.toLowerCase() as Exclude<WhyFilter, ''>
             return <li key={entry.group}>
               <p><strong>{entry.count.toLocaleString()}</strong> · <strong>{words.title}</strong></p>
-              <p>{words.why} {entry.group === 'HR' && !progress.retry_supported ? HR_TODO_NO_TICK : words.todo}</p>
+              <p>{words.why} {entry.group === 'HR' ? hrGroupTodo(status.hr_release) : words.todo}</p>
               {entry.items.length > 0 && <small>{entry.items.map((item) => `${item.count.toLocaleString()} ${skipWords(item.code)}`).join(' · ')}</small>}
               {show && entry.group !== 'WAIT' && entry.group !== 'DONE' && <button type="button" className="text-button" aria-label={`Show these check-ins: ${words.title}`} onClick={() => show(why)}>Show these check-ins</button>}
             </li>

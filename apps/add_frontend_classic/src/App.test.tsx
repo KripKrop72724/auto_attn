@@ -535,7 +535,7 @@ describe('State Life ADD interface', () => {
     expect(screen.getByText(/secure auto-onboarding enabled/i)).toBeTruthy()
     expect(screen.getByText('ORDS delivery queue')).toBeTruthy()
     expect(await screen.findByText('12')).toBeTruthy()
-    expect(await screen.findByText(/3 retrying · 2 identity blocked · 1 quarantined/i)).toBeTruthy()
+    expect(await screen.findByText(/12 waiting, 3 retrying · 2 identity blocked · 1 quarantined/i)).toBeTruthy()
   })
 
   it('shows the unknown-identity automatic release on Fleet and opens it on Attendance', async () => {
@@ -659,7 +659,7 @@ describe('State Life ADD interface', () => {
 
     expect(await screen.findByText('3 of 4 online (1 with warnings)')).toBeTruthy()
     expect(screen.getByText('75%')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Operations queue: 2. 1 device degraded or offline · 1 terminal link down' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Operations queue: 2. alerts · 1 device degraded or offline · 1 more link down' })).toBeTruthy()
     expect(screen.getByLabelText('2 alerts need action')).toBeTruthy()
 
     const filter = screen.getByRole('combobox', { name: 'Filter by state' }) as HTMLSelectElement
@@ -776,7 +776,7 @@ describe('State Life ADD interface', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: /save verified hr evidence/i }))
 
-    expect(await screen.findByText(/Identity evidence saved. Held attendance still requires manual approval/i)).toBeTruthy()
+    expect(await screen.findByText(/HR details saved/i)).toBeTruthy()
     const resolutionCall = fetchMock.mock.calls.find(([input, init]) =>
       String(input).includes('/historical-identities/resolve') &&
       (init as RequestInit | undefined)?.method === 'POST',
@@ -823,7 +823,7 @@ describe('State Life ADD interface', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: /save verified hr evidence/i }))
 
-    expect(await screen.findByText(/Identity evidence saved. Held attendance still requires manual approval/i)).toBeTruthy()
+    expect(await screen.findByText(/HR details saved/i)).toBeTruthy()
     const resolutionCall = fetchMock.mock.calls.find(([input, init]) =>
       String(input).includes('/historical-identities/resolve-event-group') &&
       (init as RequestInit | undefined)?.method === 'POST',
@@ -901,7 +901,7 @@ describe('State Life ADD interface', () => {
       screen.getByRole('button', { name: /verify and save identity evidence/i }),
     )
 
-    expect(await screen.findByText(/Identity evidence saved. Held attendance still requires manual approval/i)).toBeTruthy()
+    expect(await screen.findByText(/These punches now wait for your approval/i)).toBeTruthy()
     const resolutionCall = fetchMock.mock.calls.find(([input, init]) =>
       String(input).includes('/historical-identities/resolve-current-identity') &&
       (init as RequestInit | undefined)?.method === 'POST',
@@ -932,13 +932,13 @@ describe('State Life ADD interface', () => {
     expect(container.querySelector('[data-pattern="waiting"]')).toBeTruthy()
     expect(screen.getByText('Waiting for ZKT')).toBeTruthy()
     const badge = screen.getByLabelText('Status: WAITING FOR ZKT')
-    expect(badge.getAttribute('title')).toBe('WAITING FOR ZKT')
+    expect(badge.getAttribute('title')).toBe('Waiting for ZKT')
   })
 
   it('keeps the full accessible status when a long pill label must be visually truncated', () => {
     render(<StatusBadge state="SOURCE_RECOVERY_EPOCH_ACTIVATED" />)
     const badge = screen.getByLabelText('Status: SOURCE RECOVERY EPOCH ACTIVATED')
-    expect(badge.getAttribute('title')).toBe('SOURCE RECOVERY EPOCH ACTIVATED')
+    expect(badge.getAttribute('title')).toBe('Source recovery epoch activated')
     expect(badge.textContent).toContain('Source recovery epoch activated')
   })
 
@@ -1065,7 +1065,7 @@ describe('State Life ADD interface', () => {
       />,
     )
     expect(screen.getByRole('heading', { name: 'Unknown' })).toBeTruthy()
-    expect(screen.getByText(/durably tracked/i)).toBeTruthy()
+    expect(screen.getByText(/ADD has saved this request/i)).toBeTruthy()
   })
 
   it('renders only allowlisted alert diagnostics', async () => {
@@ -1153,7 +1153,7 @@ describe('State Life ADD interface', () => {
       />,
     )
     expect(screen.getByRole('heading', { name: 'Waiting for ZKT' })).toBeTruthy()
-    expect(screen.getByText(/durably tracked/i)).toBeTruthy()
+    expect(screen.getByText(/ADD has saved this request/i)).toBeTruthy()
     expect(container.querySelector('.pattern-waiting')).toBeTruthy()
     expect(screen.getByRole('button', { name: /cancel before execution/i })).toBeTruthy()
   })
@@ -1230,8 +1230,8 @@ class CapturingEventSource {
 }
 
 describe('realtime refresh budget', () => {
-  const calls = (fetchMock: ReturnType<typeof fetchStub>, pathname: string) =>
-    fetchMock.mock.calls.filter(([input]) => new URL(String(input), 'https://add.test').pathname === pathname).length
+  const calls = (fetchMock: ReturnType<typeof fetchStub>, path: string) =>
+    fetchMock.mock.calls.filter(([input]) => String(input) === path).length
 
   beforeEach(() => {
     // A request still in flight from an earlier test must not satisfy this one.
@@ -1340,6 +1340,6 @@ describe('overview metrics time', () => {
     expect(metricsTime(base)).toBeNull()
     expect(metricsTime({ ...base, metrics_computed_at: 'not-a-date' } as Overview)).toBeNull()
     expect(metricsTime({ ...base, metrics_computed_at: '2026-11-04T09:15:42Z' } as Overview))
-      .toBe(new Date('2026-11-04T09:15:42Z').toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+      .toBe(new Date('2026-11-04T09:15:42Z').toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour: 'numeric', minute: '2-digit', second: '2-digit' }))
   })
 })

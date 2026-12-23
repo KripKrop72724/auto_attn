@@ -424,6 +424,10 @@ def test_offline_alerts_follow_a_role_swap_while_both_boards_are_silent(db, swee
     replaced = db.scalar(select(DeviceAlert).where(DeviceAlert.connector_id == backup.id,
                                                    DeviceAlert.code == "BACKUP_OFFLINE"))
     assert replaced.state == "RESOLVED"
+    assert replaced.details["resolution"]["reason"] == "ROLE_CHANGED"
+    current = db.scalar(select(DeviceAlert).where(DeviceAlert.connector_id == backup.id,
+                                                  DeviceAlert.code == "ESP_OFFLINE", DeviceAlert.state == "OPEN"))
+    assert "resolution" not in (current.details or {})
 
 
 def test_standalone_offline_alert_is_unchanged(db, sweep):

@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
+import { dateTime, relativeTime } from '../App'
+import { useThrottledRunner } from '../lib/throttle'
 import { humanizeStatus } from '../status'
 
 type Work = {
@@ -51,7 +53,7 @@ const owners: Record<string, string> = {
 }
 const label = (state: string) => states[state] || humanizeStatus(state)
 const owner = (value: string) => owners[value] || humanizeStatus(value)
-const date = (value: string) => new Date(value).toLocaleString('en-GB', { timeZone: 'Asia/Karachi' })
+const date = (value: string) => dateTime(value)
 const timestamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
 const counter = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 function handoffLabel(value: LegacyHandoff | undefined, fresh: boolean, now: number) {
@@ -92,9 +94,9 @@ function decodingStatus(value: Work['decoding'], sampledAt: string) {
   if (!value.current_decoder) return 'Earlier decoder version · inspection required'
   return interpretations[value.result]
 }
-function validProcessor(value: Processor | undefined): value is Processor {
+function validProcessor(value: Processor | undefined, sampledAt = ''): value is Processor {
   return value?.schema_version === 1 && typeof value.instance_id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value.instance_id)
-    && timestamp(value.sampled_at) && Date.parse(value.sampled_at) <= Date.now() + 1000
+    && timestamp(value.sampled_at) && Date.parse(value.sampled_at) <= Date.parse(sampledAt) + 1000
     && ['NOT_STARTED', 'STARTING', 'RUNNING', 'IDLE', 'WAITING_FOR_LOCK', 'RETRYING', 'STALLED', 'STOPPED'].includes(value.state)
     && [value.last_completed_at, value.last_progress_at].every(time => time === null ||
       (timestamp(time) && Date.parse(time) <= Date.parse(value.sampled_at) + 1000))
@@ -103,7 +105,6 @@ function validProcessor(value: Processor | undefined): value is Processor {
 }
 function valid(value: CustodySnapshot, connector: string) {
   return value?.connector_id === connector && typeof value.enabled === 'boolean' && timestamp(value.sampled_at)
-    && Date.parse(value.sampled_at) <= Date.now() + 1000
     && value.oracle_completion === 'NOT_ASSERTED' && typeof value.missing_processing_obligation === 'boolean'
     && Array.isArray(value.counts) && value.counts.length <= 100 && value.counts.every(row =>
       typeof row.state === 'string' && typeof row.owner === 'string' && Number.isSafeInteger(row.count) && row.count >= 0)
@@ -114,47 +115,63 @@ function valid(value: CustodySnapshot, connector: string) {
 }
 
 export function ZktCustodyStatus({ connectorId, revision }: { connectorId: string; revision: number }) {
-  const [snapshot, setSnapshot] = useState<CustodySnapshot | null>(null)
+  const [snapshot, setSnapshot] = useState<(CustodySnapshot & { received: number }) | null>(null)
   const [failureFor, setFailureFor] = useState<string | null>(null)
-  const [refresh, setRefresh] = useState(0)
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const poll = window.setInterval(() => setRefresh(value => value + 1), 30_000)
-    const clock = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => { window.clearInterval(poll); window.clearInterval(clock) }
-  }, [])
-  useEffect(() => {
+  const [refreshing, setRefreshing] = useState(false)
+  const [clock, setClock] = useState(Date.now)
+  const stop = useRef(() => {})
+  // Punches of the whole fleet raise `revision` several times a second. A request
+  // that is running always finishes; the events only ask for the next one.
+  const refresh = useThrottledRunner(async () => {
     let active = true
     const controller = new AbortController()
     const deadline = window.setTimeout(() => controller.abort(), 10_000)
-    void api<CustodySnapshot>(`/api/v1/devices/${encodeURIComponent(connectorId)}/zkt-custody?limit=10`, { signal: controller.signal })
-      .then(value => {
-        if (!active || controller.signal.aborted) return
-        if (!valid(value, connectorId)) throw new Error('Custody snapshot is unverified')
-        setSnapshot(prior => prior?.connector_id === connectorId && Date.parse(prior.sampled_at) > Date.parse(value.sampled_at) ? prior : value)
-        setFailureFor(null)
-      })
-      .catch(() => { if (active) setFailureFor(connectorId) })
-      .finally(() => window.clearTimeout(deadline))
-    return () => { active = false; window.clearTimeout(deadline); controller.abort() }
-  }, [connectorId, revision, refresh])
+    stop.current = () => { active = false; window.clearTimeout(deadline); controller.abort() }
+    try {
+      const value = await api<CustodySnapshot>(`/api/v1/devices/${encodeURIComponent(connectorId)}/zkt-custody?limit=10`, { signal: controller.signal })
+      if (!active || controller.signal.aborted) return
+      if (!valid(value, connectorId)) throw new Error('Custody snapshot is unverified')
+      setClock(Date.now())
+      setSnapshot(prior => prior?.connector_id === connectorId && Date.parse(prior.sampled_at) >= Date.parse(value.sampled_at) ? prior : { ...value, received: Date.now() })
+      setFailureFor(null)
+    } catch {
+      if (active) setFailureFor(connectorId)
+    } finally {
+      window.clearTimeout(deadline)
+    }
+  }, 5_000)
+  useEffect(() => {
+    void refresh.runNow()
+    const poll = window.setInterval(() => void refresh.runNow(), 30_000)
+    const tick = window.setInterval(() => setClock(Date.now()), 1000)
+    return () => { window.clearInterval(poll); window.clearInterval(tick); stop.current() }
+  }, [connectorId, refresh])
+  const seenRevision = useRef(revision)
+  useEffect(() => {
+    if (seenRevision.current === revision) return
+    seenRevision.current = revision
+    refresh.schedule()
+  }, [refresh, revision])
   const data = snapshot?.connector_id === connectorId ? snapshot : null
+  // The server's clock: its own stamp plus the time since the answer arrived, so
+  // a wrong clock on this computer cannot make a fresh report look old or invalid.
+  const now = data ? Date.parse(data.sampled_at) + clock - data.received : clock
   const failed = failureFor === connectorId
   const age = data ? now - Date.parse(data.sampled_at) : NaN
   const fresh = !failed && age >= -1000 && age <= 45_000
-  const processor = validProcessor(data?.processor) ? data.processor : null
+  const processor = validProcessor(data?.processor, data?.sampled_at) ? data.processor : null
   const processorFresh = fresh && processor && now - Date.parse(processor.sampled_at) <= 45_000
   const heading = failed ? 'Custody status unavailable' : !data ? 'Loading custody status'
     : !fresh ? 'Custody evidence is stale' : !data.enabled ? 'Journal custody is not enabled'
       : data.missing_processing_obligation ? 'Preserved records need processing repair' : 'ADD custody processing'
   return <article className="detail-card wide" aria-label="ZKT ADD custody">
     <div className="detail-title"><div><p className="eyebrow">ADD CUSTODY</p><h3>{heading}</h3></div>
-      <button className="text-button" onClick={() => setRefresh(value => value + 1)}>Refresh custody</button></div>
+      <button className="text-button" disabled={refreshing} onClick={() => { setRefreshing(true); void refresh.runNow().finally(() => setRefreshing(false)) }}>{refreshing ? 'Refreshing…' : 'Refresh custody'}</button></div>
     <p>Custody confirms preservation in ADD. Identity resolution, source coverage and Oracle completion require their own evidence.</p>
     {!data ? <p>Processing counts are unknown until ADD returns a verified snapshot.</p> : <>
       {!fresh && <p>Values below are the last report and do not confirm current processing status.</p>}
       <dl>
-        <div><dt>Evidence sampled (Pakistan)</dt><dd>{date(data.sampled_at)} · {Math.max(0, Math.floor(age / 1000))} seconds ago</dd></div>
+        <div><dt>Evidence sampled (Pakistan)</dt><dd>{date(data.sampled_at)} · {relativeTime(new Date(data.received).toISOString())}</dd></div>
         <div><dt>Journal receipt path</dt><dd>{data.enabled ? 'Enabled' : 'Not enabled'}</dd></div>
         <div><dt>Missing processing obligations</dt><dd>{data.missing_processing_obligation ? 'Detected — needs ADD operations review' : 'None detected in this snapshot'}</dd></div>
         <div><dt>Oracle completion</dt><dd>Not established by custody</dd></div>

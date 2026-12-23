@@ -82,7 +82,8 @@ Restore is one click. It is refused with 409 `NOT_REMOVED`, or 409
 up again). Otherwise it puts the MAC back, re-activates exactly the
 credentials revoked by the removal (the firmware never re-onboards by itself,
 so it needs its old token), clears `removed_*`, and leaves the board `OFFLINE`
-until its next heartbeat. If another unlinked board now reads the same
+until its next heartbeat. The -DUP backup that took over at the removal is
+linked back as its backup. If another unlinked board now reads the same
 terminal, both are quarantined again by the normal rule; the preview warns
 (`RESTORE_QUARANTINES`). Audit: `DEVICE_RESTORED_TO_ADD`.
 
@@ -124,7 +125,7 @@ force_release_checks}`, `undelivered_punches` (still sent),
 `serial_also_claimed_by[{connector_id, display_name, friendly_name,
 linked_partner, quarantined, quarantine_lifted_by_removal}]`,
 `redundancy{role, primary, backups[], promote_on_remove}`,
-`warnings[{code, message}]` (`SEEN_RECENTLY`, `UNDELIVERED_PUNCHES`,
+`warnings[{code, message}]` (`SEEN_RECENTLY`, `UNSENT_ON_BOARD`, `UNDELIVERED_PUNCHES`,
 `IDENTITY_HELD_PUNCHES`, `SAFE_REPAIR_CONTINUES`, `WORK_CANCELLED`, `QUARANTINE_LIFTED`,
 `BACKUP_PROMOTED`, and for a removed board `RESTORE_QUARANTINES`, `MAC_REUSED`),
 `restorable`, and the removal fields.
@@ -137,7 +138,9 @@ friendly_name}` or null), `cleared_quarantine[]`, `replayed`.
 
 Restore result: `connector_id`, `display_name`, `friendly_name`, the removal
 fields (now empty), `hardware_id`, `restored_credentials`,
-`duplicate_serial_quarantine`, `cleared_quarantine[]`, `replayed`.
+`duplicate_serial_quarantine` (also true when the other board is silent: both
+are then quarantined at the restored board's next heartbeat),
+`cleared_quarantine[]`, `replayed`.
 
 ## Not covered here
 

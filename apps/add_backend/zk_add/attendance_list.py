@@ -506,12 +506,16 @@ def build(db: Session, filters: Filters, *, place_connector_ids, now: datetime |
     # set of punch IDs of its own (see below); text is then matched per punch.
     held_synced = bool(filters.unknown_synced_cnic) or set(identity) == {"held_synced"}
 
-    forced = AttendanceEvent.id.in_(select(AttendanceForceReleaseDecision.attendance_event_id))
+    # The automatic release saves its decisions in the same table: "manual" is a run that a person approved.
+    # Asked through the run, whose approver is indexed; the decision rows are large and many.
+    by_a_person = select(AttendanceForceReleaseDecision.attendance_event_id).join(
+        Job, Job.id == AttendanceForceReleaseDecision.job_id
+    ).where(Job.actor != _releaser().AUTO_ACTOR)
     if filters.forced or filters.manual == "only":
-        conditions.append(forced)
+        conditions.append(AttendanceEvent.id.in_(by_a_person))
     if filters.manual == "exclude":
-        # NOT EXISTS, not NOT IN: one index lookup per punch, whatever the number of forced sends.
-        conditions.append(~select(AttendanceForceReleaseDecision.id).where(
+        # NOT EXISTS, not NOT IN: one index lookup per punch, whatever the number of sends.
+        conditions.append(~by_a_person.where(
             AttendanceForceReleaseDecision.attendance_event_id == AttendanceEvent.id
         ).exists())
     if device_ids:

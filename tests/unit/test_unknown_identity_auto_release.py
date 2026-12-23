@@ -13,6 +13,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import inspect
 import os
 from pathlib import Path
+from unittest import mock
 from uuid import uuid4
 
 from alembic.migration import MigrationContext
@@ -168,8 +169,11 @@ class FakeRelease:
 
 
 def step(sessions, now=None) -> str:
-    with sessions() as db:
-        outcome = auto.run_once(db, now=now or utc_now())
+    """One step at the given moment. The clock stands still during the step, so
+    a slow machine cannot push the next step inside the pause between two reads."""
+    now = now or utc_now()
+    with sessions() as db, mock.patch.object(auto, "utc_now", lambda: now):
+        outcome = auto.run_once(db, now=now)
         db.commit()
         return outcome
 
@@ -203,12 +207,12 @@ def test_missing_row_means_on_and_status_has_the_panel_shape(backend):
     assert body["hr_confirmed_release_allowed"] is True
     assert body["drain_active"] is False and body["changed_by"] is None and body["reason"] is None
     assert body["backlog"] == {
-        "count": None, "counted_at": None, "remaining_estimate": None, "held_by_other_approval": None,
+        "count": None, "counted_at": None, "old": False, "remaining_estimate": None, "held_by_other_approval": None,
     }
     assert set(body["progress"]) == {
         "ready", "waiting_oracle", "in_flight", "queued_total", "confirmed_total", "confirmed_last_hour",
         "skipped_total", "skipped_window_hours", "skipped_by_reason", "skipped_groups", "needs_review",
-        "checked_total", "counted_at", "retry_from",
+        "checked_total", "counted_at", "old", "retry_from",
     }
     assert body["progress"]["skipped_by_reason"] == [] and body["progress"]["skipped_groups"] == []
     assert body["progress"]["skipped_total"] == 0 and body["progress"]["needs_review"] == 0

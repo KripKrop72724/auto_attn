@@ -1,4 +1,4 @@
-import { isBackup, runningOnBackup } from './lib/redundancy'
+import { coveredByBackup, isBackup } from './lib/redundancy'
 import { isOnlineState, normalizedStatus, statusPattern, terminalLinkNeedsAttention, terminalLinkPattern, type StatusPattern } from './status'
 import type { Device } from './types'
 
@@ -100,14 +100,14 @@ export const normalizeFleetLocationText = (device: Pick<Device, 'zone_id' | 'zon
 
 export function resolveFleetLocation(device: Pick<Device, 'zone_id' | 'zone_name' | 'display_name'>): FleetLocationDefinition | null {
   const value = ` ${normalizeFleetLocationText(device)} `
-  if (/\bSLICTOWER\b|\bSLIC\s+TOWER\b|\bBLD\d*ISB\b|\bISLAMABAD\b/.test(value)) return definitionById.get('islamabad') || null
-  if (/\bKARACHI\b/.test(value)) return definitionById.get('karachi') || null
+  if (/\bSLICTOWER\b|\bSLIC\s+TOWER\b|\bTOWER\d+[A-Z]*\b|\bBLD\d*ISB\b|\bISLAMABAD\b|\bISB(?:EAST|WEST|NORTH|SOUTH|CENTRAL|MAIN)?\b/.test(value)) return definitionById.get('islamabad') || null
+  if (/KARACHI|\bKHI(?:EAST|WEST|NORTH|SOUTH|CENTRAL|MAIN)?\b|\bP?BLD\d+\b/.test(value)) return definitionById.get('karachi') || null
   if (/\bPESHAWAR\b|\bPESH\b/.test(value)) return definitionById.get('peshawar') || null
-  if (/\bSWAT\b/.test(value)) return definitionById.get('swat') || null
-  if (/\bFAISALABAD\b|\bFSD\b/.test(value)) return definitionById.get('faisalabad') || null
-  if (/\bLAHORE\b|\bLHE\b/.test(value)) return definitionById.get('lahore') || null
+  if (/\bSWAT\b|\bSAWAT\b/.test(value)) return definitionById.get('swat') || null
+  if (/\bFAISALABAD\b|\bFSD[A-Z]*\b/.test(value)) return definitionById.get('faisalabad') || null
+  if (/\bLAHORE\b|\bLHE\b|\bLHR[A-Z]*\b/.test(value)) return definitionById.get('lahore') || null
   if (/\bQUETTA\b/.test(value)) return definitionById.get('quetta') || null
-  if (/\bMULTAN\b/.test(value)) return definitionById.get('multan') || null
+  if (/\bMULTAN\b|\bMLT\b/.test(value)) return definitionById.get('multan') || null
   return null
 }
 
@@ -129,7 +129,7 @@ export const deviceNeedsAttention = (device: Pick<Device, 'state' | 'terminal_li
  * its backup still sends attendance is a warning, not a critical outage.
  */
 export const fleetDevicePattern = (device: Device, devices: readonly Device[]): StatusPattern =>
-  runningOnBackup(device, devices) ? 'waiting' : devicePattern(device)
+  coveredByBackup(device, devices) ? 'waiting' : devicePattern(device)
 
 /**
  * Worst pattern of the counted (non-backup) devices, using the same ATTENTION
@@ -150,7 +150,7 @@ const newestContact = (devices: Device[]) => devices.reduce<string | null>((late
   return latest
 }, null)
 
-export function groupFleetLocations(devices: Device[]): FleetLocationResult {
+export function groupFleetLocations(devices: Device[], allDevices: readonly Device[] = devices): FleetLocationResult {
   const grouped = new Map<FleetLocationId, Device[]>()
   const unmapped: Device[] = []
   for (const device of devices) {
@@ -170,7 +170,7 @@ export function groupFleetLocations(devices: Device[]): FleetLocationResult {
     // Backup (-DUP) boards ride along with their main device: they are listed,
     // but are not counted as devices of their own.
     const counted = rows.filter((device) => !isBackup(device))
-    const pattern = fleetPattern(counted, devices)
+    const pattern = fleetPattern(counted, allDevices)
     return [{
       definition,
       devices: rows,

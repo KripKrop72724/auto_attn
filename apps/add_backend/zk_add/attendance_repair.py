@@ -1336,18 +1336,21 @@ def attendance_release_states(
         ).all()
     }
     terminal_locks: dict[int, str] = {}
+    # The same fleet-wide count for every machine of the page: read it once.
+    backlog = _live_ords_backlog(session) if held_zkt_ids else 0
     for zkt_id in held_zkt_ids:
         connector = connector_by_zkt.get(zkt_id)
         if connector is None:
             terminal_locks[zkt_id] = "NO_CONNECTOR"
             continue
-        hard_blockers, waitable_blockers = _terminal_eligibility(session, connector)
-        source_current, _certificate, _coverage = _source_certificate(session, connector)
+        hard_blockers, waitable_blockers = _terminal_eligibility(session, connector, backlog=backlog)
         if hard_blockers:
             terminal_locks[zkt_id] = hard_blockers[0]["code"]
         elif waitable_blockers:
             terminal_locks[zkt_id] = waitable_blockers[0]["code"]
-        elif not source_current:
+        # The source certificate counts the machine's whole record ledger:
+        # only read when no blocker above already decides the lock.
+        elif not _source_certificate(session, connector)[0]:
             terminal_locks[zkt_id] = "SOURCE_RECERTIFICATION_REQUIRED"
         elif zkt_id in active_terminal_jobs:
             terminal_locks[zkt_id] = "TERMINAL_RELEASE_IN_PROGRESS"
@@ -1555,9 +1558,24 @@ def _source_certificate(
     return current, certificate, coverage
 
 
+def _live_ords_backlog(session: Session) -> int:
+    """Punches waiting for live Oracle delivery, fleet-wide."""
+    return int(
+        session.scalar(
+            select(func.count(OrdsOutbox.id)).where(OrdsOutbox.status.in_(ORDS_ACTIVE_STATUSES))
+        )
+        or 0
+    )
+
+
 def _terminal_eligibility(
-    session: Session, connector: Connector
+    session: Session, connector: Connector, *, backlog: int | None = None
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Hard and waitable blockers of a repair on this machine.
+
+    ``backlog`` is the fleet-wide count of ``_live_ords_backlog`` when the
+    caller already read it (one page asks for many machines); else it is read.
+    """
     # A removed board or a backup is refused: the main device repairs the place.
     hard: list[dict[str, str]] = redundancy_blockers(connector)
     waitable: list[dict[str, str]] = []
@@ -1594,12 +1612,8 @@ def _terminal_eligibility(
                     "message": "A complete stable terminal identity snapshot is required.",
                 }
             )
-    backlog = int(
-        session.scalar(
-            select(func.count(OrdsOutbox.id)).where(OrdsOutbox.status.in_(ORDS_ACTIVE_STATUSES))
-        )
-        or 0
-    )
+    if backlog is None:
+        backlog = _live_ords_backlog(session)
     if backlog >= settings.reconciliation_history_backlog_pause:
         waitable.append(
             {

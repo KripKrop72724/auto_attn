@@ -39,6 +39,18 @@ const LIVE_REFRESH_MS = 3_000
 const FILTER_DELAY_MS = 300
 const NEW_TAG_MS = 10_000
 const CHANGED_MS = 1_200
+/** A read the server did not finish is continued by itself at most this many more times before the person is asked. */
+const SEARCH_ROUNDS = 4
+/** An unfinished read goes on by itself until it has found at least this many check-ins. */
+const ENOUGH_FOUND = 25
+
+/**
+ * The server stopped before it had looked at every check-in (its time ran out
+ * on a filter that needs a look at each one): older ones may still match.
+ * A page with no rows and a way on is never "nothing matches" either.
+ */
+const unfinished = (response: Partial<AttendanceListResponse> | null | undefined, rows: AttendanceRow[]) =>
+  response?.next_cursor != null && (response.partial === true || rows.length === 0)
 
 const CONNECTION_WORDS: Record<RealtimeState, string> = {
   connecting: 'Connecting…', live: 'Live', reconnecting: 'Reconnecting…', stale: 'Offline · showing last saved data',
@@ -85,9 +97,16 @@ function CheckinsTab({
   const phone = useIsPhone()
   const [pendingRows, setPendingRows] = useState<AttendanceRow[]>([])
   const [nextCursor, setNextCursor] = useState<number | null>(null)
+  const nextCursorRef = useRef(nextCursor)
+  const commitCursor = useCallback((value: number | null) => {
+    nextCursorRef.current = value
+    setNextCursor(value)
+  }, [])
   const [loaded, setLoaded] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
+  // The last read stopped before the server had looked at every check-in.
+  const [stillLooking, setStillLooking] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [upToDate, setUpToDate] = useState('')
   const [error, setError] = useState('')
@@ -151,6 +170,55 @@ function CheckinsTab({
   // The query the rows on screen were loaded for.
   const rowsQuery = useRef<string | null>(null)
 
+  /**
+   * Reads older check-ins of the list on screen, from where it ends. Some
+   * filters need a look at each check-in and the server reads a stretch at a
+   * time: an answer it did not finish, with too few found so far, is followed
+   * by itself up to `more` more times; then the person is asked to look further.
+   */
+  const readOlder = useCallback(async (foundBefore = 0, more = SEARCH_ROUNDS) => {
+    const from = nextCursorRef.current
+    if (from == null) return
+    pageRequest.current?.abort()
+    const controller = new AbortController()
+    pageRequest.current = controller
+    // Older pages follow the filters the rows on screen were loaded for.
+    const startedFor = rowsQuery.current ?? queryRef.current
+    let cursor = from
+    let found = foundBefore
+    // `stillLooking` keeps its value until an answer replaces it: a read stopped
+    // half-way (Freeze list) leaves the list as unfinished as it was.
+    setLoadingMore(true)
+    setError('')
+    try {
+      for (let round = 0; ; round += 1) {
+        const response = await api<AttendanceListResponse>(`/api/v1/attendance?${startedFor}&cursor=${cursor}`, { signal: controller.signal })
+        if (controller.signal.aborted || pageRequest.current !== controller || rowsQuery.current !== startedFor) return
+        const older = safeRows(response)
+        const next = response.next_cursor ?? null
+        found += older.length
+        if (older.length) setRows((current) => mergeByEventUid(current, older))
+        commitCursor(next)
+        const open = unfinished(response, older)
+        // Only a way on below this read goes on by itself: never the same stretch twice.
+        if (open && found < ENOUGH_FOUND && round < more && next != null && next < cursor) {
+          cursor = next
+          continue
+        }
+        setStillLooking(open)
+        setAnnouncement(older.length
+          ? `Showing ${checkins(older.length).replace('check-in', 'older check-in')}.${open ? ' Older ones may still match.' : ''}`
+          : open ? 'None found yet. The dashboard has checked part of the check-ins so far.' : 'No older check-ins.')
+        return
+      }
+    } catch (reason) {
+      if (reason instanceof DOMException && reason.name === 'AbortError') return
+      setError("Couldn't load older check-ins. Try again.")
+    } finally {
+      if (pageRequest.current === controller) setLoadingMore(false)
+    }
+  }, [commitCursor])
+
   const replaceFeed = useCallback(async () => {
     latestRequest.current?.abort()
     refreshRequest.current?.abort()
@@ -163,15 +231,22 @@ function CheckinsTab({
     setRefreshing(false)
     setError('')
     setPendingRows([])
+    setStillLooking(false)
     try {
       const response = await api<AttendanceListResponse>(`/api/v1/attendance?${startedFor}`, { signal: controller.signal })
       if (controller.signal.aborted || latestRequest.current !== controller) return
       const fresh = safeRows(response)
       rowsQuery.current = startedFor
       setRows(fresh)
-      setNextCursor(response.next_cursor ?? null)
+      commitCursor(response.next_cursor ?? null)
       setLoaded(true)
-      setAnnouncement(`Showing ${checkins(fresh.length)}.`)
+      const open = unfinished(response, fresh)
+      setStillLooking(open)
+      if (open && fresh.length < ENOUGH_FOUND) {
+        // Not finished and too few to show: the next stretches are read by itself.
+        setAnnouncement(fresh.length ? `Showing ${checkins(fresh.length)}. Looking for more…` : 'Looking through older check-ins…')
+        void readOlder(fresh.length, SEARCH_ROUNDS - 1)
+      } else setAnnouncement(`Showing ${checkins(fresh.length)}.`)
     } catch (reason) {
       if (reason instanceof DOMException && reason.name === 'AbortError') return
       setError("Couldn't load check-ins. Check your connection, then try again.")
@@ -181,7 +256,7 @@ function CheckinsTab({
         setLoading(false)
       }
     }
-  }, [])
+  }, [commitCursor, readOlder])
 
   // `user`: the person pressed Refresh (the only time the button is busy).
   const refreshFeed = useCallback(async (reveal = false, user = false) => {
@@ -236,29 +311,7 @@ function CheckinsTab({
     }
   }, [markChanged, markNew, replaceFeed, topVisible])
 
-  const loadOlder = async () => {
-    if (!nextCursor) return
-    pageRequest.current?.abort()
-    const controller = new AbortController()
-    pageRequest.current = controller
-    // Older pages follow the filters the rows on screen were loaded for.
-    const startedFor = rowsQuery.current ?? queryRef.current
-    setLoadingMore(true)
-    setError('')
-    try {
-      const response = await api<AttendanceListResponse>(`/api/v1/attendance?${startedFor}&cursor=${nextCursor}`, { signal: controller.signal })
-      if (controller.signal.aborted || pageRequest.current !== controller || rowsQuery.current !== startedFor) return
-      const older = safeRows(response)
-      setRows((current) => mergeByEventUid(current, older))
-      setNextCursor(response.next_cursor ?? null)
-      setAnnouncement(`Showing ${checkins(older.length).replace('check-in', 'older check-in')}.`)
-    } catch (reason) {
-      if (reason instanceof DOMException && reason.name === 'AbortError') return
-      setError("Couldn't load older check-ins. Try again.")
-    } finally {
-      if (pageRequest.current === controller) setLoadingMore(false)
-    }
-  }
+  const loadOlder = () => { void readOlder() }
 
   // A filter change: wait a moment for more typing, then replace the list.
   useEffect(() => {
@@ -408,13 +461,22 @@ function CheckinsTab({
               />
             ))}
           </ul>}
-          {!loading && loaded && !rows.length && !error && (isNarrowed
+          {!loading && loaded && !rows.length && !error && nextCursor != null && (
+            // Nothing found so far and the server has more to read: never "No check-ins match".
+            <div className="empty-state"><Icon name="search" />
+              {loadingMore
+                ? <><h3>Looking through older check-ins…</h3><p>These filters need a look at each check-in, so this takes a little longer.</p></>
+                : <><h3>None found yet</h3><p>Still looking: the dashboard has checked part of the check-ins so far. Older ones may still match.</p><div className="attendance-empty-actions"><button className="button secondary" type="button" onClick={loadOlder}>Look further</button></div></>}
+            </div>
+          )}
+          {!loading && loaded && !rows.length && !error && nextCursor == null && (isNarrowed
             ? <div className="empty-state"><Icon name="search" /><h3>No check-ins match</h3><p>Try fewer filters or a longer date range.</p><div className="attendance-empty-actions"><button className="button secondary" type="button" onClick={clearFilters}>Clear filters</button>{showSearchWider && <button className="text-button" type="button" onClick={() => setFilters({ when: '7d' })}>Search the last 7 days instead</button>}{showAllDates && <button className="text-button" type="button" onClick={() => setFilters({ when: 'all', from: '', to: '' })}>Look in all dates</button>}</div></div>
             : <div className="empty-state"><Icon name="clock" /><h3>{rangeToday ? 'No check-ins yet today' : 'No check-ins on these dates'}</h3><p>{rangeToday ? 'New check-ins appear here as people check in.' : 'Try a longer date range.'}</p></div>)}
         </div>
         <div className="load-more attendance-pagination">
           <small>{rows.length >= MAX_ROWS ? `Showing the newest ${MAX_ROWS}` : !isNarrowed && summaryTotal !== null ? `Showing ${rows.length.toLocaleString('en-PK')} of ${summaryTotal.toLocaleString('en-PK')}` : `Showing ${rows.length.toLocaleString('en-PK')}`}</small>
-          {nextCursor && rows.length < MAX_ROWS && <button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadOlder()}>{loadingMore ? 'Loading…' : 'Show older check-ins'}</button>}
+          {nextCursor != null && rows.length > 0 && rows.length < MAX_ROWS && <button className="button secondary" type="button" disabled={loadingMore} onClick={loadOlder}>{loadingMore ? 'Loading…' : stillLooking ? 'Look further' : 'Show older check-ins'}</button>}
+          {stillLooking && !loadingMore && nextCursor != null && rows.length > 0 && rows.length < MAX_ROWS && <p className="attendance-still-looking">Still looking: the dashboard has checked part of the check-ins so far. Older ones may still match.</p>}
         </div>
       </section>
 
@@ -558,7 +620,8 @@ export function AttendanceView({
             onTool={(next) => go({ tool: next })}
             // The count beside these buttons is for every date, so the list opens on every date too.
             onShowMachineMatch={() => go({ view: 'checkins', extra: { machine_match: '1', why: null, when: 'all', from: null, to: null } })}
-            onShowSkipped={(why) => { setSelectMode(why === 'decide' || why === 'hr' || why === 'review'); go({ view: 'checkins', extra: { why, machine_match: null, status: null, no_id: null, when: 'all', from: null, to: null } }) }}
+            // The HR group opens ready to tick only where the server offers the "HR confirmed" tick.
+            onShowSkipped={(why) => { setSelectMode(why === 'decide' || (why === 'hr' && Boolean(autoRelease.data?.hr_release)) || why === 'review'); go({ view: 'checkins', extra: { why, machine_match: null, status: null, no_id: null, when: 'all', from: null, to: null } }) }}
             onChooseByHand={() => { setSelectMode(true); go({ view: 'checkins', extra: { status: 'not_matched' } }) }}
             devices={devices}
             toast={safeToast}

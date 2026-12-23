@@ -101,6 +101,9 @@ export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelec
       }
       setProgress({ done: Math.min(ids.length, start + chunk.length), total: ids.length })
     }
+    const left = result.skipped + result.notMatching
+    if (result.failed) toast?.error(`Stopped: ${result.failed.replace(/\.?$/, '.')} ${punches(result.sent)} sent before this stay queued.`)
+    else toast?.notice(`${punches(result.sent)} queued for Oracle${left ? `, ${left.toLocaleString()} not sent` : ''}. Details are below “Automatic release to Oracle”.`)
     setProgress(null); setOutcome(result); clearSelection(); refresh(); void load()
   }
 
@@ -123,7 +126,7 @@ export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelec
         <p>Skipped punches are safe in ADD and nothing is lost. Why, and what to do now:</p>
         <ul>{skippedLines(outcome.reasons, { hrRelease }).map((line) => <li key={line.title}><strong>{punches(line.count)} · {line.title}.</strong> {line.todo}</li>)}</ul>
       </>}
-      {outcome.failed && <p className="attention-copy">Stopped: {outcome.failed} Punches sent before this stay queued.</p>}
+      {outcome.failed && <p className="attention-copy">Stopped: {outcome.failed.replace(/\.?$/, '.')} Punches sent before this stay queued.</p>}
     </div>}
   </section>
 }
