@@ -64,7 +64,7 @@ describe('alert sentences', () => {
     render(<AlertResolveDialog alert={alert(plain)} toast={{ notice: vi.fn(), error: vi.fn() }} onClose={vi.fn()} />)
     const dialog = screen.getByRole('dialog', { name: 'Resolve alert with reason' })
     expect(within(dialog).getByRole('heading', { name: 'ESP cannot save attendance safely' })).toBeTruthy()
-    expect(within(dialog).getByText(plain.plain_detail)).toBeTruthy()
+    expect(within(dialog).getByText('Its memory has a problem, so punches could be lost if the power or internet goes off.')).toBeTruthy()
     expect(within(dialog).getByText(`The ZKT terminal has been unreachable since ${dateTime(raw)} (CONNECTING).`)).toBeTruthy()
   })
 })

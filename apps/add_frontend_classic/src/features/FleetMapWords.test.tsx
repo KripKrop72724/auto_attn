@@ -88,6 +88,11 @@ describe('FleetMap heading', () => {
     expect(screen.getByText('1 device without a map location')).toBeTruthy()
     rerender(<FleetMap {...props} devices={[backup]} allDevices={[nowhere, backup]} filtered />)
     expect(screen.getByText('1 matching device is listed below the map.')).toBeTruthy()
+    // Never "0 devices" above a card.
+    expect(screen.getByText('1 backup without a map location')).toBeTruthy()
+    const second = { ...backup, connector_id: 'nowhere-dup-2', display_name: 'ZONE-XYZ-02-DUP' }
+    rerender(<FleetMap {...props} devices={[backup, second]} allDevices={[nowhere, backup, second]} filtered />)
+    expect(screen.getByText('2 backups without a map location')).toBeTruthy()
   })
 
   it('keeps "Running on backup" when the backup itself is filtered out', () => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../api'
 import { idempotency } from '../App'
 import { UnknownIdentityAutoRelease } from './UnknownIdentityAutoRelease'
@@ -48,8 +48,11 @@ export function skippedLines(reasons: Record<string, number>, options?: HoldWord
  * counts. The heavy live filter (and its count) runs only when the operator
  * turns the filter on.
  */
-export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelection, refresh, toast, onShowPunches }: {
-  active: boolean; onToggle: () => void; selectedIds: number[]; clearSelection: () => void; refresh: () => void;
+export function UnknownSyncedRelease({ active, onlyThese = true, onToggle, selectedIds, clearSelection, refresh, toast, onShowPunches }: {
+  active: boolean;
+  /** False while another Identity choice is ticked too: the list then shows more than these punches. */
+  onlyThese?: boolean;
+  onToggle: () => void; selectedIds: number[]; clearSelection: () => void; refresh: () => void;
   toast?: { notice: (message: string) => void; error: (message: string) => void };
   /** A panel button asks the ledger to list the punches of one reason. */
   onShowPunches?: (target: HoldListTarget) => void;
@@ -59,16 +62,31 @@ export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelec
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const [error, setError] = useState('')
   // The panel below reads the same status; here it only says whether this ADD offers the "HR confirmed" release.
-  const hrRelease = useUnknownAutoReleaseStatus(true).data?.hr_release ?? true
+  const status = useUnknownAutoReleaseStatus(true).data
+  const hrRelease = status?.hr_release ?? true
+  const countedAt = status?.backlog.counted_at ?? ''
+  // Counts can overlap: a slow older answer never replaces a newer one.
+  const asked = useRef(0)
+  const answered = useRef(0)
   const load = useCallback(async () => {
+    const turn = ++asked.current
+    const isNewest = () => { if (turn < answered.current) return false; answered.current = turn; return true }
     try {
       const value = await api<UnknownSyncedSummary>(`${root}/unknown-synced`)
+      if (!isNewest()) return
       setSummary({ count: typeof value.count === 'number' ? value.count : 0, devices: Array.isArray(value.devices) ? value.devices : [] })
       setError('')
-    } catch (failure) { setError(failure instanceof Error ? failure.message : 'ADD could not count these punches.') }
+    } catch (failure) { if (isNewest()) setError(failure instanceof Error ? failure.message : 'ADD could not count these punches.') }
   }, [])
   // Counted when the operator asks: the count is too heavy for every ledger view.
-  useEffect(() => { if (active) void load() }, [active, load])
+  useEffect(() => { setError(''); if (active) void load() }, [active, load])
+  // ADD counts these punches again about every minute for the panel below: count here again when that number is new.
+  const seenCount = useRef('')
+  useEffect(() => {
+    const before = seenCount.current
+    seenCount.current = countedAt
+    if (active && before && countedAt !== before) void load()
+  }, [active, countedAt, load])
 
   const release = async (ids: number[]) => {
     if (!ids.length || progress) return
@@ -110,16 +128,17 @@ export function UnknownSyncedRelease({ active, onToggle, selectedIds, clearSelec
   const count = summary?.count ?? 0
   return <section className={`attendance-unknown-synced ${active ? 'is-active' : ''}`} aria-label="Held punches with a CNIC on the synced user">
     <div className="attendance-unknown-synced-bar">
-      <button className={`button ${active ? 'primary' : 'secondary'}`} type="button" aria-pressed={active} onClick={onToggle}>
-        Held · CNIC on synced user{active && <span className="attendance-unknown-synced-count">{summary ? count.toLocaleString() : '…'}</span>}
+      <button className={`button ${active ? 'primary' : 'secondary'}`} type="button" aria-pressed={active} title={active ? 'Includes punches that wait for a person. The panel below counts those separately.' : undefined} onClick={onToggle}>
+        Held · CNIC on synced user{active && <span className="attendance-unknown-synced-count">{summary ? count.toLocaleString() : error ? 'not counted' : '…'}</span>}
       </button>
+      {active && onlyThese && !selectedIds.length && !progress && <span className="attendance-unknown-synced-list">The list below now shows only these punches.</span>}
       {active && (selectedIds.length > 0 || progress) && <div className="attendance-direct-actions">
         <button className="button secondary" type="button" disabled={Boolean(progress)} onClick={() => void release(selectedIds)}>{progress ? `Releasing ${progress.done.toLocaleString()} of ${progress.total.toLocaleString()}…` : `Release ${punches(selectedIds.length)} selected`}</button>
       </div>}
     </div>
-    {active && summary && summary.devices.length > 0 && <p className="attendance-unknown-synced-devices">{summary.devices.slice(0, 8).map((device) => `${device.display_name}: ${device.count.toLocaleString()}`).join(' · ')}{summary.devices.length > 8 ? ` · and ${summary.devices.length - 8} more devices` : ''}</p>}
+    {active && error && <p className="message pattern-blocked" role="alert">{error}</p>}
+    {active && summary && summary.devices.length > 0 && <p className="attendance-unknown-synced-devices">{summary.devices.slice(0, 8).map((device) => `${device.display_name}: ${device.count.toLocaleString()}`).join(' · ')}{summary.devices.length > 8 ? ` · and ${summary.devices.length - 8} more ${summary.devices.length === 9 ? 'device' : 'devices'}` : ''}</p>}
     <UnknownIdentityAutoRelease toast={toast} onChanged={refresh} onShowPunches={onShowPunches} />
-    {error && <p className="message pattern-blocked" role="alert">{error}</p>}
     {outcome && <div className="attendance-direct-progress" role="status" aria-live="polite">
       <div className="attendance-direct-counts"><span><strong>{outcome.sent.toLocaleString()}</strong> queued for Oracle</span><span><strong>{outcome.skipped.toLocaleString()}</strong> skipped</span>{outcome.notMatching > 0 && <span><strong>{outcome.notMatching.toLocaleString()}</strong> left out: already released, or no longer held this way</span>}</div>
       {outcome.skipped > 0 && <>

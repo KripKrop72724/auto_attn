@@ -1,6 +1,8 @@
 /* Automatic release of "Held · CNIC on synced user" punches. */
 .unknown-auto-release { display: grid; gap: 12px; margin: 0 16px 14px 18px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .unknown-auto-release-loading { margin: 0 16px 12px 18px; color: var(--text-secondary); font-size: 13px; }
+.unknown-auto-release.is-waiting { min-height: 640px; align-content: start; }
+.unknown-auto-release.is-waiting .unknown-auto-release-loading { margin: 0; }
 .unknown-auto-release-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
 .unknown-auto-release-title { min-width: 0; flex: 1 1 320px; }
 .unknown-auto-release-title h3 { margin: 0 0 4px; color: var(--text); font-size: 15px; font-weight: 600; }
@@ -43,7 +45,7 @@
 .held-guide-head > div:first-child { min-width: 0; flex: 1 1 320px; }
 .held-guide-head h4 { margin: 0 0 4px; color: var(--text); font-size: 15px; font-weight: 600; }
 .held-guide-head p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
-.held-guide-retry { display: grid; justify-items: end; gap: 4px; }
+.held-guide-retry { display: grid; justify-items: stretch; gap: 4px; }
 .held-guide-retry small { color: var(--text-tertiary); font-size: 12px; }
 .held-group { display: grid; gap: 8px; padding-left: 12px; border-left: 3px solid var(--tone-solid, var(--border-strong)); }
 .held-group-decide { --tone-solid: var(--positive-solid); }
@@ -71,6 +73,8 @@
 .unknown-auto-release-dialog .message p, .unknown-auto-release-dialog .info-copy p { margin: 0 0 6px; }
 .unknown-auto-release-dialog .message p:last-child, .unknown-auto-release-dialog .info-copy p:last-child { margin-bottom: 0; }
 
+/* The numbers take the same room in every card, so all titles start at one line. */
+@media (min-width: 1024px) { .held-card-count { min-width: 76px; } }
 @media (max-width: 600px) {
   .unknown-auto-release { margin: 0 12px 12px; padding: 12px; }
   .unknown-auto-release-controls { width: 100%; }

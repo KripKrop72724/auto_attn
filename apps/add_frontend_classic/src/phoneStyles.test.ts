@@ -21,7 +21,7 @@ beforeAll(async () => {
 describe('phone styles', () => {
   it('leaves room under the end of the Users page while the dark selection bar is there', () => {
     const phone = users.indexOf('@media (max-width: 760px)')
-    const rooms = [...users.matchAll(/\.users-workspace:has\(\.bulk-selection-bar\) \{ padding-bottom: (\d+)px; \}/g)]
+    const rooms = [...users.matchAll(/\.users-workspace:has\(> \.bulk-selection-bar\) \{ padding-bottom: (\d+)px; \}/g)]
     expect(rooms).toHaveLength(2)
     expect(rooms[0].index).toBeLessThan(phone)
     expect(rooms[1].index).toBeGreaterThan(phone)
@@ -40,10 +40,12 @@ describe('phone styles', () => {
 
   it('shows the reason and the last contact on a map card in full', () => {
     const phone = map.indexOf('@media (max-width: 760px)')
-    const full = map.indexOf('.fleet-location-device-copy small, .fleet-location-device-copy > span { white-space: normal; }')
+    // The reason on every screen: the city box is as narrow on a computer as on a phone.
+    expect(map.slice(0, phone)).toMatch(/\.fleet-location-device-copy small \{[^}]*white-space: normal;/)
+    const contact = map.indexOf('.fleet-location-device-copy > span { white-space: normal; }')
     expect(phone).toBeGreaterThan(0)
-    expect(full).toBeGreaterThan(phone)
-    expect(full).toBeLessThan(map.indexOf('@media (max-width: 480px)'))
+    expect(contact).toBeGreaterThan(phone)
+    expect(contact).toBeLessThan(map.indexOf('@media (max-width: 480px)'))
   })
 
   it('keeps room for the machine name on a map card beside a long status word', () => {
@@ -53,6 +55,21 @@ describe('phone styles', () => {
     expect(status).toContain('height: auto')
     expect(Number(status.match(/max-width: (\d+)px/)?.[1])).toBeLessThanOrEqual(120)
     expect(map).toMatch(/\.fleet-location-device-copy small \{[^}]*-webkit-line-clamp: 4;/)
+  })
+
+  it('never cuts the state of a backup on a map card', () => {
+    expect(map).toContain('.fleet-location-device-actions > span:first-child { flex: none; }')
+  })
+
+  it('shows the zone and the MAC address in the Fleet list in full', () => {
+    const line = styles.indexOf('.device-card .device-identity > small { white-space: normal; overflow-wrap: anywhere; }')
+    const phone = styles.lastIndexOf('@media', line)
+    expect(line).toBeGreaterThan(styles.indexOf('.device-card strong, .device-card small {'))
+    expect(styles.slice(phone, phone + 25)).toBe('@media (max-width: 760px)')
+  })
+
+  it('keeps a long machine name inside its box at the top of Fleet', () => {
+    expect(styles).toMatch(/\.metric-card small \{[^}]*overflow-wrap: anywhere;/)
   })
 
   it('keeps room for the machine name in the list of Reconciliation', () => {

@@ -153,6 +153,7 @@ def test_swat_swap_removal_frees_the_terminal_and_keeps_history(db):
     assert all(row["device"]["connector_id"] != old.connector_id for row in open_rows)
     fixed = client.get("/api/v1/alerts", params={"queue": "RESOLVED"}).json()["rows"]
     assert any(row["device"]["connector_id"] == old.connector_id for row in fixed)
+    assert {row["device"]["removed"] for row in fixed if row["device"]["connector_id"] == old.connector_id} == {True}
 
 
 def test_confirmation_reason_and_idempotent_repeat(db):

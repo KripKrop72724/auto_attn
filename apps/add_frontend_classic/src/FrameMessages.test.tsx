@@ -76,7 +76,7 @@ describe('double clicks around a window', { timeout: 20_000 }, () => {
     vi.spyOn(performance, 'now').mockImplementation(() => real() + clock)
     fireEvent.click(within(drawer).getByRole('button', { name: 'Close dialog' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Sign out' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Alerts' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Alerts' }))
     expect(signedOut()).toBe(false)
     expect(window.location.pathname).toBe('/fleet')
     clock += 700
@@ -98,7 +98,7 @@ describe('double clicks around a window', { timeout: 20_000 }, () => {
     press(await screen.findByRole('button', { name: 'Sign out' }), 1415, 13)
     expect(signedOut()).toBe(false)
     expect(window.location.pathname).toBe('/fleet')
-    press(screen.getByRole('button', { name: 'Alerts' }), 90, 320)
+    press(screen.getByRole('link', { name: 'Alerts' }), 90, 320)
     await waitFor(() => expect(window.location.pathname).toBe('/alerts'))
   })
 

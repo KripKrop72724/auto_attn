@@ -449,6 +449,28 @@ describe('CNIC change progress cards', () => {
     expect(screen.queryByRole('article')).toBeNull()
   })
 
+  it('leaves the page of another machine alone when the answer to a button comes late', async () => {
+    useFakeClock()
+    let answer: (value: Response) => void = () => {}
+    const paused = job({ status: 'PAUSED', status_text: 'Paused', can: { decide: false, pause: false, resume: true, retry: false } })
+    let slow = false
+    const { state } = stubApi(
+      { active: [job()], details: { 'job-one': paused }, mutate: () => new Promise<Response>((resolve) => { answer = resolve }) },
+      (path) => (slow && path.includes('state=active') ? new Promise<Response>(() => {}) : undefined),
+    )
+    const view = render(<CardsHarness />)
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: /Pause/ }))
+    state.active = []
+    view.rerender(<CardsHarness connector="connector-two" />)
+    await settle()
+    expect(screen.queryByRole('article')).toBeNull()
+    slow = true // the next read of the list takes longer than the answer to the button
+    answer(response({ job: paused }))
+    await settle()
+    expect(screen.queryByRole('article')).toBeNull()
+  })
+
   it('shows the full CNICs, and every text as the dashboard sent it', async () => {
     useFakeClock()
     stubApi({
@@ -631,8 +653,10 @@ describe('CNIC changes section', () => {
     expect(within(table).getAllByRole('columnheader').map((cell) => cell.textContent)).toEqual(['When', 'Punch', 'What happened'])
     expect(fetchMock.mock.calls.some(([input]) => String(input) === '/api/v2/cnic-changes/job-one')).toBe(true)
     expect(detail.querySelector('.cnic-change-row-foot p')?.textContent).toBe(
-      `Recorded ${dateTime('2026-12-04T05:00:00Z')} by StateHealthAdmin · Decided by Asad on 04-Dec-2026 · Finished ${dateTime('2026-12-04T05:02:00Z')}`,
+      `Old CNIC 35202-1234567-8 · New CNIC 35202-1234567-1 · Recorded ${dateTime('2026-12-04T05:00:00Z')} by StateHealthAdmin · Decided by Asad on 04-Dec-2026 · Finished ${dateTime('2026-12-04T05:02:00Z')}`,
     )
+    // Each number by itself, so that one click marks a whole CNIC.
+    expect([...detail.querySelectorAll('.cnic-change-row-foot code')].map((node) => node.textContent)).toEqual(['35202-1234567-8', '35202-1234567-1'])
     const tiles = [...detail.querySelectorAll('.cnic-change-stats > div')].map((tile) => tile.textContent)
     expect(tiles).toEqual(['Punches212', 'Changed in Oracle205', 'Already correct2', 'Fixed before sending3', 'Need a look2'])
   })
@@ -1012,7 +1036,7 @@ describe('CNIC changes in the Users workspace', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     await waitFor(() => expect(document.activeElement).toBe(cards))
     // The cards sit at the top of the page, above the tabs: the toast says where.
-    expect(screen.getByTestId('toast').textContent).toBe('Correcting those punches has started. Progress shows at the top of this page.')
+    expect(screen.getByTestId('toast').textContent).toBe('Those punches will be corrected. Progress shows at the top of this page.')
     expect(posts(fetchMock, '/users/user-one/cnic-changes')[0].body).toMatchObject({ group_token: 'token-old-a', from_date: null })
   })
 
@@ -1182,7 +1206,7 @@ describe('CNIC change cards: many changes at once', () => {
       'Person 105', 'Hamid Khan',
     ])
     expect(within(screen.getByRole('article', { name: 'Hamid Khan' })).getByRole('progressbar')).toBeTruthy()
-    const more = screen.getByText('And 5 more changes are being worked on.')
+    const more = screen.getByText('And 5 more changes are not finished.')
     fireEvent.click(within(more.parentElement as HTMLElement).getByRole('button', { name: 'See all in CNIC changes' }))
     expect(screen.getByTestId('opened').textContent).toBe('list:active')
   })
@@ -1637,6 +1661,25 @@ describe('CNIC changes in the Users workspace: getting to the section', () => {
     await waitFor(() => expect(scrolledTo).toBe(472 - 16 - (313 - 144) / 2))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Needs a decision' }).getAttribute('aria-pressed')).toBe('true'))
     expect(await screen.findAllByRole('listitem')).toHaveLength(5)
+  })
+
+  it('keeps the chosen tab in view when a number of another tab arrives late and makes the row wider', async () => {
+    let answer = (_: Response) => {}
+    stubApi({ awaiting: many, all: many }, (path) => (path.includes('/historical-identities')
+      ? new Promise<Response>((resolve) => { answer = resolve }) : routes(path)))
+    render(<Workspace />)
+    const tab = await screen.findByRole('tab', { name: /CNIC changes/ })
+    await waitFor(() => expect(tab.textContent).toBe('CNIC changes5'))
+    fireEvent.click(tab)
+    const strip = screen.getByRole('tablist')
+    const box = (left: number, width: number) => () => ({ left, width, right: left + width, top: 0, bottom: 40, height: 40, x: left, y: 0, toJSON: () => ({}) })
+    strip.getBoundingClientRect = box(16, 313)
+    tab.getBoundingClientRect = box(230, 144)
+    await new Promise((resolve) => window.requestAnimationFrame(resolve))
+    strip.scrollLeft = 0
+    answer(response({ totals: { unresolved_events: 1234 }, rows: [], unassigned_groups: [] }))
+    await waitFor(() => expect(screen.getByRole('tab', { name: /Historical backlog/ }).textContent).toContain('1,234'))
+    expect(strip.scrollLeft).toBe(230 - 16 - (313 - 144) / 2)
   })
 
   it('opens a change from its card once: coming back to the tab later does not open or focus it again', async () => {

@@ -8,10 +8,12 @@ import {
   isUnfinishedCnicChange, listCnicChanges, listPastCnics, oracleNotReadyWords, pauseCnicChange, resumeCnicChange,
   retryCnicChange, startManualCnicChange,
 } from '../lib/cnicChangeApi'
+import { primaryOf } from '../lib/redundancy'
+import { useShownTab } from '../lib/shownTab'
 import { useThrottledRunner } from '../lib/throttle'
 import type {
-  CnicChangeAttentionItem, CnicChangeJob, CnicChangeListState, CnicChangeSummary, PastAttendanceChoice,
-  PastCnicGroup, PastCnicList,
+  CnicChangeAttentionItem, CnicChangeJob, CnicChangeListState, CnicChangeSummary, Device,
+  PastAttendanceChoice, PastCnicGroup, PastCnicList,
 } from '../types'
 import { OracleNotReadyBanner } from './CnicChangePastAttendance'
 import {
@@ -436,13 +438,15 @@ export function useCnicChanges(connectorId: string, revision: number) {
   ): Promise<ActionResult> => {
     const name = `${job.job_id}:${slot}`
     if (!keys.current.has(name)) keys.current.set(name, idempotency(`cnic-change-${slot.split(':')[0]}`))
+    const connector = connectorRef.current
     setBusy(name)
     setFailure(null)
     try {
       const updated = await call(keys.current.get(name) as string)
       // It went through: every key kept for this change is spent.
       dropKeys(job.job_id)
-      if (updated) adopt(updated)
+      // Another machine may be open by now: its page never shows this change.
+      if (updated && connectorRef.current === connector) adopt(updated)
       void refresh()
       return { ok: true, job: updated }
     } catch (error) {
@@ -818,7 +822,7 @@ export function CnicChangeProgress({
       {stack.hidden > 0 && (
         <p className="cnic-change-more">
           <span>
-            {`And ${cardsMore ? 'more than ' : ''}${formatCount(stack.hidden)} more ${stack.hidden === 1 && !cardsMore ? 'change is' : 'changes are'} being worked on.`}
+            {`And ${cardsMore ? 'more than ' : ''}${formatCount(stack.hidden)} more ${stack.hidden === 1 && !cardsMore ? 'change is' : 'changes are'} not finished.`}
           </span>
           <button className="button secondary small" type="button" onClick={() => onOpenList('active')}>See all in CNIC changes</button>
         </p>
@@ -902,6 +906,8 @@ function CnicChangeRow({
   const [items, setItems] = useState<CnicChangeAttentionItem[] | null>(null)
   const [nextItems, setNextItems] = useState<string | number | null>(null)
   const [itemsError, setItemsError] = useState('')
+  // Said beside "Show more punches", not above the table.
+  const [moreItemsError, setMoreItemsError] = useState('')
   const [loadingItems, setLoadingItems] = useState(false)
   const [fromDate, setFromDate] = useState('')
   const head = useRef<HTMLButtonElement>(null)
@@ -922,6 +928,7 @@ function CnicChangeRow({
 
   useEffect(() => {
     if (!open || !attention) return
+    setItemsError('')
     let stopped = false
     fetchCnicChange(job.job_id)
       .then((detail) => {
@@ -929,9 +936,11 @@ function CnicChangeRow({
         setItems(detail.items)
         setNextItems(detail.next_cursor)
         setItemsError('')
+        setMoreItemsError('')
       })
       .catch((error) => {
-        if (!stopped) setItemsError(explainCnicChangeError(error, 'The punches that need a look could not be loaded.'))
+        // Closing and opening the row reads the punches again: there is no other button for it.
+        if (!stopped) setItemsError(error instanceof ApiError && !error.retryable ? explainCnicChangeError(error, 'The punches that need a look could not be loaded.') : 'The punches that need a look could not be loaded. Close this change and open it again.')
       })
     return () => { stopped = true }
   }, [attention, job.job_id, open, stamp])
@@ -939,13 +948,13 @@ function CnicChangeRow({
   const moreItems = async () => {
     if (!nextItems || loadingItems) return
     setLoadingItems(true)
+    setMoreItemsError('')
     try {
       const detail = await fetchCnicChange(job.job_id, { cursor: nextItems })
       setItems((current) => [...(current || []), ...detail.items])
       setNextItems(detail.next_cursor)
-      setItemsError('')
     } catch (error) {
-      setItemsError(explainCnicChangeError(error, 'More punches could not be loaded.'))
+      setMoreItemsError(explainCnicChangeError(error, 'More punches could not be loaded.'))
     } finally {
       setLoadingItems(false)
     }
@@ -1101,12 +1110,14 @@ function CnicChangeRow({
                 </div>
               )}
               {items && !items.length && !itemsError && <p className="cnic-change-loading">The punches that needed a look are no longer listed.</p>}
+              {moreItemsError && <p className="message pattern-blocked cnic-change-failure" role="alert"><Icon name="alert" /><span>{moreItemsError}</span></p>}
               {nextItems && <button className="button secondary small" type="button" disabled={loadingItems} onClick={() => void moreItems()}>{loadingItems ? 'Loading…' : 'Show more punches'}</button>}
             </div>
           )}
 
           <footer className="cnic-change-row-foot">
-            <p>{facts.join(' · ')}</p>
+            {/* The numbers in the head are part of a button and cannot be copied; here they can. */}
+            <p>Old CNIC <Cnic value={job.old_cnic_masked} unknown="not known" /> · New CNIC <Cnic value={job.new_cnic_masked} unknown="not known" />{facts.map((fact) => ` · ${fact}`)}</p>
             <div className="cnic-change-row-actions">
               <PauseResume job={job} changes={changes} run={run} />
               {offersRetry(job) && <RetryButton job={job} changes={changes} run={run} />}
@@ -1135,15 +1146,61 @@ const emptyWords: Record<CnicChangeListState, string> = {
 /** What a progress card asks the section to show: one change, or one of its filters. */
 export type CnicChangeFocus = { jobId?: string; filter?: CnicChangeListState; token: number }
 
+// At most this many other machines are named in one line.
+const ELSEWHERE_MAX = 6
+
+/** The other machines where a change waits for a decision. The list of this section is about one machine only. */
+function WaitingElsewhere({ connectorId, devices, waiting, onSelectDevice }: {
+  connectorId: string
+  devices: Device[]
+  /** Changes that wait for a decision on all machines, this one included. */
+  waiting: number
+  onSelectDevice: (connectorId: string) => void
+}) {
+  const [found, setFound] = useState<{ jobs: CnicChangeJob[]; more: boolean }>({ jobs: [], more: false })
+  useEffect(() => {
+    if (!waiting) return
+    const controller = new AbortController()
+    listCnicChanges({ state: 'awaiting', limit: 100, signal: controller.signal })
+      .then((list) => setFound({ jobs: list.rows, more: Boolean(list.next_cursor) }))
+      // Only a pointer to other machines: the list of this machine does not need it.
+      .catch(() => undefined)
+    return () => controller.abort()
+  }, [waiting])
+  // Both ESPs of a machine show the same changes, so each change counts for the main device.
+  // Only machines that can be opened here: a removed machine is not in `devices`.
+  const mainIds = new Map(devices.map((device) => [device.connector_id, primaryOf(device, devices)?.connector_id || device.connector_id]))
+  const here = mainIds.get(connectorId) || connectorId
+  const machines = devices
+    .filter((device) => device.connector_id !== here)
+    .map((device) => ({ device, count: found.jobs.filter((job) => mainIds.get(job.connector_id) === device.connector_id).length }))
+    .filter((item) => item.count > 0)
+    .sort((left, right) => right.count - left.count)
+  if (!waiting || !machines.length) return null
+  return (
+    <p className="cnic-change-elsewhere">
+      <Icon name="server" />
+      <span>Waiting for a decision on other machines: {machines.slice(0, ELSEWHERE_MAX).map(({ device, count }, index) => (
+        <span key={device.connector_id}>{index > 0 && ', '}<button className="text-button" type="button" onClick={() => onSelectDevice(device.connector_id)}>{device.display_name || device.zone_id} ({formatCount(count)})</button></span>
+      ))}{machines.length > ELSEWHERE_MAX || found.more ? ' and more' : ''}.</span>
+    </p>
+  )
+}
+
 /** The "CNIC changes" section: every change on this machine, newest first. */
 export function CnicChangesSection({
   connectorId,
+  devices,
+  onSelectDevice,
   changes,
   focus,
   onFocusApplied,
   toast,
 }: {
   connectorId: string
+  /** The machines that can be opened here, for the line about the other machines. */
+  devices?: Device[]
+  onSelectDevice?: (connectorId: string) => void
   changes: CnicChanges
   /** A change to open and scroll to, or a filter to show (from a progress card). */
   focus: CnicChangeFocus | null
@@ -1156,6 +1213,10 @@ export function CnicChangesSection({
   const [nextCursor, setNextCursor] = useState<string | number | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState('')
+  // Said beside "Load older changes", not at the top of the list.
+  const [moreError, setMoreError] = useState('')
+  // "Refresh" was pressed and the list has not been read again yet.
+  const [refreshing, setRefreshing] = useState(false)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(focus?.jobId ? [focus.jobId] : []))
   const [pinned, setPinned] = useState<CnicChangeJob | null>(null)
   // The change a card pointed to, until its row is on screen and has the keyboard focus.
@@ -1174,17 +1235,29 @@ export function CnicChangesSection({
 
   useEffect(() => {
     const current = ++request.current
-    listCnicChanges({ connectorId, state: filter, limit: Math.min(100, Math.max(LIST_PAGE, loaded.current)) })
+    const read = async () => {
+      const list = await listCnicChanges({ connectorId, state: filter, limit: Math.min(100, Math.max(LIST_PAGE, loaded.current)) })
+      // One answer holds at most 100 changes: read on until the list is as long as it was.
+      while (list.next_cursor && list.rows.length < loaded.current && current === request.current) {
+        const older = await listCnicChanges({ connectorId, state: filter, limit: Math.min(100, loaded.current - list.rows.length), cursor: list.next_cursor })
+        list.rows.push(...older.rows)
+        list.next_cursor = older.next_cursor
+      }
+      return list
+    }
+    read()
       .then((list) => {
         if (current !== request.current) return
         loaded.current = list.rows.length
         setRows(list.rows)
         setNextCursor(list.next_cursor)
         setError('')
+        setMoreError('')
       })
       .catch((reason) => {
         if (current === request.current) setError(explainCnicChangeError(reason, 'The CNIC changes could not be loaded.'))
       })
+      .finally(() => { if (current === request.current) setRefreshing(false) })
     return () => { ++request.current }
   }, [connectorId, filter, version])
 
@@ -1196,6 +1269,7 @@ export function CnicChangesSection({
     setNextCursor(null)
     setLoadingMore(false)
     setError('')
+    setMoreError('')
     setFilter(next)
   }, [])
   const pickFilter = (next: CnicChangeListState) => {
@@ -1210,7 +1284,10 @@ export function CnicChangesSection({
     // or the first page changes before it arrives, it is dropped.
     const current = request.current
     const mine = ++moreRequest.current
+    // A refresh that comes in between then reads these older changes too.
+    loaded.current = (rows?.length || 0) + LIST_PAGE
     setLoadingMore(true)
+    setMoreError('')
     try {
       const list = await listCnicChanges({ connectorId, state: filter, limit: LIST_PAGE, cursor: nextCursor })
       if (current !== request.current) return
@@ -1221,9 +1298,8 @@ export function CnicChangesSection({
         return merged
       })
       setNextCursor(list.next_cursor)
-      setError('')
     } catch (reason) {
-      if (current === request.current) setError(explainCnicChangeError(reason, 'More changes could not be loaded.'))
+      if (current === request.current) setMoreError(explainCnicChangeError(reason, 'More changes could not be loaded.'))
     } finally {
       if (mine === moreRequest.current) setLoadingMore(false)
     }
@@ -1326,6 +1402,14 @@ export function CnicChangesSection({
   // The dashboard's own reason when it gave one; "switched off" when that is why.
   const oracleWords = oracleNotReadyWords(changes.summary)
 
+  // It ends when the list itself was read again: that read starts after the one for the cards.
+  const refresh = () => {
+    setRefreshing(true)
+    void changes.refresh()
+  }
+  // On a phone the four filters are wider than the screen: the chosen one is brought into view.
+  const filters = useShownTab(filter)
+
   const toggle = (jobId: string) => {
     changes.clearFailure()
     setExpanded((current) => {
@@ -1343,21 +1427,22 @@ export function CnicChangesSection({
           <h2 ref={heading} tabIndex={-1}>CNIC changes</h2>
           <p>When a person’s CNIC is changed, the punches saved under the old CNIC are corrected in the dashboard and in Oracle.</p>
         </div>
-        <button className="button secondary" type="button" onClick={() => void changes.refresh()}><Icon name="refresh" /> Refresh</button>
+        <button className="button secondary" type="button" aria-busy={refreshing || undefined} onClick={refresh}><Icon name="refresh" /> Refresh</button>
       </header>
       {oracleWords && <OracleNotReadyBanner text={oracleWords} />}
       <div className="cnic-change-section-tools">
-        <div className="segmented-control" role="group" aria-label="Show changes">
+        <div ref={filters} className="segmented-control" role="group" aria-label="Show changes">
           {listFilters.map((item) => (
             <button key={item.id} type="button" aria-pressed={filter === item.id} className={filter === item.id ? 'active' : ''} onClick={() => pickFilter(item.id)}>{item.label}</button>
           ))}
         </div>
-        {rows && <small aria-live="polite">{shown.length ? `${formatCount(shown.length)} shown, newest first` : ''}</small>}
+        {rows && <small aria-live="polite">{!shown.length ? '' : refreshing ? 'Refreshing…' : `${formatCount(shown.length)} shown, newest first`}</small>}
       </div>
+      {devices && onSelectDevice && <WaitingElsewhere connectorId={connectorId} devices={devices} waiting={changes.summary?.counts.awaiting ?? 0} onSelectDevice={onSelectDevice} />}
       {error && (
         <div className="message pattern-blocked operational-error" role="alert">
           <Icon name="alert" /><span>{rows ? `Showing the last loaded list. ${error}` : error}</span>
-          <button className="button secondary" type="button" onClick={() => void changes.refresh()}>Try again</button>
+          <button className="button secondary" type="button" onClick={refresh}>Try again</button>
         </div>
       )}
       {!rows && !error && <div className="empty-state compact is-loading" role="status"><Icon name="refresh" /><p>Loading CNIC changes…</p></div>}
@@ -1381,6 +1466,7 @@ export function CnicChangesSection({
       )}
       {nextCursor && rows && (
         <div className="load-more">
+          {moreError && <p className="message pattern-blocked cnic-change-failure" role="alert"><Icon name="alert" /><span>{moreError}</span></p>}
           <button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? 'Loading more…' : 'Load older changes'}</button>
         </div>
       )}

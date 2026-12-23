@@ -101,6 +101,8 @@ describe('RemoveDeviceDialog', () => {
     expect(submit.disabled).toBe(true)
     fill('Peshawar 06', 'gone')
     expect(submit.disabled).toBe(true)
+    fill('peshawar 06', 'Board replaced on site')
+    expect(submit.disabled).toBe(false)
     fill('Peshawar 06', 'Board replaced on site')
     expect(submit.disabled).toBe(false)
   })

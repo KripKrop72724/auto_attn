@@ -63,7 +63,7 @@ def test_public_status_keeps_its_names_module_api():
     assert public_status.device_name is device_names.device_name
     assert public_status.DeviceName is device_names.DeviceName
     assert public_status.ZONES == (("life", "Life"), ("health", "Health"))
-    assert public_status.LOCATIONS == {"SLICTOWER": "SLIC Tower"}
+    assert public_status.LOCATIONS["SLICTOWER"] == "SLIC Tower"
 
 
 def _device(db, code, number, *, spare=False, active=True):

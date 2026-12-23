@@ -25,6 +25,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    case,
     func,
     or_,
     select,
@@ -1873,6 +1874,19 @@ def _release_currency(session: Session) -> tuple[dict[int, int], set[int]]:
     return devices, current
 
 
+def search_term(text: str) -> str:
+    """Typed text as a LIKE pattern: a space also stands for the dash in an ID ("bld9 03" finds BLD9-03)."""
+
+    return f"%{'%'.join(text.split())}%"
+
+
+def _shown_release_name():
+    """The name on the cards: "ZKT Zone Lite 2.8.2" or "HIK Zone Lite 3.1.7"."""
+
+    brand = case((FirmwareRelease.release_id.like("%hikvision%"), "HIK"), else_="ZKT")
+    return brand + " Zone Lite " + FirmwareRelease.version
+
+
 def release_page(
     session: Session,
     *,
@@ -1896,7 +1910,7 @@ def release_page(
     devices_running, current_ids = _release_currency(session)
     clauses = []
     if query and query.strip():
-        term = f"%{query.strip()}%"
+        term = search_term(query)
         clauses.append(
             or_(
                 FirmwareRelease.version.ilike(term),
@@ -1904,6 +1918,7 @@ def release_page(
                 FirmwareRelease.git_sha.ilike(term),
                 FirmwareRelease.image_sha256.ilike(term),
                 FirmwareRelease.signing_key_id.ilike(term),
+                _shown_release_name().ilike(term),
             )
         )
     if state:
@@ -2199,7 +2214,7 @@ def campaign_page(
     visible.extend(scope_clauses)
     clauses = [*visible, *extra_clauses]
     if query and query.strip():
-        term = f"%{query.strip()}%"
+        term = search_term(query)
         clauses.append(
             or_(
                 FirmwareCampaign.campaign_id.ilike(term),
@@ -2207,6 +2222,7 @@ def campaign_page(
                 FirmwareCampaign.actor.ilike(term),
                 FirmwareRelease.release_id.ilike(term),
                 FirmwareRelease.version.ilike(term),
+                _shown_release_name().ilike(term),
                 *(condition(term) for condition in extra_search),
             )
         )

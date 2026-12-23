@@ -23,11 +23,13 @@ const campaignList = (rows: FirmwareCampaign[], changes: Record<string, unknown>
   response({ enabled: true, hil_enabled: true, rows, next_cursor: null, filtered_total: rows.length,
     totals: { campaigns: { all: rows.length }, deployments: { all: rows.length }, archived_campaigns: archived }, ...changes })
 
-const server = (answers: { releases?: (url: URL) => Response | Promise<Response>; campaigns?: (url: URL) => Response | Promise<Response> }) => {
+type Answer = (url: URL) => Response | Promise<Response>
+const server = (answers: { releases?: Answer; campaigns?: Answer; pause?: Answer }) => {
   const mock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
     const url = new URL(String(input), 'http://localhost')
     if (url.pathname === '/api/v1/firmware/releases') return (answers.releases || (() => releaseList()))(url)
     if (url.pathname === '/api/v1/firmware/campaigns') return (answers.campaigns || (() => campaignList([])))(url)
+    if (answers.pause && url.pathname === '/api/v1/firmware/campaigns/campaign-one/pause') return answers.pause(url)
     return response({ detail: `Unexpected ${url.pathname}` }, 404)
   })
   vi.stubGlobal('fetch', mock)
@@ -71,6 +73,23 @@ describe('the campaign list', () => {
     expect(await screen.findByText('Paused Zone')).toBeTruthy()
     expect(screen.getByText('1 matching')).toBeTruthy()
     expect(list.classList.contains('is-loading')).toBe(false)
+  })
+
+  it('reads the filter that is chosen when a late answer to a button arrives, not the one before', async () => {
+    const wait = held()
+    const calls = server({
+      campaigns: () => campaignList([campaign()]),
+      pause: async () => { await wait.gate; return response({ status: 'PAUSED' }) },
+    })
+    show('campaigns')
+    fireEvent.click(await screen.findByRole('button', { name: /^Pause/ }))
+    fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'PAUSED' } })
+    const asked = () => calls().filter((url) => url.pathname === '/api/v1/firmware/campaigns' && url.searchParams.get('view')).map((url) => url.searchParams.get('status'))
+    await waitFor(() => expect(asked().at(-1)).toBe('PAUSED'))
+    const before = asked().length
+    wait.open()
+    await waitFor(() => expect(asked().length).toBeGreaterThan(before))
+    expect(asked().slice(before)).toEqual(['PAUSED'])
   })
 
   it('says Not loaded after a failed first load, and shows the grey bars while it tries again', async () => {

@@ -152,6 +152,14 @@
 .ps-tile.is-offline { border-color: var(--critical-border); background: var(--critical-subtle); }
 .ps-tile.is-offline .ps-tile-value { color: var(--critical); }
 
+/* The way to the second list, only where the lists stand one under the other. */
+.ps-jump { display: none; }
+
+@media (max-width: 899.98px) {
+  .ps-jump { display: flex; flex-wrap: wrap; gap: 0 20px; margin: -10px 0 10px; }
+  .ps-jump a { display: inline-flex; align-items: center; min-height: 40px; font-size: 14px; font-weight: 500; }
+}
+
 .ps-zones {
   display: grid;
   gap: 20px;
@@ -200,6 +208,10 @@
 
 .ps-zone-flag.is-online { border-color: var(--positive-border); background: var(--positive-subtle); color: var(--positive); }
 .ps-zone-flag.is-offline { border-color: var(--critical-border); background: var(--critical-subtle); color: var(--critical); }
+/* The red label is also the switch between all devices and only the offline ones. */
+button.ps-zone-flag { position: relative; }
+button.ps-zone-flag:hover { border-color: var(--critical); }
+button.ps-zone-flag::after { content: ""; position: absolute; inset: -9px -6px; }
 
 .ps-meter {
   height: 4px;
@@ -228,7 +240,7 @@
 .ps-device {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
+  align-items: start;
   gap: 12px;
   padding: 12px 18px;
   border-top: 1px solid var(--border);
@@ -240,6 +252,7 @@
 .ps-dot {
   width: 10px;
   height: 10px;
+  margin-top: 16px;
   border-radius: 50%;
   background: var(--positive-solid);
   box-shadow: 0 0 0 3px var(--positive-subtle);
@@ -280,6 +293,7 @@
 .ps-device-reason strong { color: var(--critical); font-weight: 600; }
 
 .ps-pill {
+  margin-top: 8px;
   padding: 3px 10px;
   border: 1px solid var(--positive-border);
   border-radius: var(--radius-full);

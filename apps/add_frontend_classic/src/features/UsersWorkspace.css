@@ -40,6 +40,8 @@
 .terminal-confirmation-card-copy h2 { margin: 0 0 4px; font-size: 16px; }
 .terminal-confirmation-card-copy > p:not(.eyebrow) { max-width: 760px; margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
 .terminal-confirmation-card-copy code, .capability-banner code { padding: 1px 6px; border-radius: var(--radius-xs); color: var(--text); background: var(--surface-sunken); font-size: 12px; font-weight: 600; }
+/* A long serial number breaks inside the card instead of pushing the badge out of it. */
+.capability-banner code { overflow-wrap: anywhere; }
 .terminal-confirmation-meta { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; }
 .terminal-confirmation-meta span { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 12px; }
 .terminal-confirmation-meta svg { width: 14px; height: 14px; color: var(--text-tertiary); }
@@ -70,15 +72,18 @@
 .active-lease-banner p:not(.eyebrow) { margin: 0; color: var(--text-secondary); font-size: 13px; }
 
 .users-section-tabs { position: sticky; top: var(--app-header-height); z-index: 10; margin-bottom: 0; padding-top: 4px; scroll-margin-top: var(--app-header-height); background: var(--canvas); }
-.users-section-tabs + [role="tabpanel"] { margin-top: 16px; }
+.users-section-tabs + [role="tabpanel"] { margin-top: 16px; scroll-margin-top: 45px; }
 
 .user-directory-panel > .panel-header, .users-review-panel > .panel-header { align-items: center; }
 .directory-header-actions { display: flex; gap: 8px; }
+.directory-header-actions .button[aria-busy="true"] svg { animation: spin 1s linear infinite; }
 .users-directory-toolbar { display: grid; grid-template-columns: minmax(260px, 1.5fr) minmax(180px, .8fr) minmax(170px, .8fr) minmax(150px, .6fr); gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
 .users-directory-toolbar label { margin: 0; }
 .users-directory-toolbar input, .users-directory-toolbar select { min-width: 0; }
 /* The count of typed digits sits on the edge of the box: nothing moves and it never covers the digits. */
 .users-cnic-field { position: relative; }
+/* On a tablet the hint fits to the letter; dots would hide the word CNIC. */
+.users-cnic-field > input { text-overflow: clip; }
 .users-cnic-field > small { position: absolute; top: -8px; right: 10px; padding: 0 5px; border-radius: 4px; color: var(--text-secondary); background: var(--surface); line-height: 16px; pointer-events: none; }
 .users-cnic-field > input[aria-invalid="true"] { border-color: var(--critical); }
 .users-cnic-field > input[aria-invalid="true"] + small { color: var(--critical); }
@@ -101,7 +106,7 @@
   .users-selection-row > span { flex: 1 1 300px; min-width: 0; text-align: right; line-height: 1.35; }
 }
 
-.user-directory-head, .user-directory-row { display: grid; grid-template-columns: minmax(240px, 1.4fr) minmax(180px, 1fr) minmax(150px, .8fr) minmax(160px, .85fr) 112px; align-items: center; gap: 16px; }
+.user-directory-head, .user-directory-row { display: grid; grid-template-columns: minmax(204px, 1.4fr) minmax(160px, 1fr) minmax(120px, .8fr) minmax(152px, .85fr) 112px; align-items: center; gap: 16px; }
 .user-directory-head { min-height: 40px; padding: 0 20px; border-bottom: 1px solid var(--border); color: var(--text-tertiary); background: var(--surface-subtle); font-size: 12px; font-weight: 500; }
 .user-directory-head > span:last-child { text-align: right; }
 .user-directory-row { min-height: 72px; position: relative; padding: 10px 20px; border-top: 1px solid var(--border); background: var(--surface); transition: background-color var(--motion-control) var(--ease-corporate); }
@@ -130,6 +135,7 @@
 .user-more-action { width: var(--control-height-sm); min-height: var(--control-height-sm); }
 .user-more-action[aria-expanded="true"] { color: var(--accent); background: var(--accent-subtle); }
 .user-action-menu-panel { width: 290px; overflow: hidden; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); }
+.user-action-menu-panel:focus { outline: none; }
 .user-action-menu-panel button { width: 100%; min-height: 52px; display: flex; align-items: center; gap: 12px; padding: 8px 10px; border: 0; border-radius: var(--radius-sm); color: var(--text); background: transparent; text-align: left; }
 .user-action-menu-panel button:hover:not(:disabled) { background: var(--surface-hover); }
 .user-action-menu-panel button:disabled { opacity: 1; color: var(--text-disabled); }
@@ -139,24 +145,30 @@
 .user-action-menu-panel button.danger-action:hover:not(:disabled) { background: var(--critical-subtle); }
 .user-action-menu-panel button svg { width: 16px; height: 16px; color: var(--text-secondary); }
 .user-action-menu-panel button.danger-action svg { color: var(--critical); }
+.user-action-menu-panel button.danger-action:disabled, .user-action-menu-panel button.danger-action:disabled svg { color: var(--text-disabled); }
 .user-action-menu-panel button span, .user-action-menu-panel button strong, .user-action-menu-panel button small { display: block; }
 .user-action-menu-panel button strong { margin-bottom: 1px; font-size: 13px; font-weight: 500; }
 .user-action-menu-panel button small { color: var(--text-tertiary); font-size: 12px; line-height: 1.35; }
+.user-action-note { margin: 4px 10px 6px; color: var(--text-secondary); font-size: 12px; line-height: 1.35; }
 /* No overscroll containment: at the end of the list the wheel or finger must go on to scroll the page. */
 .user-directory-table { max-height: min(70dvh, 850px); overflow: auto; scrollbar-gutter: stable; }
 .user-directory-table .user-directory-head { position: sticky; top: 0; z-index: 4; }
+/* Rows of the filter before: faded only when the answer takes longer than a moment. */
+.user-directory-table[aria-busy="true"] .user-directory-row { opacity: .55; transition: opacity 120ms 200ms; }
 
 .users-loading-list { overflow: hidden; }
 .users-loading-list > span { min-height: 72px; display: grid; grid-template-columns: 1.2fr 1fr .8fr; align-items: center; gap: 24px; padding: 14px 20px; border-top: 1px solid var(--border); }
 .users-loading-list > span:first-child { border-top: 0; }
+.users-loading-list p { margin: 0; padding: 12px 20px; border-top: 1px solid var(--border); color: var(--text-secondary); font-size: 13px; text-align: center; }
 .users-loading-list i { height: 12px; border-radius: var(--radius-full); background: linear-gradient(90deg, var(--surface-sunken) 25%, #f7f8fa 50%, var(--surface-sunken) 75%); background-size: 200% 100%; animation: users-skeleton-shimmer 1.4s linear infinite; }
 @keyframes users-skeleton-shimmer { to { background-position: -200% 0; } }
 
 .bulk-selection-bar {
   position: fixed;
   z-index: 32;
-  left: max(calc(var(--app-sidebar-width) + var(--app-gutter)), calc(var(--app-sidebar-width) + (100vw - var(--app-sidebar-width) - var(--app-content-max)) / 2 + var(--app-gutter)));
-  right: max(var(--app-gutter), calc((100vw - var(--app-sidebar-width) - var(--app-content-max)) / 2 + var(--app-gutter)));
+  /* The scroll bar of the page (Windows) lies beside the list: the bar must not reach over it. */
+  left: max(calc(var(--app-sidebar-width) + var(--app-gutter)), calc(var(--app-sidebar-width) + (100vw - var(--page-scrollbar, 0px) - var(--app-sidebar-width) - var(--app-content-max)) / 2 + var(--app-gutter)));
+  right: calc(var(--page-scrollbar, 0px) + max(var(--app-gutter), (100vw - var(--page-scrollbar, 0px) - var(--app-sidebar-width) - var(--app-content-max)) / 2 + var(--app-gutter)));
   bottom: max(20px, env(safe-area-inset-bottom));
   min-height: 60px;
   display: flex;
@@ -170,14 +182,22 @@
   box-shadow: var(--shadow-xl);
   animation: toast-enter var(--motion-surface) var(--ease-corporate) both;
 }
-/* Room for the dark bar at the end of the page: “Load more terminal users” must not lie under it. */
-.users-workspace:has(.bulk-selection-bar) { padding-bottom: 48px; }
 .bulk-selection-bar > div { display: flex; align-items: center; gap: 10px; }
 .bulk-selection-bar strong, .bulk-selection-bar small { display: block; color: #fff; }
 .bulk-selection-bar small { margin-top: 1px; color: #98a2b3; }
-.bulk-selection-count { min-width: 32px; height: 32px; display: grid; place-items: center; padding: 0 8px; border-radius: var(--radius-sm); color: #101828; background: #fff; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.bulk-selection-count { flex: 0 0 auto; min-width: 32px; height: 32px; display: grid; place-items: center; padding: 0 8px; border-radius: var(--radius-sm); color: #101828; background: #fff; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* Room at the end of the page, so the bar never lies on the last button. */
+.users-workspace:has(> .bulk-selection-bar) { padding-bottom: 72px; }
 .bulk-selection-bar .button.secondary { color: #fff; border-color: #344054; background: transparent; box-shadow: none; }
 .bulk-selection-bar .button.secondary:hover:not(:disabled) { border-color: #475467; background: #1d2939; }
+
+/* The people to delete: one line each in a box of its own, so the reason and the password stay near. */
+.bulk-deletion-dialog .destructive-copy > div { flex: 1; min-width: 0; }
+.bulk-deletion-people { max-height: 164px; margin: 6px 0 8px; padding: 0; overflow: auto; border: 1px solid var(--critical-border); border-radius: var(--radius-sm); background: var(--surface); font-size: 13px; line-height: 1.45; list-style: none; }
+.bulk-deletion-people li { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) 122px; gap: 0 12px; padding: 5px 10px; }
+.bulk-deletion-people li + li { border-top: 1px solid var(--border); }
+.bulk-deletion-people strong, .bulk-deletion-people span { overflow-wrap: anywhere; }
+.bulk-deletion-people span { color: var(--text-secondary); }
 
 .users-review-panel > .panel-header h2 { margin-bottom: 2px; }
 .identity-review-card, .historical-review-card { margin: 12px; padding: 16px; border: 1px solid var(--tone-border, var(--border)); border-radius: var(--radius-lg); background: var(--surface); }
@@ -201,13 +221,17 @@
 .historical-review-card p { min-height: 34px; }
 
 @media (max-width: 1199px) {
-  .bulk-selection-bar { left: calc(var(--app-sidebar-compact-width) + var(--app-gutter)); right: var(--app-gutter); }
+  .bulk-selection-bar { left: calc(var(--app-sidebar-compact-width) + var(--app-gutter)); right: calc(var(--page-scrollbar, 0px) + var(--app-gutter)); }
   .users-directory-toolbar { grid-template-columns: minmax(0, 1.3fr) minmax(0, .8fr) minmax(0, .8fr); }
   .users-directory-toolbar > label:last-child { grid-column: 3; }
   .user-directory-head, .user-directory-row { grid-template-columns: minmax(220px, 1.3fr) minmax(170px, 1fr) minmax(140px, .75fr) 112px; }
   .user-directory-head span:nth-child(4), .user-directory-row > .user-directory-cell:nth-child(4) { display: none; }
   .terminal-picker-facts { display: none; }
   .terminal-picker-current { grid-template-columns: 36px minmax(0, 1fr) auto auto; }
+}
+/* The column name of each value, only for programs that read the page aloud. */
+@media (min-width: 981px) {
+  .user-directory-cell:not(.user-person)::before { content: attr(data-label) ": "; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 @media (max-width: 980px) {
   .terminal-confirmation-card { grid-template-columns: 40px minmax(0, 1fr); }
@@ -241,7 +265,10 @@
   .directory-header-actions .button { flex: 1; }
   .users-directory-toolbar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 12px; }
   .users-directory-toolbar > .search-field { grid-column: 1 / -1; }
-  .users-directory-toolbar > label:last-child { grid-column: auto; }
+  .users-directory-toolbar > label:last-child { grid-column: 1 / -1; }
+  /* On a phone the small cross would cover the end of the 13 digits. */
+  .users-directory-toolbar input[inputmode="numeric"] { padding: 0 10px; }
+  .users-directory-toolbar input[inputmode="numeric"]::-webkit-search-cancel-button { display: none; }
   .users-selection-row { padding: 8px 16px; }
   .users-selection-row > span { width: 100%; margin-left: 0; }
   .identity-review-card > footer, .identity-review-card > header, .historical-review-card > header { align-items: flex-start; flex-direction: column; }
@@ -257,11 +284,13 @@
   .terminal-confirmation-card-action small { max-width: none; }
   .terminal-confirmation-evidence { grid-template-columns: 40px minmax(0, 1fr); }
   .terminal-confirmation-evidence .status-badge { grid-column: 1 / -1; justify-self: start; }
-  .bulk-selection-bar { left: 12px; right: 12px; bottom: calc(var(--app-bottom-nav-height) + env(safe-area-inset-bottom) + 12px); align-items: stretch; flex-direction: column; }
+  .bulk-selection-bar { left: 12px; right: calc(var(--page-scrollbar, 0px) + 12px); bottom: calc(var(--app-bottom-nav-height) + env(safe-area-inset-bottom) + 12px); align-items: stretch; flex-direction: column; }
   .bulk-selection-bar > div:last-child .button { flex: 1; }
-  .users-workspace:has(.bulk-selection-bar) { padding-bottom: 132px; }
+  .users-workspace:has(> .bulk-selection-bar) { padding-bottom: 160px; }
 }
 @media (max-width: 520px) {
+  .bulk-deletion-people li { grid-template-columns: minmax(0, 1fr) 122px; }
+  .bulk-deletion-people strong { grid-column: 1 / -1; }
   .user-directory-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
   .user-directory-row > .user-person { grid-column: 1 / 3; }
   .user-directory-row > .user-row-actions { grid-column: 3; }
@@ -271,7 +300,17 @@
   .user-edit-action { padding: 0 10px; }
   .historical-review-facts { grid-template-columns: minmax(0, 1fr); }
 }
+/* On the smallest phones "Refresh view" and "Sync from terminal" stay side by side without running out of the card. */
+@media (max-width: 389px) {
+  .directory-header-actions { flex-wrap: wrap; gap: 6px; }
+  .directory-header-actions .button { gap: 4px; padding: 0 8px; }
+  /* Room for the last letter of the hint in the CNIC box. */
+  .users-directory-toolbar input[inputmode="numeric"] { padding: 0 8px; }
+}
 @media (prefers-reduced-motion: reduce) { .users-loading-list i { animation: none; } }
 @media (forced-colors: active) {
   .user-directory-row.identity-missing, .user-directory-row.identity-conflict, .user-directory-row.identity-resolved { border-left: 4px solid CanvasText; }
+}
+@media (pointer: coarse) {
+  .active-filter-bar > button:not(.text-button), .active-filter-bar .text-button { min-height: var(--control-height-sm); }
 }

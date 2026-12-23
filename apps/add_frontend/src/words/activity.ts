@@ -126,7 +126,7 @@ export const LOG_WORDS: Record<string, LogWords> = {
   ZKT_PREPARED_READ_FAILED: L('machine', 'routine', 'if_repeats', 'A read from the machine failed. Trying again.'),
   ZKT_SECURE_SESSION: L('machine', 'routine', 'no', 'This machine uses the newer secure connection; connected.'),
   ZKT_SECURE_KEY_READY: L('machine', 'routine', 'no', 'Prepared the secure key for this machine.'),
-  ZKT_SECURE_KEY_FAILED: L('machine', 'problem', 'if_repeats', "Couldn't prepare the secure key for this machine, so it can't connect. It tries again after a restart.", 'Ask someone at the place to unplug the link box for 10 seconds; if it stays, tell IT.'),
+  ZKT_SECURE_KEY_FAILED: L('machine', 'problem', 'if_repeats', "Couldn't prepare the secure key for this machine, so it can't connect. It tries again after a restart.", 'Call IT. Do not unplug the link box.'),
   ZKT_SECURE_HANDSHAKE_FAILED: L('machine', 'routine', 'if_repeats', 'The secure connection to the machine failed. Trying again.'),
   HIK_ANCHOR_MISMATCH: L('machine', 'problem', 'yes', "The machine's saved records have changed (for example after a reset), so it needs to be checked.", 'Ask the place whether the machine was reset or replaced, then run Recover attendance.'),
   HIK_HISTORY_PAGE_ACCEPTED: L('machine', 'routine', 'no', 'Sent a page of older records to the dashboard.'),

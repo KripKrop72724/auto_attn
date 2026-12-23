@@ -80,11 +80,12 @@ const openList = async () => {
 const row = async (name: string) => (await screen.findByRole('button', { name: `Inspect ${name}` })).closest('article') as HTMLElement
 const lineOf = (card: HTMLElement) => card.querySelector('.device-health-line') as HTMLElement
 
+// The time stands in one piece: a line never ends between a number and its unit (\u00a0).
 describe('the reason under a device in the Fleet list', () => {
   it('says why an offline device is offline and for how long, with the old fault under the mouse', async () => {
     await openList()
     const line = lineOf(await row('Peshawar 06'))
-    expect(line.textContent).toBe('No internet. The device may be switched off, or the internet at this place is not working · 5 h 12 min')
+    expect(line.textContent).toBe('No internet. The device may be switched off, or the internet at this place is not working · 5\u00a0h\u00a012\u00a0min')
     expect(line.className).toContain('pattern-blocked')
     expect(line.title.split('\n')).toEqual([
       'ESP cannot save attendance safely', 'Its memory has a problem.', 'Do not switch the ESP off. Call IT.',
@@ -96,14 +97,14 @@ describe('the reason under a device in the Fleet list', () => {
   it('writes other faults in plain words', async () => {
     await openList()
     const line = lineOf(await row('Swat 01'))
-    expect(line.textContent).toBe('Degraded: ESP cannot save attendance safely · 1 h 30 min')
+    expect(line.textContent).toBe('Degraded: ESP cannot save attendance safely · 1\u00a0h\u00a030\u00a0min')
     expect(line.className).toContain('pattern-waiting')
   })
 
   it('says that the attendance of a connected machine is not switched on yet', async () => {
     await openList()
     expect(lineOf(await row('Mirpur 01')).textContent)
-      .toBe('Attendance not switched on yet. The machine is connected, but its attendance is not taken in yet · 3 h')
+      .toBe('Attendance not switched on yet. The machine is connected, but its attendance is not taken in yet · 3\u00a0h')
   })
 
   it('shows the number of the status page in the first box, a backup counting for its place', async () => {
@@ -125,7 +126,7 @@ describe('the reason under a device in the Fleet list', () => {
 describe('plain reason words elsewhere', () => {
   it('takes away the full stop before the time and keeps it without a time', () => {
     const reason = { code: 'X', tier: 'WARNING', message: 'Something stopped.', since: minutesAgo(37) }
-    expect(healthReasonLine(reason)).toBe('Warning: Something stopped · 37 min')
+    expect(healthReasonLine(reason)).toBe('Warning: Something stopped · 37\u00a0min')
     expect(healthReasonLine({ ...reason, since: null })).toBe('Warning: Something stopped.')
   })
 

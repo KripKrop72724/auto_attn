@@ -16,7 +16,26 @@ export interface DeviceName {
   number: number | null
 }
 
-const LOCATIONS: Record<string, string> = { SLICTOWER: 'SLIC Tower' }
+// The same table as LOCATIONS in zk_add/device_names.py; only confirmed names.
+const LOCATIONS: Record<string, string> = {
+  SLICTOWER: 'SLIC Tower',
+  BWP: 'Bahawalpur',
+  DGK: 'Dera Ghazi Khan',
+  FSDEAST: 'Faisalabad East',
+  FSDMAIN: 'Faisalabad Main',
+  ISBWEST: 'Islamabad West',
+  KHIEAST: 'Karachi East',
+  LHRACADEMY: 'Lahore Academy',
+  LHRCENTRAL: 'Lahore Central',
+  MLTADM: 'Multan Admin',
+  MLTHR: 'Multan HR',
+  NANKANASAHIB: 'Nankana Sahib',
+  REGIONSOUTH: 'South Region',
+  RWP: 'Rawalpindi',
+  RYK: 'Rahim Yar Khan',
+  RYK4THFLR: 'Rahim Yar Khan · 4th Floor',
+  RYKGRFLR: 'Rahim Yar Khan · Ground Floor',
+}
 
 const ordinal = (value: number) => {
   const suffix = value % 100 >= 10 && value % 100 <= 20

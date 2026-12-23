@@ -67,7 +67,7 @@ const statusWords: Record<string, { label: string; tone: CnicChangeTone; icon: C
   SUPERSEDED: { label: 'Replaced', tone: 'notice', icon: 'info' },
 }
 
-type ShownJob = Pick<CnicChangeJob, 'status' | 'waiting'> & { status_text?: string | null }
+type ShownJob = Pick<CnicChangeJob, 'status' | 'waiting'> & { status_text?: string | null; can?: { decide: boolean } }
 
 // Why the dashboard holds a change back itself (zk_add/cnic_change.py): the
 // person's CNIC on the machine changed again, the person left the machine,
@@ -80,6 +80,10 @@ const holdCodes = new Set(['CNIC_CHANGED_AGAIN', 'CNIC_CHANGE_USER_NOT_ACTIVE', 
  */
 export const isOnHold = (job: ShownJob) =>
   job.status === 'WAITING_ORACLE' && (job.status_text === 'On hold' || holdCodes.has(job.waiting?.code || ''))
+
+// Waits for a decision, but the CNIC is also on someone else on the machine:
+// nothing can be decided before that is put right there.
+const cannotDecideYet = (job: ShownJob) => job.status === 'AWAITING_DECISION' && job.can?.decide === false
 
 const sentenceCase = (value: string) => {
   const words = value.replaceAll('_', ' ').toLowerCase()
@@ -97,7 +101,7 @@ export const statusIcon = (status: string): CnicChangeIcon => statusWords[status
  * badge then says the same, so it never reads "Correcting" beside it.
  */
 export const shownStatus = (job: ShownJob) => {
-  if (isOnHold(job)) return 'ON_HOLD'
+  if (isOnHold(job) || cannotDecideYet(job)) return 'ON_HOLD'
   return job.waiting && (job.status === 'QUEUED' || job.status === 'RUNNING') ? 'WAITING_ORACLE' : job.status
 }
 
@@ -110,7 +114,7 @@ const sourceWords: Record<string, string> = {
 export const sourceLabel = (source: string) => sourceWords[source] || 'Changed'
 
 /** The server's own status line, or our words for the state it is shown in when it sent none. */
-export const statusLine = (job: CnicChangeJob) => job.status_text || statusLabel(shownStatus(job))
+export const statusLine = (job: CnicChangeJob) => (cannotDecideYet(job) ? '' : job.status_text) || statusLabel(shownStatus(job))
 
 /** How much an unfinished change still has to do. Empty when its punches were not counted yet. */
 export function stillToCorrect(job: CnicChangeJob) {

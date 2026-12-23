@@ -130,6 +130,9 @@ def _fleet_hold(session: Session, campaign: FirmwareCampaign, release: FirmwareR
     connector = session.get(Connector, first.connector_id) if first is not None else None
     if connector is None:
         return None
+    if connector.firmware_family != "zkt" and not connector.connected:
+        # pending_offer_hold knows only ZKT devices; an offline Hikvision device waits the same way.
+        return "NATIONWIDE_TARGET_OFFLINE"
     return pending_offer_hold(session, connector, release)
 
 

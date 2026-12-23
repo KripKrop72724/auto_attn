@@ -214,7 +214,7 @@ describe('Past attendance in the edit user form', () => {
     expect(screen.queryByText('HR already has the new CNIC.')).toBeNull()
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     expect(block()?.textContent).toContain('212 punches are saved under the current CNIC')
-    expect(block()?.textContent).toContain('The dashboard is busy right now. Try again in a moment. You can still save.')
+    expect(block()?.textContent).toContain('The new CNIC could not be checked right now. You can still save.')
     expect(screen.queryByText('Checking the new CNIC…')).toBeNull()
   })
 
@@ -526,7 +526,7 @@ describe('Past attendance in the edit user form', () => {
     expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
-    expect(block()?.textContent).toContain('The dashboard is busy right now. Try again in a moment. You can still save. Past attendance is corrected unless you choose otherwise above.')
+    expect(block()?.textContent).toContain('The new CNIC could not be checked right now. You can still save. Past attendance is corrected unless you choose otherwise above.')
     // The operator sees the choice before the edit is sent with its default.
     expect(radios()).toHaveLength(2)
     await save()
@@ -566,7 +566,7 @@ describe('Past attendance in the edit user form', () => {
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(block()?.textContent).toContain('The dashboard is busy right now. Try again in a moment. You can still save.')
+    expect(block()?.textContent).toContain('The new CNIC could not be checked right now. You can still save.')
     expect(screen.queryByRole('alert')).toBeNull()
     expect((screen.getByRole('radio', { name: 'Same person. Also correct past attendance' }) as HTMLInputElement).checked).toBe(true)
     // Typing is never held up.

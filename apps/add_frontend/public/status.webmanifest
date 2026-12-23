@@ -1,0 +1,16 @@
+{
+  "name": "State Life Device Status",
+  "short_name": "Device Status",
+  "description": "Which State Life attendance devices are working now, for Life and Health.",
+  "start_url": "/status",
+  "scope": "/status",
+  "display": "standalone",
+  "background_color": "#f6f7f9",
+  "theme_color": "#ffffff",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

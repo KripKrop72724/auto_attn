@@ -966,7 +966,14 @@ jobs:
           for path in /status /status/; do
             curl --fail --silent --show-error "$base$path" | grep -q 'src="/new/assets/'
             curl --fail --silent --show-error --head "$base$path" | grep -qi '^content-security-policy:'
+            # nginx gives the public page its own name and phone-app file.
+            page="$(curl --fail --silent --show-error "$base$path")"
+            grep -q 'Attendance Device Status' <<<"$page"
+            grep -q 'href="/new/status.webmanifest"' <<<"$page"
           done
+          curl --fail --silent --show-error "$base/new/status.webmanifest" | grep -q '"start_url": "/status"'
+          curl --silent --show-error --head "$base/Status" | tr -d '\r' | grep -qi '^location: /status$'
+          curl --silent --show-error --head "$base/STATUS" | tr -d '\r' | grep -qi '^location: /status$'
           # Old /classic/ bookmarks open the same page at /; bookmarks from the
           # weeks the new screens were at / open under /new/.
           curl --silent --show-error --head "$base/classic" | tr -d '\r' | grep -qi '^location: /$'

@@ -6139,7 +6139,9 @@ def delete_device_user_command(
         raise ValueError("Device user is not active.")
     if user.row_version != expected_version:
         raise ValueError("User changed since it was loaded. Refresh and retry.")
-    if typed_confirmation.strip() not in {user.display_name, user.user_id}:
+    typed = typed_confirmation.strip()
+    # A person without a name on the terminal has an empty name: nothing typed is no confirmation.
+    if not typed or typed not in {user.display_name, user.user_id}:
         raise ValueError("Typed confirmation must exactly match the user name or user ID.")
     if user.privilege == 14:
         raise ValueError("Demote this permanent administrator before deletion.")
@@ -6242,8 +6244,12 @@ def create_user_deletion_job(
     zkt = require_writable_user_profile(connector, "delete_user")
     lock_zkt_user_registry(session, zkt=zkt)
     ensure_no_active_user_operation(session, zkt=zkt)
-    expected_confirmation = f"DELETE {len(targets)} USERS FROM {connector.device_id}"
-    if typed_confirmation.strip() != expected_confirmation:
+    people = f"{len(targets)} {'USER' if len(targets) == 1 else 'USERS'}"
+    expected_confirmation = f"DELETE {people} FROM {connector.display_name}"
+    # Pages opened before this release and the preview still type the number of the machine.
+    if typed_confirmation.strip() not in {
+        expected_confirmation, f"DELETE {len(targets)} USERS FROM {connector.device_id}",
+    }:
         raise ValueError(f'Typed confirmation must exactly match "{expected_confirmation}".')
     if session.scalar(
         select(UserDeletionJob).where(
@@ -6462,7 +6468,7 @@ def advance_user_deletion_jobs(session: Session) -> None:
                 if item.status == "PENDING":
                     item.status = "CANCELED"
                     item.error_code = "JOB_CANCELED"
-                    item.error_message = "Canceled before dispatch."
+                    item.error_message = "Cancelled before dispatch."
                     item.completed_at = now
                     item.updated_at = now
             _finalize_user_deletion_job(session, job=job, connector=connector)
@@ -7180,6 +7186,28 @@ def fleet_counts(session: Session) -> dict:
             )
         )
         or 0
+    )
+    # Which machines: the Fleet tile names them, so nobody has to open every machine.
+    counts["active_lease_devices"] = (
+        list(
+            session.scalars(
+                select(Connector.display_name)
+                .join(ZKTDevice, ZKTDevice.connector_id == Connector.id)
+                .join(TemporaryAdminLease, TemporaryAdminLease.zkt_device_id == ZKTDevice.id)
+                .where(
+                    *in_service,
+                    Connector.is_spare.is_(False),
+                    TemporaryAdminLease.state.in_(
+                        ["REQUESTED", "GRANTING", "ACTIVE", "REVOKING", "OVERDUE"]
+                    ),
+                )
+                .distinct()
+                .order_by(Connector.display_name)
+                .limit(5)
+            )
+        )
+        if counts["active_leases"]
+        else []
     )
     return counts
 

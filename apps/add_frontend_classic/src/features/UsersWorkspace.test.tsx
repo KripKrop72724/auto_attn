@@ -185,7 +185,7 @@ describe('Selected-terminal users workspace', () => {
     render(<DialogHarness />)
     expect(screen.getByRole('note').textContent).toMatch(/ADD never uses those digits/)
     expect((screen.getByLabelText('Full canonical name') as HTMLInputElement).value).toBe('A.Saleem')
-    fireEvent.change(screen.getByLabelText('Replacement CNIC (required for missing CNIC)'), { target: { value: '4230111028815' } })
+    fireEvent.change(screen.getByLabelText(/^Replacement CNIC \(required for missing CNIC\)/), { target: { value: '4230111028815' } })
     expect(screen.getByText('A.Saleem-4230111028815')).toBeTruthy()
     fireEvent.change(screen.getByLabelText('Confirm administrator password'), { target: { value: 'test-password' } })
     fireEvent.click(screen.getByRole('button', { name: 'Confirm operation' }))
@@ -210,7 +210,7 @@ describe('Selected-terminal users workspace', () => {
     }
     render(<DialogHarness />)
     expect((screen.getByLabelText(/Shift worker/) as HTMLInputElement).checked).toBe(true)
-    fireEvent.change(screen.getByLabelText('Replacement CNIC (required for missing CNIC)'), { target: { value: '4230111028815' } })
+    fireEvent.change(screen.getByLabelText(/^Replacement CNIC \(required for missing CNIC\)/), { target: { value: '4230111028815' } })
     expect(screen.getByText('Ali-S-4230111028815')).toBeTruthy()
     fireEvent.change(screen.getByLabelText('Confirm administrator password'), { target: { value: 'test-password' } })
     fireEvent.click(screen.getByRole('button', { name: 'Confirm operation' }))
@@ -239,7 +239,7 @@ describe('Selected-terminal users workspace', () => {
 
     expect(await screen.findByRole('heading', { name: 'Edit device user' })).toBeTruthy()
     const cnic = screen.getByLabelText(
-      'Replacement CNIC (required for missing CNIC)',
+      /^Replacement CNIC \(required for missing CNIC\)/,
     ) as HTMLInputElement
     expect(cnic.required).toBe(true)
     expect(
@@ -267,7 +267,7 @@ describe('Selected-terminal users workspace', () => {
 
     const add = screen.getByRole('button', { name: 'Add user' }) as HTMLButtonElement
     expect(add.disabled).toBe(true)
-    expect(screen.getByText(/does not advertise the certified create-user capability/i)).toBeTruthy()
+    expect(screen.getByText(/ADD cannot add users on this machine/i)).toBeTruthy()
     expect((screen.getByRole('button', { name: /Edit Ayesha/i }) as HTMLButtonElement).disabled).toBe(false)
     expect((screen.getByRole('button', { name: /Edit Bilal/i }) as HTMLButtonElement).disabled).toBe(true)
 
@@ -276,8 +276,8 @@ describe('Selected-terminal users workspace', () => {
     expect(menu.closest('.panel')).toBeNull()
     expect((within(menu).getByRole('button', { name: /Enrollment access/i }) as HTMLButtonElement).disabled).toBe(true)
     expect((within(menu).getByRole('button', { name: /Delete Ayesha/i }) as HTMLButtonElement).disabled).toBe(true)
-    expect(within(menu).getByText(/certified temporary enrollment access/i)).toBeTruthy()
-    expect(within(menu).getByText(/certified delete-user capability/i)).toBeTruthy()
+    expect(within(menu).getByText(/ADD cannot give temporary administrator access on this machine/i)).toBeTruthy()
+    expect(within(menu).getByText(/ADD cannot delete users on this machine/i)).toBeTruthy()
   })
 
   it('keeps loaded rows through pagination and separates general search from exact CNIC', async () => {
@@ -380,7 +380,7 @@ describe('Selected-terminal users workspace', () => {
     expect(await screen.findByRole('heading', { name: /Delete 2 terminal users/i })).toBeTruthy()
     expect(validationCalls).toBe(1)
     fireEvent.change(screen.getByLabelText(/Audit reason/i), { target: { value: 'Remove obsolete terminal identities' } })
-    fireEvent.change(screen.getByLabelText(/Type “DELETE 2 USERS FROM 1”/i), { target: { value: 'DELETE 2 USERS FROM 1' } })
+    fireEvent.change(screen.getByLabelText(/Type “DELETE 2 USERS FROM SLICTOWER · 3rd Floor”/), { target: { value: 'DELETE 2 USERS FROM SLICTOWER · 3rd Floor' } })
     fireEvent.change(screen.getByLabelText(/Confirm administrator password/i), { target: { value: 'correct-password' } })
     fireEvent.click(screen.getByRole('button', { name: /Delete 2 users safely/i }))
 
@@ -425,7 +425,7 @@ describe('Selected-terminal users workspace', () => {
     expect(await screen.findByText(/Ayesha Khan Updated/)).toBeTruthy()
 
     fireEvent.change(screen.getByLabelText(/Audit reason/i), { target: { value: 'Remove obsolete terminal identity' } })
-    fireEvent.change(screen.getByLabelText(/Type “DELETE 1 USERS FROM 1”/i), { target: { value: 'DELETE 1 USERS FROM 1' } })
+    fireEvent.change(screen.getByLabelText(/Type “DELETE 1 USER FROM SLICTOWER · 3rd Floor”/), { target: { value: 'DELETE 1 USER FROM SLICTOWER · 3rd Floor' } })
     fireEvent.change(screen.getByLabelText(/Confirm administrator password/i), { target: { value: 'correct-password' } })
     fireEvent.click(screen.getByRole('button', { name: /Delete 1 user safely/i }))
 
@@ -859,7 +859,7 @@ describe('Users workspace regressions', () => {
     expect((screen.getByRole('button', { name: 'Add user' }) as HTMLButtonElement).disabled).toBe(true)
     const text = 'This device was a backup and is still read-only. User changes come back after its next status report.'
     expect(screen.getAllByText(text).length).toBeGreaterThan(0)
-    expect(screen.queryByText(/not certified or its complete snapshot is pending/)).toBeNull()
+    expect(screen.queryByText(/ADD has not finished checking this machine yet/)).toBeNull()
   })
 
   it('names the main device from primary_display_name and drops the name when unknown', async () => {

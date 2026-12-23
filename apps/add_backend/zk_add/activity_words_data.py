@@ -974,7 +974,7 @@ WORDS: dict[str, dict] = {'ADD_DIRECT_ACK_FALLBACK_FAILED': {'act': 'if_repeats'
                                  'kind': 'routine',
                                  'sentence': 'The secure connection to the machine failed. Trying again.'},
  'ZKT_SECURE_KEY_FAILED': {'act': 'if_repeats',
-                           'action': 'Restart the link box; if it stays, tell IT.',
+                           'action': 'Call IT. Do not unplug the link box.',
                            'group': 'machine',
                            'kind': 'problem',
                            'sentence': "Couldn't prepare the secure key for this machine, so it can't connect. It "

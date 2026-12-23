@@ -186,7 +186,7 @@ describe('recovery times are Pakistan time', () => {
         return respond({ detail: 'Preview checked in test.' }, 422)
       }
       if (path === '/api/v1/source-exceptions') return respond({
-        rows: [{ id: 7, display_name: 'ZONE-TEST-01', terminal_serial: 'TESTSERIAL1', ordinal: 12, error_code: 'INVALID_TIME', observed_uid: '3', raw_record_digest: 'c'.repeat(64) }],
+        rows: [{ id: 7, display_name: 'ZONE-TEST-01', terminal_serial: 'TESTSERIAL1', ordinal: 12, disposition: 'INVALID_TIME', error_code: 'IMPLAUSIBLE_TERMINAL_TIME', observed_uid: '3', raw_record_digest: 'c'.repeat(64) }],
         totals: { open: 1 }, filtered_total: 1, next_cursor: null,
       })
       return respond({ rows: [] })

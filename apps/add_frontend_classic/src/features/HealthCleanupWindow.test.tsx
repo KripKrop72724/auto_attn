@@ -62,7 +62,9 @@ const applied = () => vi.mocked(fetch).mock.calls
 const openWindow = () => {
   const toast = { notice: vi.fn(), error: vi.fn() } as unknown as ReturnType<typeof useToast>
   render(<HealthCleanupDialog devices={devices} toast={toast} onClose={vi.fn()} />)
-  return screen.getByRole('dialog', { name: 'Stranded alert review' })
+  const dialog = screen.getByRole('dialog', { name: 'Stranded alert review' })
+  fireEvent.click(within(dialog).getByRole('radio', { name: /Peshawar 02/ }))
+  return dialog
 }
 const runPreview = async (dialog: HTMLElement) => {
   fireEvent.click(within(dialog).getByRole('button', { name: /Preview stranded alerts|Run the preview again/ }))
@@ -143,7 +145,7 @@ describe('Stranded alert review window', () => {
     const note = '201 alerts are ready for clean-up. ADD takes at most 200 at one time and has ticked the first 200. Apply these, then run the preview again for the rest.'
     // Above the list, and again beside the button.
     expect(within(dialog).getAllByText(note)).toHaveLength(2)
-    fill(dialog, 'RESOLVE 200 ALERTS ON 1 DEVICES')
+    fill(dialog, 'RESOLVE 200 ALERTS ON 1 DEVICE')
     expect(applyButton(dialog).disabled).toBe(false)
     fireEvent.click(applyButton(dialog))
     expect(await within(dialog).findByText('Run the preview again for the rest.')).toBeTruthy()
@@ -174,7 +176,7 @@ describe('Stranded alert review window', () => {
     await runPreview(dialog)
     fill(dialog, 'RESOLVE 2 ALERTS ON 2 DEVICES')
     fireEvent.click(within(dialog).getByRole('checkbox', { name: /Resolve alert 601/ }))
-    fireEvent.change(within(dialog).getByLabelText(/^Type RESOLVE/), { target: { value: 'RESOLVE 1 ALERTS ON 1 DEVICES' } })
+    fireEvent.change(within(dialog).getByLabelText(/^Type RESOLVE/), { target: { value: 'RESOLVE 1 ALERT ON 1 DEVICE' } })
     expect(applyButton(dialog).disabled).toBe(false)
     const note = 'This list is for the devices you chose before. Run the preview again to see the new choice.'
     fireEvent.click(within(dialog).getByRole('radio', { name: /All devices/ }))

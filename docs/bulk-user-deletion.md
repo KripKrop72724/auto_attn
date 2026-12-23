@@ -2,7 +2,8 @@
 
 ADD bulk deletion is a server-side job, not a browser loop. The operator selects up to
 500 regular users from one certified terminal, records an audit reason, re-enters the
-administrator password, and types `DELETE <count> USERS FROM <device_id>`.
+administrator password, and types `DELETE <count> USERS FROM <machine name>`
+(`DELETE 1 USER FROM <machine name>` for one person). The older phrase with the device number is still accepted.
 
 ## Safety and durability
 

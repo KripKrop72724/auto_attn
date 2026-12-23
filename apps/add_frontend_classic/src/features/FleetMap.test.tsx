@@ -84,7 +84,7 @@ describe('FleetMap', () => {
 
     fireEvent.click(screen.getByRole('button', { name: `Inspect ${tower.display_name}` }))
     expect(inspect).toHaveBeenCalledWith(tower)
-    fireEvent.click(screen.getAllByRole('button', { name: 'Manage users' })[0])
+    fireEvent.click(screen.getByRole('button', { name: `Manage users on ${tower.display_name}` }))
     expect(manageUsers).toHaveBeenCalledWith(tower)
     fireEvent.click(screen.getByRole('button', { name: 'Close Islamabad details' }))
     expect(screen.queryByRole('heading', { name: 'Islamabad' })).toBeNull()

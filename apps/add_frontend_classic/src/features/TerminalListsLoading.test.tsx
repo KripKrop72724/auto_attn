@@ -16,7 +16,7 @@ function Reconcile() {
 
 it('Users: the terminal list says that the terminals are loading, not that none matches', async () => {
   render(<Users />)
-  const list = within(await screen.findByRole('listbox', { name: 'Authorized terminals' }))
+  const list = within(await screen.findByRole('status', { name: 'Authorized terminals' }))
   expect(list.getByText('Loading terminals…')).toBeTruthy()
   expect(list.queryByText(/No authorized terminals match/)).toBeNull()
 })
@@ -24,7 +24,7 @@ it('Users: the terminal list says that the terminals are loading, not that none 
 it('Reconciliation: the terminal list and “Bulk reconcile” say so too, without a number', async () => {
   render(<Reconcile />)
   fireEvent.click(screen.getByRole('button', { name: 'Select terminal' }))
-  const list = within(await screen.findByRole('listbox', { name: 'Authorized terminals' }))
+  const list = within(await screen.findByRole('status', { name: 'Authorized terminals' }))
   expect(list.getByText('Loading terminals…')).toBeTruthy()
   expect(list.queryByText(/No authorized terminals match/)).toBeNull()
 

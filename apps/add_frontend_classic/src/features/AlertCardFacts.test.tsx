@@ -38,6 +38,8 @@ describe('facts on an alert card', () => {
     expect(rest.textContent).not.toContain('not listed')
     rerender(<AlertCard alert={alert({ punches: { total: 60, rows: punches(50) } })} />)
     expect((container.querySelector('details') as HTMLElement).textContent).toMatch(/^and 55 more.*10 more are not listed$/)
+    rerender(<AlertCard alert={alert({ punches: { total: 51, rows: punches(50) } })} />)
+    expect((container.querySelector('details') as HTMLElement).textContent).toMatch(/1 more is not listed$/)
   })
 
   it('shows the exact last time when the mouse rests on it', () => {

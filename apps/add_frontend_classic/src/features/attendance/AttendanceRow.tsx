@@ -1,5 +1,6 @@
 import { memo } from 'react'
 import { StatusBadge, dateTime, relativeTime, statusIcon } from '../../App'
+import { operatorInitials } from '../../AppShell'
 import { Icon } from '../../Icon'
 import { humanizeStatus, type StatusPattern } from '../../status'
 import type { AttendanceEvent } from '../../types'
@@ -90,22 +91,22 @@ export const AttendanceRow = memo(function AttendanceRow({
     <article className={`attendance-event ${attention ? 'attendance-event-attention' : ''} ${selected ? 'is-selected' : ''}`} aria-label={`${person.name || 'Unknown identity'}, ${punchLabel(row.punch)}, ${when}`}>
       <label className="attendance-row-select" title={selectable || selected ? undefined : confirmed ? 'Already in Oracle' : hold ? 'Cannot be sent from here: see “Why held” under this punch' : undefined}><input type="checkbox" aria-label={`Select punch for user ${row.user_id} at ${when}`} checked={selected} disabled={!selected && (!selectable || selectionFull)} onChange={() => onToggle(row)} /></label>
       <div className="attendance-event-cell attendance-person" data-label="Employee">
-        <span className="avatar">{(person.name || '?').slice(0, 2).toUpperCase()}</span>
+        <span className="avatar">{operatorInitials(person.name)}</span>
         <span>
           <strong>{person.name || 'Unknown identity'}</strong>
           {person.source === 'MACHINE_USER' && <small className="attendance-name-source">from the machine user list</small>}
           {person.cnic
             ? <small><span>{person.cnic}</span><span className="attendance-user-id"> · User {row.user_id}</span></small>
-            : <small>{rowCnicLine(row)}</small>}
+            : <small>{rowCnicLine(row).split(/(\d{5}-\d{7}-\d)/).map((part, index) => (index % 2 ? <span key={index} className="attendance-cnic">{part}</span> : part))}</small>}
         </span>
       </div>
-      <div className="attendance-event-cell" data-label="Event"><strong>{punchLabel(row.punch)}</strong><small>{when}<span className="attendance-received"> · received {relativeTime(row.received_at)}</span></small></div>
+      <div className="attendance-event-cell" data-label="Event"><strong>{punchLabel(row.punch)}</strong><small>{when}<span className="attendance-received"> · received {relativeTime(row.received_at)}</span></small>{(row.clock_quality === 'DRIFTED' || row.clock_quality === 'INVALID') && <small className="attendance-clock-note attention-copy">{clockLabel(row.clock_quality)}</small>}</div>
       <div className="attendance-event-cell" data-label="Machine">
-        <strong>{terminalName || row.device_serial || (row.source_connector ? `Source connector: ${row.source_connector.display_name}` : 'Source connector unavailable')}</strong>
-        {!row.device_serial && row.source_connector && <small>Current connector zone: {row.source_connector.zone_name || row.source_connector.zone_id}</small>}
-        <small className={row.device_serial ? undefined : 'attention-copy'} title={!row.device_serial ? row.terminal_provenance?.explanation : undefined}>{!row.device_serial ? 'Terminal provenance unavailable' : terminalName ? row.device_serial : row.terminal_provenance?.explanation || 'Terminal provenance requires review'}</small>
+        <strong>{terminalName || row.device_serial || (row.source_connector ? `ADD device: ${row.source_connector.display_name}` : 'Machine not known')}</strong>
+        {!row.device_serial && row.source_connector && <small>Zone today: {row.source_connector.zone_name || row.source_connector.zone_id}</small>}
+        <small className={row.device_serial ? undefined : 'attention-copy'} title={terminalName ? undefined : row.terminal_provenance?.explanation}>{!row.device_serial ? 'Machine serial not saved with this punch' : terminalName ? row.device_serial : row.source_connector ? `ADD device: ${row.source_connector.display_name}` : 'ADD device not known'}</small>
       </div>
-      <div className="attendance-event-cell attendance-status-stack" data-label="Capture"><StatusBadge state={captureLabel(row.source)} /><small title={row.clock_quality === 'UNKNOWN' ? 'No contemporaneous terminal clock sample exists for this punch. A current sample cannot verify historical clock accuracy.' : undefined} className={row.clock_quality === 'OK' ? '' : 'attention-copy'}>{clockLabel(row.clock_quality)}</small></div>
+      <div className="attendance-event-cell attendance-status-stack" data-label="Capture"><StatusBadge state={captureLabel(row.source)} /><small title={row.clock_quality === 'UNKNOWN' ? 'ADD has no clock reading from this machine for that time.' : undefined} className={row.clock_quality === 'OK' ? '' : 'attention-copy'}>{clockLabel(row.clock_quality)}</small></div>
       <div className="attendance-event-cell attendance-status-stack" data-label="Oracle delivery">
         {row.force_release?.needs_attention
           ? <StatusBadge state="Needs attention" />
@@ -122,7 +123,7 @@ export const AttendanceRow = memo(function AttendanceRow({
         {row.release_state === 'ELIGIBLE' && row.release_connector_id && <button className="text-button" type="button" onClick={() => onReviewMachine(row)}>Review this machine's held punches</button>}
         {selectable && <button className="text-button" type="button" onClick={() => onSend(row)}>Send to Oracle</button>}
       </div>
-      <details className="attendance-event-details" open={openedDetails.has(row.event_uid)} onToggle={(event) => { if (event.currentTarget.open) openedDetails.add(row.event_uid); else openedDetails.delete(row.event_uid) }}><summary aria-label={`View event details for ${person.name || `user ${row.user_id}`}`} title="Event details"><Icon name="chevron" /><span>Details</span></summary><div><span><small>Terminal IDs</small><strong>UID {row.uid || '—'} · User {row.user_id}</strong></span><span><small>Captured / received</small><strong>{dateTime(row.captured_at)} / {dateTime(row.received_at)}</strong></span><span><small>Clock</small><strong>{clockLabel(row.clock_quality)}{row.clock_drift_seconds == null ? '' : ` · ${Math.round(row.clock_drift_seconds)} s difference`}</strong></span><span><small>Event UID</small><code>{row.event_uid}</code></span><span><small>Technical status</small><strong>{humanizeStatus(row.ords_status)}</strong></span><span><small>Release</small><strong>{(!reviewOnly && row.release_state_label) || 'Not released'}{row.latest_release_job_id ? ` · job ${row.latest_release_job_id}` : ''}</strong></span></div></details>
+      <details className="attendance-event-details" open={openedDetails.has(row.event_uid)} onToggle={(event) => { if (event.currentTarget.open) openedDetails.add(row.event_uid); else openedDetails.delete(row.event_uid) }}><summary aria-label={`View event details for ${person.name || `user ${row.user_id}`} at ${when}`} title="Event details"><Icon name="chevron" /><span>Details</span></summary><div><span><small>Terminal IDs</small><strong>UID {row.uid || '—'} · User {row.user_id}</strong></span><span><small>Captured / received</small><strong>{dateTime(row.captured_at)} / {dateTime(row.received_at)}</strong></span><span><small>Clock</small><strong>{clockLabel(row.clock_quality)}{row.clock_drift_seconds == null ? '' : ` · ${Math.round(row.clock_drift_seconds)} s difference`}</strong></span><span><small>Event UID</small><code>{row.event_uid}</code></span><span><small>Technical status</small><strong>{humanizeStatus(row.ords_status)}</strong></span><span><small>Release</small><strong>{(!reviewOnly && row.release_state_label) || 'Not released'}{row.latest_release_job_id ? ` · job ${row.latest_release_job_id}` : ''}</strong></span></div></details>
       {hold && !confirmed && (
         <p className={`attendance-hold attendance-hold-${hold.words.group.toLowerCase()}`}>
           <Icon name="info" />

@@ -278,7 +278,9 @@ describe('A search that failed', () => {
     const before = server.jobCalls.length
     view.rerender(<Page revision={1} />)
     await waitFor(() => expect(server.jobCalls).toHaveLength(before + 1))
-    expect(await screen.findByText('Loading…')).toBeTruthy()
+    // The red box stays until the answer is in, so the sign beside the heading says the same.
+    expect(screen.getByText('Not loaded')).toBeTruthy()
+    expect(screen.queryByText('49 matching')).toBeNull()
     server.jobCalls[before].answer()
     expect(await screen.findByText('3 matching')).toBeTruthy()
 
@@ -387,7 +389,7 @@ describe('Numbers that are not known yet', () => {
       expect(tile(label).querySelector('strong')?.textContent).toBe('—')
       expect(tile(label).className).toContain('metric-neutral')
     }
-    expect(screen.getByText('— identity-held event(s) remain saved for review.')).toBeTruthy()
+    expect(screen.getByText('— identity-held events remain saved for review.')).toBeTruthy()
     server.recoveryFail = false
     server.exceptionsFail = false
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
@@ -474,7 +476,7 @@ describe('Job cards', () => {
     expect(dot('stuck')).toBeNull()
     expect(line('oracle').textContent).toBe('No progress for 2 h 5 min')
     expect(line('never').textContent).toBe('No progress for 45 min')
-    expect(line('tail').textContent).toBe('Updated 2 hours ago · Runs until cancelled')
+    expect(line('tail').textContent).toBe('Updated 2 hours ago · Keeps reading new punches')
     expect(dot('tail')).not.toBeNull()
     expect(line('turn').textContent).toBe('Updated 5 hours ago')
     expect(line('turn').className).toBe('')

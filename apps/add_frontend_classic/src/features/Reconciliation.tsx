@@ -9,17 +9,24 @@ import {
 } from 'react'
 import './Reconciliation.css'
 import { api, queryString } from '../api'
+import { deviceNameMatches } from '../lib/deviceSearch'
+import { deviceOptionLabel } from '../lib/devicePickers'
 import { liveDevices } from '../lib/opsFleet'
 import { createWindowLoadGate, mergeWindow, windowLimit } from '../lib/pagedWindow'
+import { isBackup } from '../lib/redundancy'
+import { zoneBeside } from '../lib/zoneText'
 import {
   Dialog,
   Metric,
   PageHeader,
   StatusBadge,
   dateTime,
+  doubleClickOver,
+  StillNeeded,
   elapsedSince,
   idempotency,
   leaseEndText,
+  reasonGap,
   relativeTime,
   statusPattern,
   useToast,
@@ -27,6 +34,7 @@ import {
 import { Icon } from '../Icon'
 import { normalizedStatus } from '../status'
 import { AnchoredLayer } from '../AnchoredLayer'
+import { AppLink } from './AlertCard'
 import { AttendanceRecovery } from './AttendanceRecovery'
 import type {
   AttendanceRecoverySummary,
@@ -51,8 +59,11 @@ import type {
   SourceExceptionTotals,
 } from '../types'
 import { withBase } from '../classic'
+import { useShownTab } from '../lib/shownTab'
 import { useThrottledRunner } from '../lib/throttle'
-import { plural } from '../status'
+import { useRemembered } from '../pageMemory'
+import { MachineTime, recordProblem } from '../lib/sourceRecord'
+import { humanizeStatus, plural } from '../status'
 
 type Toast = ReturnType<typeof useToast>
 type ExceptionFilters = {
@@ -105,6 +116,32 @@ const defaultExceptionFilters: ExceptionFilters = {
   error_code: '',
   ordinal: '',
 }
+// The address carries every exception filter, so a reload, a shared link and Back show the same list.
+const exceptionAddress = (filters: ExceptionFilters) =>
+  new URLSearchParams([
+    ['tab', 'source-exceptions'],
+    ...Object.entries(filters).filter(([, value]) => value),
+  ])
+const readExceptionFilters = (params: URLSearchParams) =>
+  Object.fromEntries(
+    Object.keys(defaultExceptionFilters).map((key) => [key, params.get(key) || '']),
+  ) as ExceptionFilters
+// The words of the filter form, so a label reads like the box it came from.
+const exceptionFilterNames: Record<keyof ExceptionFilters, string> = {
+  job_id: 'Certified job',
+  device_id: 'Device',
+  review_state: 'Review state',
+  disposition: 'Disposition',
+  error_code: 'Error code',
+  ordinal: 'Ordinal',
+}
+const exceptionFilterValues: Record<string, string> = {
+  OPEN: 'Open',
+  REVIEWED: 'Reviewed',
+  INVALID_TIME: 'Invalid timestamp',
+  MALFORMED: 'Malformed record',
+  IDENTITY_UNRESOLVED: 'Missing identity reference',
+}
 const terminalJobStates = new Set([
   'COMPLETED',
   'FAILED',
@@ -112,11 +149,21 @@ const terminalJobStates = new Set([
   'INVALIDATED',
 ])
 
-const humanize = (value?: string | null) =>
-  (value || 'Unknown')
-    .replaceAll('_', ' ')
-    .toLowerCase()
-    .replace(/^./, (letter) => letter.toUpperCase())
+// One spelling for the whole app ('Verifying Oracle', 'ZKT', 'ID').
+const humanize = (value?: string | null) => humanizeStatus(value?.toUpperCase())
+
+// One readable line per step: the server's sentence, else the first values.
+const eventSummary = (details?: Record<string, unknown>) => {
+  if (typeof details?.message === 'string' && details.message) return details.message
+  const facts = Object.entries(details || {})
+    .filter(([key, value]) =>
+      key !== 'job_id' && value !== '' && ['string', 'number', 'boolean'].includes(typeof value))
+    .slice(0, 3)
+    .map(([key, value]) =>
+      `${humanize(key)}: ${typeof value === 'number' ? value.toLocaleString() : humanizeStatus(String(value))}`)
+  if (facts.length) return facts.join(' · ')
+  return Object.keys(details || {}).length ? 'Open this step to see the details' : 'No additional fields'
+}
 
 const sourceEvidencePending = (state: SourceExceptionAssurance['state']) =>
   state === 'REVIEW_REQUIRED' || state === 'IDENTITY_EVIDENCE_REQUIRED' || state === 'INTERPRETATION_REQUIRED' ||
@@ -124,6 +171,15 @@ const sourceEvidencePending = (state: SourceExceptionAssurance['state']) =>
 
 const newestPunchCopy = (count: number) =>
   `${count.toLocaleString()} terminal newest-record slot${count === 1 ? ' holds' : 's hold'} a punch ADD has not received; a review cannot exclude ${count === 1 ? 'it' : 'them'}. Assurance resumes automatically if LIVE capture delivers the same punch. Otherwise cancel this job and run another complete reconcile after the next punch.`
+
+const correctedCopy = (assurance: SourceExceptionAssurance) =>
+  `${(assurance.corrected ?? 0).toLocaleString()} of ${assurance.total.toLocaleString()} wrong times corrected${assurance.reviewed ? `, ${assurance.reviewed.toLocaleString()} reviewed` : ''}. The original records are kept.`
+
+// Records ADD settled by itself count as done without a review.
+const settledCopy = (assurance: SourceExceptionAssurance) => {
+  const settled = assurance.state === 'REVIEWED_EXCLUSIONS' ? assurance.total - assurance.reviewed : 0
+  return settled > 0 ? ` ${settled.toLocaleString()} settled by ADD itself, no review needed.` : ''
+}
 
 const newestCondition = (row: SourceException) =>
   row.source_condition === 'TERMINAL_NEWEST_RECORD_UNSETTLED' ||
@@ -137,8 +193,8 @@ const timeLeftText = (job: ReconciliationJob) => {
   if (terminalJobStates.has(job.status)) return 'Stopped'
   if (job.status === 'CANCEL_REQUESTED') return 'Stopping'
   if (job.operator_state === 'WAITING_FOR_DEVICE') return 'Waiting for the device'
-  // A recent tail has no end: it follows new punches until somebody cancels it.
-  if (job.scope === 'RECENT_TAIL') return 'Runs until cancelled'
+  // A recent tail has no fixed end: it follows new punches until the ESP reads them by itself again, or somebody cancels it.
+  if (job.scope === 'RECENT_TAIL') return 'Keeps reading new punches'
   if (job.eta.high_seconds != null) {
     const minutes = Math.ceil(job.eta.high_seconds / 60)
     if (minutes < 90) return `About ${minutes} min left`
@@ -211,9 +267,16 @@ const isStalled = (job: ReconciliationJob) =>
 
 const OPEN_JOB_NOTE = 'This machine already has an open job. See it in the list below.'
 
+const controlCopy = {
+  pause: { busy: 'Pausing…', done: 'Job paused' },
+  resume: { busy: 'Resuming…', done: 'Job resumed' },
+  retry: { busy: 'Retrying…', done: 'Job started again' },
+  cancel: { busy: 'Cancelling…', done: 'Job cancelled' },
+}
+
 const bulkOutcomeCopy: Record<ReconciliationBulkResult['outcome'], string> = {
   CREATED: 'Started',
-  ALREADY_ACTIVE: 'Already running',
+  ALREADY_ACTIVE: 'Already started',
   BLOCKED: 'Blocked',
 }
 
@@ -230,8 +293,25 @@ function BulkReconcilePanel({
   onStart: (connectorIds: string[]) => void
   onClose: () => void
 }) {
-  const [selection, setSelection] = useState<Set<string>>(() => new Set())
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set())
   const [query, setQuery] = useState('')
+  // A backup reads its main device's terminal, so the server refuses to start one.
+  const startable = (rows: Device[]) =>
+    rows.filter((device) => !isBackup(device)).map((device) => device.connector_id)
+  const selection = new Set(startable(devices).filter((id) => ticked.has(id)))
+  const resultRef = useRef<HTMLDivElement | null>(null)
+  const shownResultRef = useRef(result)
+  // The result stands under the list: show it, and untick what needs no second press.
+  useEffect(() => {
+    if (shownResultRef.current === result) return
+    shownResultRef.current = result
+    if (!result) return
+    const done = new Set(
+      result.results.filter((row) => row.outcome !== 'BLOCKED').map((row) => row.connector_id),
+    )
+    setTicked((current) => new Set([...current].filter((id) => !done.has(id))))
+    resultRef.current?.scrollIntoView?.({ block: 'center' })
+  }, [result])
   const zones = useMemo(() => {
     const normalized = query.trim().toLowerCase()
     const grouped = new Map<string, { name: string; devices: Device[] }>()
@@ -239,7 +319,7 @@ function BulkReconcilePanel({
       .filter((device) =>
         `${device.display_name} ${device.zone_name} ${device.zone_id} ${device.connector_id} ${device.device_id} ${device.zkt?.serial || ''}`
           .toLowerCase()
-          .includes(normalized),
+          .includes(normalized) || deviceNameMatches(device, query),
       )
       .forEach((device) => {
         const key = device.zone_id || 'UNKNOWN'
@@ -254,13 +334,12 @@ function BulkReconcilePanel({
       left.localeCompare(right),
     )
   }, [devices, query])
-  const shownIds = zones.flatMap(([, group]) =>
-    group.devices.map((device) => device.connector_id),
-  )
+  const shownIds = zones.flatMap(([, group]) => startable(group.devices))
+  const hiddenSelected = [...selection].filter((id) => !shownIds.includes(id)).length
   const allShownSelected =
     shownIds.length > 0 && shownIds.every((id) => selection.has(id))
   const toggle = (ids: string[], checked: boolean) =>
-    setSelection((current) => {
+    setTicked((current) => {
       const next = new Set(current)
       ids.forEach((id) => (checked ? next.add(id) : next.delete(id)))
       return next
@@ -301,6 +380,7 @@ function BulkReconcilePanel({
         <label className="reconciliation-bulk-check">
           <input
             type="checkbox"
+            ref={(node) => { if (node) node.indeterminate = !allShownSelected && shownIds.some((id) => selection.has(id)) }}
             checked={allShownSelected}
             disabled={!shownIds.length}
             onChange={(event) => toggle(shownIds, event.target.checked)}
@@ -311,6 +391,7 @@ function BulkReconcilePanel({
           <span className="sr-only">Filter terminals for bulk reconcile</span>
           <Icon name="search" />
           <input
+            type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Filter by name, zone, ID, or serial"
@@ -329,22 +410,25 @@ function BulkReconcilePanel({
         </button>
       </div>
       <div className="reconciliation-bulk-zones">
+        {hiddenSelected > 0 && <p role="status">{hiddenSelected.toLocaleString()} ticked {hiddenSelected === 1 ? 'terminal is' : 'terminals are'} not shown and will be started too.</p>}
         {zones.map(([zoneId, group]) => {
-          const ids = group.devices.map((device) => device.connector_id)
-          const zoneSelected = ids.every((id) => selection.has(id))
+          const ids = startable(group.devices)
+          const zoneSelected = ids.length > 0 && ids.every((id) => selection.has(id))
           return (
             <fieldset key={zoneId}>
               <legend>
                 <label className="reconciliation-bulk-check">
                   <input
                     type="checkbox"
+                    ref={(node) => { if (node) node.indeterminate = !zoneSelected && ids.some((id) => selection.has(id)) }}
                     checked={zoneSelected}
+                    disabled={!ids.length}
                     onChange={(event) => toggle(ids, event.target.checked)}
                   />
                   <span>
                     <strong>{group.name}</strong>
                     <small>
-                      {zoneId} · {ids.length} terminal{ids.length === 1 ? '' : 's'}
+                      {zoneBeside(group.name, zoneId) && `${zoneId} · `}{plural(group.devices.length, 'terminal')}
                     </small>
                   </span>
                 </label>
@@ -354,10 +438,12 @@ function BulkReconcilePanel({
                   <label
                     key={device.connector_id}
                     className="reconciliation-bulk-check"
+                    title={isBackup(device) ? 'Start it on the main device.' : undefined}
                   >
                     <input
                       type="checkbox"
                       checked={selection.has(device.connector_id)}
+                      disabled={isBackup(device)}
                       onChange={(event) =>
                         toggle([device.connector_id], event.target.checked)
                       }
@@ -366,7 +452,7 @@ function BulkReconcilePanel({
                       <strong>{device.display_name}</strong>
                       <small>
                         {device.zkt?.serial || 'serial pending'} ·{' '}
-                        {humanize(device.state)}
+                        {humanize(device.state)}{isBackup(device) && ' · Backup'}
                       </small>
                     </span>
                   </label>
@@ -384,10 +470,10 @@ function BulkReconcilePanel({
         )}
       </div>
       {counts && (
-        <div className="reconciliation-bulk-result" aria-label="Bulk reconcile result">
+        <div ref={resultRef} className="reconciliation-bulk-result" aria-label="Bulk reconcile result">
           <p>
             <strong>{counts.CREATED.length} started</strong> ·{' '}
-            {counts.ALREADY_ACTIVE.length} already running ·{' '}
+            {counts.ALREADY_ACTIVE.length} already had a job ·{' '}
             {counts.BLOCKED.length} blocked
           </p>
           {[...counts.ALREADY_ACTIVE, ...counts.BLOCKED].length > 0 && (
@@ -433,6 +519,8 @@ function WorkspaceTabs({
     { id: 'exceptions', label: 'Source exceptions', count: sourceExceptions, hint: 'Source exceptions still waiting for review' },
     { id: 'recovery', label: 'Recovery', count: recoveryCount, hint: 'Saved punches not confirmed in Oracle yet' },
   ]
+  // Look again when a number gets longer (the counts arrive later), not on every new count.
+  const strip = useShownTab([section, ...tabs.map((tab) => String(tab.count ?? '—').length)].join(' '))
   const move = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next = index
     if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
@@ -447,6 +535,7 @@ function WorkspaceTabs({
   }
   return (
     <div
+      ref={strip}
       className="section-tabs reconciliation-workspace-tabs"
       role="tablist"
       aria-label="Reconciliation workspace"
@@ -468,7 +557,7 @@ function WorkspaceTabs({
           onKeyDown={(event) => move(event, index)}
           onClick={() => onChange(tab.id)}
         >
-          {tab.label}
+          <span className="tab-word" data-word={tab.label}>{tab.label}</span>
           <strong>{tab.count?.toLocaleString() ?? '—'}</strong>
         </button>
       ))}
@@ -501,7 +590,7 @@ function TerminalPicker({
     return devices.filter((device) =>
       `${device.display_name} ${device.zone_name} ${device.zone_id} ${device.connector_id} ${device.device_id} ${device.hardware_id} ${device.zkt?.serial || ''}`
         .toLowerCase()
-        .includes(normalized),
+        .includes(normalized) || deviceNameMatches(device, query),
     )
   }, [devices, query])
   useEffect(() => {
@@ -548,7 +637,7 @@ function TerminalPicker({
           </strong>
           <span>
             {selected
-              ? `${selected.zone_name} · ${selected.zkt?.serial || 'serial pending'} · FW ${selected.firmware_version || 'unknown'}`
+              ? [zoneBeside(selected.display_name, selected.zone_name), selected.zkt?.serial || 'serial pending', `FW ${selected.firmware_version || 'unknown'}`].filter(Boolean).join(' · ')
               : 'Search the national fleet by name, zone, connector, device, MAC, or serial'}
           </span>
         </div>
@@ -574,10 +663,26 @@ function TerminalPicker({
             <Icon name="search" />
             <input
               ref={searchRef}
+              type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === 'ArrowDown') {
+                const typed = query.trim().toLowerCase()
+                const enter = event.key === 'Enter' && typed !== ''
+                const sameName = shown.filter(
+                  (device) => device.display_name.toLowerCase() === typed,
+                )
+                const only =
+                  shown.length === 1
+                    ? shown[0]
+                    : sameName.length === 1
+                      ? sameName[0]
+                      : null
+                if (enter && only) {
+                  event.preventDefault()
+                  onSelect(only.connector_id)
+                  close()
+                } else if (enter || event.key === 'ArrowDown') {
                   event.preventDefault()
                   optionsRef.current
                     ?.querySelector<HTMLButtonElement>('[role="option"]')
@@ -590,7 +695,7 @@ function TerminalPicker({
           <div
             ref={optionsRef}
             className="reconciliation-terminal-results"
-            role="listbox"
+            role={shown.length ? 'listbox' : 'status'}
             aria-label="Authorized terminals"
           >
             {shown.map((device, index) => (
@@ -602,14 +707,13 @@ function TerminalPicker({
                 onKeyDown={(event) => move(event, index)}
                 onClick={() => {
                   onSelect(device.connector_id)
-                  close(false)
+                  close()
                 }}
               >
                 <span>
                   <strong>{device.display_name}</strong>
                   <small>
-                    {device.zone_name} ·{' '}
-                    {device.zkt?.serial || 'serial pending'}
+                    {[zoneBeside(device.display_name, device.zone_name), device.zkt?.serial || 'serial pending', isBackup(device) && 'Backup'].filter(Boolean).join(' · ')}
                   </small>
                 </span>
                 <span>
@@ -734,13 +838,11 @@ function JobDetailDrawer({
       </div>
       <div className="drawer-content reconciliation-detail-content">
         {loading && (
-          <div
-            className="reconciliation-skeleton"
-            aria-label="Loading reconciliation evidence"
-          >
+          <div className="reconciliation-skeleton" role="status">
             <i />
             <i />
             <i />
+            <p>Loading reconciliation evidence…</p>
           </div>
         )}
         {error && (
@@ -839,15 +941,18 @@ function JobDetailDrawer({
                       ? `${job.source_exception_assurance.open.toLocaleString()} source review${job.source_exception_assurance.open === 1 ? '' : 's'} remaining`
                       : job.source_exception_assurance.state === 'SCOPE_MISMATCH'
                         ? 'Source-exception evidence mismatch'
+                        : job.source_exception_assurance.state === 'CORRECTED_DERIVED_EVENTS'
+                        ? 'Wrong times corrected'
                         : 'Reviewed exclusions are preserved'}
                   </h3>
                   <p>
                     {job.source_exception_assurance.state === 'INTERPRETATION_REQUIRED' ? (
                       'Raw source bytes are preserved. Qualified interpretation is still required before attendance and Oracle delivery can be determined.'
-                    ) : <>
+                    ) : job.source_exception_assurance.state === 'CORRECTED_DERIVED_EVENTS' ? correctedCopy(job.source_exception_assurance) : <>
                     {job.source_exception_assurance.reviewed.toLocaleString()} of{' '}
                     {job.source_exception_assurance.total.toLocaleString()} certified
                     source exceptions reviewed. Original evidence remains immutable.
+                    {settledCopy(job.source_exception_assurance)}
                     {job.source_exception_assurance.state === 'IDENTITY_EVIDENCE_REQUIRED' &&
                       ' Review notes cannot resolve missing identity or certify Oracle delivery.'}
                     {job.source_exception_assurance.state === 'NEWEST_PUNCH_UNRECEIVED' &&
@@ -872,8 +977,8 @@ function JobDetailDrawer({
                   <h3>Preserved terminal-history change</h3>
                   <p>
                     Ordinal {job.recovery.divergence.ordinal.toLocaleString()}{' '}
-                    has {job.recovery.divergence.observation_count} independent
-                    observation(s).
+                    has {job.recovery.divergence.observation_count} independent{' '}
+                    observation{job.recovery.divergence.observation_count === 1 ? '' : 's'}.
                   </p>
                   <button
                     className="button secondary"
@@ -920,20 +1025,19 @@ function JobDetailDrawer({
                   </p>
                 </div>
                 <div className="reconciliation-ledger-count">
-                  <StatusBadge state={`${orderedEvents.length} EVENTS`} />
+                  <StatusBadge state={plural(orderedEvents.length, 'event')} />
                   {orderedEvents.length > 0 && <small>Showing {Math.min(visibleEventCount, orderedEvents.length)} newest</small>}
                 </div>
               </div>
               {shownEvents.map((event, index) => {
                 // Counted from the oldest entry, so an opened one stays open when a new one arrives.
                 const eventKey = `${event.created_at}-${orderedEvents.length - index}`
-                const detailKeys = Object.keys(event.details || {})
                 const expanded = expandedEvent === eventKey
                 return (
                   <article key={eventKey}>
                     <button className="reconciliation-event-summary" type="button" aria-expanded={expanded} onClick={() => setExpandedEvent(expanded ? null : eventKey)}>
                       <span><StatusBadge state={event.state} /><small>{dateTime(event.created_at)}</small></span>
-                      <span><strong>{humanize(event.state)}</strong><small>{detailKeys.length ? detailKeys.slice(0, 3).map(humanize).join(' · ') : 'No additional fields'}</small></span>
+                      <span><strong>{humanize(event.state)}</strong><small>{eventSummary(event.details)}</small></span>
                       <Icon name="chevron" />
                     </button>
                     {expanded && <pre>{JSON.stringify(event.details, null, 2)}</pre>}
@@ -979,7 +1083,8 @@ function SourceExceptionDrawer({
   const [revealed, setRevealed] = useState<SourceExceptionReveal | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState<'review' | 'reveal' | null>(null)
+  const [actionError, setActionError] = useState('')
   const load = useCallback(async () => {
     setLoading(true)
     setLoadError('')
@@ -1014,7 +1119,8 @@ function SourceExceptionDrawer({
   useEffect(() => () => setRevealed(null), [])
   const act = async (action: 'review' | 'reveal') => {
     if (!row) return
-    setBusy(true)
+    setBusy(action)
+    setActionError('')
     try {
       const body = JSON.stringify({
         reason: reason.trim(),
@@ -1035,7 +1141,8 @@ function SourceExceptionDrawer({
             ? 'Review recorded. The identity hold remains until verified correction evidence is available.'
             : 'Source review recorded. When the certified cohort is complete, assurance resumes automatically from its existing checkpoint.',
         )
-        await onChanged()
+        setReason('')
+        void onChanged()
       } else {
         setRevealed(
           await api<SourceExceptionReveal>(
@@ -1046,16 +1153,16 @@ function SourceExceptionDrawer({
         toast.notice('Protected source evidence revealed with an audit entry.')
       }
       setPassword('')
-      setReason('')
     } catch (error) {
-      setPassword('')
-      toast.error(
+      const text =
         error instanceof Error
           ? error.message
-          : 'Source exception action failed.',
-      )
+          : 'Source exception action failed.'
+      setPassword('')
+      setActionError(text)
+      toast.error(text)
     } finally {
-      setBusy(false)
+      setBusy(null)
     }
   }
   const canAct = reason.trim().length >= 10 && Boolean(password) && !busy
@@ -1077,10 +1184,11 @@ function SourceExceptionDrawer({
       </div>
       <div className="drawer-content source-exception-detail">
         {loading && (
-          <div className="reconciliation-skeleton">
+          <div className="reconciliation-skeleton" role="status">
             <i />
             <i />
             <i />
+            <p>Loading this source exception…</p>
           </div>
         )}
         {loadError && (
@@ -1148,13 +1256,13 @@ function SourceExceptionDrawer({
               </div>
               <div>
                 <dt>Error</dt>
-                <dd>{row.error_code || humanize(row.disposition)}</dd>
+                <dd>{row.error_code ? `${recordProblem(row.error_code)} (${row.error_code})` : humanize(row.disposition)}</dd>
               </div>
               <div>
                 <dt>Observed identity</dt>
                 <dd>
                   Attendance UID {row.observed_uid || '—'} · User{' '}
-                  {row.observed_user_id || '—'}
+                  {row.observed_user_id || '—'} · <MachineTime raw={row.raw_timestamp} />
                 </dd>
               </div>
               <div className="wide">
@@ -1179,7 +1287,7 @@ function SourceExceptionDrawer({
                       ? 'Review records that the row was seen. It does not settle this slot or read its punch; only a later complete reconcile does.'
                       : row.disposition === 'IDENTITY_UNRESOLVED'
                       ? 'Review records an investigation note; the identity hold and original source evidence remain.'
-                      : 'Review accepts this fail-closed exclusion; the preserved source record itself never changes.'}
+                      : 'Marking it reviewed means you accept that this record stays out of attendance. The saved record itself never changes.'}
                   </p>
                 </div>
                 <StatusBadge state={row.review_state} />
@@ -1270,20 +1378,24 @@ function SourceExceptionDrawer({
                   onChange={(event) => setPassword(event.target.value)}
                 />
               </label>
+              {actionError && <p className="field-error" role="alert">{actionError}</p>}
               <div className="dialog-actions">
+                {!busy && <StillNeeded list={[reasonGap(reason), !password && 'Type the administrator password.']} />}
                 <button
                   className="button secondary"
                   disabled={!canAct}
                   onClick={() => void act('reveal')}
                 >
-                  <Icon name="search" /> Reveal protected bytes
+                  <Icon name="search" />{' '}
+                  {busy === 'reveal' ? 'Opening…' : 'Reveal protected bytes'}
                 </button>
                 <button
                   className="button primary"
                   disabled={!canAct || row.review_state === 'REVIEWED'}
                   onClick={() => void act('review')}
                 >
-                  <Icon name="check" /> Mark reviewed
+                  <Icon name="check" />{' '}
+                  {row.review_state === 'REVIEWED' ? 'Reviewed' : busy === 'review' ? 'Saving…' : 'Mark reviewed'}
                 </button>
               </div>
             </section>
@@ -1438,11 +1550,11 @@ export function ReconciliationDivergenceDrawer({
               </div>
               <div>
                 <dt>Original disposition</dt>
-                <dd>{row.old_disposition || 'Unknown'}</dd>
+                <dd>{humanize(row.old_disposition)}</dd>
               </div>
               <div>
                 <dt>Observed disposition</dt>
-                <dd>{row.new_disposition || 'Unknown'}</dd>
+                <dd>{humanize(row.new_disposition)}</dd>
               </div>
               <div className="wide">
                 <dt>Original SHA-256</dt>
@@ -1466,7 +1578,7 @@ export function ReconciliationDivergenceDrawer({
                   </p>
                 </div>
                 <StatusBadge
-                  state={`${row.observations.length} OBSERVATIONS`}
+                  state={plural(row.observations.length, 'observation')}
                 />
               </div>
               {row.observations.map((item, index) => (
@@ -1503,7 +1615,13 @@ export function ReconciliationDivergenceDrawer({
               </section>
             )}
             {row.evidence_available && (
-              <section className="exception-actions">
+              <form
+                className="exception-actions"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void reveal()
+                }}
+              >
                 <label>
                   Audited reason
                   <textarea
@@ -1524,16 +1642,17 @@ export function ReconciliationDivergenceDrawer({
                 </label>
                 {actionError && <p className="field-error" role="alert">{actionError}</p>}
                 <div className="dialog-actions">
+                  {!busy && <StillNeeded list={[reasonGap(reason), !password && 'Type the administrator password.']} />}
                   <button
                     className="button primary"
+                    type="submit"
                     disabled={reason.trim().length < 10 || !password || busy}
-                    onClick={() => void reveal()}
                   >
                     <Icon name="search" />{' '}
                     {busy ? 'Verifying…' : 'Reveal protected bytes'}
                   </button>
                 </div>
-              </section>
+              </form>
             )}
           </>
         )}
@@ -1546,11 +1665,19 @@ export function ReconciliationView({
   devices,
   revision,
   toast,
+  onAddress,
 }: {
   devices: Device[]
   revision: number
   toast: Toast
+  /** Writes the tab into the address through the app's router, so Back steps stay countable. */
+  onAddress?: (search: string) => void
 }) {
+  const writeAddress = (params: URLSearchParams) => {
+    const search = params.size ? `?${params}` : ''
+    if (onAddress) onAddress(search)
+    else window.history.pushState(null, '', `${window.location.pathname}${search}`)
+  }
   const initial = useMemo(() => new URLSearchParams(window.location.search), [])
   const [section, setSection] = useState<ReconciliationSection>(
     initial.get('tab') === 'source-exceptions'
@@ -1576,9 +1703,9 @@ export function ReconciliationView({
   const [jobError, setJobError] = useState('')
   // False until the first good answer: figures show a dash, not a made-up 0.
   const [jobsKnown, setJobsKnown] = useState(false)
-  const [jobQuery, setJobQuery] = useState('')
-  const [jobStatus, setJobStatus] = useState<ReconciliationStatusGroup>('')
-  const [jobZone, setJobZone] = useState('')
+  const [jobQuery, setJobQuery] = useRemembered('reconciliation.query', '')
+  const [jobStatus, setJobStatus] = useRemembered<ReconciliationStatusGroup>('reconciliation.status', '')
+  const [jobZone, setJobZone] = useRemembered('reconciliation.zone', '')
   const [selectedId, setSelectedId] = useState('')
   const [pickerOpen, setPickerOpen] = useState(false)
   const [deviceDetail, setDeviceDetail] = useState<Device | null>(null)
@@ -1607,6 +1734,11 @@ export function ReconciliationView({
   const [bulkResult, setBulkResult] =
     useState<ReconciliationBulkResponse | null>(null)
   const [liveStatus, setLiveStatus] = useState('')
+  useEffect(() => {
+    if (!liveStatus) return
+    const timer = window.setTimeout(() => setLiveStatus(''), 60_000)
+    return () => window.clearTimeout(timer)
+  }, [liveStatus])
   const [exceptionRows, setExceptionRows] = useState<SourceException[]>([])
   const [exceptionTotals, setExceptionTotals] =
     useState<SourceExceptionTotals>(emptyExceptionTotals)
@@ -1623,16 +1755,8 @@ export function ReconciliationView({
     useState<SourceException | null>(null)
   const [recoveryCount, setRecoveryCount] = useState<number | null>(null)
   const [recoveryRefresh, setRecoveryRefresh] = useState(0)
-  const [exceptionDraft, setExceptionDraft] = useState<ExceptionFilters>({
-    ...defaultExceptionFilters,
-    job_id: initial.get('job_id') || '',
-    device_id: initial.get('device_id') || '',
-  })
-  const [exceptionFilters, setExceptionFilters] = useState<ExceptionFilters>({
-    ...defaultExceptionFilters,
-    job_id: initial.get('job_id') || '',
-    device_id: initial.get('device_id') || '',
-  })
+  const [exceptionDraft, setExceptionDraft] = useState(() => readExceptionFilters(initial))
+  const [exceptionFilters, setExceptionFilters] = useState(exceptionDraft)
   // Each list orders its own loads: a live refresh never cancels a first load,
   // a filter change or "Load more" (see createWindowLoadGate).
   const [jobGate] = useState(createWindowLoadGate)
@@ -1671,46 +1795,41 @@ export function ReconciliationView({
     const params = new URLSearchParams({ view: 'needs-review' })
     const deviceId = initial.get('device_id')
     if (deviceId) params.set('device_id', deviceId)
-    window.history.replaceState(null, '', withBase(`/attendance?${params}`))
+    window.history.replaceState(window.history.state, '', withBase(`/attendance?${params}`))
     window.dispatchEvent(new PopStateEvent('popstate'))
   }, [initial])
 
-  const setWorkspaceSection = (next: ReconciliationSection) => {
+  const applyExceptionFilters = (next: ExceptionFilters) => {
+    setExceptionDraft(next)
+    setExceptionFilters(next)
+    writeAddress(exceptionAddress(next))
+  }
+  // A tab opens at its top. One frame later, because a closing window puts the old scroll position back first.
+  // After Back the app itself returns to the place in the list.
+  const openSection = (next: ReconciliationSection) => {
     setSection(next)
-    const params = new URLSearchParams()
-    if (next === 'exceptions') params.set('tab', 'source-exceptions')
-    if (next === 'recovery') params.set('tab', 'recovery')
-    const deviceId = next === 'exceptions' ? exceptionFilters.device_id : ''
-    const jobId = next === 'exceptions' ? exceptionFilters.job_id : ''
-    if (deviceId) params.set('device_id', deviceId)
-    if (jobId) params.set('job_id', jobId)
-    window.history.pushState(
-      null,
-      '',
-      `${window.location.pathname}${params.size ? `?${params}` : ''}`,
+    window.requestAnimationFrame(() => {
+      const workspace = document.querySelector<HTMLElement>('.app-workspace')
+      if (workspace) workspace.scrollTop = 0
+    })
+  }
+  const setWorkspaceSection = (next: ReconciliationSection) => {
+    if (next === section) return
+    openSection(next)
+    writeAddress(
+      next === 'exceptions'
+        ? exceptionAddress(exceptionFilters)
+        : new URLSearchParams(next === 'recovery' ? { tab: 'recovery' } : {}),
     )
   }
   const reviewJobExceptions = (job: ReconciliationJob) => {
-    const next = {
+    setJobDrawer(null)
+    openSection('exceptions')
+    applyExceptionFilters({
       ...defaultExceptionFilters,
       job_id: job.job_id,
       device_id: job.connector?.connector_id || '',
-    }
-    setJobDrawer(null)
-    setExceptionDraft(next)
-    setExceptionFilters(next)
-    setSection('exceptions')
-    const params = new URLSearchParams({
-      tab: 'source-exceptions',
-      job_id: job.job_id,
     })
-    if (job.connector?.connector_id)
-      params.set('device_id', job.connector.connector_id)
-    window.history.pushState(
-      null,
-      '',
-      `${window.location.pathname}?${params}`,
-    )
   }
   useEffect(() => {
     const onPopState = () => {
@@ -1723,18 +1842,12 @@ export function ReconciliationView({
             : 'jobs'
       setSection(next)
       if (next === 'exceptions') {
-        const deviceId = params.get('device_id') || ''
-        const jobId = params.get('job_id') || ''
-        setExceptionDraft((current) => ({
-          ...current,
-          device_id: deviceId,
-          job_id: jobId,
-        }))
-        setExceptionFilters((current) => ({
-          ...current,
-          device_id: deviceId,
-          job_id: jobId,
-        }))
+        const filters = readExceptionFilters(params)
+        setExceptionDraft(filters)
+        // The same filters keep the same list: Back must not drop the rows the operator loaded.
+        setExceptionFilters((current) =>
+          JSON.stringify(current) === JSON.stringify(filters) ? current : filters,
+        )
       }
     }
     window.addEventListener('popstate', onPopState)
@@ -1758,7 +1871,7 @@ export function ReconciliationView({
       if (!controller) return
       if (append) setJobLoadingMore(true)
       else if (!quiet) setJobLoading(true)
-      setJobError('')
+      if (!quiet) setJobError('')
       // A refresh re-reads the whole loaded window instead of page 1, so the
       // rows the operator paged in stay put. Rows of another filter are
       // replaced, never merged.
@@ -1794,8 +1907,11 @@ export function ReconciliationView({
         rowsRef.current = nextRows
         jobCursorRef.current = nextCursor
         setRows(nextRows)
-        if (!jobQuery.trim() && !jobZone && !jobStatus)
+        setJobError('')
+        if (!jobQuery.trim() && !jobZone && !jobStatus) {
+          changesKnown.current = true
           setChangeJobs(nextRows.filter((job) => job.recovery?.divergence))
+        }
         setEnabled(response.enabled)
         setScheduler(response.scheduler || emptyScheduler)
         setJobTotals(response.totals || emptyJobTotals)
@@ -1823,6 +1939,20 @@ export function ReconciliationView({
   )
   const loadJobsRef = useRef(loadJobs)
   loadJobsRef.current = loadJobs
+  // Back can open the page with a search already set. The box with history changes
+  // needs one list without a search, so it is read once here.
+  const openedWithSearch = useRef(Boolean(jobQuery.trim() || jobZone || jobStatus))
+  const changesKnown = useRef(false)
+  useEffect(() => {
+    if (!openedWithSearch.current) return
+    const controller = new AbortController()
+    void api<ReconciliationListResponse>(`/api/v1/reconciliations${queryString({ limit: JOB_PAGE })}`, { signal: controller.signal })
+      .then((response) => {
+        if (!controller.signal.aborted && !changesKnown.current) setChangeJobs(response.rows.filter((job) => job.recovery?.divergence))
+      })
+      .catch(() => undefined) // The next list without a search fills the box.
+    return () => controller.abort()
+  }, [])
 
   const loadExceptions = useCallback(
     async ({
@@ -1836,7 +1966,7 @@ export function ReconciliationView({
       if (!controller) return
       if (append) setExceptionLoadingMore(true)
       else if (!quiet) setExceptionLoading(true)
-      setExceptionError('')
+      if (!quiet) setExceptionError('')
       // A refresh re-reads the loaded window in place, so rows added with
       // "Load older exceptions" stay. Rows of another filter are replaced.
       const loaded = exceptionWindowRef.current
@@ -1872,6 +2002,7 @@ export function ReconciliationView({
         // reads the window it produced, before React re-renders.
         exceptionWindowRef.current = { rows: nextRows, cursor: nextCursor }
         setExceptionRows(nextRows)
+        setExceptionError('')
         setExceptionTotals(response.totals)
         setExceptionsKnown(true)
         setExceptionScope(response.scope || null)
@@ -1981,7 +2112,11 @@ export function ReconciliationView({
     },
     [],
   )
+  const selectedIdRef = useRef(selectedId)
+  selectedIdRef.current = selectedId
   const loadPreflight = useCallback(async (id: string, quiet: boolean) => {
+    // An action can end after another terminal was chosen: this panel belongs to that one now.
+    if (id !== selectedIdRef.current) return
     preflightAbortRef.current?.abort()
     if (!id) return
     const controller = new AbortController()
@@ -2035,9 +2170,10 @@ export function ReconciliationView({
 
   const failure = (error: unknown, fallback: string) =>
     toast.error(error instanceof Error ? error.message : fallback)
+  // The filter can change while ADD answers: read the list that is chosen now, not the one before.
   const refreshJobsAndReadiness = async () => {
     await Promise.all([
-      loadJobs({ quiet: true, refresh: true }),
+      loadJobsRef.current({ quiet: true, refresh: true }),
       selectedId ? loadPreflight(selectedId, true) : Promise.resolve(),
     ])
   }
@@ -2065,7 +2201,9 @@ export function ReconciliationView({
             : 'Full terminal reconciliation queued. ADD now owns its checkpoint.'
       toast.notice(message)
       setLiveStatus(`Reconcile queued for ${selected.display_name}.`)
-      await refreshJobsAndReadiness()
+      // The list may take long; only the readiness check must be new before the button is free again.
+      void loadJobsRef.current({ quiet: true, refresh: true })
+      await loadPreflight(selected.connector_id, true)
     } catch (error) {
       failure(error, 'Could not start reconciliation.')
     } finally {
@@ -2092,11 +2230,12 @@ export function ReconciliationView({
           row.job_id === updated.job_id ? { ...row, ...updated } : row,
         ),
       )
-      toast.notice(`Reconciliation ${action} recorded in the audit trail.`)
-      setLiveStatus(
-        `${humanize(action)} recorded for ${job.connector?.display_name || job.job_id}.`,
-      )
-      await refreshJobsAndReadiness()
+      const message = `${controlCopy[action].done} for ${job.connector?.display_name || job.job_id}.`
+      toast.notice(message)
+      setLiveStatus(message)
+      void refreshJobsAndReadiness()
+      // "Pause" is now "Resume".
+      await doubleClickOver()
     } catch (error) {
       failure(error, 'Reconciliation control failed.')
     } finally {
@@ -2131,7 +2270,9 @@ export function ReconciliationView({
       setLiveStatus(
         `${job.connector?.display_name || job.job_id} ${cancelFirst ? 'cancelled and archived' : 'archived'}.`,
       )
-      await refreshJobsAndReadiness()
+      void refreshJobsAndReadiness()
+      // The next card has moved up under the mouse.
+      await doubleClickOver()
     } catch (error) {
       failure(error, 'Reconciliation could not be archived.')
     } finally {
@@ -2163,7 +2304,7 @@ export function ReconciliationView({
         `${created} reconcile${created === 1 ? '' : 's'} started; ${results.length - created} not started.`,
       )
       setLiveStatus(`${created} of ${results.length} selected terminals started.`)
-      await refreshJobsAndReadiness()
+      void refreshJobsAndReadiness()
     } catch (error) {
       failure(error, 'Bulk reconcile could not start.')
     } finally {
@@ -2184,10 +2325,11 @@ export function ReconciliationView({
       )
       rowsRef.current = []
       setRows([])
+      changesKnown.current = true
       setChangeJobs([])
       setJobCursor(null)
       const running = Object.values(result.kept_running || {}).reduce((total, count) => total + count, 0)
-      const message = `Reconcile history cleared: ${result.cancelled} cancelled, ${result.deleted} deleted, ${result.archived} archived as evidence.${running ? ` ${running} kept running (Hikvision live tail capture or an open attendance repair); cancel them individually if needed.` : ''}${result.busy ? ` ${result.busy} were busy with live device traffic; press Clear reconcile history again to finish them.` : ''}`
+      const message = `Reconcile history cleared: ${result.cancelled} cancelled, ${result.deleted} deleted, ${result.archived} archived as evidence.${running ? ` ${running} kept running (Hikvision live tail capture or an open attendance repair); cancel them individually if needed.` : ''}${result.busy ? ` ${result.busy} ${result.busy === 1 ? 'was' : 'were'} busy with live device traffic; press Clear reconcile history again to finish ${result.busy === 1 ? 'it' : 'them'}.` : ''}`
       toast.notice(message)
       setLiveStatus(message)
       await refreshJobsAndReadiness()
@@ -2261,6 +2403,9 @@ export function ReconciliationView({
     jobGate.loadedKey !== JSON.stringify([jobQuery.trim(), jobZone, jobStatus])
   const exceptionsOfOtherFilter =
     exceptionGate.loadedKey !== JSON.stringify(exceptionFilters)
+  // The filter form waits for its button: say so while a choice is not used yet.
+  const exceptionFiltersWaiting =
+    JSON.stringify(exceptionDraft) !== JSON.stringify(exceptionFilters)
   const scopedAssurance =
     exceptionScope?.source_exception_assurance || null
   const scanQueue = rows
@@ -2416,8 +2561,7 @@ export function ReconciliationView({
                 <div>
                   <h2>Readiness for {selected.display_name}</h2>
                   <p>
-                    {selected.zone_name} · connector {selected.connector_id} ·
-                    device {selected.device_id}
+                    {[zoneBeside(selected.display_name, selected.zone_name), `connector ${selected.connector_id}`, `device ${selected.device_id}`].filter(Boolean).join(' · ')}
                   </p>
                 </div>
                 <div className="reconciliation-start-actions">
@@ -2478,13 +2622,13 @@ export function ReconciliationView({
                   {activeUsersOnly
                     ? preflight?.active_user_history
                       ? preflight.active_user_history.eligible
-                        ? `${preflight.active_user_history.user_count} active users in the verified snapshot. Searches only those employees’ retained history; former users are excluded.`
+                        ? `${plural(preflight.active_user_history.user_count ?? 0, 'active user')} in the verified snapshot. Searches only those employees’ retained history; former users are excluded.`
                         : preflight.active_user_history.reason
                       : 'Searches only current employees’ retained history; former users are excluded.'
                     : recentTail
                       ? preflight?.recent_tail
                         ? preflight.recent_tail.eligible
-                          ? `Resumes at terminal serial ${preflight.recent_tail.begin_serial} (re-reads up to serial ${preflight.recent_tail.anchor_serial}, the last serial before the newest break in ADD's ESP-poll records) and keeps following new punches until cancelled. It never certifies coverage.${preflight.recent_tail.earlier_breaks?.length ? ` ADD's poll records also break after serial${preflight.recent_tail.earlier_breaks.length === 1 ? '' : 's'} ${preflight.recent_tail.earlier_breaks.join(', ')}; only a full history read covers those.` : ''}`
+                          ? `Resumes at terminal serial ${preflight.recent_tail.begin_serial} (re-reads up to serial ${preflight.recent_tail.anchor_serial}, the last serial before the newest break in ADD's ESP-poll records) and keeps following new punches until the ESP reads them by itself again or you cancel it. It never certifies coverage.${preflight.recent_tail.earlier_breaks?.length ? ` ADD's poll records also break after serial${preflight.recent_tail.earlier_breaks.length === 1 ? '' : 's'} ${preflight.recent_tail.earlier_breaks.join(', ')}; only a full history read covers those.` : ''}`
                           : preflight.recent_tail.reason
                         : 'Reads every record after the last held punch and keeps following new punches.'
                       : 'Scans all retained terminal records, including former users and non-attendance events.'}
@@ -2589,7 +2733,7 @@ export function ReconciliationView({
                       <small>
                         {deviceDetail?.active_lease
                           ? `${humanize(deviceDetail.active_lease.state)} · ${leaseEndText(deviceDetail.active_lease.expires_at, deviceDetail.active_lease.state)}`
-                          : 'No active lease'}
+                          : 'Nobody has temporary administrator access'}
                       </small>
                     </span>
                   </article>
@@ -2694,7 +2838,9 @@ export function ReconciliationView({
                 <span className="sr-only">Search reconciliation jobs</span>
                 <Icon name="search" />
                 <input
+                  type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                   value={jobQuery}
+                  maxLength={120}
                   onChange={(event) => setJobQuery(event.target.value)}
                   placeholder="Search job, terminal, connector, device, or zone"
                 />
@@ -2755,7 +2901,7 @@ export function ReconciliationView({
                 </div>
                 <button
                   className="button secondary"
-                  onClick={() => void loadJobs()}
+                  onClick={() => void loadJobs({ refresh: true })}
                 >
                   Retry
                 </button>
@@ -2834,14 +2980,14 @@ export function ReconciliationView({
                   >
                     <header>
                       <div>
-                        <p className="eyebrow">
-                          {job.connector?.zone_id || 'UNKNOWN ZONE'}
-                        </p>
-                        <h3>{job.connector?.display_name || job.job_id}</h3>
+                        {zoneBeside(job.connector?.display_name, job.connector?.zone_id || 'UNKNOWN ZONE') && (
+                          <p className="eyebrow">{job.connector?.zone_id || 'UNKNOWN ZONE'}</p>
+                        )}
+                        <h3 id={`reconciliation-job-${job.job_id}`}>{job.connector?.display_name || job.job_id}</h3>
                         {job.mode === 'HIKVISION_SERIAL_HISTORY' && <p>{job.scope === 'ACTIVE_USERS'
-                          ? `Active-user history · ${job.active_user_scope?.completed_users ?? 0}/${job.active_user_scope?.user_count ?? 0} users verified · excludes former users`
+                          ? `Active-user history · ${(job.active_user_scope?.completed_users ?? 0).toLocaleString()}/${(job.active_user_scope?.user_count ?? 0).toLocaleString()} users verified · excludes former users`
                           : job.scope === 'RECENT_TAIL'
-                            ? `Recent tail · from serial ${job.recent_tail?.begin_serial ?? '?'} · last ${job.recent_tail?.last_serial ?? 'pending'} · ${job.recent_tail?.records ?? 0} new records after serial ${job.recent_tail?.anchor_serial ?? '?'} · ${job.recent_tail?.overlap_records ?? 0} held records re-read${job.recent_tail?.fact_conflicts ? ` · ${job.recent_tail.fact_conflicts} changed serials held for review` : ''} · no coverage certificate`
+                            ? `Recent tail · from serial ${job.recent_tail?.begin_serial ?? '?'} · last ${job.recent_tail?.last_serial ?? 'pending'} · ${plural(job.recent_tail?.records ?? 0, 'new record')} after serial ${job.recent_tail?.anchor_serial ?? '?'} · ${plural(job.recent_tail?.overlap_records ?? 0, 'held record')} re-read${job.recent_tail?.fact_conflicts ? ` · ${plural(job.recent_tail.fact_conflicts, 'changed serial')} held for review` : ''} · no coverage certificate`
                             : 'Full terminal audit · all records'}</p>}
                         <small>
                           {job.terminal.serial || 'serial pending'} · requested{' '}
@@ -2917,7 +3063,7 @@ export function ReconciliationView({
                           review · {(job.progress.blocked_identity || 0).toLocaleString()} waiting for identity evidence
                         </p>
                         )}
-                        <p className="muted">For this reconciliation’s records only. <a href={withBase('/attendance?view=needs-review')}>Check all saved attendance</a> for other held punches.</p>
+                        <p className="muted">For this reconciliation’s records only. <AppLink to="/attendance?view=needs-review">Check all saved attendance</AppLink> for other held punches.</p>
                       </section>
                     </div>
                     <dl className="reconciliation-job-facts">
@@ -2962,6 +3108,8 @@ export function ReconciliationView({
                               ? `${sourceAssurance.open.toLocaleString()} source review${sourceAssurance.open === 1 ? '' : 's'} remaining`
                               : sourceAssurance.state === 'SCOPE_MISMATCH'
                                 ? 'Source-exception evidence mismatch'
+                                : sourceAssurance.state === 'CORRECTED_DERIVED_EVENTS'
+                                ? (job.status === 'COMPLETED' ? 'Completed with corrected times' : 'Wrong times corrected')
                                 : job.status === 'COMPLETED'
                                   ? 'Completed with reviewed exclusions'
                                   : terminalJobStates.has(job.status)
@@ -2969,11 +3117,12 @@ export function ReconciliationView({
                                     : 'Reviewed exclusions — assurance continuing'}
                           </strong>
                           {sourceAssurance.state === 'INTERPRETATION_REQUIRED' ? (
-                            `${sourceAssurance.raw_interpretation_open ?? 0} raw source records preserved; attendance and Oracle completion remain unproven.`
-                          ) : <>
+                            `${plural(sourceAssurance.raw_interpretation_open ?? 0, 'raw source record')} preserved; attendance and Oracle completion remain unproven.`
+                          ) : sourceAssurance.state === 'CORRECTED_DERIVED_EVENTS' ? correctedCopy(sourceAssurance) : <>
                           {sourceAssurance.reviewed.toLocaleString()} of{' '}
                           {sourceAssurance.total.toLocaleString()} certified
                           exceptions reviewed; original evidence remains preserved.
+                          {settledCopy(sourceAssurance)}
                           {sourceAssurance.state === 'IDENTITY_EVIDENCE_REQUIRED' &&
                             ' Review notes cannot resolve the identity hold.'}
                           {sourceAssurance.state === 'NEWEST_PUNCH_UNRECEIVED' &&
@@ -2987,11 +3136,11 @@ export function ReconciliationView({
                         <Icon name="alert" />
                         <span>
                           <strong>{humanize(job.error_code)}</strong>
-                          {job.error_message}
+                          {!job.operator_message?.includes(job.error_message) && job.error_message}
                         </span>
                       </div>
                     )}
-                    <footer>
+                    <footer role="group" aria-labelledby={`reconciliation-job-${job.job_id}`}>
                       <button
                         className="button secondary"
                         onClick={(event) => {
@@ -3022,7 +3171,9 @@ export function ReconciliationView({
                           disabled={busyKey !== null}
                           onClick={() => void control(job, directAction)}
                         >
-                          {humanize(directAction)}
+                          {busyKey === `${job.job_id}:${directAction}`
+                            ? controlCopy[directAction].busy
+                            : humanize(directAction)}
                         </button>
                       )}
                       {controls.includes('cancel') ? (
@@ -3035,7 +3186,7 @@ export function ReconciliationView({
                             {busyKey === `${job.job_id}:cancel` ? 'Cancelling…' : 'Cancel'}
                           </button>
                           <button
-                            className="button secondary"
+                            className="button destructive-outline"
                             disabled={busyKey !== null}
                             onClick={() => void archive(job, true)}
                           >
@@ -3105,7 +3256,7 @@ export function ReconciliationView({
               ? `Certified job cohort · ${exceptionScope.terminal_serial || 'terminal pending'} · cutoff ${(exceptionScope.cutoff_count ?? 0).toLocaleString()}`
               : 'National source-exception totals'}
           </p>
-          <section className="metric-grid reconciliation-metrics">
+          <section className="metric-grid reconciliation-metrics level-metrics">
             <Metric
               label={scopedAssurance ? 'Certified exceptions' : 'Open exceptions'}
               value={exceptionsKnown ? (
@@ -3187,7 +3338,7 @@ export function ReconciliationView({
                 <h2>Immutable source exception ledger</h2>
                 <p>
                   Review never changes a preserved record or creates attendance.
-                  Invalid source exclusions can be reviewed. Missing identity
+                  Rows with a wrong time or damaged data can be marked as reviewed. Missing identity
                   references require verified correction evidence before delivery
                   can be certified.
                 </p>
@@ -3219,6 +3370,8 @@ export function ReconciliationView({
                       ? `${scopedAssurance.open.toLocaleString()} certified review${scopedAssurance.open === 1 ? '' : 's'} remaining`
                       : scopedAssurance.state === 'SCOPE_MISMATCH'
                         ? 'Certified exception scope needs investigation'
+                        : scopedAssurance.state === 'CORRECTED_DERIVED_EVENTS'
+                        ? 'Wrong times corrected'
                         : 'All certified exclusions reviewed'}
                   </h3>
                   <p>
@@ -3242,19 +3395,7 @@ export function ReconciliationView({
                 const advanced = event.currentTarget.querySelector('details')
                 if (advanced?.contains(document.activeElement)) advanced.querySelector('summary')?.focus()
                 advanced?.removeAttribute('open')
-                setExceptionFilters(exceptionDraft)
-                const params = new URLSearchParams({
-                  tab: 'source-exceptions',
-                })
-                if (exceptionDraft.job_id)
-                  params.set('job_id', exceptionDraft.job_id)
-                if (exceptionDraft.device_id)
-                  params.set('device_id', exceptionDraft.device_id)
-                window.history.pushState(
-                  null,
-                  '',
-                  `${window.location.pathname}?${params}`,
-                )
+                applyExceptionFilters(exceptionDraft)
               }}
             >
               <label>
@@ -3275,7 +3416,7 @@ export function ReconciliationView({
                       key={device.connector_id}
                       value={device.connector_id}
                     >
-                      {device.display_name}
+                      {deviceOptionLabel(device)}
                     </option>
                   ))}
                 </select>
@@ -3355,29 +3496,24 @@ export function ReconciliationView({
                           ...exceptionDraft,
                           ordinal: event.target.value
                             .replace(/\D/g, '')
-                            .slice(0, 10),
+                            .slice(0, 9),
                         })
                       }
                     />
                   </label>
                 </div>
               </details>
-              <button className="button primary" type="submit">
-                Apply filters
-              </button>
+              <div className="reconciliation-apply-filters">
+                <button className="button primary" type="submit">
+                  Apply filters
+                </button>
+                {exceptionFiltersWaiting && <small role="status">Not applied yet</small>}
+              </div>
               {activeExceptionFilters > 0 && (
                 <button
                   className="button secondary"
                   type="button"
-                  onClick={() => {
-                    setExceptionDraft(defaultExceptionFilters)
-                    setExceptionFilters(defaultExceptionFilters)
-                    window.history.pushState(
-                      null,
-                      '',
-                      `${window.location.pathname}?tab=source-exceptions`,
-                    )
-                  }}
+                  onClick={() => applyExceptionFilters(defaultExceptionFilters)}
                 >
                   Clear all
                 </button>
@@ -3394,14 +3530,16 @@ export function ReconciliationView({
                     <button
                       key={key}
                       type="button"
-                      onClick={() => {
-                        const next = { ...exceptionFilters, [key]: '' }
-                        setExceptionFilters(next)
-                        setExceptionDraft(next)
-                      }}
+                      onClick={() => applyExceptionFilters({ ...exceptionFilters, [key]: '' })}
                     >
-                      {key === 'job_id' ? 'Certified job' : humanize(key)}:{' '}
-                      {key === 'job_id' ? value.slice(0, 8) : humanize(value)}{' '}
+                      {exceptionFilterNames[key as keyof ExceptionFilters]}:{' '}
+                      {key === 'job_id'
+                        ? value.slice(0, 8)
+                        : key === 'device_id'
+                          ? devices.find((device) => device.connector_id === value)?.display_name || value.slice(0, 8)
+                          : key === 'disposition' || key === 'review_state'
+                            ? exceptionFilterValues[value] || value
+                            : value}{' '}
                       <Icon name="x" />
                     </button>
                   ))}
@@ -3449,7 +3587,7 @@ export function ReconciliationView({
                 </div>
                 <button
                   className="button secondary"
-                  onClick={() => void loadExceptions()}
+                  onClick={() => void loadExceptions({ refresh: true })}
                 >
                   Retry
                 </button>
@@ -3485,14 +3623,12 @@ export function ReconciliationView({
                   <div data-label="Terminal source">
                     <strong>{row.display_name || row.terminal_serial}</strong>
                     <small>
-                      {row.zone_id || 'Unknown zone'} · generation{' '}
-                      {row.terminal_generation} · ordinal{' '}
-                      {row.ordinal.toLocaleString()}
+                      {[zoneBeside(row.display_name || row.terminal_serial, row.zone_id || 'Unknown zone'), `generation ${row.terminal_generation}`, `ordinal ${row.ordinal.toLocaleString()}`].filter(Boolean).join(' · ')}
                     </small>
                   </div>
                   <div data-label="Exception">
                     <StatusBadge state={row.disposition} />
-                    <small>{row.error_code || 'No error code'}</small>
+                    <small title={row.error_code || undefined}>{row.error_code ? recordProblem(row.error_code) : 'No error code'}</small>
                     {row.source_condition === 'TERMINAL_NEWEST_RECORD_UNSETTLED' && (
                       <small>Newest record read before the terminal wrote it; not a punch</small>
                     )}
@@ -3509,8 +3645,7 @@ export function ReconciliationView({
                   <div data-label="Observed identity">
                     <strong>Attendance UID {row.observed_uid || '—'}</strong>
                     <small>
-                      User {row.observed_user_id || '—'} · timestamp{' '}
-                      {row.raw_timestamp ?? 'invalid'}
+                      User {row.observed_user_id || '—'} · <MachineTime raw={row.raw_timestamp} />
                     </small>
                   </div>
                   <div data-label="Assurance">
@@ -3534,6 +3669,7 @@ export function ReconciliationView({
                   </div>
                   <button
                     className="button secondary"
+                    aria-label={`Inspect ${row.display_name || row.terminal_serial}, ordinal ${row.ordinal.toLocaleString()}`}
                     onClick={() => setExceptionDrawer(row)}
                   >
                     Inspect
@@ -3598,8 +3734,8 @@ export function ReconciliationView({
           onClose={() => setExceptionDrawer(null)}
           onChanged={async () => {
             await Promise.all([
-              loadExceptions({ quiet: true, refresh: true }),
-              loadJobs({ quiet: true }),
+              loadExceptionsRef.current({ quiet: true, refresh: true }),
+              loadJobsRef.current({ quiet: true, refresh: true }),
             ])
           }}
           toast={toast}

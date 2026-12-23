@@ -14,7 +14,7 @@
 .device-health-reason-head p { margin-top: 2px; }
 .device-health-reason .device-health-clears { color: var(--text); font-weight: 500; }
 .device-health-pills { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; }
-.status-badge.device-health-pill { height: auto; min-height: 22px; padding: 3px 8px; line-height: 1.3; white-space: normal; }
+.status-badge.device-health-pill { height: auto; min-height: 22px; padding: 3px 8px; border-radius: 12px; line-height: 1.3; white-space: normal; }
 .status-badge.device-health-pill > span { overflow: visible; white-space: normal; }
 .device-health-facts { margin: 0; }
 .device-health-facts .wide { grid-column: 1 / -1; }
@@ -38,6 +38,7 @@
 .text-button.try-again { margin-block: calc((20px - var(--control-height)) / 2); }
 .alert-card .alert-annotation { margin-top: 6px; color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
 .alert-card .alert-refusal { margin-top: 6px; color: var(--text-secondary); font-size: 12px; }
+.alert-card .alert-next a, .alert-card .alert-refusal a { font-weight: 500; text-decoration: underline; }
 .alert-card .alert-actions .button.is-held:hover { color: var(--text-disabled); border-color: var(--border); background: var(--surface-sunken); cursor: default; }
 .alert-card h3, .alert-card h4 { margin: 6px 0 2px; font-size: 15px; line-height: 1.4; }
 
@@ -48,7 +49,8 @@
 .operator-failure p { margin: 0; overflow-wrap: anywhere; }
 
 /* Stranded alert review */
-.dialog-panel.health-cleanup-dialog { width: min(1120px, 100%); }
+.dialog-panel.health-cleanup-dialog { width: min(1120px, 100%); scroll-padding-top: 150px; }
+.health-cleanup-dialog .dialog-header { position: sticky; top: 0; z-index: 3; background: var(--surface); }
 .health-cleanup { display: grid; gap: 22px; }
 .health-cleanup h3 { margin: 0 0 10px; font-size: 15px; }
 .health-cleanup p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
@@ -66,6 +68,7 @@
 .health-cleanup-picker label span { display: grid; gap: 1px; min-width: 0; }
 .health-cleanup-search { display: grid; gap: 6px; margin-bottom: 8px; font-size: 13px; font-weight: 500; }
 .health-cleanup-step-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 4px; }
+.health-cleanup-step-actions + .message { margin-top: 12px; }
 .health-cleanup-devices { display: grid; gap: 14px; margin-top: 12px; }
 .health-cleanup-device { min-width: 0; display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
 .health-cleanup-device > header { display: grid; gap: 6px; }
@@ -80,17 +83,26 @@
 .health-cleanup-table th, .health-cleanup-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 .health-cleanup-table th { color: var(--text-tertiary); background: var(--surface-subtle); font-size: 12px; font-weight: 500; }
 .health-cleanup-table tbody tr:last-child td { border-bottom: 0; }
-.health-cleanup-table td > small { display: block; margin-top: 2px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.health-cleanup-table td > small { display: block; margin-top: 2px; color: var(--text-secondary); overflow-wrap: break-word; }
 .health-cleanup-tag { display: inline-block; margin: 4px 4px 0 0; padding: 1px 7px; border: 1px solid var(--tone-border, var(--border)); border-radius: var(--radius-full); color: var(--tone-fg, var(--text-secondary)); background: var(--tone-bg, var(--surface-subtle)); font-size: 11px; font-weight: 500; }
+.health-cleanup section > h4 { margin: 16px 0 10px; }
 .health-cleanup-readonly { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .health-cleanup-readonly li { padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); font-size: 13px; overflow-wrap: anywhere; }
 .health-cleanup-form label { display: grid; gap: 6px; margin-bottom: 14px; color: var(--text); font-size: 13px; font-weight: 500; }
+.health-cleanup-form > p + label { margin-top: 12px; }
+.health-cleanup-form > p + p { margin-top: 6px; }
 .health-cleanup-form .dialog-actions { margin-top: 4px; }
 
 @media (max-width: 760px) {
+  .device-health-panel > .detail-title { flex-wrap: wrap; gap: 8px 16px; }
   .device-health-headline { justify-content: flex-start; }
   .device-health-section .detail-title { align-items: flex-start; flex-direction: column; gap: 8px; }
   .device-health-actions .button { flex: 1 1 auto; }
+  /* The tick boxes stay in sight while the list is slid sideways. */
+  .health-cleanup-table th:first-child, .health-cleanup-table td:first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); box-shadow: inset -1px 0 0 var(--border); }
+  .health-cleanup-table th:first-child { background: var(--surface-subtle); }
+  .health-cleanup-table th:last-child, .health-cleanup-table td:last-child { width: min(320px, calc(100vw - 112px)); }
+  .health-cleanup-table td input[type="checkbox"] { width: 24px; height: 24px; }
 }
 
 /* Own line under the button: the fields and the button of the card stay where they are. */

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { api, ApiError, passwordRejected, queryString } from '../api'
-import { dateTime, Dialog, idempotency } from '../App'
+import { dateTime, Dialog, idempotency, reasonGap } from '../App'
 import { formatCnic } from '../lib/cnic'
+import { usePrinting } from '../lib/printing'
 import { humanizeStatus } from '../status'
 import type { AttendanceEvent, DirectOrdsCnicChoice, DirectOrdsCnicDecision, DirectOrdsPreview, DirectOrdsPreviewRow } from '../types'
 import { withBase } from '../classic'
@@ -15,7 +16,10 @@ export type DirectRun = {
   job_id: string; status: string; created_at: string; actor: string; selected: number;
   ready: number; waiting: number; confirmed: number; skipped: number; attention: number; legacy_recheckable?: number;
 }
-type DirectItem = { item_id: string; attendance_event_id: number; status: string; reason: string | null; error_code: string | null }
+type DirectItem = {
+  item_id: string; attendance_event_id: number; status: string; reason: string | null; error_code: string | null;
+  display_name?: string | null; user_id?: string; device_serial?: string | null; device_event_time?: string;
+}
 type ItemPage = { rows: DirectItem[]; next_cursor: number | null }
 const root = '/api/v2/attendance-direct-ords'
 const finished = new Set(['COMPLETED', 'COMPLETED_WITH_REVIEW'])
@@ -34,8 +38,12 @@ const outcomeKnown = (failure: unknown) => failure instanceof ApiError &&
   (failure.code === 'ADD_BUSY' || ![502, 503, 504].includes(failure.status))
 const previewRows = (value: Partial<DirectOrdsPreview> | null | undefined): DirectOrdsPreviewRow[] =>
   Array.isArray(value?.rows) ? value.rows.filter((row) => typeof row?.event_id === 'number') : []
-const rowLabel = (row: DirectOrdsPreviewRow) =>
+const rowLabel = (row: Pick<DirectOrdsPreviewRow, 'display_name' | 'user_id' | 'device_serial' | 'device_event_time'>) =>
   `${row.display_name || `User ${row.user_id}`} · user ${row.user_id}${row.device_serial ? ` · ${row.device_serial}` : ''} · ${dateTime(row.device_event_time)}`
+/** Whose punch a line of the results is. An older ADD, or a punch that is gone, leaves only the punch number. */
+const itemLabel = (item: DirectItem) => item.user_id && item.device_event_time
+  ? `${rowLabel({ display_name: item.display_name ?? null, user_id: item.user_id, device_serial: item.device_serial ?? null, device_event_time: item.device_event_time })} · punch ${item.attendance_event_id}`
+  : `Punch ${item.attendance_event_id}`
 
 // ADD accepts at most this many punches in one check and in one approval; a
 // larger selection is checked and approved in parts, each its own saved run.
@@ -145,7 +153,7 @@ export function hrEvidence(row: DirectOrdsPreviewRow): string[] {
   return lines
 }
 
-export type DirectSendKind = 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_HR'
+export type DirectSendKind = 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_HR' | 'CONFIRM_LEFT'
 export type DirectSendGroup = { key: string; kind: DirectSendKind; rows: DirectOrdsPreviewRow[] }
 
 /** A punch ADD only sends when an administrator states that HR confirmed who made it. */
@@ -153,7 +161,9 @@ const needsHr = (row: DirectOrdsPreviewRow) => row.cnic_choices.includes('HR_CON
   (row.decision_kind === 'CONFIRM_HR' || row.hr_confirmation_required === true || row.cnic_choices.length === 1)
 // HR confirms one punch at a time, so each punch is its own group whatever the server grouped.
 const hrKey = (row: DirectOrdsPreviewRow) => `hr|${row.event_id}`
-const groupOf = (row: DirectOrdsPreviewRow): [string, 'CHOOSE_CNIC' | 'CONFIRM_TODAY'] => {
+const groupOf = (row: DirectOrdsPreviewRow): [string, 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_LEFT'] => {
+  // HR named this person, who is not on the machine any more: looked at one person at a time.
+  if (row.person_left) return [row.decision_group || `row|${row.event_id}`, 'CONFIRM_LEFT']
   const kind = row.decision_kind === 'CHOOSE_CNIC' || row.decision_kind === 'CONFIRM_TODAY'
     ? row.decision_kind : (row.cnic_choices.includes('PUNCH_TIME') ? 'CHOOSE_CNIC' : 'CONFIRM_TODAY')
   return [row.decision_group || `row|${row.event_id}`, kind]
@@ -171,6 +181,7 @@ const refusedWords = (code: string | null | undefined) => holdWords(code, { hrRe
 const SKIP_NOT_HR = 'HR confirmation not ticked'
 const SKIP_NOT_CHOSEN = 'No CNIC chosen'
 const SKIP_NOT_TICKED = "Today's CNIC not ticked"
+const SKIP_LEFT_NOT_TICKED = 'The person who has left is not ticked'
 const SKIP_AUTO_SOON = 'ADD is about to send it by itself'
 const SKIP_NEEDS_FRESH_CHECK = 'ADD must check it again (close this box and open it again)'
 
@@ -199,6 +210,7 @@ export function directSendDecisions(
   }
   const choose = [...groups.values()].filter((group) => group.kind === 'CHOOSE_CNIC')
   const confirm = [...groups.values()].filter((group) => group.kind === 'CONFIRM_TODAY')
+  const left = [...groups.values()].filter((group) => group.kind === 'CONFIRM_LEFT')
   // A withheld default (another active user holds the punch-time CNIC) stays
   // unset: only an explicit click on that group's radio chooses it.
   const chosen = (group: DirectSendGroup): DirectOrdsCnicChoice | null => choices[group.key] || group.rows[0].default_cnic_choice || null
@@ -211,7 +223,7 @@ export function directSendDecisions(
       const choice = chosen(group)
       return choice ? group.rows.filter((row) => row.cnic_choices.includes(choice)).flatMap((row) => decision(row, choice)) : []
     }),
-    ...confirm.filter((group) => confirmed[group.key]).flatMap((group) => group.rows.filter((row) => row.cnic_choices.includes('CURRENT')).flatMap((row) => decision(row, 'CURRENT'))),
+    ...[...confirm, ...left].filter((group) => confirmed[group.key]).flatMap((group) => group.rows.filter((row) => row.cnic_choices.includes('CURRENT')).flatMap((row) => decision(row, 'CURRENT'))),
     ...hr.filter((group) => hrConfirmed[group.key]).flatMap((group) => decision(group.rows[0], 'HR_CONFIRMED_CURRENT')),
   ].sort((left, right) => left.event_id - right.event_id)
   const decided = new Set(cnicChoices.map((item) => item.event_id))
@@ -224,6 +236,7 @@ export function directSendDecisions(
     for (const row of group.rows) if (!decided.has(row.event_id)) skip(row, picked ? SKIP_NEEDS_FRESH_CHECK : notPicked)
   }
   for (const group of confirm) undecided(group, Boolean(confirmed[group.key]), SKIP_NOT_TICKED)
+  for (const group of left) undecided(group, Boolean(confirmed[group.key]), SKIP_LEFT_NOT_TICKED)
   for (const group of choose) undecided(group, Boolean(chosen(group)), SKIP_NOT_CHOSEN)
   for (const group of hr) undecided(group, Boolean(hrConfirmed[group.key]), SKIP_NOT_HR)
   // A punch that needs a choice ADD offers none for.
@@ -232,7 +245,7 @@ export function directSendDecisions(
   const reasons = new Map<string, number>()
   for (const why of skips.values()) reasons.set(why, (reasons.get(why) ?? 0) + 1)
   return {
-    refused: rows.filter((row) => row.exclusion), choose, confirm, hr, chosen, autoSoon, cnicChoices,
+    refused: rows.filter((row) => row.exclusion), choose, confirm, left, hr, chosen, autoSoon, cnicChoices,
     sendNowIds: sendNow ? autoSoon.map((row) => row.event_id) : [], skipped: skips.size,
     replacing: sendable.filter((row) => row.replaces_stopped_approval).length,
     /** The checked punches that will really be sent. */
@@ -317,19 +330,33 @@ const recordEdges = (row: DirectOrdsPreviewRow) => [
   row.record_before_ended_at ? `the old CNIC's record ended ${dateTime(row.record_before_ended_at)}` : '',
   row.record_after_started_at ? `today's CNIC was first recorded ${dateTime(row.record_after_started_at)}` : '',
 ].filter(Boolean).join('; ')
-const confirmReason = (row: DirectOrdsPreviewRow) => {
+const confirmReason = (row: DirectOrdsPreviewRow, punches = 1) => {
   if (row.punch_time_cnic === 'CHANGED_NEAR_PUNCH') {
     const edges = recordEdges(row)
     return `No record covers the punch time; the CNIC changed around it${edges ? ` (${edges}, punch ${dateTime(row.device_event_time)})` : ''}. Only a record within 30 minutes of the punch is offered.`
   }
   if (row.punch_time_cnic !== 'NONE') return "ADD's records at the punch time do not prove today's CNIC."
   if (row.record_position === 'BEFORE_FIRST_RECORD') {
-    return `These punches are older than ADD's first record of this user ID${row.first_observed_at ? ` (${dateTime(row.first_observed_at)})` : ''}; a user ID reused before then cannot be detected.`
+    return `${punches === 1 ? 'This punch is' : 'These punches are'} older than ADD's first record of this user ID${row.first_observed_at ? ` (${dateTime(row.first_observed_at)})` : ''}; a user ID reused before then cannot be detected.`
   }
   if (row.record_position === 'BETWEEN_RECORDS') return "ADD has no record at the time of the punch, and the records before and after it are not the same person with today's CNIC."
   if (row.record_position === 'AFTER_LAST_RECORD') return "The punch is after ADD's last record of this user ID."
   return 'ADD has no record of who used this user ID at the time of the punch.'
 }
+/** "Confirm today's CNIC": the name to compare with today's gets a line of its own. */
+const savedNameLine = (row: DirectOrdsPreviewRow) => {
+  if (!row.punch_display_name) return ''
+  const differs = row.name_check === 'DIFFERENT' || (row.evidence_signals || []).includes('NAME_DIFFERS')
+  return `Name saved with the punch: ${row.punch_display_name}${differs ? " (not today's name)" : row.name_check === 'SHORTER' ? " (a shorter way of writing today's name)" : ''}`
+}
+/** The other notes of that card, without what the saved-name line and the reason already say. */
+const confirmNotes = (row: DirectOrdsPreviewRow) => evidenceText({
+  ...row,
+  ...(row.punch_display_name ? { punch_display_name: null, name_check: null } : {}),
+  evidence_signals: (row.evidence_signals || []).filter((signal) =>
+    !(signal === 'NAME_DIFFERS' && row.punch_display_name) &&
+    !(signal === 'PUNCH_BEFORE_FIRST_OBSERVATION' && row.punch_time_cnic === 'NONE' && row.record_position === 'BEFORE_FIRST_RECORD')),
+})
 const otherCnicLabel = (row: DirectOrdsPreviewRow) => row.punch_time_cnic_basis === 'RECORD_BEFORE_PUNCH'
   ? `CNIC on today's terminal user record until ${row.record_before_ended_at ? dateTime(row.record_before_ended_at) : 'just before the punch'}`
   : row.punch_time_cnic_basis === 'BRIDGED_GAP'
@@ -362,7 +389,8 @@ const LINE_HEIGHT = 36
 
 function SelectedPunches({ lines }: { lines: PunchLine[] }) {
   const scroller = useRef<HTMLDivElement>(null)
-  const virtual = lines.length > VIRTUAL_FROM
+  const printing = usePrinting(scroller)
+  const virtual = lines.length > VIRTUAL_FROM && !printing
   const virtualizer = useVirtualizer({
     count: lines.length, getScrollElement: () => scroller.current, estimateSize: () => LINE_HEIGHT, overscan: 12, enabled: virtual,
   })
@@ -469,6 +497,8 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   const [historyFailed, setHistoryFailed] = useState(false)
   const [items, setItems] = useState<ItemPage>({ rows: [], next_cursor: null })
   const [cursor, setCursor] = useState(0)
+  const [itemsFailed, setItemsFailed] = useState(false)
+  const [itemsTry, setItemsTry] = useState(0)
   const [disconnected, setDisconnected] = useState(false)
   const [recheckOpen, setRecheckOpen] = useState(false)
   const [recheckPassword, setRecheckPassword] = useState('')
@@ -502,6 +532,9 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   const fromAddress = useRef(false)
   const sectionRef = useRef<HTMLElement>(null)
   const letGo = useRef<() => void>(() => undefined)
+  // False once this panel has left the screen: a late answer must not write its run into the address of another page.
+  const onScreen = useRef(true)
+  useEffect(() => { onScreen.current = true; return () => { onScreen.current = false } }, [])
   const shownRuns = useShownRuns()
   // The punches of a part ADD already saved are closed: that part is never sent again, so nothing
   // on screen may look as if it could still change them. Only what is left can be decided.
@@ -522,6 +555,19 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   const alreadySaved = [...savedParts.values()].reduce((total, part) => total + part.sending, 0)
   const savedSkipped = [...savedParts.values()].reduce((total, part) => total + part.skipped, 0)
   const willSkip = ids.length - closedIds.size - willSend
+  // ADD refused every punch and there is nothing left to tick or to choose: a reason or a password would change nothing.
+  const nothingToSend = checks !== null && !checks.unchecked.length && !savedParts.size && willSend === 0 &&
+    ![decisions.confirm, decisions.left, decisions.choose, decisions.hr, decisions.autoSoon].some((open) => open.length > 0)
+  // Why the send button is still grey. The two boxes are below a long list, behind the bottom bar: a press on the line goes to the empty one.
+  const reasonBox = useRef<HTMLTextAreaElement>(null)
+  const passwordBox = useRef<HTMLInputElement>(null)
+  const reasonMissing = reasonGap(reason, 3)
+  const stillNeeded = busy || checkingAgain ? '' : reasonMissing || (password ? '' : 'Type the administrator password.')
+  const showNeeded = () => {
+    const box = reasonMissing ? reasonBox.current : passwordBox.current
+    box?.scrollIntoView?.({ block: 'center' })
+    box?.focus({ preventScroll: true })
+  }
   const singleRef = useRef(single)
   singleRef.current = single
   useEffect(() => {
@@ -598,9 +644,11 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   }, [])
   const readHistory = () => { setHistoryFailed(false); void loadHistory().catch(() => setHistoryFailed(true)) }
   const focusRun = useCallback((value: DirectRun) => {
+    if (!onScreen.current) return
     activeId.current = value.job_id
     shownRuns.add(value.job_id)
     setFocus(value.job_id); setCursor(0); setItems({ rows: [], next_cursor: null })
+    setItemsFailed(false); setItemsTry((value) => value + 1)
     const url = new URL(window.location.href)
     url.searchParams.set('direct_run', value.job_id)
     url.searchParams.set('view', 'all-events')
@@ -612,6 +660,16 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
     focusRun(values[0])
   }, [focusRun])
   const openRun = useCallback((value: DirectRun) => showRuns([value]), [showRuns])
+  /** Puts a finished run away. It stays in "Saved Oracle send runs". */
+  const hideRuns = () => {
+    activeId.current = null
+    setRuns([]); setFocus(null); setItems({ rows: [], next_cursor: null }); setCursor(0); setError('')
+    const url = new URL(window.location.href)
+    url.searchParams.delete('direct_run')
+    window.history.replaceState(window.history.state, '', url)
+    // The button goes away with the box: the keyboard goes on at the list that keeps the run.
+    sectionRef.current?.querySelector<HTMLElement>('.attendance-direct-history > summary')?.focus({ preventScroll: true })
+  }
   useEffect(() => {
     const restore = (back?: PopStateEvent) => {
       const id = new URLSearchParams(window.location.search).get('direct_run')
@@ -645,7 +703,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
           setDisconnected(false); refresh()
           if (fresh.every((value) => finished.has(value.status))) {
             const sum = runTotals(runs.map((item) => fresh.find((value) => value.job_id === item.job_id) || item))
-            notice?.(`Sending finished: ${sum.confirmed.toLocaleString()} confirmed, ${sum.skipped.toLocaleString()} skipped, ${sum.attention.toLocaleString()} need attention.`)
+            notice?.(`Sending finished: ${sum.confirmed.toLocaleString()} confirmed, ${sum.skipped.toLocaleString()} skipped, ${sum.attention.toLocaleString()} ${sum.attention === 1 ? 'needs' : 'need'} attention.`)
           }
         }
       } catch { if (!cancelled) setDisconnected(true) }
@@ -659,10 +717,10 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
     if (!run) return
     const controller = new AbortController()
     void api<ItemPage>(`${root}/${encodeURIComponent(run.job_id)}/items${queryString({ cursor, limit: 50 })}`, { signal: controller.signal })
-      .then((result) => { if (!controller.signal.aborted) setItems(result) })
-      .catch(() => undefined)
+      .then((result) => { if (!controller.signal.aborted) { setItems(result); setItemsFailed(false) } })
+      .catch(() => { if (!controller.signal.aborted) setItemsFailed(true) })
     return () => controller.abort()
-  }, [run?.job_id, run?.ready, run?.waiting, run?.confirmed, run?.skipped, run?.attention, cursor])
+  }, [run?.job_id, run?.ready, run?.waiting, run?.confirmed, run?.skipped, run?.attention, cursor, itemsTry])
 
   const approve = async (event: FormEvent) => {
     event.preventDefault()
@@ -757,11 +815,16 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
         <small>Tick only when the same person had this user ID at the time of the punch: check the names, and ask HR when you are not sure. Unticked punches are skipped and stay held.</small>
         <SelectAll
           state={tickState(decisions.confirm, confirmed)}
-          onChange={(value) => setConfirmed(tickAll(decisions.confirm, 'CONFIRM_TODAY', value))}
+          onChange={(value) => setConfirmed((current) => ({ ...current, ...tickAll(decisions.confirm, 'CONFIRM_TODAY', value) }))}
           title="Select all"
-          detail={`Use today's CNIC for all ${count(confirmPunches)} of ${people(peopleIn(decisions.confirm))} in this list.`}
+          detail={`Use today's CNIC for ${confirmPunches === 1 ? '' : 'all '}${count(confirmPunches)} of ${people(peopleIn(decisions.confirm))} in this list.`}
         />
-        <div className="direct-send-list">{decisions.confirm.map((group) => { const row = group.rows[0]; const notes = evidenceText(row); return <label key={group.key} className="check-field"><input type="checkbox" checked={Boolean(confirmed[group.key])} onChange={(event) => { const value = event.target.checked; setConfirmed((current) => ({ ...current, [group.key]: value })) }} /><span><strong>Use today's CNIC {formatCnic(row.current_cnic_masked)} for {groupLabel(group)}</strong><small>{confirmReason(row)}{notes ? ` What ADD's records show: ${notes}.` : ''}</small></span></label> })}</div>
+        <div className="direct-send-list">{decisions.confirm.map((group) => { const row = group.rows[0]; const notes = confirmNotes(row); const savedName = savedNameLine(row); return <label key={group.key} className="check-field"><input type="checkbox" checked={Boolean(confirmed[group.key])} onChange={(event) => { const value = event.target.checked; setConfirmed((current) => ({ ...current, [group.key]: value })) }} /><span><strong>Use today's CNIC {formatCnic(row.current_cnic_masked)} for {groupLabel(group)}</strong>{savedName && <strong>{savedName}</strong>}<small>{confirmReason(row, group.rows.length)}{notes ? ` What ADD's records show: ${notes}.` : ''}</small></span></label> })}</div>
+      </section>}
+      {decisions.left.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="People who have left">
+        <header className="direct-send-head"><strong>People who have left</strong><span>{count(punchesIn(decisions.left))} · {people(peopleIn(decisions.left))} · {decisions.left.filter((group) => confirmed[group.key]).length.toLocaleString()} of {decisions.left.length.toLocaleString()} ticked</span></header>
+        <small>These people are no longer on the machine. Their name and CNIC were saved from the HR details. Check both, then tick the person. Unticked punches are skipped and stay held.</small>
+        <div className="direct-send-list">{decisions.left.map((group) => <label key={group.key} className="check-field"><input type="checkbox" checked={Boolean(confirmed[group.key])} onChange={(event) => { const value = event.target.checked; setConfirmed((current) => ({ ...current, [group.key]: value })) }} /><span><strong>Use CNIC {formatCnic(group.rows[0].current_cnic_masked)} from HR for {groupLabel(group)}</strong><small>Tick only when the name and the CNIC are right.</small></span></label>)}</div>
       </section>}
       {decisions.choose.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="CNIC changed since the punch">
         <header className="direct-send-head"><strong>CNIC changed since {choosePunches === 1 ? 'this punch' : 'these punches'}</strong><span>{count(choosePunches)} · {people(peopleIn(decisions.choose))}</span></header>
@@ -774,16 +837,16 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
       </section>}
       {decisions.hr.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="HR must confirm who punched">
         <header className="direct-send-head"><strong>HR must confirm who punched</strong><span>{count(decisions.hr.length)} · {people(peopleIn(decisions.hr))} · {hrTicked.toLocaleString()} of {decisions.hr.length.toLocaleString()} ticked</span></header>
-        <small>ADD's records show another person or another CNIC on the same user ID around these punches, so ADD does not decide. Tick a punch only after HR confirmed that today's person made it; ADD then sends it with today's name and CNIC. Unticked punches are skipped and stay held.</small>
+        <small>ADD's records show another person or another CNIC on the same user ID around these punches, so ADD does not decide. Tick a punch only after HR confirmed that today's person made it; ADD then sends it with today's name and CNIC. Unticked punches are skipped and stay held.{peopleIn(decisions.hr) > 1 && ' If HR has answered for one person only, close this window, search for that person and send only those punches.'}</small>
         <SelectAll
           state={tickState(decisions.hr, hrConfirmed)}
           onChange={(value) => setHrConfirmed(tickAll(decisions.hr, 'CONFIRM_HR', value))}
           title="Select all (HR confirmed every one)"
-          detail={`Only when HR checked each of these ${count(decisions.hr.length)}.`}
+          detail={decisions.hr.length === 1 ? 'Only when HR checked this punch.' : `Only when HR checked each of these ${count(decisions.hr.length)}.`}
         />
         <div className="direct-send-list">{decisions.hr.map((group) => { const row = group.rows[0]; return <label key={group.key} className="check-field"><input type="checkbox" checked={Boolean(hrConfirmed[group.key])} onChange={(event) => { const value = event.target.checked; setHrConfirmed((current) => ({ ...current, [group.key]: value })) }} /><span><strong>HR confirmed: {row.display_name || `User ${row.user_id}`}, CNIC {formatCnic(row.current_cnic_masked)}, made this punch</strong><small>{rowLabel(row)}</small>{hrEvidence(row).map((line) => <small key={line}>{line}</small>)}</span></label> })}</div>
       </section>}
-      {decisions.autoSoon.length > 0 && <label className="check-field attendance-direct-check"><input type="checkbox" checked={sendNow} onChange={(event) => setSendNow(event.target.checked)} /><span><strong>Send {count(decisions.autoSoon.length)} now anyway</strong><small>ADD releases {decisions.autoSoon.filter((row) => row.auto_release_at_next_snapshot).length} of these by itself the next time it reads the people from the machine and checks {decisions.autoSoon.filter((row) => !row.auto_release_at_next_snapshot).length} again then (normally within 15 minutes). Unticked punches are skipped and keep waiting for that.</small></span></label>}
+      {decisions.autoSoon.length > 0 && <label className="check-field attendance-direct-check"><input type="checkbox" checked={sendNow} onChange={(event) => setSendNow(event.target.checked)} /><span><strong>Send {count(decisions.autoSoon.length)} now anyway</strong><small>ADD releases {decisions.autoSoon.filter((row) => row.auto_release_at_next_snapshot).length.toLocaleString()} of these by itself the next time it reads the people from the machine and checks {decisions.autoSoon.filter((row) => !row.auto_release_at_next_snapshot).length.toLocaleString()} again then (normally within 15 minutes). Unticked punches are skipped and keep waiting for that.</small></span></label>}
       {decisions.refused.length > 0 && <section className="attendance-direct-check pattern-blocked" aria-label="Punches that cannot be sent">
         <header className="direct-send-head"><strong>{count(decisions.refused.length)} cannot be sent</strong><span>They are skipped and stay safe in ADD.</span></header>
         <ul className="direct-send-refused">{refusedByReason(decisions.refused).map(({ rows: list, words, note }) => <li key={words.title}>
@@ -793,7 +856,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
           {list.length > 50 && <small>And {count(list.length - 50)} more.</small>}
         </li>)}</ul>
       </section>}
-      {decisions.replacing > 0 && <p className="message pattern-waiting">{count(decisions.replacing)} replace an earlier approval that stopped before anything was sent to Oracle.</p>}
+      {decisions.replacing > 0 && <p className="message pattern-waiting">{count(decisions.replacing)} {decisions.replacing === 1 ? 'replaces' : 'replace'} an earlier approval that stopped before anything was sent to Oracle.</p>}
     </>
   }, [checks, decisions, confirmed, hrConfirmed, sendNow])
 
@@ -851,34 +914,35 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
       <div className="attendance-direct-actions">{selectedCount > 0 && <button className="button secondary" type="button" onClick={clearSelection}>Clear selection</button>}<button className="button primary" type="button" disabled={!selectedCount} onClick={() => { setTarget(null); setOpen(true); setError('') }}>Send {selectedCount ? count(selectedCount) : 'selected punches'}</button></div>
     </div>
     {run && <div className="attendance-direct-progress" role="status" aria-live="polite">
-      <div className="attendance-direct-heading"><strong>{heading}</strong>{runs.length === 1 && runLink(run)}</div>
+      <div className="attendance-direct-heading"><strong>{heading}</strong><span>{!unfinished && <button className="text-button" type="button" onClick={hideRuns}>Hide</button>}{runs.length === 1 && runLink(run)}</span></div>
       <p>{dateTime(run.created_at)} · {run.actor} · {count(totals.selected)}</p>
       {runs.length > 1 && <p>Saved in {runs.length} parts of up to {DIRECT_SEND_CHUNK} punches. The numbers are all parts together.</p>}
-      <div className="attendance-direct-counts"><span><strong>{totals.ready}</strong> preparing</span><span><strong>{totals.waiting}</strong> waiting</span><span><strong>{totals.confirmed}</strong> confirmed</span><span><strong>{totals.skipped}</strong> skipped</span><span><strong>{totals.attention}</strong> need attention</span></div>
+      <div className="attendance-direct-counts"><span><strong>{totals.ready.toLocaleString()}</strong> preparing</span><span><strong>{totals.waiting.toLocaleString()}</strong> waiting</span><span><strong>{totals.confirmed.toLocaleString()}</strong> confirmed</span><span><strong>{totals.skipped.toLocaleString()}</strong> skipped</span><span><strong>{totals.attention.toLocaleString()}</strong> {totals.attention === 1 ? 'needs' : 'need'} attention</span></div>
       {runs.length > 1 && <ul className="direct-send-parts">{runs.map((item, index) => <li key={item.job_id}><button className="text-button" type="button" aria-pressed={item.job_id === run.job_id} onClick={() => focusRun(item)}>Part {index + 1} · {count(item.selected)} · {item.confirmed.toLocaleString()} confirmed · {item.skipped.toLocaleString()} skipped</button> {runLink(item)}</li>)}</ul>}
       {disconnected && <p>Connection lost. Your run is saved and continues on ADD. Reconnecting…</p>}
       {totals.waiting + totals.ready > 100 && <p>Oracle takes forced punches in small batches so live punches are never delayed. A large send takes a while; you can leave this page and it keeps going.</p>}
       {finished.has(run.status) && !!run.legacy_recheckable && <button className="button secondary" type="button" onClick={() => { setRecheckOpen(true); setError('') }}>Check {count(run.legacy_recheckable)} already in Oracle</button>}
-      {totals.skipped > 0 && <p>Unknown users, missing CNICs, invalid punch times, CNIC choices not made or made on records that changed since, punches ADD releases automatically, older IDs Oracle cannot accept, already confirmed punches and deliveries already in progress are shown as skipped.</p>}
-      {items.rows.length > 0 && <details><summary>See punch results{runs.length > 1 ? ` of part ${runs.indexOf(run) + 1}` : ''}</summary><ul>{items.rows.map((item) => <li key={item.item_id}>Punch {item.attendance_event_id}: <strong>{humanizeStatus(item.status)}</strong>{hasHoldWords(item.error_code) ? ` · ${holdWords(item.error_code).title}` : item.reason ? ` · ${item.reason}` : ''}</li>)}</ul><div className="attendance-direct-pages"><button className="button secondary" type="button" disabled={!cursor} onClick={() => setCursor(0)}>First</button><button className="button secondary" type="button" disabled={!items.next_cursor} onClick={() => setCursor(items.next_cursor || 0)}>Next</button></div></details>}
+      {totals.skipped > 0 && <p>Skipped punches stay safe in ADD.{items.rows.length > 0 ? ' Open “See punch results” below for the reason of each one.' : ''}</p>}
+      {itemsFailed && <p role="status">The punch results could not be loaded. <button className="text-button" type="button" onClick={() => setItemsTry((value) => value + 1)}>Try again</button></p>}
+      {items.rows.length > 0 && <details><summary>See punch results{runs.length > 1 ? ` of part ${runs.indexOf(run) + 1}` : ''}</summary><ul>{items.rows.map((item) => <li key={item.item_id}>{itemLabel(item)}: <strong>{humanizeStatus(item.status)}</strong>{hasHoldWords(item.error_code) ? ` · ${holdWords(item.error_code).title}` : item.reason ? ` · ${item.reason}` : ''}</li>)}</ul><div className="attendance-direct-pages"><button className="button secondary" type="button" disabled={!cursor} onClick={() => setCursor(0)}>First</button><button className="button secondary" type="button" disabled={!items.next_cursor} onClick={() => setCursor(items.next_cursor || 0)}>Next</button></div></details>}
     </div>}
     {error && !open && <p className="message pattern-blocked" role="alert">{error}</p>}
-    <details className="attendance-direct-history" onToggle={(event) => { if (event.currentTarget.open) readHistory() }}><summary>Saved Oracle send runs</summary><ul>{(history ?? []).map((item) => <li key={item.job_id}><button className="text-button" type="button" aria-current={item.job_id === run?.job_id ? 'true' : undefined} onClick={() => openRun(item)}>{dateTime(item.created_at)} · {count(item.selected)} · {item.confirmed} confirmed</button></li>)}</ul>{history?.length === HISTORY_LIMIT && <p>The newest {HISTORY_LIMIT} runs are shown.</p>}{historyFailed ? <p role="alert">The saved runs could not be loaded. <button className="text-button" type="button" onClick={readHistory}>Retry</button></p> : history === null ? <p>Loading…</p> : !history.length && <p>No saved runs yet.</p>}</details>
+    <details className="attendance-direct-history" onToggle={(event) => { if (event.currentTarget.open) readHistory() }}><summary>Saved Oracle send runs</summary><ul>{(history ?? []).map((item) => <li key={item.job_id}><button className="text-button" type="button" aria-current={item.job_id === run?.job_id ? 'true' : undefined} onClick={() => openRun(item)}>{dateTime(item.created_at)} · {count(item.selected)} · {item.confirmed.toLocaleString()} confirmed</button></li>)}</ul>{history?.length === HISTORY_LIMIT && <p>The newest {HISTORY_LIMIT} runs are shown.</p>}{historyFailed ? <p role="alert">The saved runs could not be loaded. <button className="text-button" type="button" onClick={readHistory}>Retry</button></p> : history === null ? <p>Loading…</p> : !history.length && <p>No saved runs yet.</p>}</details>
     {open && <Dialog titleId="direct-ords-title" title={`Send ${count(ids.length)} to Oracle`} description="ADD will submit these saved punches under your administrator decision and show actual Oracle results." className="direct-send-panel" onClose={close}><form className="dialog-body direct-send" onSubmit={approve}>
-      <details className="direct-send-rules"><summary>How ADD decides which CNIC is sent</summary><p>ADD uses a CNIC saved with the punch when available. Otherwise it compares the CNIC the terminal held for this user ID at punch time with today's CNIC, and asks you when they differ or when it has no record: today's CNIC alone does not prove who owned the terminal user ID when an older punch happened. A punch whose records show another CNIC or person is never sent on your choice alone: HR must confirm who punched. Punches with a wrong clock or an impossible date are never sent. Punches of a person who is not on the terminal now, or who has no CNIC, are skipped. Older damaged punch IDs are checked against records already in Oracle; they are never sent as new punches. Any other reason ADD was holding a punch for is set aside by your approval. Oracle may still refuse a punch, or flag one that does not match what it has; punches Oracle has confirmed, or that are on their way, are not sent twice.</p></details>
-      {checks === null && <p className="message pattern-waiting" role="status">Checking punch times, CNICs and automatic releases…{ids.length > DIRECT_SEND_CHUNK ? ` ${Math.min(checked, ids.length).toLocaleString()} of ${ids.length.toLocaleString()} checked.` : ''}</p>}
+      <details className="direct-send-rules"><summary>How ADD decides which CNIC is sent</summary><p>ADD uses a CNIC saved with the punch when available. Otherwise it compares the CNIC the terminal held for this user ID at punch time with today's CNIC, and asks you when they differ or when it has no record: today's CNIC alone does not prove who owned the terminal user ID when an older punch happened. A punch whose records show another CNIC or person is never sent on your choice alone: HR must confirm who punched. Punches with a wrong clock or an impossible date are never sent. Punches of a person who is not on the terminal now, or who has no CNIC, are skipped. If the person has left and the details from HR are saved, ADD shows the name and the CNIC and you can send them. Older damaged punch IDs are checked against records already in Oracle; they are never sent as new punches. Any other reason ADD was holding a punch for is set aside by your approval. Oracle may still refuse a punch, or flag one that does not match what it has; punches Oracle has confirmed, or that are on their way, are not sent twice.</p></details>
+      {checks === null && <p className="message pattern-waiting" role="status" data-loading>Checking punch times, CNICs and automatic releases…{ids.length > DIRECT_SEND_CHUNK ? ` ${Math.min(checked, ids.length).toLocaleString()} of ${ids.length.toLocaleString()} checked.` : ''}</p>}
       {checksError && <div className="message pattern-blocked" role="alert"><span>ADD could not check {count(checks?.unchecked.length ?? 0)} ({checksError}). They are left out of this send and stay as they are. Your ticks and choices are kept.</span><button className="button secondary small" type="button" aria-disabled={checkingAgain || busy} onClick={() => void checkAgain()}>{checkingAgain ? 'Checking again…' : 'Check again'}</button></div>}
       {rechecked !== null && <p ref={recheckedNote} className="message pattern-confirmed" role="status" tabIndex={-1}>ADD has now checked {rechecked === 1 ? 'that 1 punch' : `those ${count(rechecked)}`}. Your ticks and choices are as you left them.</p>}
       {sections}
-      <details className="attendance-direct-review" open={listOpen} onToggle={(event) => setListOpen(event.currentTarget.open)}><summary>All {count(ids.length)} in this send</summary>{listOpen && <SelectedPunches lines={lines} />}</details>
-      <label>Reason for sending<textarea required minLength={3} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
-      <label>Administrator password<input type="password" required autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
+      <details className="attendance-direct-review" open={listOpen} onToggle={(event) => setListOpen(event.currentTarget.open)}><summary>{ids.length === 1 ? 'The punch in this send' : `All ${count(ids.length)} in this send`}</summary>{listOpen && <SelectedPunches lines={lines} />}</details>
+      <label>Reason for sending<textarea ref={reasonBox} required disabled={nothingToSend} minLength={3} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
+      <label>Administrator password<input ref={passwordBox} type="password" required disabled={nothingToSend} autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
       {error && <p className="message pattern-blocked" role="alert">{error}</p>}
       {parts.length > 1 && partFailures.length > 0 && <div className="message pattern-blocked" role="alert"><div>
         {partFailures.map((failure) => <p key={failure.index}>{failure.known
           ? <><strong>Part {failure.index + 1} of {parts.length} was not saved ({count(failure.punches)}).</strong> {failure.message}</>
           : <><strong>ADD did not answer for part {failure.index + 1} of {parts.length} ({count(failure.punches)}).</strong> It may or may not be saved.</>}</p>)}
-        <p>{savedParts.size > 0 ? `${count(alreadySaved)} in ${savedParts.size === 1 ? 'the other part' : `${savedParts.size} other parts`} are saved and keep going to Oracle. ` : ''}Press the button below to try again; ADD never saves a part twice.</p>
+        <p>{savedParts.size > 0 ? `${count(alreadySaved)} in ${savedParts.size === 1 ? 'the other part' : `${savedParts.size} other parts`} ${alreadySaved === 1 ? 'is saved and keeps' : 'are saved and keep'} going to Oracle. ` : ''}Press the button below to try again; ADD never saves a part twice.</p>
       </div></div>}
       <footer className="direct-send-footer">
         {checks !== null && <div className="direct-send-outcome" role="status" aria-live="polite">
@@ -887,7 +951,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
           {skippedReasons.length > 0 && <ul aria-label="Why punches are skipped" tabIndex={0}>{skippedReasons.map((item) => <li key={item.text}>{count(item.count)}: {item.text}</li>)}</ul>}
           {pending.length > 1 && <small>Sent in {pending.length} parts of up to {DIRECT_SEND_CHUNK} punches, with this one reason and password. ADD saves one run per part.</small>}
         </div>}
-        <div className="dialog-actions"><button className="button secondary" type="button" disabled={busy} onClick={close}>Cancel</button><button className="button primary" disabled={busy || checkingAgain || checks === null || willSend === 0 || !password || reason.trim().length < 3}>{approveLabel}</button></div>
+        <div className="dialog-actions">{checks !== null && willSend > 0 && <button className={`text-button actions-hint direct-send-needed${stillNeeded ? '' : ' is-complete'}`} type="button" onClick={showNeeded}>{stillNeeded}</button>}<button className="button secondary" type="button" disabled={busy} onClick={close}>Cancel</button><button className="button primary" disabled={busy || checkingAgain || checks === null || willSend === 0 || !password || reason.trim().length < 3}>{approveLabel}</button></div>
       </footer>
     </form></Dialog>}
     {recheckOpen && run && <Dialog titleId="direct-ords-recheck-title" title="Check saved Oracle punches" description="ADD will compare the approved punches with rows already in Oracle. It will not insert another Oracle punch." onClose={() => { if (!rechecking) { setRecheckOpen(false); setRecheckPassword('') } }}><form className="dialog-body" onSubmit={recheck}>

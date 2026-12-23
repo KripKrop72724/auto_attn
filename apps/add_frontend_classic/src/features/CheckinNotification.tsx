@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { api } from '../api'
-import { Dialog, dateTime, relativeTime } from '../App'
+import { api, ApiError } from '../api'
+import { Dialog, StillNeeded, dateTime, reasonGap, relativeTime } from '../App'
 import { Icon } from '../Icon'
 import { cnicTooLong, formatCnic, typedCnicDigits } from '../lib/cnic'
+import { rowPerson } from './attendance/rowModel'
 import type {
   AttendanceEvent,
   CheckinNotification,
@@ -191,7 +192,7 @@ function CheckinNotifyDetails({
     <Dialog
       titleId={`notify-${row.id}-title`}
       title="Phone notification"
-      description={`${row.display_name || `User ${row.user_id}`} · punch ${dateTime(row.device_event_time)}`}
+      description={`${rowPerson(row).name || `User ${row.user_id}`} · punch ${dateTime(row.device_event_time)}`}
       onClose={() => { if (!busy) onClose() }}
       className="operator-action-dialog"
     >
@@ -211,6 +212,7 @@ function CheckinNotifyDetails({
         )}
         {failure && <OperatorFailureMessage failure={failure} />}
         <div className="dialog-actions">
+          {value.can_retry && !busy && <StillNeeded list={[reasonGap(reason), !password && 'Type the administrator password.']} />}
           <button type="button" className="button secondary" disabled={busy} onClick={onClose}>Close</button>
           {value.can_retry && <button type="submit" className="button primary" disabled={!canRetry}><Icon name="refresh" /> {busy ? 'Queuing…' : 'Retry notification'}</button>}
         </div>
@@ -235,6 +237,11 @@ const modeLabels: Record<CheckinNotificationOverview['mode'], string> = {
   OFF: 'Off', PILOT: 'Pilot', ALL: 'All zones',
 }
 
+/** The mode in the message after saving. */
+const modeSaved: Record<CheckinNotificationOverview['mode'], string> = {
+  OFF: 'switched off', PILOT: 'on for the pilot only', ALL: 'on for all zones',
+}
+
 export function CheckinNotifySummary({
   summary,
   toast,
@@ -246,11 +253,18 @@ export function CheckinNotifySummary({
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const counts = summary.last_24h
+  // Why punches were not sent: the two main reasons by number, the rest as one number.
+  const why = Object.entries(counts.not_sent_reasons || {}).filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1])
+  const otherReasons = why.slice(2).reduce((sum, [, count]) => sum + count, 0)
+  const whyText = [
+    ...why.slice(0, 2).map(([code, count]) => `${count.toLocaleString()} ${shortReasons[code] || explainNotifyReason(code).toLowerCase()}`),
+    ...(otherReasons > 0 ? [`${otherReasons.toLocaleString()} other`] : []),
+  ].join(', ')
   return (
     <section className="notify-summary" aria-label="Employee phone notifications">
       <div className="notify-summary-title">
         <Icon name="pulse" />
-        <span><strong>Phone notifications</strong><small>Mode: {modeLabels[summary.mode]}{summary.mode === 'PILOT' ? ` (${summary.pilot_zone_count} zones, ${summary.pilot_cnic_count} employees)` : ''}{summary.punch_policy === 'FIRST_PER_DAY' ? ' · first punch per day' : ''}</small></span>
+        <span><strong>Phone notifications</strong><small>Mode: {modeLabels[summary.mode]}{summary.mode === 'PILOT' ? ` (${summary.pilot_zone_count.toLocaleString()} ${summary.pilot_zone_count === 1 ? 'zone' : 'zones'}, ${summary.pilot_cnic_count.toLocaleString()} ${summary.pilot_cnic_count === 1 ? 'employee' : 'employees'})` : ''}{summary.punch_policy === 'FIRST_PER_DAY' ? ' · first punch per day' : ''}</small></span>
         <span className={`status-badge pattern-${statePatterns[summary.state]}`}>{stateLabels[summary.state]}</span>
       </div>
       <ul className="notify-summary-counts" aria-label="Last 24 hours">
@@ -258,7 +272,8 @@ export function CheckinNotifySummary({
         <li><strong>{(counts.pending + counts.retrying).toLocaleString()}</strong> waiting</li>
         <li><strong>{counts.failed.toLocaleString()}</strong> failed</li>
         <li><strong>{counts.not_sent.toLocaleString()}</strong> not sent</li>
-        <li><small>Last 24 h · last sent {summary.last_success_at ? relativeTime(summary.last_success_at) : 'never'}{summary.oldest_pending_age_seconds > 60 ? ` · oldest waiting ${Math.round(summary.oldest_pending_age_seconds / 60)} min` : ''}{summary.preferred_host === 'FALLBACK' ? ' · using public fallback host' : ''}</small></li>
+        <li><small>Last 24 h · {summary.last_success_at ? `last sent ${relativeTime(summary.last_success_at)}` : 'none sent yet'}{summary.oldest_pending_age_seconds > 60 ? ` · oldest waiting ${Math.round(summary.oldest_pending_age_seconds / 60)} min` : ''}{summary.preferred_host === 'FALLBACK' ? ' · using public fallback host' : ''}</small></li>
+        {whyText && <li title={why.map(([code, count]) => `${count.toLocaleString()}: ${explainNotifyReason(code)}`).join('\n')}><small>Not sent because: {whyText}</small></li>}
       </ul>
       <button className="button secondary" type="button" onClick={() => setSettingsOpen(true)}><Icon name="edit" /> Settings</button>
       {settingsOpen && <CheckinNotifySettingsDialog toast={toast} onClose={() => setSettingsOpen(false)} onSaved={() => { setSettingsOpen(false); onChanged() }} />}
@@ -276,6 +291,10 @@ export function CheckinNotifySettingsDialog({
   onSaved: () => void
 }) {
   const [current, setCurrent] = useState<CheckinNotificationSettings | null>(null)
+  // Counts up to load the saved settings once more.
+  const [attempt, setAttempt] = useState(0)
+  // A save was refused because somebody else saved first, and the saved settings have not arrived yet.
+  const [outdated, setOutdated] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [mode, setMode] = useState<CheckinNotificationSettings['mode']>('ALL')
   const [policy, setPolicy] = useState<CheckinNotificationSettings['punch_policy']>('ALL_PUNCHES')
@@ -289,9 +308,11 @@ export function CheckinNotifySettingsDialog({
 
   useEffect(() => {
     const controller = new AbortController()
+    setLoadError('')
     api<CheckinNotificationSettings>('/api/v1/checkin-notifications', { signal: controller.signal })
       .then((value) => {
         setCurrent(value)
+        setOutdated(false)
         setMode(value.mode)
         setPolicy(value.punch_policy)
         setZones(value.pilot_zone_ids.join(', '))
@@ -301,7 +322,7 @@ export function CheckinNotifySettingsDialog({
         setLoadError(error instanceof Error ? error.message : 'Notification settings could not be loaded.')
       })
     return () => controller.abort()
-  }, [])
+  }, [attempt])
 
   const trimmed = reason.trim()
   const cnicValid = !addCnic || /^\d{13}$/.test(addCnic)
@@ -327,9 +348,22 @@ export function CheckinNotifySettingsDialog({
           password: secret,
         }),
       })
-      toast.notice(`Phone notifications are now ${modeLabels[mode].toLowerCase()}. The change was audited.`)
+      toast.notice(`Phone notifications are now ${modeSaved[mode]}. The change was audited.`)
       onSaved()
     } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        // Somebody else saved while this window was open. Load the saved settings, so the next try can succeed:
+        // their change is shown, never overwritten unseen. The typed reason stays.
+        setRemoveIds([])
+        setOutdated(true)
+        setAttempt((value) => value + 1)
+        setFailure({
+          code: null,
+          summary: 'Someone else changed these settings while this window was open. Your change was not saved.',
+          details: ['The window now shows the saved settings. Make your change again, type the password and save.'],
+        })
+        return
+      }
       setFailure(explainOperatorError(error, 'The notification settings could not be saved.'))
     } finally {
       setBusy(false)
@@ -345,7 +379,7 @@ export function CheckinNotifySettingsDialog({
       className="operator-action-dialog"
     >
       <form className="dialog-body notify-settings" onSubmit={(event) => void save(event)}>
-        {loadError && <div className="message pattern-blocked" role="alert"><Icon name="alert" /><span>{loadError}</span></div>}
+        {loadError && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{loadError}</span><button className="button secondary small" type="button" onClick={() => setAttempt((value) => value + 1)}>Try again</button></div>}
         {!current && !loadError && <p role="status">Loading notification settings…</p>}
         {current && (
           <>
@@ -372,8 +406,10 @@ export function CheckinNotifySettingsDialog({
             <label>Administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
           </>
         )}
-        {failure && <OperatorFailureMessage failure={failure} />}
+        {/* Until the saved settings have arrived after a refusal, the window does not claim to show them. */}
+        {failure && <OperatorFailureMessage failure={outdated ? { ...failure, details: [] } : failure} />}
         <div className="dialog-actions">
+          {current && !busy && <StillNeeded list={[!cnicValid && 'Correct the employee CNIC.', reasonGap(reason), !password && 'Type the administrator password.']} />}
           <button type="button" className="button secondary" disabled={busy} onClick={onClose}>Cancel</button>
           <button type="submit" className="button primary" disabled={!canSave}><Icon name="shield" /> {busy ? 'Saving…' : 'Save settings'}</button>
         </div>

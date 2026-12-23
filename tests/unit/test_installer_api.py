@@ -757,6 +757,32 @@ def test_a_hikvision_board_reports_the_epoch_add_has(installer):
     assert installer.get(f"/devices/{MAC}").json()["hik_source_epoch"] == "lf-zone-jhelum-01-policy"
 
 
+def test_a_hikvision_board_says_that_its_attendance_is_not_switched_on(installer):
+    connector_pk = add_connector(installer, MAC, zone_id="LF-ZONE-JHELUM-01", family="hikvision",
+                                 online=True)
+    installer.login()
+    waiting = ("Attendance not switched on yet. "
+               "The machine is connected, but its attendance is not taken in yet.")
+
+    def shown():
+        body = installer.get(f"/devices/{MAC}").json()
+        return body["online"], body["status_text"]
+
+    # The board itself is reached: "online" false would send people to its power and internet.
+    assert shown() == (True, waiting)
+    with installer.sessions() as db:
+        db.add(HikvisionPolicy(connector_id=connector_pk, enabled=False, terminal_serial="DS-TEST",
+                               source_epoch="lf-zone-jhelum-01-policy", profile_id="test",
+                               success_codes=[], excluded_codes=[]))
+        db.commit()
+    assert shown() == (True, waiting)
+    with installer.sessions() as db:
+        db.get(HikvisionPolicy, connector_pk).enabled = True
+        db.commit()
+    online, text = shown()
+    assert online and text.startswith("Online since ")
+
+
 def test_zones_group_active_boards(installer):
     add_connector(installer, "ac:27:6e:00:00:01", zone_id="ZONE-PESHAWAR-02", device_id="10")
     add_connector(installer, "ac:27:6e:00:00:02", zone_id="ZONE-PESHAWAR-02", device_id="2",

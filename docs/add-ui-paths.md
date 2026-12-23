@@ -9,6 +9,7 @@ cookie, so signing in or out on one does the same on the other.
 | `/` and its pages (`/fleet`, `/users`, `/attendance`, `/reconciliation`, `/firmware`, `/alerts`) | the **main screens** | `apps/add_frontend_classic` |
 | `/new/` and its pages (`/new/home`, `/new/devices/…`, …) | the **new screens**, a preview | `apps/add_frontend` |
 | `/status` and `/status/` | the public status page (no sign-in) | `apps/add_frontend` |
+| `/Status` and `/STATUS` | 302 to `/status` | nginx |
 | `/new` | 302 to `/new/` | nginx |
 | `/classic` and `/classic/…` | 302 to the same page at `/` (query kept) | nginx |
 | `/home`, `/devices`, `/people`, `/problems`, `/recover`, `/updates`, `/setup`, `/settings` (and their sub-pages) | 302 to the same page under `/new/` (query kept) | nginx |
@@ -23,8 +24,9 @@ screens' Attendance page, because both sets have that page.
   `CLASSIC_BASE = ''` (so `withBase()` changes nothing) and
   `NEW_SCREENS_PATH = '/new/'`; the router uses
   `{ basename: CLASSIC_BASE || '/' }`.
-- Titled "State Life · Attendance Device Dashboard". A small link, "Try the
-  new screens (preview)", opens `/new/`.
+- Titled "State Life · Attendance Device Dashboard". After sign-in the tab is
+  named after the page, and after the device when one is open. A small link,
+  "Try the new screens (preview)", opens `/new/`.
 - It has its own unit tests (`pnpm test`, vitest) and the same
   `pnpm-lock.yaml` as `apps/add_frontend`: the image installs it offline from
   the first build stage's package store, because the production server cannot
@@ -48,13 +50,15 @@ screens' Attendance page, because both sets have that page.
   address: `/status`, `/status/` or `/new/status`.
 - The phone-app manifest (`public/site.webmanifest`) uses relative addresses,
   so an installed app opens `/new/`.
+- nginx gives `/status` its own title, description and phone-app file
+  (`public/status.webmanifest`), so a saved icon opens `/status`.
 
 ## nginx (`apps/add_frontend/nginx.conf`)
 
 nginx picks a block in this order: exact (`=`) blocks, then the first regex
 (`~`) block that matches, then the longest prefix. So:
 
-- `location = /status`, `= /status/`, `= /new` and `= /classic` win first.
+- `location = /status`, `= /status/`, `= /Status`, `= /STATUS`, `= /new` and `= /classic` win first.
 - `location ~ ^/classic/` and `location ~ ^/(home|devices|people|problems|recover|updates|setup|settings)(/|$)`
   are anchored, so they never catch `/api/`, `/events/`, `/health/`,
   `/assets/` or `/new/`. The `/classic/` redirect is built from the raw

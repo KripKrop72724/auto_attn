@@ -165,8 +165,9 @@ export function useRealtime(
       }
       // Native EventSource retries transient errors. Replace a permanently
       // CLOSED connection after 30 s, or a silent OPEN/CONNECTING one after
-      // 60 s. Focus events cannot create a rapid reconnect loop.
-      if (now - lastAttempt < 30_000) return
+      // 60 s. Focus events cannot create a rapid reconnect loop. The timer can come a moment
+      // early, so a second is allowed: else a whole round is missed and ADD is back unnoticed for a minute.
+      if (now - lastAttempt < 29_000) return
       if (!stream || stream.readyState === EventSource.CLOSED || now - Math.max(lastSuccess, lastAttempt) >= 60_000) connect()
     }
     setState('connecting')

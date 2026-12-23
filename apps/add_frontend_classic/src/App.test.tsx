@@ -570,7 +570,7 @@ describe('State Life ADD interface', () => {
     fireEvent.click(screen.getByRole('button', { name: 'List' }))
     expect(await screen.findByRole('button', { name: `Inspect ${device.display_name}` })).toBeTruthy()
     expect(screen.queryByRole('region', { name: 'Pakistan device network map' })).toBeNull()
-    expect(window.localStorage.length).toBe(0)
+    expect(Object.keys(window.localStorage)).toEqual(['add:last-username']) // only the name that signed in
     expect(window.sessionStorage.length).toBe(0)
   })
 
@@ -703,7 +703,7 @@ describe('State Life ADD interface', () => {
   it('shows the full CNIC and the exact terminal name in the selected-terminal users workspace', async () => {
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: 'Users' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Users' }))
     await selectUserTerminal()
     expect(await screen.findByText(shownCnic)).toBeTruthy()
     // The terminal name ends in the 13 digits, exactly as the terminal holds it.
@@ -719,7 +719,7 @@ describe('State Life ADD interface', () => {
     vi.stubGlobal('fetch', fetchStub([conflictedUser]))
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: 'Users' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Users' }))
     await selectUserTerminal()
     const warning = await screen.findByText(/exact cnic also encoded on user 1008 \(uid 8\)/i)
     expect(warning.closest('article')?.classList.contains('identity-conflict')).toBe(true)
@@ -754,7 +754,7 @@ describe('State Life ADD interface', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: 'Users' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Users' }))
     await selectUserTerminal()
     fireEvent.click(screen.getByRole('tab', { name: /historical backlog/i }))
     expect(await screen.findByRole('heading', { name: /historical identity backlog/i })).toBeTruthy()
@@ -762,7 +762,7 @@ describe('State Life ADD interface', () => {
     fireEvent.change(screen.getByLabelText(/authoritative cnic/i), {
       target: { value: fullCnic },
     })
-    fireEvent.change(screen.getByLabelText(/hr employee id/i), {
+    fireEvent.change(screen.getByLabelText(/^hr employee id/i), {
       target: { value: '5294' },
     })
     fireEvent.change(screen.getByLabelText(/audit reason/i), {
@@ -801,7 +801,7 @@ describe('State Life ADD interface', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: 'Users' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Users' }))
     await selectUserTerminal()
     fireEvent.click(screen.getByRole('tab', { name: /historical backlog/i }))
     expect(await screen.findByText(/exact event cohort/i)).toBeTruthy()
@@ -809,7 +809,7 @@ describe('State Life ADD interface', () => {
     fireEvent.change(screen.getByLabelText(/authoritative cnic/i), {
       target: { value: fullCnic },
     })
-    fireEvent.change(screen.getByLabelText(/hr employee id/i), {
+    fireEvent.change(screen.getByLabelText(/^hr employee id/i), {
       target: { value: '5294' },
     })
     fireEvent.change(screen.getByLabelText(/audit reason/i), {
@@ -854,7 +854,7 @@ describe('State Life ADD interface', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: 'Users' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Users' }))
     await selectUserTerminal()
     fireEvent.click(screen.getByRole('tab', { name: /historical backlog/i }))
     fireEvent.click(await screen.findByRole('button', { name: /enrich current user/i }))
@@ -873,7 +873,7 @@ describe('State Life ADD interface', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: 'Users' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Users' }))
     await selectUserTerminal()
     fireEvent.click(screen.getByRole('tab', { name: /historical backlog/i }))
     fireEvent.click(
@@ -974,7 +974,7 @@ describe('State Life ADD interface', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: 'Firmware' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Firmware' }))
     expect(await screen.findByRole('heading', { name: 'Firmware', level: 1 })).toBeTruthy()
     const update = screen.getByRole('button', { name: 'Update firmware' }) as HTMLButtonElement
     await waitFor(() => expect(update.disabled).toBe(false))
@@ -1031,7 +1031,7 @@ describe('State Life ADD interface', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: 'Firmware' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Firmware' }))
     expect(await screen.findByRole('heading', { name: 'Firmware', level: 1 })).toBeTruthy()
     const update = screen.getByRole('button', { name: 'Update firmware' }) as HTMLButtonElement
     await waitFor(() => expect(update.disabled).toBe(false))
@@ -1071,7 +1071,7 @@ describe('State Life ADD interface', () => {
   it('renders only allowlisted alert diagnostics', async () => {
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: /alerts/i }))
+    fireEvent.click(screen.getByRole('link', { name: /alerts/i }))
     expect(await screen.findByText(/Category HTTP_503 · HTTP 503 · Attempt 4/i)).toBeTruthy()
     expect(await screen.findByRole('heading', { name: /attendance quarantine/i })).toBeTruthy()
     expect(screen.getByText(/ATTENDANCE_EVENT_STRING_PATTERN_MISMATCH · event_uid/i)).toBeTruthy()
@@ -1110,7 +1110,7 @@ describe('State Life ADD interface', () => {
   it('requires audited step-up to reveal and review attendance quarantine', async () => {
     render(<App />)
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
-    fireEvent.click(screen.getByRole('button', { name: /alerts/i }))
+    fireEvent.click(screen.getByRole('link', { name: /alerts/i }))
     fireEvent.click(await screen.findByRole('button', { name: /^review$/i }))
     expect(await screen.findByRole('heading', { name: /review quarantined attendance/i })).toBeTruthy()
 
@@ -1163,6 +1163,8 @@ describe('State Life ADD interface', () => {
     await screen.findByRole('heading', { name: 'Fleet', level: 1 })
     fireEvent.click(await screen.findByRole('button', { name: /Islamabad, 1 device, All online/i }))
     const inspect = await screen.findByRole('button', { name: `Inspect ${device.display_name}` })
+    // The list of the location takes the keyboard a moment after the press. Without this wait it could take it from the button.
+    await waitFor(() => expect(document.activeElement?.id).toBe('fleet-location-panel'))
     inspect.focus()
     fireEvent.click(inspect)
     expect(await screen.findByRole('dialog')).toBeTruthy()

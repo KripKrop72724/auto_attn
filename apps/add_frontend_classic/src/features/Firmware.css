@@ -9,7 +9,7 @@
 .firmware-prepare-intro { max-width: 760px; margin: 0 0 16px; color: var(--text-secondary); font-size: 14px; line-height: 1.55; }
 
 .firmware-overview-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(240px, .65fr) minmax(240px, .65fr); gap: 12px; }
-.firmware-release-hero { position: relative; min-height: 220px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 16px; padding: 24px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-xs); }
+.firmware-release-hero { position: relative; min-height: 220px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 16px; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-xs); }
 .firmware-release-hero > div { min-width: 0; display: flex; flex-direction: column; height: 100%; }
 .firmware-release-hero > svg { box-sizing: content-box; width: 20px; height: 20px; padding: 10px; border-radius: var(--radius-md); color: var(--positive); background: var(--positive-subtle); }
 .firmware-release-hero h2 { margin: 2px 0 6px; font-size: 22px; letter-spacing: -.02em; }
@@ -19,6 +19,7 @@
 .firmware-channel-card { min-height: 220px; display: flex; flex-direction: column; align-items: flex-start; padding: 20px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-xs); }
 .firmware-channel-card h3 { margin: 2px 0 6px; font-size: 16px; }
 .firmware-channel-card p:not(.eyebrow) { margin: 0 0 16px; color: var(--text-secondary); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.firmware-channel-card p:not(.eyebrow) > span { white-space: nowrap; }
 .firmware-channel-card .status-badge { margin-top: auto; }
 .firmware-readiness-bar { width: 100%; height: 6px; overflow: hidden; margin: 10px 0 12px; border-radius: var(--radius-full); background: var(--surface-sunken); }
 .firmware-readiness-bar i { height: 100%; display: block; border-radius: inherit; background: var(--positive-solid); }
@@ -30,10 +31,12 @@
 .firmware-active-rollouts > button > svg { width: 16px; height: 16px; color: var(--text-tertiary); }
 .firmware-active-rollouts small { color: var(--text-tertiary); font-size: 12px; }
 
-.firmware-inventory, .firmware-campaigns { overflow: visible; }
 .firmware-toolbar { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(180px, .3fr) auto; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
 .firmware-campaign-toolbar { display: grid; grid-template-columns: minmax(240px, 1fr) repeat(3, minmax(150px, .3fr)) auto; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
 .firmware-toolbar label, .firmware-campaign-toolbar label { margin: 0; }
+/* No empty column at the right while "Clear filters" is not there. */
+@media (min-width: 761px) { .firmware-toolbar:not(:has(> .button)) { grid-template-columns: minmax(280px, 1fr) minmax(180px, .3fr); } }
+@media (min-width: 1200px) { .firmware-campaign-toolbar:not(:has(> .button)) { grid-template-columns: minmax(240px, 1fr) repeat(3, minmax(150px, .3fr)); } }
 .firmware-release-list, .firmware-campaign-list { display: grid; }
 /* While a new filter loads, the previous cards stay, dimmed and out of reach, as on the Attendance list. */
 .firmware-release-list.is-loading > *, .firmware-campaign-list.is-loading > * { opacity: .55; pointer-events: none; }
@@ -44,6 +47,7 @@
 .firmware-release-card > header > span, .firmware-campaign-card > header > span { min-width: 0; }
 .firmware-release-card h3, .firmware-campaign-card h3 { margin: 0 0 2px; font-size: 17px; }
 .firmware-release-card header .eyebrow, .firmware-campaign-card header .eyebrow { margin-bottom: 2px; }
+.firmware-campaign-card header .eyebrow { color: var(--text); font-size: 13px; line-height: 15.4px; letter-spacing: .02em; }
 .firmware-release-card header small, .firmware-campaign-card header small { color: var(--text-tertiary); font-size: 12px; overflow-wrap: anywhere; }
 .firmware-release-primary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-md); }
 .firmware-release-primary > span { min-width: 0; display: grid; gap: 2px; padding: 10px 14px; }
@@ -68,6 +72,10 @@
 .firmware-release-card details button { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text-tertiary); background: transparent; }
 .firmware-release-card details button:hover { color: var(--accent); background: var(--accent-subtle); }
 .firmware-release-card details button svg { width: 15px; height: 15px; }
+@media (pointer: coarse) {
+  .firmware-release-card details dd { grid-template-columns: minmax(0, 1fr) 44px; }
+  .firmware-release-card details button { width: 44px; height: 44px; }
+}
 .firmware-release-card > footer { justify-content: flex-end; }
 
 .firmware-campaign-progress { display: grid; gap: 6px; }
@@ -91,6 +99,7 @@
 .firmware-inline-error p { margin: 0; color: var(--text-secondary); font-size: 13px; }
 .firmware-skeleton { display: grid; gap: 12px; padding: 20px; background: var(--surface); }
 .firmware-skeleton i { height: 60px; border-radius: var(--radius-md); background: linear-gradient(90deg, var(--surface-sunken) 25%, #f7f8fa 50%, var(--surface-sunken) 75%); background-size: 200% 100%; animation: firmware-shimmer 1.3s linear infinite; }
+.firmware-skeleton p { margin: 0; color: var(--text-secondary); font-size: 13px; text-align: center; }
 @keyframes firmware-shimmer { to { background-position: -200% 0; } }
 
 
@@ -108,6 +117,8 @@
 .firmware-detail-facts dd { margin: 3px 0 0; overflow-wrap: anywhere; font-size: 13px; }
 .firmware-detail-facts code { font-size: 12px; }
 .firmware-deployment-summary { padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+.firmware-deployment-summary > .panel-header { padding: 16px 0; margin-bottom: 14px; }
+.firmware-deployment-summary h3 { margin: 0; }
 .firmware-count-pills { display: flex; flex-wrap: wrap; gap: 6px; }
 .firmware-count-pills span { min-height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-radius: var(--radius-full); color: var(--text-secondary); background: var(--surface-sunken); font-size: 12px; }
 .firmware-count-pills strong { font-size: 13px; font-variant-numeric: tabular-nums; }
@@ -143,11 +154,11 @@
 .firmware-companion-picker { display: grid; gap: 12px; }
 .firmware-companion-picker > .panel-header { margin: -24px -24px 0; }
 .firmware-companion-picker > .search-field { max-width: none; }
-.firmware-companion-picker > [role="listbox"] { display: grid; gap: 8px; }
+.firmware-companion-picker > [role="group"] { display: grid; gap: 8px; }
 .firmware-companion-picker article { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
 .firmware-companion-picker article > button { min-width: 0; min-height: 52px; display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 10px; border: 0; border-radius: var(--radius-sm); color: var(--text); background: transparent; text-align: left; }
 .firmware-companion-picker article > button:hover:not(:disabled) { background: var(--surface-hover); }
-.firmware-companion-picker article > button[aria-selected="true"] { background: var(--accent-subtle); box-shadow: inset 0 0 0 1px var(--accent-border); }
+.firmware-companion-picker article > button[aria-pressed="true"] { background: var(--accent-subtle); box-shadow: inset 0 0 0 1px var(--accent-border); }
 .firmware-companion-picker article > button > svg { width: 18px; height: 18px; color: var(--accent); }
 .firmware-companion-picker article > button > span:not(.status-badge) { min-width: 0; display: grid; gap: 1px; }
 .firmware-companion-picker article small { color: var(--text-tertiary); font-size: 12px; overflow-wrap: anywhere; }
@@ -156,7 +167,7 @@
 @media (max-width: 1199px) {
   .firmware-provisioning-readiness { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .firmware-overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .firmware-release-hero { grid-column: 1 / -1; min-height: 0; }
+  .firmware-release-hero { grid-column: 1 / -1; min-height: 0; padding: 24px; }
   .firmware-channel-card { min-height: 180px; }
   .firmware-campaign-toolbar { grid-template-columns: minmax(0, 1fr) repeat(2, minmax(0, .45fr)); }
   .firmware-campaign-toolbar > label:nth-of-type(4), .firmware-campaign-toolbar > .button { grid-row: 2; }
@@ -257,9 +268,17 @@
 .firmware-update-results li > span:not(.status-badge) { min-width: 0; display: grid; gap: 2px; font-size: 13px; }
 .firmware-update-results small { color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
 .firmware-update-results .message { margin: 6px 0 0; }
+/* Below this width the message in the corner lies at the top of the window: the first result starts under it. */
+@media (max-width: 1199px) { .firmware-update-results { scroll-margin-top: 92px; } }
 @media (max-width: 760px) {
   .firmware-update-dialog { width: 100%; }
   .firmware-history-actions { justify-content: stretch; }
-  .firmware-history-actions .button { flex: 1 1 100%; }
+  /* The width that the red button keeps while it clears counts only beside other buttons. */
+  .firmware-history-actions .button { flex: 1 1 100%; min-width: 0 !important; }
   .firmware-zone-picker > div { grid-template-columns: minmax(0, 1fr); }
+}
+/* The longer word "Refreshing…" must not push "Update firmware" to a new line in a narrow window. */
+@media (min-width: 900px) and (max-width: 1023px) {
+  .firmware-workspace > .page-header .button[aria-disabled="true"] { padding-inline: 10px; }
+  .firmware-workspace > .page-header .button[aria-disabled="true"] > svg { display: none; }
 }

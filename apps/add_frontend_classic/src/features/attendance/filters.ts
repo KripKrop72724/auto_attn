@@ -507,6 +507,8 @@ export interface FilterChip {
 
 export interface ChipContext {
   deviceName?: (connectorId: string) => string | undefined
+  /** True once the machine list has arrived: only then does "no name" mean that the machine is gone. */
+  devicesLoaded?: boolean
   /** How many replaced boards are read together with a chosen machine. */
   replacedBoards?: (connectorId: string) => number
   notifyLabel?: (status: CheckinNotificationStatus) => string
@@ -526,7 +528,7 @@ export const personLabel = (person: PersonPick, deviceName?: string) => {
 /** Every filter in force as a readable chip, in the order the controls appear. */
 export function filterChips(filters: AttendanceFilters, context: ChipContext = {}): FilterChip[] {
   const chips: FilterChip[] = []
-  const name = (id: string) => context.deviceName?.(id) || id
+  const name = (id: string) => context.deviceName?.(id) || (context.devicesLoaded ? 'removed from ADD' : 'loading…')
   if (filters.q) chips.push({ key: 'q', label: `Search: “${filters.q}”`, remove: (current) => ({ ...current, q: '' }) })
   if (filters.cnic) chips.push({ key: 'cnic', label: `CNIC ${formatCnic(filters.cnic)}`, remove: (current) => ({ ...current, cnic: '' }) })
   filters.people.forEach((person) => chips.push({
@@ -641,6 +643,11 @@ export function filterNotes(filters: AttendanceFilters, noneFound = false): stri
   }
   if (noneFound && filters.people.length > 0 && filters.device_ids.length > 0 && !filters.people.some((person) => filters.device_ids.includes(person.connector_id))) {
     notes.push(`${filters.people.length === 1 ? personLabel(filters.people[0]) : 'The chosen people'} ${filters.people.length === 1 ? 'is' : 'are'} on another machine than the ${filters.device_ids.length === 1 ? 'one' : 'ones'} chosen. Nothing can match: remove one of the two.`)
+  }
+  // The search box can add one more machine to a full list: the request holds only the first ones.
+  const tooMany = filters.device_ids.length - MAX_DEVICES
+  if (tooMany > 0) {
+    notes.push(`One list can combine ${MAX_DEVICES} machines at most. ${tooMany === 1 ? 'The machine you chose last is' : `The last ${tooMany} machines you chose are`} left out. To see ${tooMany === 1 ? 'its' : 'their'} punches, untick another machine in the machine list.`)
   }
   return notes
 }

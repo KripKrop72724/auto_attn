@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -8,6 +9,7 @@ import {
   type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
+import { closeOnPhoneBack } from './lib/phoneBack'
 
 export type AnchoredLayerDismissReason = 'escape' | 'outside'
 
@@ -53,6 +55,10 @@ export function AnchoredLayer({
   const layerRef = useRef<HTMLDivElement>(null)
   const backdropRef = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<LayerPosition>(initialPosition)
+  const dismissRef = useRef(onDismiss)
+  dismissRef.current = onDismiss
+  // On phones, Back closes the list or sheet instead of leaving the page.
+  useEffect(() => closeOnPhoneBack(() => dismissRef.current('escape')), [])
 
   const updatePosition = useCallback(() => {
     const anchor = anchorRef.current
@@ -77,7 +83,7 @@ export function AnchoredLayer({
         top: viewportBottom,
         left: viewportLeft,
         width: viewportWidth,
-        maxHeight: Math.max(240, viewportHeight - 86),
+        maxHeight: Math.max(Math.min(240, viewportHeight - 8), viewportHeight - 86),
         mobile: true,
       })
       return
@@ -89,7 +95,8 @@ export function AnchoredLayer({
     const below = viewportBottom - anchorBox.bottom - gap - margin
     const above = anchorBox.top - viewportTop - gap - margin
     const placement = below >= Math.min(320, above) || below >= above ? 'bottom' : 'top'
-    const available = Math.max(180, placement === 'bottom' ? below : above)
+    // Never more room than the window has: the button may have been scrolled out of sight.
+    const available = Math.max(180, Math.min(viewportHeight - margin * 2, placement === 'bottom' ? below : above))
     const width = Math.min(
       Math.max(preferredWidth, matchAnchor ? anchorBox.width : 0),
       viewportWidth - margin * 2,
@@ -102,7 +109,7 @@ export function AnchoredLayer({
     )
     const top = placement === 'bottom'
       ? anchorBox.bottom + gap
-      : anchorBox.top - gap - naturalHeight
+      : Math.min(anchorBox.top - gap, viewportBottom - margin) - naturalHeight
 
     setPosition({
       ready: true,
@@ -163,6 +170,8 @@ export function AnchoredLayer({
     width: position.mobile ? undefined : position.width,
     visibility: position.ready ? 'visible' : 'hidden',
     '--anchored-max-height': `${position.maxHeight}px`,
+    // A phone keyboard covers the lower part of the page: the sheet stands above it.
+    '--anchored-bottom': position.mobile ? `${Math.max(0, Math.round(window.innerHeight - position.top))}px` : '0px',
   } as CSSProperties
 
   return createPortal(

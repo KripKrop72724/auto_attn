@@ -101,7 +101,7 @@ describe('one-click firmware campaign operations', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(screen.queryByLabelText('Administrator password')).toBeNull()
     // Only valid controls are offered: no resume on an active campaign, no cancel on a cancelled one.
-    expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /^Resume/ })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Cancel campaign for Swat' })).toBeNull()
   })
 

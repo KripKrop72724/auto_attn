@@ -18,7 +18,7 @@ import { BUSY, findPlainWordProblems } from './glossary'
 import { OFFLINE_RULE_SENTENCE, WHY_TITLES } from './health'
 import { ACTIVITY_WORDS, CONNECTION_REASONS, HIK_POLL_WORDS, MACHINE_LINK_REASONS, MACHINE_LINK_REASON_FALLBACK } from './machine'
 import { CAPABILITY_OFF, PEOPLE_ERRORS, WRITES_OFF, WRITES_OFF_FALLBACK, writesOff } from './people'
-import { LINK_BOX_POWER_CYCLE, PROBLEM_INFO, REFUSAL_FALLBACK, REFUSAL_WORDS, RESOLUTION_WORDS, problemFallback, GROUP_LABELS } from './problems'
+import { LINK_BOX_CALL_IT, PROBLEM_INFO, REFUSAL_FALLBACK, REFUSAL_WORDS, RESOLUTION_WORDS, problemFallback, GROUP_LABELS } from './problems'
 import { COMM_KEY_BLOCKS, COMM_KEY_ERRORS, COMM_KEY_ERROR_FALLBACK, REQUEST_FAILURES, REQUEST_FAILURE_FALLBACK, commKeyError, requestFailure, REQUEST_KEPT } from './requests'
 import { SETUP_ERRORS, SETUP_MESSAGES, SETUP_SWITCHED_OFF } from './setup'
 import { UPDATE_CODES, UPDATE_CODE_FALLBACK, plainUpdateCode } from './software'
@@ -139,7 +139,7 @@ for (const group of Object.keys(GROUP_LABELS) as Array<keyof typeof GROUP_LABELS
   const fallback = problemFallback(group)
   for (const text of Object.values(fallback)) add(`problemFallback.${group}`, text)
 }
-add('LINK_BOX_POWER_CYCLE', LINK_BOX_POWER_CYCLE)
+add('LINK_BOX_CALL_IT', LINK_BOX_CALL_IT)
 for (const [code, sentence] of Object.entries(RESOLUTION_WORDS)) add(`resolution.${code}`, sentence)
 for (const [code, sentence] of Object.entries(REFUSAL_WORDS)) add(`refusal.${code}`, sentence)
 add('refusal.fallback', REFUSAL_FALLBACK)

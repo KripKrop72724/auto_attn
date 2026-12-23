@@ -359,7 +359,7 @@ def test_ended_tail_reports_held_conflicts(db):
     assert job.status == "COMPLETED" and job.review_required
     summary = serialize_job(session, job)
     assert summary["assurance_outcome"] == "NOT_CERTIFIED"
-    assert "3 changed terminal serial(s) remain held for source review" in summary["operator_message"]
+    assert "3 changed terminal serials remain held for source review" in summary["operator_message"]
 
 
 def test_resume_point_uses_only_gap_free_custody(db):
@@ -572,7 +572,7 @@ def test_zero_new_records_is_reported_as_zero(db):
     assert data["caught_up"] and data["records"] == 0 and data["overlap_records"] == 20
     summary = serialize_job(session, job)
     assert summary["recent_tail"]["records"] == 0 and summary["recent_tail"]["overlap_records"] == 20
-    assert "with 0 new record(s) after serial 597801" in summary["operator_message"]
+    assert "with 0 new records after serial 597801" in summary["operator_message"]
 
 
 def test_oracle_confirmed_versions_keep_their_status_when_a_serial_was_reused(db):

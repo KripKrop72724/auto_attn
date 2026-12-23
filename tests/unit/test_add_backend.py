@@ -2833,6 +2833,7 @@ def test_bulk_user_deletion_cancels_only_untouched_items(db: Session):
     item = db.scalar(select(UserDeletionItem).where(UserDeletionItem.job_id == job.id))
     assert job.status == "CANCELED"
     assert item.status == "CANCELED"
+    assert item.error_message == "Cancelled before dispatch."
     assert user.present and user.lifecycle_state == "ACTIVE"
 
 

@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { ApiError } from '../api'
+import { withBase } from '../classic'
 import { Icon } from '../Icon'
 import { cnicDigitsOf, formatCnic } from '../lib/cnic'
 import {
@@ -104,7 +106,7 @@ function OtherMachines({ devices }: { devices: CnicChangePreview['other_devices'
     <p className="cnic-change-fact">
       <Icon name="server" />
       <span>Also change it on: {devices.map((item, index) => (
-        <span key={`${item.connector_id || ''}${item.device_name}`}>{index > 0 && ', '}<strong>{item.device_name}</strong></span>
+        <span key={`${item.connector_id || ''}${item.device_name}`}>{index > 0 && ', '}<strong>{item.connector_id ? <a href={withBase(`/users/${encodeURIComponent(item.connector_id)}`)} target="_blank" rel="noreferrer">{item.device_name}</a> : item.device_name}</strong></span>
       ))}. Each machine keeps its own copy of the CNIC.</span>
     </p>
   )
@@ -226,7 +228,9 @@ export function PastAttendanceBlock({
           window.clearTimeout(slow)
           // A failed count never hides the choice.
           setRevealed(true)
-          setAnswer({ cnic, status: 'failed', message: explainCnicChangeError(error, 'The past punches could not be counted right now.') })
+          // Never "try again" here: there is nothing to press, and the form can be saved as it is.
+          const failed = 'The new CNIC could not be checked right now.'
+          setAnswer({ cnic, status: 'failed', message: error instanceof ApiError && !error.retryable ? explainCnicChangeError(error, failed) : failed })
         })
       if (summaryAsked.current) return
       summaryAsked.current = true

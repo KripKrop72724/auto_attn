@@ -148,7 +148,7 @@ function HeldPunchesGuide({ status, summary, retrying, retryFailure, onRetry, on
     return (
       <section key={group} className={groupClass(group)} aria-label={`${words.title}: ${punchCount(count)}`}>
         <header className="held-group-head">
-          <h5>{words.title} <span>{punchCount(count)}</span></h5>
+          <h5>{words.title} <span>{punchCount(count)}{group === 'DECIDE' && reasons.some((item) => item.code === 'PUNCH_TIME_CNIC_HELD_BY_OTHER') ? ' · ask HR first where a card says so' : ''}</span></h5>
           {group === 'DECIDE' && reasons.length > 1 && onShowPunches && (
             <button type="button" className="button secondary small" onClick={() => onShowPunches({ skip: key })}>
               Review and release all {count.toLocaleString()}
@@ -300,13 +300,18 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
   const switchRef = useRef<HTMLButtonElement>(null)
   const stopRef = useRef<HTMLButtonElement>(null)
 
-  if (query.isPending) {
-    return <p className="unknown-auto-release-loading" role="status">Loading automatic release…</p>
-  }
+  // An older ADD, or an account without this switch: nothing to show.
+  if (status === null) return null
   if (!status) {
-    return query.isError
-      ? <div className="message pattern-blocked" role="alert"><Icon name="alert" /><span>ADD could not load the automatic release status. It is retried every 10 seconds.</span></div>
-      : null
+    // The frame keeps the place of the panel, so the list below does not jump when the answer arrives.
+    return (
+      <section className="unknown-auto-release is-waiting" aria-labelledby="unknown-auto-release-title">
+        <div className="unknown-auto-release-title"><h3 id="unknown-auto-release-title">Automatic release to Oracle</h3></div>
+        {query.isError
+          ? <div className="message pattern-blocked" role="alert"><Icon name="alert" /><span>ADD could not load the automatic release status. It is retried every 10 seconds.</span></div>
+          : <p className="unknown-auto-release-loading" role="status">Loading automatic release…</p>}
+      </section>
+    )
   }
 
   const releaseAll = async () => {
@@ -591,7 +596,7 @@ export function AutoReleaseSwitchDialog({
             onChange={(event) => setReason(event.target.value)}
           />
         </label>
-        <p id={`${titleId}-reason-count`} className="operator-reason-count" aria-live="polite">
+        <p id={`${titleId}-reason-count`} className="operator-reason-count">
           {trimmed.length} / {REASON_MAX} characters{trimmed.length < REASON_MIN ? ` · ${REASON_MIN - trimmed.length} more needed` : ''}
         </p>
         <label>

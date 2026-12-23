@@ -224,8 +224,8 @@ describe('DeviceDrawer COMM Key controls', () => {
     fireEvent.change(screen.getByLabelText('Reveal reason'), {
       target: { value: 'Authorized Quetta recovery credential inspection' },
     })
-    fireEvent.change(screen.getByLabelText(/Type REVEAL connector-quetta/), {
-      target: { value: 'REVEAL connector-quetta' },
+    fireEvent.change(screen.getByLabelText(/Type REVEAL Quetta device/), {
+      target: { value: 'REVEAL Quetta device' },
     })
     fireEvent.change(screen.getAllByLabelText('Confirm administrator password')[1], {
       target: { value: 'correct-password' },
@@ -293,8 +293,8 @@ describe('DeviceDrawer COMM Key controls', () => {
     const card = screen.getByRole('heading', { name: 'Replace terminal binding' }).closest('article')
     expect(card).not.toBeNull()
     const controls = within(card as HTMLElement)
-    fireEvent.change(controls.getByLabelText(/Type REPLACE connector-quetta/), {
-      target: { value: 'REPLACE connector-quetta AEH2232460004 CKPG221260408' },
+    fireEvent.change(controls.getByLabelText(/Type REPLACE Quetta device/), {
+      target: { value: 'REPLACE Quetta device AEH2232460004 CKPG221260408' },
     })
     fireEvent.change(controls.getByLabelText('Confirm administrator password'), {
       target: { value: 'correct-password' },
@@ -308,7 +308,7 @@ describe('DeviceDrawer COMM Key controls', () => {
     expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
       current_serial: 'AEH2232460004',
       observed_serial: 'CKPG221260408',
-      typed_confirmation: 'REPLACE connector-quetta AEH2232460004 CKPG221260408',
+      typed_confirmation: 'REPLACE Quetta device AEH2232460004 CKPG221260408',
     })
   })
 

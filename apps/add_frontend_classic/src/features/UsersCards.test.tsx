@@ -283,7 +283,7 @@ describe('Boxes on the Users page', () => {
     fireEvent.click(screen.getByLabelText(/Select Ayesha Khan for bulk deletion/))
     fireEvent.click(screen.getByRole('button', { name: /Delete selected/ }))
     fireEvent.change(await screen.findByLabelText('Audit reason'), { target: { value: 'Left the office in July.' } })
-    fireEvent.change(screen.getByLabelText(/^Type “/), { target: { value: 'DELETE 1 USERS FROM 1' } })
+    fireEvent.change(screen.getByLabelText(/^Type “/), { target: { value: 'DELETE 1 USER FROM Terminal One' } })
     fireEvent.change(screen.getByLabelText(/Confirm administrator password/), { target: { value: 'test-password' } })
     fireEvent.click(screen.getByRole('button', { name: /^Delete 1 user/ }))
     await pause(100)
@@ -358,6 +358,18 @@ describe('Boxes on the Users page', () => {
     render(<Page />)
     const message = await screen.findByTestId('message', {}, { timeout: 4000 })
     expect(message.textContent).toBe('2 of 3 users were deleted. The names of the others are in the box at the top of this page.')
+    expect(message.className).toBe('error')
+  })
+
+  it('speaks of one person who was not deleted as one', async () => {
+    stubFetch((path) => {
+      if (path.includes('/user-deletion-jobs/latest')) return response({ job: deletion() })
+      if (path.endsWith('/user-deletion-jobs/job-one')) return response({ job: deletion({ status: 'FAILED', counts: { requested: 1, succeeded: 0, failed: 1, canceled: 0, expired: 0, pending: 0 } }) })
+      return undefined
+    })
+    render(<Page />)
+    const message = await screen.findByTestId('message', {}, { timeout: 4000 })
+    expect(message.textContent).toBe('The user was not deleted. The name is in the box at the top of this page.')
     expect(message.className).toBe('error')
   })
 
@@ -455,7 +467,7 @@ describe('Historical backlog and Identity review', () => {
       'Nothing to press here. ADD sends these punches by itself when it is sure whose they are.',
       'This person has no CNIC yet. Add the CNIC; ADD then sends these punches by itself.',
       'This person has a CNIC now, so ADD sends these punches by itself. If you confirm them here, they wait for your approval first.',
-      'Only HR can say whose punches these are. After saving they stay held until this user ID is on the machine again.',
+      'Only HR can say whose punches these are. After saving they stay held until you send them by hand on the Attendance page.',
     ])
     expect(screen.getByText('8 punches are held until it is clear whose they are.')).toBeTruthy()
     expect(screen.getByText('Punches held')).toBeTruthy()

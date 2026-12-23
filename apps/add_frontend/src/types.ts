@@ -2023,6 +2023,8 @@ export interface DirectOrdsPreviewRow {
   default_cnic_choice: DirectOrdsCnicChoice | null
   /** CHOOSE_CNIC: radio per group; CONFIRM_TODAY: an explicit tick per group; CONFIRM_HR: an explicit tick per punch. */
   decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_HR' | null
+  /** The person is no longer on the machine; the name and CNIC were saved from the HR details. */
+  person_left?: boolean
   /** Rows with identical evidence share one decision; mixed evidence is one row per group. */
   decision_group?: string | null
   auto_release_at_next_snapshot: boolean

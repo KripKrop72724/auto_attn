@@ -1,14 +1,14 @@
-import { useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, passwordRejected } from '../api'
 import {
-  Dialog, buildMachinePreview, bulkDeletionConfirmation, confirmationMatches, dateTime,
-  idempotency, statusPattern, terminalCommandStates, useToast, utf8Length, validateUserDraft,
+  Dialog, StillNeeded, buildMachinePreview, bulkDeletionConfirmation, confirmationMatches, dateTime,
+  idempotency, reasonGap, statusPattern, terminalCommandStates, useToast, utf8Length, validateUserDraft,
   type HistoricalIdentityDialogState, type IdentityResolutionDialogState,
   type UserDialogState,
 } from '../App'
 import { Icon } from '../Icon'
 import { cnicDigitsOf, cnicTooLong, formatCnic, typedCnicDigits } from '../lib/cnic'
-import { humanizeStatus } from '../status'
+import { humanizeStatus, plural } from '../status'
 import type {
   Command, Device, DeviceUser, IdentityConflictReport, PastAttendanceChoice, UserCommandResponse, UserDeletionJob,
 } from '../types'
@@ -108,7 +108,7 @@ export function UserOperationDialog({
   // Only a person who already has a CNIC has past attendance under an old one.
   const replacesStoredCnic = Boolean(state.mode === 'edit' && user?.cnic_available)
   const permanentElevation = state.mode === 'edit' && user?.privilege !== 14 && privilege === 14
-  const elevationConfirmation = user ? `ELEVATE ${user.user_id} ON ${device.device_id}` : ''
+  const elevationConfirmation = user ? `ELEVATE ${user.user_id} ON ${device.display_name}` : ''
   const nameByteLimit = Number(device.zkt?.capabilities.name_bytes || 24)
   // While no new CNIC is typed the saved one is kept. Build the preview from
   // the current name and shift choice with its 13 digits (never the dashed
@@ -143,11 +143,27 @@ export function UserOperationDialog({
     state.mode === 'create'
       ? Boolean(displayName.trim()) && /^\d{13}$/.test(cnic) && (!userIdOverride || /^\d+$/.test(userIdOverride))
       : state.mode === 'edit'
-        ? hasEditChange && Boolean(displayName.trim()) && (!cnic || /^\d{13}$/.test(cnic)) && (!editRequiresCnic || /^\d{13}$/.test(cnic)) && (!permanentElevation || (elevationReason.trim().length >= 10 && confirmation === elevationConfirmation))
+        ? hasEditChange && Boolean(displayName.trim()) && (!cnic || /^\d{13}$/.test(cnic)) && (!editRequiresCnic || /^\d{13}$/.test(cnic)) && (!permanentElevation || (elevationReason.trim().length >= 10 && confirmation.trim() === elevationConfirmation))
         : state.mode === 'delete'
           ? confirmationMatches(confirmation, state.user)
           : true
   )
+  // The note about a busy machine already gives the reason, so nothing is said twice.
+  const writesUser = state.mode === 'create' || state.mode === 'edit'
+  const stillNeeded = busy || canSubmit || blockedReason ? [] : [
+    writesUser && !displayName.trim() && 'Type the full name.',
+    writesUser && cnicTooLong(cnic) && 'The CNIC has too many digits.',
+    writesUser && cnic.length > 0 && cnic.length < 13 && `The CNIC has ${cnic.length} of 13 digits.`,
+    (state.mode === 'create' || editRequiresCnic) && !cnic && 'Type the 13-digit CNIC.',
+    movesPunches && !asked && 'Checking the new CNIC…',
+    state.mode === 'edit' && !hasEditChange && 'Nothing is changed yet.',
+    permanentElevation && reasonGap(elevationReason),
+    permanentElevation && confirmation.trim() !== elevationConfirmation && `Type ${elevationConfirmation} exactly as shown.`,
+    state.mode === 'delete' && !confirmationMatches(confirmation, state.user) && (confirmation.trim()
+      ? 'This does not match yet. Type it exactly as shown, with the same capital letters.'
+      : `Type ${state.user.display_name ? 'the name or the user ID' : 'the user ID'} exactly as shown.`),
+    !password && 'Type the administrator password.',
+  ]
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -168,7 +184,7 @@ export function UserOperationDialog({
       return setError('Password confirmation is required.')
     } else if (permanentElevation && elevationReason.trim().length < 10) {
       return setError('Record a reason of at least 10 characters for permanent administrator elevation.')
-    } else if (permanentElevation && confirmation !== elevationConfirmation) {
+    } else if (permanentElevation && confirmation.trim() !== elevationConfirmation) {
       return setError(`Type ${elevationConfirmation} exactly to elevate this user permanently.`)
     } else if (state.mode === 'delete' && !confirmationMatches(confirmation, state.user)) {
       return setError('Type the exact full name or user ID to confirm deletion.')
@@ -218,7 +234,7 @@ export function UserOperationDialog({
               privilege,
               ...(permanentElevation ? {
                 reason: elevationReason.trim(),
-                typed_confirmation: confirmation,
+                typed_confirmation: confirmation.trim(),
               } : {}),
               expected_version: state.user.row_version,
               password,
@@ -292,9 +308,9 @@ export function UserOperationDialog({
             {suspectName && user && <div className="message pattern-waiting" role="note"><Icon name="alert" /><span>The terminal name “{user.display_name}” contains a CNIC in a format ADD cannot use, so this employee's punches are held. ADD never uses those digits. Confirm the CNIC with HR and enter it below; the name is kept as “{user.suggested_display_name || user.display_name}” so the terminal's {nameByteLimit}-byte name holds the full CNIC.</span></div>}
             <div className="form-grid">
               <label>Full canonical name<input value={displayName} onChange={(event) => setDisplayName(event.target.value)} maxLength={255} aria-invalid={Boolean(fieldErrors.display_name)} />{fieldErrors.display_name?.[0] && <small className="field-error">{fieldErrors.display_name[0]}</small>}</label>
-              <label>{state.mode === 'edit' ? conflictRequiresCnic ? 'Replacement CNIC (required to resolve conflict)' : missingCnicRequiresCnic ? 'Replacement CNIC (required for missing CNIC)' : 'Replacement CNIC (leave blank to preserve)' : 'CNIC'}<input inputMode="numeric" autoComplete="off" value={cnic} onChange={(event) => setCnic(typedCnicDigits(event.target.value))} placeholder="13 digits" required={editRequiresCnic} aria-invalid={Boolean(fieldErrors.cnic || cnicTooLong(cnic))} />{cnicTooLong(cnic) && <small className="field-error">{cnicTooLong(cnic)}</small>}{currentCnic && <small>Current CNIC <code>{currentCnic}</code></small>}{fieldErrors.cnic?.[0] && <small className="field-error">{fieldErrors.cnic[0]}</small>}</label>
+              <label><span className="cnic-box-name">{state.mode === 'edit' ? conflictRequiresCnic ? 'Replacement CNIC (required to resolve conflict)' : missingCnicRequiresCnic ? 'Replacement CNIC (required for missing CNIC)' : 'Replacement CNIC (leave blank to preserve)' : 'CNIC'}</span><input inputMode="numeric" autoComplete="off" value={cnic} onChange={(event) => setCnic(typedCnicDigits(event.target.value))} placeholder="13 digits" required={editRequiresCnic} aria-invalid={Boolean(fieldErrors.cnic || cnicTooLong(cnic))} />{cnicTooLong(cnic) && <small className="field-error">{cnicTooLong(cnic)}</small>}{missingCnicRequiresCnic && <small>This person has no CNIC yet. Type the CNIC from the ID card.</small>}{currentCnic && <small>Current CNIC <code>{currentCnic}</code></small>}{fieldErrors.cnic?.[0] && <small className="field-error">{fieldErrors.cnic[0]}</small>}</label>
               {state.mode === 'create' && <label>Employee/user ID override (optional)<input inputMode="numeric" value={userIdOverride} onChange={(event) => setUserIdOverride(event.target.value.replace(/\D/g, '').slice(0, device.firmware_family === 'hikvision' ? 32 : 24))} aria-invalid={Boolean(fieldErrors.user_id_override)} /><small>Leave empty and ADD gives the next free number.</small>{fieldErrors.user_id_override?.[0] && <small className="field-error">{fieldErrors.user_id_override[0]}</small>}</label>}
-              {state.mode === 'edit' && <label>Terminal role<select value={privilege} disabled={device.firmware_family === 'hikvision' && device.zkt?.capabilities.user_role_write === false} onChange={(event) => { setPrivilege(Number(event.target.value) as 0 | 14); setConfirmation(''); setElevationReason('') }}><option value={0}>Regular user</option><option value={14}>Permanent administrator</option></select><small>{device.firmware_family === 'hikvision' ? device.zkt?.capabilities.user_role_write === false ? 'Administrator-role changes are disabled for this terminal.' : 'Changes local terminal administrator access. Temporary enrollment leases are unavailable on Hikvision.' : 'Prefer the separate 10-minute enrollment lease for routine fingerprint enrollment.'}</small></label>}
+              {state.mode === 'edit' && <label>Terminal role<select value={privilege} disabled={device.firmware_family === 'hikvision' && device.zkt?.capabilities.user_role_write === false} onChange={(event) => { setPrivilege(Number(event.target.value) as 0 | 14); setConfirmation(''); setElevationReason('') }}><option value={0}>Regular user</option><option value={14}>Permanent administrator</option></select><small>{device.firmware_family === 'hikvision' ? device.zkt?.capabilities.user_role_write === false ? 'Administrator-role changes are disabled for this terminal.' : 'Changes local terminal administrator access. Enrollment access is not available on Hikvision.' : 'To enroll fingerprints, better use “Enrollment access”: it ends by itself after 10 minutes.'}</small></label>}
             </div>
             <label className="check-field"><input type="checkbox" checked={shiftWorker} onChange={(event) => setShiftWorker(event.target.checked)} /><span><strong>Shift worker</strong><small>Tick for people who work in shifts. Adds -S- to the name on the terminal.</small></span></label>
             <div className="preview-box"><span>Exact terminal name preview</span><code>{preview}</code><small>{previewBuilt ? `${utf8Length(preview)} of ${nameByteLimit} places used${cnic ? '' : ' · stored CNIC kept'}${nameShortened ? ' · after the next sync only this short name stays' : ''}` : editRequiresCnic ? 'Verified CNIC is required before this update can be queued.' : user && !cnic ? 'Stored CNIC kept.' : 'The terminal name ends with the CNIC.'}</small></div>
@@ -304,17 +320,18 @@ export function UserOperationDialog({
         {state.mode === 'delete' && (
           <div className="destructive-copy pattern-blocked">
             <Icon name="trash" />
-            <div><h3>{state.user.display_name}</h3><p>UID {state.user.uid} · User ID {state.user.user_id}</p><p>ADD and terminal attendance records will not be deleted.</p></div>
+            <div><h3>{state.user.display_name || 'No name on the terminal'}</h3><p>UID {state.user.uid} · User ID {state.user.user_id}</p><p>ADD and terminal attendance records will not be deleted.</p></div>
           </div>
         )}
         {state.mode === 'lease' && (
-          <div className="info-copy pattern-waiting"><Icon name="clock" /><div><h3>10-minute automatic lease</h3><p>{state.user.display_name} will be elevated only on {device.display_name}. The ESP watchdog revokes access even if ADD disconnects.</p></div></div>
+          <div className="info-copy pattern-waiting"><Icon name="clock" /><div><h3>10-minute automatic lease</h3><p>Enrollment access: {state.user.display_name || 'No name on the terminal'} becomes administrator only on {device.display_name}. The access ends by itself after 10 minutes, even if ADD is offline.</p></div></div>
         )}
-        {permanentElevation && <section className="permanent-elevation pattern-blocked"><div className="info-copy pattern-blocked"><Icon name="alert" /><div><h3>Permanent administrator elevation</h3><p>This does not expire automatically. Use it only when a ten-minute enrollment lease cannot meet the documented operational need.</p></div></div><label>Audited elevation reason<textarea value={elevationReason} onChange={(event) => setElevationReason(event.target.value)} maxLength={500} rows={3} /></label><label>Type “{elevationConfirmation}”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" /></label></section>}
-        {state.mode === 'delete' && <label>Type “{state.user.display_name}” or “{state.user.user_id}”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" /></label>}
+        {permanentElevation && <section className="permanent-elevation pattern-blocked"><div className="info-copy pattern-blocked"><Icon name="alert" /><div><h3>Permanent administrator elevation</h3><p>This does not expire automatically. Use it only when the 10-minute “Enrollment access” is not enough.</p></div></div><label>Audited elevation reason<textarea value={elevationReason} onChange={(event) => setElevationReason(event.target.value)} maxLength={500} rows={3} /></label><label>Type “{elevationConfirmation}”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false} /></label></section>}
+        {state.mode === 'delete' && <label>{state.user.display_name ? `Type “${state.user.display_name}” or “${state.user.user_id}”` : `Type “${state.user.user_id}”`}<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" autoCapitalize="words" autoCorrect="off" spellCheck={false} /></label>}
         <label>Confirm administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
         {error && <div className="message pattern-blocked" role="alert"><Icon name="alert" />{error}</div>}
         <footer className="dialog-actions">
+          <StillNeeded list={stillNeeded} />
           <MachineNote device={device} keeps={state.mode === 'lease' ? '10 minutes' : '30 minutes'} blockedReason={blockedReason} />
           <button className="button secondary" type="button" disabled={busy} onClick={onClose}>Cancel</button>
           <button className={`button ${state.mode === 'delete' ? 'destructive' : 'primary'}`} disabled={!canSubmit}>{busy ? 'Queuing…' : state.mode === 'delete' ? 'Delete user safely' : state.mode === 'lease' ? 'Grant 10-minute access' : 'Confirm operation'}</button>
@@ -349,7 +366,7 @@ export function IdentityResolutionDialog({
     event.preventDefault()
     setError('')
     if (reason.trim().length < 10) return setError('Record a reason of at least 10 characters.')
-    if (confirmation !== expectedConfirmation) {
+    if (confirmation.trim() !== expectedConfirmation) {
       return setError(`Type ${expectedConfirmation} exactly to continue.`)
     }
     if (!password) return setError('Password confirmation is required.')
@@ -415,7 +432,7 @@ export function IdentityResolutionDialog({
           </div>
         </div>
         <label>Audit reason<textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={500} rows={3} /></label>
-        <label>Type “{expectedConfirmation}”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" /></label>
+        <label>Type “{expectedConfirmation}”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false} /></label>
         <label>Confirm administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
         {error && <div className="message pattern-blocked" role="alert"><Icon name="alert" />{error}</div>}
         <footer className="dialog-actions">
@@ -465,7 +482,7 @@ export function HistoricalIdentityResolutionDialog({
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     setError('')
-    if (!/^\d{13}$/.test(cnic)) return setError('Authoritative CNIC must contain exactly 13 digits.')
+    if (!/^\d{13}$/.test(cnic)) return setError(`${simple ? 'Verified CNIC' : 'Authoritative CNIC'} must contain exactly 13 digits.`)
     if (!currentIdentityEvidence) {
       if (!/^\d+$/.test(employeeId)) return setError('HR employee ID is required.')
       if (!serviceNumber) return setError('HR service number is required.')
@@ -475,7 +492,7 @@ export function HistoricalIdentityResolutionDialog({
     }
     if (!employeeName.trim()) return setError(`${currentIdentityEvidence ? 'Authoritative employee name' : 'HR employee name'} is required.`)
     if (reason.trim().length < 10) return setError('Record an audit reason of at least 10 characters.')
-    if (simple ? !verified : confirmation !== expectedConfirmation) {
+    if (simple ? !verified : confirmation.trim() !== expectedConfirmation) {
       return setError(simple ? 'Confirm that you verified these employee details.' : `Type ${expectedConfirmation} exactly to continue.`)
     }
     if (!password) return setError('Password confirmation is required.')
@@ -539,7 +556,7 @@ export function HistoricalIdentityResolutionDialog({
                 }
               : {}),
             reason: reason.trim(),
-            typed_confirmation: simple ? expectedConfirmation : confirmation,
+            typed_confirmation: simple ? expectedConfirmation : confirmation.trim(),
             password,
             idempotency_key: requestKey.current,
           }),
@@ -547,7 +564,7 @@ export function HistoricalIdentityResolutionDialog({
       )
       toast.notice(currentIdentityEvidence
         ? 'Saved. These punches now wait for your approval: Attendance, Needs review, Force release attendance.'
-        : 'HR details saved. The punches stay held until this user ID is on the machine again. Then send them by hand on the Attendance page.')
+        : 'HR details saved. The punches stay held until you send them by hand on the Attendance page.')
       onClose()
       // It is saved: nobody waits here until the lists behind the window are loaded again.
       void onComplete()
@@ -569,7 +586,7 @@ export function HistoricalIdentityResolutionDialog({
       title={simple ? 'Verify employee details' : currentIdentityEvidence ? 'Verify preserved cohort against current identity' : 'Enter verified HR identity evidence'}
       description={simple ? 'Save verified employee evidence. Held attendance requires a separate Force release approval.' : currentIdentityEvidence
         ? 'Confirm that these old punches belong to the person who has this user ID on the machine now. After you save, they wait for your approval: Attendance, Needs review, Force release attendance.'
-        : 'Use only details that HR confirmed. After you save, the punches stay held until this user ID is on the machine again. Then send them by hand on the Attendance page.'}
+        : 'Use only details that HR confirmed. After you save, the punches stay held until you send them by hand on the Attendance page.'}
       onClose={() => { if (!busy) onClose() }}
     >
       <form className="dialog-body" onSubmit={submit}>
@@ -578,7 +595,7 @@ export function HistoricalIdentityResolutionDialog({
           <div>
             <h3>{candidate.display_name}</h3>
             <p>Employee number {candidate.user_id} · {device.display_name}</p>
-            <p>{candidate.event_count.toLocaleString()} preserved events from {dateTime(candidate.first_event_at)} to {dateTime(candidate.last_event_at)}.</p>
+            <p>{plural(candidate.event_count, 'preserved event')} from {dateTime(candidate.first_event_at)} to {dateTime(candidate.last_event_at)}.</p>
           </div>
         </div>
         <div className="form-grid">
@@ -595,7 +612,7 @@ export function HistoricalIdentityResolutionDialog({
             : 'Do not infer or guess a CNIC. The terminal service number and employee name must match the authoritative HR record.'}
         </div>
         <label>{simple ? 'How did you verify this?' : 'Audit reason'}<textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={500} rows={3} /></label>
-        <label>{simple ? <><input type="checkbox" checked={verified} onChange={event => setVerified(event.target.checked)} /> I verified these details belong to the person who made these punches.</> : <>Type “{expectedConfirmation}”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" /></>}</label>
+        <label>{simple ? <><input type="checkbox" checked={verified} onChange={event => setVerified(event.target.checked)} /> I verified these details belong to the person who made these punches.</> : <>{currentIdentityEvidence || employeeId ? `Type “${expectedConfirmation}”` : 'Confirmation text (it appears here when you have filled in the HR employee ID)'}<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false} /></>}</label>
         <label>Confirm administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
         {error && <div className="message pattern-blocked" role="alert"><Icon name="alert" />{error}</div>}
         <footer className="dialog-actions">
@@ -623,7 +640,7 @@ export function BulkDeletionDialog({
   onClose: () => void
   onCreated: (job: UserDeletionJob) => void
 }) {
-  const expectedConfirmation = bulkDeletionConfirmation(users.length, device.device_id)
+  const expectedConfirmation = bulkDeletionConfirmation(users.length, device.display_name)
   const [reason, setReason] = useState('')
   const [confirmation, setConfirmation] = useState('')
   const [password, setPassword] = useState('')
@@ -633,7 +650,7 @@ export function BulkDeletionDialog({
     event.preventDefault()
     setError('')
     if (reason.trim().length < 10) return setError('Record a reason of at least 10 characters.')
-    if (confirmation !== expectedConfirmation) {
+    if (confirmation.trim() !== expectedConfirmation) {
       return setError(`Type ${expectedConfirmation} exactly to continue.`)
     }
     if (!password) return setError('Password confirmation is required.')
@@ -656,7 +673,7 @@ export function BulkDeletionDialog({
               expected_version: user.row_version,
             })),
             reason: reason.trim(),
-            typed_confirmation: confirmation,
+            typed_confirmation: confirmation.trim(),
             password,
             idempotency_key: idempotency('bulk-delete-users'),
           }),
@@ -688,12 +705,20 @@ export function BulkDeletionDialog({
           <Icon name="trash" />
           <div>
             <h3>{device.display_name}</h3>
-            <p>{users.map((user) => `${user.display_name} (${user.user_id})`).join(' · ')}</p>
+            <ul className="bulk-deletion-people" tabIndex={0} aria-label="People to delete">
+              {users.map((user) => (
+                <li key={user.user_key}>
+                  <strong>{user.display_name || 'No name on the terminal'}</strong>
+                  <span>User {user.user_id}</span>
+                  <span>{formatCnic(user.cnic_masked) || 'No CNIC'}</span>
+                </li>
+              ))}
+            </ul>
             <p>User records are removed from the ZKT. Attendance and ADD identity history remain preserved.</p>
           </div>
         </div>
         <label>Audit reason<textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={500} rows={3} /></label>
-        <label>Type “{expectedConfirmation}”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" /></label>
+        <label>Type “{expectedConfirmation}”<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false} /></label>
         <label>Confirm administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
         {error && <div className="message pattern-blocked" role="alert"><Icon name="alert" />{error}</div>}
         <footer className="dialog-actions">
@@ -731,6 +756,31 @@ export function BulkDeletionProgress({
   const [cancelOpen, setCancelOpen] = useState(false)
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const closeCancel = () => { setCancelOpen(false); setPassword(''); setError('') }
+  const openCancelRef = useRef<HTMLButtonElement>(null)
+  // “Keep deleting” goes away with the box: the keyboard goes back to the button that opened it.
+  const keptDeleting = useRef(false)
+  useEffect(() => {
+    if (cancelOpen || !keptDeleting.current) return
+    keptDeleting.current = false
+    openCancelRef.current?.focus({ preventScroll: true })
+  }, [cancelOpen])
+  const cancelJob = async (event: FormEvent) => {
+    event.preventDefault()
+    if (busy || !password) return
+    setBusy(true)
+    setError('')
+    try {
+      await onCancel(password)
+      closeCancel()
+    } catch (reason) {
+      if (passwordRejected(reason)) setPassword('')
+      setError(reason instanceof Error ? reason.message : 'Unable to cancel deletion job.')
+    } finally {
+      setBusy(false)
+    }
+  }
   return (
     <section className={`command-progress bulk-deletion-progress pattern-${statusPattern(job.status)}${!active && onDismiss ? ' can-dismiss' : ''}`} aria-live="polite">
       <span className="command-symbol"><Icon name={job.status === 'SUCCEEDED' ? 'check' : ['PARTIAL', 'FAILED', 'EXPIRED'].includes(job.status) ? 'alert' : 'refresh'} /></span>
@@ -751,29 +801,18 @@ export function BulkDeletionProgress({
       </div>
       {!active && onDismiss && <button className="icon-button" type="button" aria-label="Close this finished deletion" title="Close" onClick={onDismiss}><Icon name="x" /></button>}
       {active && job.status !== 'CANCEL_REQUESTED' && (
-        <div className="bulk-cancel">
+        <form className="bulk-cancel" onSubmit={cancelJob}>
           {!cancelOpen ? (
-            <button className="button secondary" onClick={() => setCancelOpen(true)}>Cancel untouched users</button>
+            <button ref={openCancelRef} className="button secondary" type="button" onClick={() => setCancelOpen(true)}>Cancel untouched users</button>
           ) : (
             <>
-              <input aria-label="Administrator password to cancel" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Administrator password" />
-              <button
-                className="button destructive"
-                disabled={busy || !password}
-                onClick={async () => {
-                  setBusy(true)
-                  try {
-                    await onCancel(password)
-                  } catch (reason) { if (passwordRejected(reason)) setPassword('') } finally {
-                    setBusy(false)
-                  }
-                }}
-              >
-                {busy ? 'Cancelling…' : 'Confirm cancel'}
-              </button>
+              <input aria-label="Administrator password to cancel" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Administrator password" aria-invalid={Boolean(error)} />
+              <button className="button secondary" type="button" disabled={busy} onClick={() => { keptDeleting.current = true; closeCancel() }}>Keep deleting</button>
+              <button className="button destructive" disabled={busy || !password}>{busy ? 'Cancelling…' : 'Confirm cancel'}</button>
+              {error && <span className="field-error" role="alert">{error}</span>}
             </>
           )}
-        </div>
+        </form>
       )}
     </section>
   )

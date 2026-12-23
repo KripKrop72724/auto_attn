@@ -36,6 +36,9 @@
 /* Stays in view while the sections scroll: what will happen, then the buttons. */
 .direct-send-footer { position: sticky; bottom: 0; z-index: 2; display: grid; gap: 10px; margin: 20px -24px -24px; padding: 12px 24px 20px; border-top: 1px solid var(--border); background: var(--surface); }
 .direct-send-footer .dialog-actions { margin-top: 0; padding-top: 0; border-top: 0; }
+.direct-send-needed { justify-content: flex-start; min-height: 20px; padding: 0; color: var(--accent); text-align: left; white-space: normal; }
+/* Keeps its line when nothing is missing, so the password box does not jump while typing. */
+.direct-send-needed.is-complete { display: inline-flex; visibility: hidden; }
 .direct-send-outcome { display: grid; gap: 2px; font-size: 13px; }
 .direct-send-outcome strong { font-size: 14px; font-variant-numeric: tabular-nums; }
 .direct-send-outcome ul { max-height: 96px; overflow: auto; margin: 0; padding-left: 18px; color: var(--text-secondary); }

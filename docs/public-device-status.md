@@ -35,8 +35,8 @@ The page shows the heading and the sentence; the API also gives a fixed `reason_
 | `attendance_off` | Attendance not switched on yet | The machine is connected, but its attendance is not taken in yet. | A Hikvision terminal whose attendance policy is not enabled (`PUT /api/v1/devices/{id}/hikvision-policy`). Its events are stored and are taken in after it is enabled. |
 
 The reason is the latest one seen while the device looked offline, so a terminal whose state
-flickers keeps its reason. Right after an ADD restart, a device that is coming back online may
-show no reason for up to a minute.
+flickers keeps its reason. Right after an ADD restart, a device that is coming back online has
+no reason for up to a minute; the page then says "Coming back online."
 
 A change shows only after it holds for 2 minutes (to Offline) or 1 minute (back to Online). This
 way an ESP reconnect, a planned terminal restart or an ADD restart does not make a device flicker or
@@ -47,8 +47,11 @@ Devices whose name starts with `LF` are State Life **Life** zone devices. All ot
 **Health**. Names are shown in plain words: `LF-ZONE-BLD9-03` is "Building 9 · Device 3",
 `LF-ZONE-G&PBLD8-01` is "Group & Pension Building 8", `ZONE-SLICTOWER-13FL` is
 "SLIC Tower · 13th Floor" and `ZONE-SWAT-01` is "Swat". A device number shows only where a place
-has several devices. Spare connectors are not listed. The naming rule lives in
-`apps/add_backend/zk_add/device_names.py` (unchanged), so the signed-in dashboard's device names
+has several devices. No two devices of one zone have the same name: where one code is on two boards,
+or two codes name one place, the later board takes the next free number; its `code` stays as it is.
+Places whose code does not say their name are listed in `LOCATIONS` in `device_names.py` and
+`deviceNames.ts`. Spare connectors are not listed. The naming rule lives in
+`apps/add_backend/zk_add/device_names.py`, so the signed-in dashboard's device names
 and Life/Health tags are the same as this page's.
 
 ## API

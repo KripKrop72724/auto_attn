@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from 'react'
 import { Icon } from './Icon'
 import type { DashboardRoute } from './types'
 import type { RealtimeState } from './realtime'
 import { LOGO_SRC, NEW_SCREENS_PATH, withBase } from './classic'
+import { closeOnPhoneBack } from './lib/phoneBack'
+import { routePath } from './routing'
 
 const navigation = [
   { id: 'fleet', label: 'Fleet', icon: 'grid', description: 'Live device health across the national fleet' },
@@ -15,6 +17,9 @@ const navigation = [
 
 const mobilePrimary = new Set<DashboardRoute>(['fleet', 'users', 'attendance', 'alerts'])
 
+/** A plain click stays in this tab. Ctrl, Cmd, Shift, Alt and the middle button belong to the browser (new tab). */
+const plainClick = (event: MouseEvent) => event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
+
 const connectionLabels: Record<RealtimeState, string> = {
   connecting: 'Connecting',
   live: 'Live transport',
@@ -25,7 +30,7 @@ const connectionLabels: Record<RealtimeState, string> = {
 const pktTime = (value: Date) => value.toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour: 'numeric', minute: '2-digit', second: '2-digit' })
 
 export function operatorInitials(name: string) {
-  const words = name.replace(/([a-z])([A-Z])/g, '$1 $2').split(/[\s._@-]+/).filter(Boolean)
+  const words = name.replace(/([a-z])([A-Z])/g, '$1 $2').split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean)
   if (!words.length) return '?'
   const letters = words.length === 1 ? words[0].slice(0, 2) : `${words[0][0]}${words[words.length - 1][0]}`
   return letters.toUpperCase()
@@ -94,9 +99,18 @@ export function AppShell({
         first.focus()
       }
     }
+    // Back and Forward change the page behind the menu; above 760 px the phone menu does not exist.
+    const close = () => setMoreOpen(false)
+    const stopBack = closeOnPhoneBack(close)
+    const wide = window.matchMedia?.('(min-width: 761px)')
     document.addEventListener('keydown', handleKeyDown)
+    window.addEventListener('popstate', close)
+    wide?.addEventListener('change', close)
     return () => {
+      stopBack()
       document.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('popstate', close)
+      wide?.removeEventListener('change', close)
       ;(previousFocus || moreTriggerRef.current)?.focus()
     }
   }, [moreOpen])
@@ -113,6 +127,7 @@ export function AppShell({
           className="app-brand"
           href={withBase('/fleet')}
           onClick={(event) => {
+            if (!plainClick(event)) return
             event.preventDefault()
             onNavigate('fleet')
           }}
@@ -122,26 +137,28 @@ export function AppShell({
         </a>
         <nav aria-label="Primary navigation">
           {navigation.map((item) => (
-            <button
+            <a
               key={item.id}
+              href={withBase(routePath(item.id))}
+              draggable={false}
               className={`${route === item.id ? 'active' : ''} ${mobilePrimary.has(item.id) ? 'mobile-primary' : 'mobile-secondary'}`}
               aria-current={route === item.id ? 'page' : undefined}
               title={item.label}
-              onClick={() => onNavigate(item.id)}
+              onClick={(event) => { if (!plainClick(event)) return; event.preventDefault(); onNavigate(item.id) }}
             >
               <Icon name={item.icon} />
               <span>{item.label}</span>
               {item.id === 'alerts' && openAlertCount > 0 && (
-                <span className="nav-count" aria-label={`${openAlertCount} alert${openAlertCount === 1 ? '' : 's'} need${openAlertCount === 1 ? 's' : ''} action`}>{openAlertCount > 99 ? '99+' : openAlertCount}</span>
+                <span className="nav-count" aria-label={`${openAlertCount} alert${openAlertCount === 1 ? '' : 's'} need${openAlertCount === 1 ? 's' : ''} action`}>{openAlertCount > 999 ? '999+' : openAlertCount}</span>
               )}
-            </button>
+            </a>
           ))}
         </nav>
-        <div className="sidebar-footer"><strong>Pakistan Standard Time</strong><span>All times are shown in PKT</span><a className="new-screens-link" href={NEW_SCREENS_PATH}>Try the new screens (preview)</a></div>
+        <div className="sidebar-footer" title="All times are shown in PKT"><strong>Pakistan Standard Time</strong><span>All times are shown in PKT</span><a className="new-screens-link" href={NEW_SCREENS_PATH}>Try the new screens (preview)</a></div>
         <button ref={moreTriggerRef} className={`mobile-more-trigger ${moreOpen || secondaryActive ? 'active' : ''}`} onClick={() => setMoreOpen(true)} aria-haspopup="dialog" aria-expanded={moreOpen}><Icon name="menu" /><span>More</span></button>
       </aside>
-      <section ref={workspaceRef} className="app-workspace">
-        <header className={`app-header ${scrolled ? 'is-scrolled' : ''}`}>
+      <section ref={workspaceRef} className="app-workspace" tabIndex={-1}>
+        <header className={`app-header ${scrolled ? 'is-scrolled' : ''}`} role="banner">
           <div className="app-header-context">
             <img src={LOGO_SRC} alt="" />
             <strong>{current.label}</strong>
@@ -162,6 +179,7 @@ export function AppShell({
           <header><h2 id="mobile-more-title">More operations</h2><button className="icon-button" aria-label="Close more navigation" onClick={() => setMoreOpen(false)}><Icon name="x" /></button></header>
           {navigation.filter((item) => !mobilePrimary.has(item.id)).map((item) => <button key={item.id} className={route === item.id ? 'active' : ''} aria-current={route === item.id ? 'page' : undefined} onClick={() => { onNavigate(item.id); setMoreOpen(false) }}><Icon name={item.icon} /><span><strong>{item.label}</strong><small>{item.description}</small></span><Icon name="chevron" /></button>)}
           <a className="new-screens-link" href={NEW_SCREENS_PATH}>Try the new screens (preview)</a>
+          <p className="mobile-more-note">All times are shown in PKT.</p>
         </section>
       </div>}
     </div>

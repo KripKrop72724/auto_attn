@@ -100,7 +100,8 @@ SENTENCES: dict[str, str] = {
     "UNKNOWN_USER": (
         "This user ID is not on the machine any more, or two users have it. Add the person "
         "again on the machine itself with the same user ID, then sync the users; ADD then "
-        "sends the punch by itself."
+        "sends the punch by itself. If the person has left, save the details from HR in Users "
+        "under Historical backlog, then send the punch by hand."
     ),
     "SOURCE_CHANGED": (
         "The punch or the user's details changed while ADD was getting ready to send it. "

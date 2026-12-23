@@ -163,7 +163,7 @@ describe('Numbers above the device list', () => {
   it('says how many more devices are online with warnings while “Online” is chosen', async () => {
     fleet = [
       device('Healthy'),
-      device('Warned one', { state: 'ONLINE_WITH_WARNINGS' }),
+      device('Warned first', { state: 'ONLINE_WITH_WARNINGS' }),
       device('Warned two', { state: 'ONLINE_WITH_WARNINGS' }),
       device('Gone', offline),
     ]
@@ -172,7 +172,7 @@ describe('Numbers above the device list', () => {
     // The choice itself stays as it was: only devices without a warning.
     expect(order()).toEqual(['Healthy'])
     expect(screen.getByText('1 of 4 devices shown · 2 more are online with warnings')).toBeTruthy()
-    fireEvent.change(screen.getByLabelText('Search active fleet'), { target: { value: 'warned one' } })
+    fireEvent.change(screen.getByLabelText('Search active fleet'), { target: { value: 'warned first' } })
     expect(screen.getByText('0 of 4 devices shown · 1 more is online with warnings')).toBeTruthy()
     chooseState('OFFLINE')
     expect(screen.queryByText(/online with warnings$/)).toBeNull()

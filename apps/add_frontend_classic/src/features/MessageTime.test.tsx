@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { act, cleanup, renderHook } from '@testing-library/react'
+import { act, cleanup, render } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { useToast } from '../App'
+import { ToastMessage } from '../App'
 
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { cleanup(); vi.useRealTimers() })
@@ -14,10 +14,10 @@ it.each([
   ['a long problem', 'error', 200, 14_000],
   ['a very long message', 'notice', 400, 20_000],
 ] as const)('%s stays long enough to be read', (_name, kind, letters, time) => {
-  const { result } = renderHook(() => useToast())
-  act(() => result.current[kind]('x'.repeat(letters)))
+  const onDismiss = vi.fn()
+  render(<ToastMessage message={{ kind, text: 'x'.repeat(letters) }} onDismiss={onDismiss} />)
   act(() => { vi.advanceTimersByTime(time - 1) })
-  expect(result.current.toast?.text).toHaveLength(letters)
+  expect(onDismiss).not.toHaveBeenCalled()
   act(() => { vi.advanceTimersByTime(1) })
-  expect(result.current.toast).toBeNull()
+  expect(onDismiss).toHaveBeenCalledTimes(1)
 })

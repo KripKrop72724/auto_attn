@@ -28,7 +28,9 @@ def test_records_still_on_the_board_are_named(db, queues, warned):
     connector, _token = board(db, OLD_MAC)
     connector.firmware_diagnostics = None if queues is None else {"queues": queues}
     db.commit()
-    assert ("UNSENT_ON_BOARD" in _warnings(db, connector)) is warned
+    warnings = _warnings(db, connector)
+    assert ("UNSENT_ON_BOARD" in warnings) is warned
+    assert not warned or "Punches can be among them." in warnings["UNSENT_ON_BOARD"]
 
 
 @pytest.mark.parametrize("seconds, words", [

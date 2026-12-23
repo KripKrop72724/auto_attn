@@ -129,7 +129,8 @@ def time_order(order: str):
     """(column, descending) for the newest / oldest / fixed_newest orders."""
 
     if order == "fixed_newest":
-        return DeviceAlert.resolved_at, True
+        # A resolved alert without a closing time stays in the list, where it was last seen.
+        return func.coalesce(DeviceAlert.resolved_at, DeviceAlert.last_seen_at), True
     return DeviceAlert.first_seen_at, order == "newest"
 
 
@@ -142,8 +143,7 @@ def time_page_filter(order: str, cursor: str):
 
 
 def time_next_cursor(order: str, row: DeviceAlert) -> str | None:
-    column, _descending = time_order(order)
-    value = getattr(row, column.key)
+    value = (row.resolved_at or row.last_seen_at) if order == "fixed_newest" else row.first_seen_at
     if value is None:
         return None
     return encode_cursor({"order": order, "at": value.isoformat(), "id": row.id})

@@ -217,7 +217,8 @@ terminal name for legacy rows that predate UID capture. Its SHA-256 group token 
 event membership and status. Saving authoritative HR
 evidence requires an exact service-number match, compatible name, typed confirmation, audit reason,
 and administrator re-authentication; any concurrent change makes the request stale. ADD creates only
-a deleted identity tombstone and requeues the preserved rows. It never creates or changes a live
+a deleted identity tombstone. The preserved rows stay held; an administrator sends them by hand from
+Attendance with the password, after confirming the name and CNIC shown for the person who has left. It never creates or changes a live
 terminal user. Missing UIDs without one stable name, missing names without a UID, multiple names,
 linked identities, malformed user IDs, duplicate active CNIC claims, and identity reuse remain
 fail-closed. At ingestion, neither a current user nor a tombstone may supply a

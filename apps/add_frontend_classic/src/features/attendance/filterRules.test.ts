@@ -70,4 +70,11 @@ describe('the yellow notes', () => {
     expect(filterNotes(filters({ hold: ['IDENTITY_CONFLICT_UNRESOLVED'] }))).toEqual([])
     expect(filterNotes(filters({ hold: ['IDENTITY_CONFLICT_UNRESOLVED', 'CNIC_MISSING'] }))[0]).toContain('no CNIC')
   })
+
+  it('say that a machine too many is left out of the list', () => {
+    const chosen = (count: number) => filters({ device_ids: Array.from({ length: count }, (_, index) => `m-${index}`) })
+    expect(filterNotes(chosen(50))).toEqual([])
+    expect(filterNotes(chosen(51))).toEqual(['One list can combine 50 machines at most. The machine you chose last is left out. To see its punches, untick another machine in the machine list.'])
+    expect(filterNotes(chosen(53))).toEqual(['One list can combine 50 machines at most. The last 3 machines you chose are left out. To see their punches, untick another machine in the machine list.'])
+  })
 })

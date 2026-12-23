@@ -6,5 +6,7 @@
 .identity-backlog-table th, .identity-backlog-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
 .identity-backlog-table th { color: var(--text-tertiary); font-weight: 600; }
 @media (max-width: 640px) {
-  .identity-backlog-table { display: block; overflow-x: auto; }
+  /* A soft shade at the right edge shows that the table goes on to the side; at its end the shade is gone. */
+  .identity-backlog-table { display: block; overflow-x: auto; background: linear-gradient(to left, var(--surface) 40%, transparent) right / 44px 100% no-repeat local, linear-gradient(to left, rgba(16, 24, 40, .14), transparent) right / 16px 100% no-repeat scroll, var(--surface); }
+  .identity-backlog-table caption { display: block; white-space: normal; }
 }

@@ -40,7 +40,7 @@ const selected = [{
 }] as unknown as AttendanceEvent[]
 
 /** Opens the dialog on one check-in; `answer` decides each send by its number (1, 2, …). */
-async function openDialog(answer: (attempt: number) => Response, rows: DirectOrdsPreviewRow[] = [row]) {
+async function openDialog(answer: (attempt: number) => Response, rows: DirectOrdsPreviewRow[] = [row], chosen: AttendanceEvent[] = selected) {
   const posts: Array<Record<string, unknown>> = []
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input), 'https://add.test').pathname
@@ -52,7 +52,7 @@ async function openDialog(answer: (attempt: number) => Response, rows: DirectOrd
     return response({ rows: [], next_cursor: null })
   }))
   const cleared = vi.fn()
-  const view = render(<DirectOrdsSend selected={selected} clearSelection={cleared} refresh={() => undefined} openRequest={1} />, { wrapper: BrowserRouter })
+  const view = render(<DirectOrdsSend selected={chosen} clearSelection={cleared} refresh={() => undefined} openRequest={1} />, { wrapper: BrowserRouter })
   const dialog = await screen.findByRole('dialog')
   // The server's read-only checks come first; the button knows the count after them.
   await waitFor(() => expect(within(dialog).queryByText(/^Checking times/)).toBeNull())
@@ -210,5 +210,33 @@ describe('Send by hand: what the dialog says about someone else on the Employee 
     expect(within(dialog).getByText(/a check-in is sent only after HR confirmed who checked in\./)).toBeTruthy()
     expect((within(dialog).getByRole('button', { name: 'Send 0 check-ins' }) as HTMLButtonElement).disabled).toBe(true)
     expectPlainText(view.baseElement)
+  })
+})
+
+describe('People who are no longer on the machine', () => {
+  const decide = (id: number, extra: Partial<DirectOrdsPreviewRow>): DirectOrdsPreviewRow => ({
+    ...row, event_id: id, cnic_source: null, cnic_choice_required: true, cnic_choices: ['CURRENT'],
+    decision_kind: 'CONFIRM_TODAY', decision_group: `today|${id}`, ...extra,
+  })
+
+  it('stand in a list of their own that "Select all" never ticks', async () => {
+    const { dialog, send, posts, view } = await openDialog(() => saved(), [
+      decide(9, { user_id: '1009' }), decide(10, { user_id: '1010', display_name: 'Omar Khan' }),
+      decide(11, { user_id: '1011', display_name: 'Nida Ali', person_left: true, decision_group: 'left|one' }),
+    ], [9, 10, 11].map((id) => ({ ...selected[0], id })))
+    const left = within(dialog).getByRole('region', { name: 'People who have left' })
+    const tick = within(left).getByRole('checkbox') as HTMLInputElement
+    fireEvent.click(tick)
+    // Ticking and unticking everybody else leaves this tick alone, in both directions.
+    const all = within(dialog).getByRole('checkbox', { name: /^Select all/ }) as HTMLInputElement
+    fireEvent.click(all); fireEvent.click(all)
+    expect(tick.checked).toBe(true)
+    fireEvent.click(tick); fireEvent.click(all)
+    expect(tick.checked).toBe(false)
+    expectPlainText(view.baseElement)
+
+    fireEvent.click(send)
+    await waitFor(() => expect(posts).toHaveLength(1))
+    expect((posts[0].cnic_choices as Array<{ event_id: number }>).map((item) => item.event_id)).toEqual([9, 10])
   })
 })

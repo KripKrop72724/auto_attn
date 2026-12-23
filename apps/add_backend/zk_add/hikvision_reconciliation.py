@@ -431,11 +431,13 @@ def _apply_tail_page(session, connector, job, data, request, page, rows, count, 
     if data.get("fact_conflicts") or data.get("continuity_conflicts"):
         job.review_required = True
         confirmed = data.get("confirmed_conflicts", 0)
+        changed = data.get("fact_conflicts", 0) + data.get("continuity_conflicts", 0)
         job.error_message = (
-            f"{data.get('fact_conflicts', 0) + data.get('continuity_conflicts', 0):,} terminal serial(s) "
-            "now carry different facts than the record ADD already held; both versions are preserved "
+            f"{changed:,} terminal serial{' now carries' if changed == 1 else 's now carry'} "
+            "different facts than the record ADD already held; both versions are preserved "
             "and held for source review."
-            + (f" {confirmed:,} earlier version(s) were already confirmed in Oracle and keep that status."
+            + (f" {confirmed:,} earlier version{' was' if confirmed == 1 else 's were'} already confirmed in Oracle "
+               f"and keep{'s' if confirmed == 1 else ''} that status."
                if confirmed else "")
         )
     if rows:
@@ -513,7 +515,7 @@ def tail_operator_status(job, data: dict) -> tuple[str, str] | None:
     """Tail jobs never certify coverage; never show the certified wording."""
     from zk_add.reconciliation import job_waits
     held = data.get("fact_conflicts", 0) + data.get("continuity_conflicts", 0)
-    review = (f" {held:,} changed terminal serial(s) remain held for source review." if held else "")
+    review = (f" {held:,} changed terminal serial{' remains' if held == 1 else 's remain'} held for source review." if held else "")
     if job.status == "COMPLETED":
         return ("TAIL_RECOVERY_ENDED",
                 "Recent-tail recovery ended because the ESP's own checkpointed poll works again. "
@@ -521,7 +523,7 @@ def tail_operator_status(job, data: dict) -> tuple[str, str] | None:
     if job.status in {"RUNNING", "QUEUED"} and data.get("caught_up") and not job_waits(job):
         return ("FOLLOWING_TERMINAL_TAIL",
                 f"Caught up to terminal serial {data.get('last_serial')} with {data.get('records', 0):,} new "
-                f"record(s) after serial {data.get('anchor_serial')}; ADD checks for new punches every "
+                f"record{'' if data.get('records', 0) == 1 else 's'} after serial {data.get('anchor_serial')}; ADD checks for new punches every "
                 f"{TAIL_FOLLOW_SECONDS} seconds until it is cancelled or the ESP poll recovers. "
                 "No full-history coverage is certified." + review)
     return None
@@ -1143,7 +1145,7 @@ def refresh_assurance(session, job):
     job.review_required = bool(review_holds)
     job.error_code = "ORACLE_TERMINAL_OUTCOME_REQUIRES_REVIEW" if holds else None
     job.error_message = (
-        f"{holds:,} preserved Hikvision source event(s) remain held for identity or review."
+        f"{holds:,} preserved Hikvision source event{' remains' if holds == 1 else 's remain'} held for identity or review."
         if holds
         else None
     )

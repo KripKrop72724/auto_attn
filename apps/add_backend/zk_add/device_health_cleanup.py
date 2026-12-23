@@ -333,7 +333,7 @@ def build_plan(session: Session, connector_ids=None, *, now: datetime | None = N
 
 
 def confirmation(alerts: int, devices: int) -> str:
-    return f"RESOLVE {alerts} ALERTS ON {devices} DEVICES"
+    return f"RESOLVE {alerts} ALERT{'' if alerts == 1 else 'S'} ON {devices} DEVICE{'' if devices == 1 else 'S'}"
 
 
 def preview(session: Session, *, connector_ids, actor: str) -> dict:
@@ -380,7 +380,9 @@ def apply_plan(session: Session, *, body, actor: str, ip_address: str | None) ->
     if not set(alert_ids) <= set(candidates) or not set(fixes) <= fixable:
         raise CleanupError("SELECTION_OUT_OF_SCOPE", "The selection is outside the previewed plan.")
     devices = {candidates[alert_id]["connector_id"] for alert_id in alert_ids} | set(fixes)
-    if body.typed_confirmation.strip() != confirmation(len(alert_ids), len(devices)):
+    # Pages that are still open and the preview screens send the older words.
+    older = f"RESOLVE {len(alert_ids)} ALERTS ON {len(devices)} DEVICES"
+    if body.typed_confirmation.strip() not in {confirmation(len(alert_ids), len(devices)), older}:
         raise CleanupError("CONFIRMATION_MISMATCH", "The typed confirmation does not match the selection.",
                            expected=confirmation(len(alert_ids), len(devices)))
     connectors = {connector.connector_id: connector for connector in _scope(session, body.connector_ids, lock=False)}

@@ -137,6 +137,74 @@ def test_the_edit_form_names_no_earlier_question_about_the_very_punches_it_asks_
     assert words(db, waiting) == TOOK_OVER and cc.freeze(db, saved) == 1  # Its punch is moved.
 
 
+def test_the_edit_form_does_not_call_the_punches_of_a_paused_change_unmoved(api, monkeypatch):
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 2)
+    oracle, db = FakeOracle(), api.db
+    main, backup = pair(db)
+    snapshot(db, main, [person(A)])
+    snapshot(db, backup, [person(A)])
+    events = held(db, main, oracle, A, 5)
+    snapshot(db, backup, [person(B)])  # The main device's list still has A.
+    [first] = jobs_of(db)
+    cc.decide(db, first, "UPDATE", None, ADMIN)
+    db.commit()
+    assert step(oracle).worked  # Two of five corrected.
+    db.expire_all()
+    user = user_of(db, main)
+    running = preview(api, main, user, C).json()
+    assert (running["punches"]["total"], running["active_job"]["job_id"]) == (3, first.job_id)
+    cc.pause(db, first, ADMIN)
+    db.commit()
+    # "The punches it has not moved stay" would be wrong: the form's own answer moves these three.
+    paused = preview(api, main, user, C).json()
+    assert (paused["punches"]["total"], paused["active_job"]) == (3, None)
+    set_cnic(user, C)
+    record(db, user, A)
+    db.commit()
+    drain(oracle)
+    assert in_oracle(oracle, events) == [B, B, C, C, C]
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_past_cnics_is_not_advised_while_the_backup_list_is_older_than_a_different_person(
+    store, monkeypatch, paused
+):
+    monkeypatch.setattr(settings, "cnic_change_batch_size", 2)
+    oracle = FakeOracle()
+    with store() as db:
+        main, backup = pair(db)
+        snapshot(db, main, [person(A)])
+        snapshot(db, backup, [person(A)])
+        events = held(db, main, oracle, A, 5)
+        snapshot(db, backup, [person(B)])  # The backup board sees the change first.
+        [first] = jobs_of(db)
+        cc.decide(db, first, "UPDATE", None, ADMIN)
+        db.commit()
+    assert step(oracle).worked  # Two of five corrected.
+    with store() as db:
+        first = db.get(Job, first.id)
+        if paused:
+            cc.pause(db, first, ADMIN)
+        user = user_of(db, main)
+        set_cnic(user, C)  # Saved on the main device: a different person uses this ID now.
+        record(db, user, A, decision="KEEP")
+        db.commit()
+        # Past CNICs would move these three punches to that person.
+        assert user_of(db, backup).cnic_lookup_hash == first.new_cnic_lookup_hash
+        before = words(db, first)
+        assert "Do not use Past CNICs for them" in before
+        snapshot(db, backup, [person(C)])  # The backup's list follows: nothing else is said.
+        db.commit()
+        assert words(db, first) == before
+        # The person of the first change has the ID again, on both lists: Past CNICs is right.
+        snapshot(db, backup, [person(B)])
+        snapshot(db, main, [person(B)])
+        db.commit()
+        assert "Use Past CNICs to correct them." in words(db, first)
+    drain(oracle)
+    assert in_oracle(oracle, events) == [B, B, A, A, A]
+
+
 def test_the_list_of_a_machine_leaves_out_what_its_backup_recorded_elsewhere(store):
     with store() as db:
         main = make_connector(db)

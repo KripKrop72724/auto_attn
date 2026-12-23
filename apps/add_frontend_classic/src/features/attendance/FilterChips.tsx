@@ -1,10 +1,12 @@
-import { memo, useEffect, useRef } from 'react'
+import { memo, useEffect, useRef, type MouseEvent } from 'react'
 import { Icon } from '../../Icon'
 import type { FilterChip } from './filters'
 
 /** How many punches match, when the server has said. */
 export type MatchCount = { status: 'off' | 'loading' | 'ready' | 'unavailable'; count: number | null; capped: boolean }
 export const noCount: MatchCount = { status: 'off', count: null, capped: false }
+
+const SECOND_PRESS_MS = 400
 
 export const punchCount = (value: number) => `${value.toLocaleString()} ${value === 1 ? 'punch' : 'punches'}`
 
@@ -39,6 +41,10 @@ export const FilterChips = memo(function FilterChips({ chips, notes, match, focu
   const barRef = useRef<HTMLDivElement>(null)
   // The position whose remove button takes focus once the chips have changed; null when nothing was removed.
   const moveFocusTo = useRef<number | null>(null)
+  // When a filter was removed with the mouse or a finger. The second press of a double click lands on what has moved under
+  // the pointer: the next filter, or "Clear all". Phones do not always count presses, so the time counts too. The keyboard counts 0.
+  const removedAt = useRef(-SECOND_PRESS_MS)
+  const isSecondPress = (event: MouseEvent) => event.detail > 1 || (event.detail === 1 && event.timeStamp - removedAt.current < SECOND_PRESS_MS)
   const seenRequest = useRef(focusRequest)
   useEffect(() => {
     const asked = focusRequest !== seenRequest.current
@@ -60,10 +66,19 @@ export const FilterChips = memo(function FilterChips({ chips, notes, match, focu
         {chips.map((chip, index) => (
           <span className="attendance-chip" key={chip.key}>
             <span>{chip.label}</span>
-            <button type="button" aria-label={`Remove filter: ${chip.label}`} title="Remove this filter" onClick={() => { moveFocusTo.current = index; onRemove(chip) }}><Icon name="x" /></button>
+            <button type="button" aria-label={`Remove filter: ${chip.label}`} title="Remove this filter" onClick={(event) => {
+              if (isSecondPress(event)) return
+              if (event.detail) removedAt.current = event.timeStamp
+              moveFocusTo.current = index
+              onRemove(chip)
+            }}><Icon name="x" /></button>
           </span>
         ))}
-        <button className="text-button" type="button" onClick={() => { moveFocusTo.current = 0; onClear() }}>Clear all</button>
+        <button className="text-button" type="button" onClick={(event) => {
+          if (isSecondPress(event)) return
+          moveFocusTo.current = 0
+          onClear()
+        }}>Clear all</button>
       </div>
       {notes.map((note) => <p key={note} className="attendance-filter-note" role="note"><Icon name="info" /><span>{note}</span></p>)}
     </div>

@@ -30,6 +30,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
@@ -200,9 +201,12 @@ class CompanionHub:
         if not websocket:
             return False
         try:
-            await websocket.send_json(payload)
+            await websocket.send_json(jsonable_encoder(payload))
             return True
         except Exception:
+            logger.warning(
+                "Companion order %s could not be delivered", payload.get("type"), exc_info=True
+            )
             await self.disconnect(companion_id, websocket)
             return False
 

@@ -7,7 +7,7 @@ const acronyms = new Set([
   'ADD', 'API', 'CNIC', 'ESP', 'ESP32', 'ETA', 'HIL', 'HR', 'HTTP', 'ID', 'IP', 'MAC', 'NVS', 'OK', 'ORDS', 'OS',
   'OTA', 'PKT', 'RSSI', 'SHA', 'TLS', 'UID', 'USB', 'UTC', 'ZKT',
 ])
-const properNouns: Record<string, string> = { ORACLE: 'Oracle', HIKVISION: 'Hikvision', WIFI: 'Wi-Fi' }
+const properNouns: Record<string, string> = { ORACLE: 'Oracle', HIK: 'Hikvision', HIKVISION: 'Hikvision', WIFI: 'Wi-Fi' }
 
 // Machine states arrive as SCREAMING_SNAKE_CASE; people read sentence case.
 export function humanizeStatus(state: unknown) {
@@ -30,7 +30,7 @@ export const nextStepAfter = (commandType: string) =>
 const wholeWords: Record<string, StatusPattern> = {
   // It stopped or failed: a person must look.
   'REVIEW REQUIRED': 'blocked', 'NEEDS ATTENTION': 'blocked', 'NEEDS REVIEW': 'blocked',
-  UNRESOLVED: 'blocked', 'ROLLED BACK': 'blocked', BLOCKED: 'blocked', OVERDUE: 'blocked',
+  UNRESOLVED: 'blocked', 'ROLLED BACK': 'blocked', BLOCKED: 'blocked', OVERDUE: 'blocked', DISABLED: 'blocked',
   // Still open, or ADD goes on by itself.
   'ACTION REQUIRED': 'waiting', 'COMPLETED WITH ATTENTION': 'waiting', 'PUNCHES HELD': 'waiting',
   SUSPECT: 'waiting', 'RETRY WAIT': 'waiting', CONNECTING: 'waiting', DISCOVERING: 'waiting',

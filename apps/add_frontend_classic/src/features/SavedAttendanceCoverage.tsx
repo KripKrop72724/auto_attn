@@ -24,7 +24,7 @@ export function SavedAttendanceCoverage({ connectorId }: { connectorId?: string 
   const available = data && typeof data.total === 'number'
   return <aside className="message pattern-waiting" aria-label="All saved attendance">
     <div><strong>All saved attendance{connectorId ? ' for this device' : ' across Pakistan'}</strong>
-      {available ? <p>{data.confirmed.toLocaleString()} confirmed · {data.pending.toLocaleString()} waiting for Oracle · {data.identity_held.toLocaleString()} waiting for identity evidence · {data.review.toLocaleString()} need review. <small>Updated {dateTime(data.observed_at)}{error ? ' · Connection interrupted; these figures may be out of date.' : ''}</small></p> : <p>{error ? 'Current delivery counts are unavailable. Try again when the connection returns.' : 'Loading current delivery counts…'}</p>}
+      {available ? <p>{data.confirmed.toLocaleString()} confirmed · {data.pending.toLocaleString()} waiting for Oracle · {data.identity_held.toLocaleString()} waiting for identity evidence · {data.review.toLocaleString()} {data.review === 1 ? 'needs' : 'need'} review. <small>Updated {dateTime(data.observed_at)}{error ? ' · Connection interrupted; these figures may be out of date.' : ''}</small></p> : <p>{error ? 'Current delivery counts are unavailable. Try again when the connection returns.' : 'Loading current delivery counts…'}</p>}
       <p>These figures cover all saved punches. A reconciliation result covers only the records included in that check.</p>
     </div>
   </aside>

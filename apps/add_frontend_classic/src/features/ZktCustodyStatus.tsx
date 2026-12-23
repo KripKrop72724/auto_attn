@@ -180,14 +180,14 @@ export function ZktCustodyStatus({ connectorId, revision }: { connectorId: strin
       </dl>
       <p>A local handoff receipt records the source boundary and empty legacy queues at cutover. Historical completeness, current device health and Oracle completion have separate checks.</p>
       <h4>ADD worker · all ZKT connectors</h4>
-      {!processor ? <p>Worker progress evidence is unavailable.</p> : <dl>
+      {!processor ? <p>Worker progress evidence is unavailable.</p> : <><p>These numbers are for all ZKT devices together, not only for this one.</p><dl>
         <div><dt>{processorFresh ? 'Worker state' : 'Last reported worker state'}</dt><dd>{humanizeStatus(processor.state)}</dd></div>
         <div><dt>Last completed inspection (Pakistan)</dt><dd>{processor.last_completed_at ? date(processor.last_completed_at) : 'Not recorded'}</dd></div>
         <div><dt>Last group progress (Pakistan)</dt><dd>{processor.last_progress_at ? date(processor.last_progress_at) : 'Not recorded'}</dd></div>
         <div><dt>Last batch duration</dt><dd>{processor.last_tick_ms === null ? 'Unknown' : `${processor.last_tick_ms.toLocaleString()} ms`}</dd></div>
         <div><dt>Inspected groups · this worker instance</dt><dd>{processor.inspected_groups_total.toLocaleString()}</dd></div>
         <div><dt>Completed / failed batches</dt><dd>{processor.successful_ticks.toLocaleString()} / {processor.failed_ticks.toLocaleString()}</dd></div>
-      </dl>}
+      </dl></>}
       <p>Worker activity measures inspection progress. It does not establish identity resolution or Oracle delivery.</p>
       <h4>Processing groups</h4>
       <p>A group can contain several observations. These counts are not punch totals.</p>

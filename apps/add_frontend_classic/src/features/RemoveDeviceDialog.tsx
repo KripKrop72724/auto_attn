@@ -6,6 +6,7 @@ import {
   explainLifecycleError, fetchRemovalPreview, removeDevice, warningText, type LifecycleFailure,
 } from '../lib/deviceLifecycleApi'
 import { isDeviceConnected } from '../lib/redundancy'
+import { zoneBeside } from '../lib/zoneText'
 import type { Device, RemovalPreview, RemoveDeviceResult } from '../types'
 import { OperatorFailureMessage } from './AlertResolveDialog'
 
@@ -84,7 +85,7 @@ export function RemoveDeviceDialog({
 
   const phrase = preview?.confirmation_phrase || ''
   const trimmedReason = reason.trim()
-  const nameMatches = Boolean(phrase) && typed.trim() === phrase
+  const nameMatches = Boolean(phrase) && typed.trim().toLowerCase() === phrase.trim().toLowerCase()
   const reasonValid = trimmedReason.length >= REMOVAL_REASON_MIN
   const canSubmit = Boolean(preview) && nameMatches && reasonValid && !busy
   const online = Boolean(preview?.connected ?? device.connected)
@@ -137,7 +138,7 @@ export function RemoveDeviceDialog({
     <Dialog
       titleId={titleId}
       title={`Remove ${device.display_name} from ADD?`}
-      description={[device.zone_id, device.hardware_id].filter(Boolean).join(' · ') || undefined}
+      description={[zoneBeside(device.display_name, device.zone_id), device.hardware_id].filter(Boolean).join(' · ') || undefined}
       onClose={close}
       className="operator-action-dialog remove-device-dialog"
     >
@@ -152,7 +153,7 @@ export function RemoveDeviceDialog({
             <Icon name="alert" />
             <div>
               <strong>This board is online now{lastSeen ? ` (last contact ${relativeTime(lastSeen)})` : ''}.</strong>
-              <p>It keeps running after you remove it, but it will stop sending attendance to ADD. Unplug it, or set it up again with the installer.</p>
+              <p>It keeps running after you remove it, but it will stop sending attendance to ADD. Ask IT to take it away or to set it up again. Do not unplug it yourself.</p>
             </div>
           </div>}
           <section className="info-copy remove-device-section" aria-labelledby={`${titleId}-happens`}>
@@ -163,7 +164,7 @@ export function RemoveDeviceDialog({
                 <li>ADD stops accepting this board.</li>
                 <li>The attendance ADD already has, and its history, are kept.</li>
                 <li>{undelivered ? `${plural(undelivered, 'punch', 'punches')} still waiting for Oracle will still be sent.` : 'Punches still waiting for Oracle will still be sent.'}</li>
-                {held > 0 && <li>{plural(held, 'punch is', 'punches are')} held for a missing identity. They stay held and can still be released in Attendance.</li>}
+                {held > 0 && <li>{plural(held, 'punch is', 'punches are')} held for a missing identity. {held === 1 ? 'It stays' : 'They stay'} held and can still be released in Attendance.</li>}
                 <li>The terminal is freed, so a replacement board on the same terminal stops being blocked as a duplicate.</li>
                 <li>Its MAC is freed, so the same board can be set up again with the installer.</li>
                 <li>You can restore it later from Fleet › Removed.</li>
@@ -211,6 +212,8 @@ export function RemoveDeviceDialog({
               value={typed}
               autoComplete="off"
               spellCheck={false}
+              autoCapitalize="characters"
+              autoCorrect="off"
               aria-invalid={typed.length > 0 && !nameMatches}
               aria-describedby={`${titleId}-name-hint`}
               onChange={(event) => setTyped(event.target.value)}
@@ -229,7 +232,7 @@ export function RemoveDeviceDialog({
               onChange={(event) => setReason(event.target.value)}
             />
           </label>
-          <p id={`${titleId}-reason-count`} className="operator-reason-count" aria-live="polite">
+          <p id={`${titleId}-reason-count`} className="operator-reason-count">
             {reasonValid ? `${trimmedReason.length} characters` : `At least ${REMOVAL_REASON_MIN} characters · ${REMOVAL_REASON_MIN - trimmedReason.length} more needed`}
           </p>
         </>}

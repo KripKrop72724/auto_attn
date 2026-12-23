@@ -24,7 +24,7 @@ const base: Device = {
   last_seen_at: '2026-12-03T05:00:00Z',
   current_activity: 'Live capture',
   last_error_code: null,
-  zkt: { serial: 'TEST0001', connection_state: 'ONLINE', user_count: 40, attendance_count: 900, capabilities: {} } as unknown as Device['zkt'],
+  zkt: { serial: 'TEST0001', connection_state: 'ONLINE', user_count: 40, attendance_count: 900, capabilities: { protocol_restart: true } } as unknown as Device['zkt'],
 }
 
 const key: CommKeyState = {
@@ -92,8 +92,12 @@ describe('parts of the device window that did not load', () => {
     // The part that did load says what it knows.
     expect(screen.getByText('No resolved alerts yet.')).toBeTruthy()
     failing = false
-    fireEvent.click(within(section).getByRole('button', { name: 'Try again' }))
+    const again = within(section).getByRole('button', { name: 'Try again' })
+    again.focus()
+    fireEvent.click(again)
     expect(await within(section).findByText('Storage is almost full.')).toBeTruthy()
+    // The button is gone: the keyboard stays in the window, on the open tab.
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: /^Alerts/ }))
     expect(within(section).getByText('1')).toBeTruthy()
   })
 
@@ -130,8 +134,8 @@ describe('parts of the device window that did not load', () => {
     open()
     tab('Controls')
     expect(await within(card('COMM Key recovery')).findByText(/Could not load this\./)).toBeTruthy()
-    expect(within(card('COMM Key recovery')).queryByText(/applied revision 0/)).toBeNull()
-    expect(screen.getByText('Remote terminal rotation: not known yet.')).toBeTruthy()
+    expect(within(card('COMM Key recovery')).queryByText(/key version in use 0/)).toBeNull()
+    expect(screen.getByText('ADD does not know yet if the COMM Key on the terminal itself can be changed from here.')).toBeTruthy()
   })
 
   it('says how old the details are after two failed refreshes in a row', async () => {
@@ -233,10 +237,11 @@ describe('the end of a restart or reread', () => {
     expect(screen.queryByText('Waiting for device')).toBeNull()
   })
 
-  it('does not bring an old result back after another command', async () => {
+  it('keeps the end of a restart in its box while ADD does something by itself, until another request is started', async () => {
     vi.useFakeTimers()
-    handler = (path, init) => path.endsWith('/restart') && init?.method === 'POST' ? json(command(), 202)
-      : path.endsWith('/commands/command-1') ? json(command({ status: 'SUCCEEDED' })) : undefined
+    handler = (path, init) => path.endsWith('/restart') && init?.method === 'POST' ? json(command({ created_at: ago(60) }), 202)
+      : path.endsWith('/users/refresh') ? json(command({ command_id: 'command-3', type: 'REFRESH_USERS' }), 202)
+        : path.endsWith('/commands/command-1') ? json(command({ created_at: ago(60), status: 'SUCCEEDED' })) : undefined
     const { bump } = open()
     await pass(1)
     tab('Controls')
@@ -246,12 +251,15 @@ describe('the end of a restart or reread', () => {
     device = { ...base, active_command: command({ command_id: 'command-2', type: 'APPLY_CONFIG' }) }
     bump(1)
     await pass(DRAWER_REFRESH_MS)
-    expect(screen.getByText('Waiting for device')).toBeTruthy()
+    expect([...document.querySelectorAll('.command-progress h3')].map((item) => item.textContent)).toEqual(['Succeeded', 'Waiting for device'])
     device = { ...base, active_command: null }
     bump(2)
     await pass(DRAWER_REFRESH_MS)
-    expect(screen.queryByText('Waiting for device')).toBeNull()
+    expect([...document.querySelectorAll('.command-progress h3')].map((item) => item.textContent)).toEqual(['Succeeded'])
+    fireEvent.click(screen.getByRole('button', { name: 'Request verified reread' }))
+    await pass(1)
     expect(screen.queryByRole('heading', { name: 'Succeeded' })).toBeNull()
+    expect([...document.querySelectorAll('.command-progress h3')].map((item) => item.textContent)).toEqual(['Waiting for device'])
   })
 
   it('says beforehand that the restart of an offline device is dropped', async () => {
@@ -389,6 +397,7 @@ describe('refusals and tabs of the device window', () => {
     tab('Controls')
     await screen.findByText('Break-glass reveal')
     fireEvent.change(screen.getByLabelText('New COMM Key'), { target: { value: '1234' } })
+    screen.getAllByLabelText(/^Type /).forEach((input) => fireEvent.change(input, { target: { value: 'typed-here' } }))
     within(card('COMM Key recovery')).getAllByLabelText('Confirm administrator password')
       .forEach((input) => fireEvent.change(input, { target: { value: 'typed-here' } }))
     fireEvent.click(screen.getByRole('button', { name: buttonName }))
@@ -406,6 +415,7 @@ describe('refusals and tabs of the device window', () => {
     tab('Controls')
     const own = () => within(card('Replace terminal binding'))
     const box = () => own().getByLabelText('Confirm administrator password') as HTMLInputElement
+    fireEvent.change(own().getByLabelText(/^Type /), { target: { value: 'typed-here' } })
     fireEvent.change(box(), { target: { value: 'wrong-one' } })
     fireEvent.click(own().getByRole('button', { name: 'Replace binding' }))
     expect((await own().findByRole('alert')).textContent).toBe('Password confirmation failed.')

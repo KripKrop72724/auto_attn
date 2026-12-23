@@ -36,6 +36,7 @@ from starlette.concurrency import run_in_threadpool
 from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy import event as sa_event
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, selectinload
 
 from zk_add import APP_VERSION
@@ -222,6 +223,7 @@ from zk_add.settings import settings
 from zk_add.comm_keys import (
     cancel_comm_key_operation,
     create_comm_key_change,
+    phrase_confirmed,
     reveal_comm_key,
     serialize_comm_key_state,
     serialize_operation as serialize_comm_key_operation,
@@ -406,6 +408,32 @@ async def sanitized_validation_error(_request: Request, error: RequestValidation
         for item in error.errors()
     ]
     return JSONResponse(status_code=422, content={"detail": detail})
+
+
+@app.exception_handler(PoolTimeoutError)
+@app.exception_handler(OperationalError)
+async def busy_database(request: Request, error: OperationalError | PoolTimeoutError):
+    """A lock or a statement ran out of time, or every database connection was in use:
+    ADD is busy, not broken. Say so instead of a bare 500.
+
+    Every other database fault stays a 500. The link boxes (/device/) and the
+    installer app, which goes by the status number, keep today's answers.
+    """
+    path = request.url.path
+    # The installer names itself on every request, also when it signs in under /api/v1/auth/.
+    installer = is_installer_path(path) or request.headers.get("user-agent", "").startswith("StateLifeDeviceInstaller/")
+    crowded = isinstance(error, PoolTimeoutError)
+    if not (crowded or database_busy(error)) or not path.startswith("/api/") or installer:
+        raise error
+    # Only the driver's own line (it names the locked table): no SQL, no values.
+    reason = "no free database connection" if crowded else " ".join(str(error.orig).split())
+    logger.warning("ADD busy method=%s path=%s reason=%s", request.method, path, reason)
+    detail = (
+        "ADD is busy at the moment. Try again in a few seconds."
+        if request.method == "GET"
+        else "ADD was busy and did not finish this. Look at the page, then press again in a few seconds."
+    )
+    return JSONResponse(status_code=503, content={"detail": detail}, headers={"Retry-After": "5"})
 
 
 @app.middleware("http")
@@ -1886,8 +1914,10 @@ def reveal_device_comm_key(
     comm_key_reveal_rate_limiter.fail(rate_limit_key)
     require_step_up(body.password.get_secret_value(), db, context)
     connector = connector_or_404(db, connector_id)
-    expected_confirmation = f"REVEAL {connector.connector_id}"
-    if body.typed_confirmation.strip() != expected_confirmation:
+    expected_confirmation = f"REVEAL {connector.display_name}"
+    if not phrase_confirmed(
+        body.typed_confirmation, expected_confirmation, f"REVEAL {connector.connector_id}"
+    ):
         raise HTTPException(
             status_code=409,
             detail=f"Type '{expected_confirmation}' to reveal the managed key.",
@@ -2110,9 +2140,12 @@ async def replace_device_terminal_binding(
     if body.observed_serial == current_serial:
         raise HTTPException(status_code=409, detail="The replacement serial matches the current binding.")
     expected_confirmation = (
-        f"REPLACE {connector.connector_id} {current_serial} {body.observed_serial}"
+        f"REPLACE {connector.display_name} {current_serial} {body.observed_serial}"
     )
-    if body.typed_confirmation.strip() != expected_confirmation:
+    if not phrase_confirmed(
+        body.typed_confirmation, expected_confirmation,
+        f"REPLACE {connector.connector_id} {current_serial} {body.observed_serial}",
+    ):
         raise HTTPException(
             status_code=409,
             detail=f"Type '{expected_confirmation}' to confirm this terminal replacement.",
@@ -2366,7 +2399,7 @@ def list_reconciliations(
     if zone_id:
         clauses.append(Connector.zone_id == zone_id)
     if q and q.strip():
-        term = f"%{q.strip()}%"
+        term = _search_term(q)
         clauses.append(
             or_(
                 ReconciliationJob.job_id.ilike(term),
@@ -3846,8 +3879,11 @@ async def update_user_v2(
     if user is None:
         raise HTTPException(status_code=404, detail="Device user not found.")
     if body.privilege == 14 and user.privilege != 14:
-        expected_confirmation = f"ELEVATE {user.user_id} ON {connector.device_id}"
-        if body.typed_confirmation != expected_confirmation:
+        expected_confirmation = f"ELEVATE {user.user_id} ON {connector.display_name}"
+        # Pages opened before this release and the preview still type the number.
+        if (body.typed_confirmation or "").strip() not in {
+            expected_confirmation, f"ELEVATE {user.user_id} ON {connector.device_id}",
+        }:
             raise HTTPException(
                 status_code=409,
                 detail=f"Typed confirmation must exactly match: {expected_confirmation}",
@@ -4042,23 +4078,36 @@ async def revoke_admin_lease(
     previous = db.get(DeviceCommand, lease.revoke_command_id) if lease.revoke_command_id else None
     if previous is not None and previous.status not in {"FAILED", "EXPIRED", "CANCELED", "CANCELLED"}:
         return {"lease": serialize_lease(lease, user), "command": command_response(previous)}
-    command = create_command(
-        db,
-        connector=connector,
-        command_type="REVOKE_TEMP_ADMIN",
-        payload={"lease_id": lease.lease_id, "uid": user.uid, "user_id": user.user_id},
-        expected_state={
-            "serial": zkt.serial if zkt else None,
-            "uid": user.uid,
-            "user_id": user.user_id,
-            "privilege": 14,
-            **terminal_fingerprint_preconditions(user),
-        },
-        desired_state={"privilege": 0},
-        idempotency_key=f"manual-revoke:{lease.lease_id}:{lease.revoke_command_id or 0}",
-        actor=context.username,
-        expires_in_seconds=None,
-    )
+    try:
+        command = create_command(
+            db,
+            connector=connector,
+            command_type="REVOKE_TEMP_ADMIN",
+            payload={"lease_id": lease.lease_id, "uid": user.uid, "user_id": user.user_id},
+            expected_state={
+                "serial": zkt.serial if zkt else None,
+                "uid": user.uid,
+                "user_id": user.user_id,
+                "privilege": 14,
+                **terminal_fingerprint_preconditions(user),
+            },
+            desired_state={"privilege": 0},
+            idempotency_key=f"manual-revoke:{lease.lease_id}:{lease.revoke_command_id or 0}",
+            actor=context.username,
+            expires_in_seconds=None,
+        )
+    except HTTPException:
+        raise  # a backup or removed board already answers in its own words
+    except ValueError as exc:
+        detail = str(exc)
+        if detail.startswith("Device already has active"):
+            detail = (
+                "This access is still being given. Close this window and press Cancel before execution on the card below, "
+                "or wait until the access is active and revoke it again."
+                if lease.state == "GRANTING"
+                else "Another change is still waiting on this machine. Wait until it has finished, then revoke again."
+            )
+        raise HTTPException(status_code=409, detail=detail) from exc
     lease.revoke_command_id = command.id
     lease.state = "REVOKING"
     lease.updated_at = utc_now()
@@ -4087,17 +4136,25 @@ async def restart_device(
     )
     if active_lease:
         raise HTTPException(status_code=409, detail="Restart is blocked by an active enrollment lease.")
-    command = create_command(
-        db,
-        connector=connector,
-        command_type="RESTART_ZKT",
-        payload={"reason": body.reason, "mode": "protocol"},
-        expected_state={"serial": zkt.serial or zkt.expected_serial},
-        desired_state={"restart": True},
-        idempotency_key=body.idempotency_key,
-        actor=context.username,
-        expires_in_seconds=120,
-    )
+    try:
+        command = create_command(
+            db,
+            connector=connector,
+            command_type="RESTART_ZKT",
+            payload={"reason": body.reason, "mode": "protocol"},
+            expected_state={"serial": zkt.serial or zkt.expected_serial},
+            desired_state={"restart": True},
+            idempotency_key=body.idempotency_key,
+            actor=context.username,
+            expires_in_seconds=120,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        detail = str(exc)
+        if detail.startswith("Device already has active"):
+            detail = "Another change is still waiting on this machine. Wait until it has finished, then restart again."
+        raise HTTPException(status_code=409, detail=detail) from exc
     db.commit()
     await dispatch_command(connector, command)
     return command_response(command)
@@ -5021,7 +5078,7 @@ def global_alerts(
     page_filters = [*scope_filters, *state_filter, *page_window]
     if order != "serious":
         if order == "fixed_newest":
-            page_filters.append(DeviceAlert.resolved_at.is_not(None))
+            page_filters.append(or_(DeviceAlert.resolved_at.is_not(None), DeviceAlert.state == "RESOLVED"))
         if cursor:
             try:
                 page_filters.append(alert_list.time_page_filter(order, cursor))
@@ -5109,6 +5166,7 @@ def global_alerts(
                     "display_name": connector.display_name,
                     "zone_id": connector.zone_id,
                     "hardware_id": connector.hardware_id,
+                    "removed": connector.removed_at is not None,
                     **alert_list.device_fields(connector),
                 },
             }
@@ -7080,6 +7138,7 @@ from zk_add.ota import (  # noqa: E402
     record_progress as _record_firmware_progress,
     progress_receipt as _firmware_progress_receipt,
     release_page as _release_page,
+    search_term as _search_term,
     resolve_download as _resolve_firmware_download,
     version_at_least as _firmware_version_at_least,
 )
@@ -8102,7 +8161,7 @@ from zk_add.provisioning_api import router as provisioning_router  # noqa: E402
 from zk_add.attendance_repair_api import router as attendance_repair_router  # noqa: E402
 # The State Life Device Installer API (docs/esp-installer-server.md) is another
 # additive router. Its error shape applies only under /api/v1/installer/.
-from zk_add.installer_api import install_error_handlers  # noqa: E402
+from zk_add.installer_api import install_error_handlers, is_installer_path  # noqa: E402
 from zk_add.installer_api import router as installer_router  # noqa: E402
 
 app.router.routes.extend(provisioning_router.routes)
