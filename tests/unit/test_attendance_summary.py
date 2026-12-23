@@ -102,6 +102,29 @@ def test_today_totals_per_group_and_division(db, seeded):
     assert one_place["by_division"]["life"]["received"] == 0
 
 
+def test_a_place_ADD_no_longer_knows_is_left_out_of_several(db, seeded):
+    client = _client(db)
+    since = seeded["today"].isoformat()
+    one_gone = client.get("/api/v1/attendance/summary", params={
+        "from_time": since, "device_id": [seeded["health"].connector_id, "removed-meanwhile"]})
+    assert one_gone.status_code == 200, one_gone.text
+    assert one_gone.json()["totals"]["received"] == 4
+    assert one_gone.json()["by_division"]["life"]["received"] == 0
+    # None of the chosen places is left: zero, never every place.
+    all_gone = client.get("/api/v1/attendance/summary", params={
+        "from_time": since, "device_id": ["removed-1", "removed-2"]})
+    assert all_gone.status_code == 200, all_gone.text
+    assert all_gone.json()["totals"]["received"] == 0
+    assert all_gone.json()["by_division"]["health"]["received"] == 0
+    # The list answers the same for those choices.
+    rows = client.get("/api/v1/attendance", params={
+        "from_time": since, "device_id": ["removed-1", "removed-2"]}).json()["rows"]
+    assert rows == []
+    # One unknown place on its own is still "not found", as in the list.
+    assert client.get("/api/v1/attendance/summary", params={
+        "from_time": since, "device_id": "removed-1"}).status_code == 404
+
+
 def test_yesterday_uses_an_exclusive_upper_bound(db, seeded):
     client = _client(db)
     body = client.get("/api/v1/attendance/summary", params={

@@ -51,12 +51,12 @@ describe('request words (Appendix E)', () => {
 })
 
 describe('attendance words (Appendices D and H)', () => {
-  it('counts only ACKED and ACKED_CHECK as sent', () => {
+  it('counts as sent only what Oracle confirmed, also while the daily check asks again', () => {
     expect(isSentToHr('ACKED')).toBe(true)
     expect(isSentToHr('ACKED_FIRMWARE')).toBe(false)
     expect(deliveryGroup('BLOCKED_IDENTITY')).toBe('not_matched')
     expect(deliveryGroup('WHATEVER')).toBe('problem')
-    expect(deliveryCodes('sent')).toEqual(['ACKED', 'ACKED_CHECK'])
+    expect(deliveryCodes('sent')).toEqual(['ACKED', 'ACKED_CHECK', 'MEMBERSHIP_REVERIFYING', 'MEMBERSHIP_REVERIFY_RETRY'])
     expect(checkinType(0)).toBe('Check-in')
     expect(checkinType(5)).toBe('Other (5)')
   })

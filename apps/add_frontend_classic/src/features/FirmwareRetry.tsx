@@ -48,7 +48,7 @@ export function RollbackEvidence({ diagnosis }: { diagnosis: FirmwareRollbackDia
       <p>
         {interrupted
           ? 'The ESP left the new image before confirming it and sent no failure report. ADD cannot tell a crash from a power or reset event; the facts below are evidence, not a cause.'
-          : `Not classified as an interrupted boot (${(diagnosis.unclassified_reasons || []).join(', ').toLowerCase().replaceAll('_', ' ') || 'no reason recorded'}).`}
+          : `The device went back to its previous version. The line “Failure” above says what is known. For IT: ${(diagnosis.unclassified_reasons || []).join(', ').toLowerCase().replaceAll('_', ' ') || 'no reason recorded'}.`}
       </p>
       {target && (
         <dl>
@@ -211,8 +211,9 @@ export function RetryTargetDialog({
           pending ? ` and also offers its ${pending} other pending deployment${pending === 1 ? '' : 's'}` : ''
         }.`,
       )
-      await onChanged()
+      // Close first: a slow refresh behind it must not keep this window locked.
       onClose()
+      await onChanged()
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The retry was refused.')
     } finally {
@@ -224,7 +225,7 @@ export function RetryTargetDialog({
       titleId="firmware-retry-target-title"
       title="Retry same target"
       description={`${deployment.display_name || deployment.connector_id} · ${deployment.previous_version || 'unknown'} → ${deployment.target_version}`}
-      onClose={onClose}
+      onClose={() => { if (!busy) onClose() }}
     >
       <div className="dialog-body">
         <div className="info-copy pattern-waiting">
@@ -277,7 +278,7 @@ export function RetryTargetDialog({
           </div>
         )}
         <div className="dialog-actions">
-          <button className="button secondary" onClick={onClose}>
+          <button className="button secondary" disabled={busy} onClick={onClose}>
             Keep paused
           </button>
           <button className="button primary" disabled={!valid} onClick={() => void retry()}>

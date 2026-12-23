@@ -146,7 +146,7 @@ describe('recovery summary refresh budget', () => {
       await waitFor(() => expect(summaryCalls).toBe(1))
       expect(screen.queryByText(/Figures as of/)).toBeNull()
       await releaseAll()
-      const expected = new Date('2026-11-04T09:15:42Z').toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      const expected = new Date('2026-11-04T09:15:42Z').toLocaleTimeString('en-PK', { timeZone: 'Asia/Karachi', hour: 'numeric', minute: '2-digit', second: '2-digit' })
       await waitFor(() => expect(screen.getByText(`Figures as of ${expected}`, { exact: false })).toBeTruthy())
     } finally {
       delete summary.metrics_computed_at
@@ -174,27 +174,30 @@ describe('recovery times are Pakistan time', () => {
     env.TZ = savedZone
   })
 
-  it('sends From and To as Pakistan time even when the browser runs in another time zone', async () => {
+  it('sends a corrected time as Pakistan time even when the browser runs in another time zone', async () => {
     // A browser in UTC used to send 09:00 as 09:00Z, five hours late.
     env.TZ = 'UTC'
-    const previews: Array<{ filters: { from_at?: string; to_at?: string } }> = []
+    const previews: Array<{ corrections: Array<{ source_ref: string; corrected_device_time?: string }> }> = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), 'https://add.test').pathname
       if (path === '/api/v2/attendance-recovery/summary') return respond(summary)
-      if (path === '/api/v2/attendance-recovery/preview') {
+      if (path === '/api/v2/source-corrections/preview') {
         previews.push(JSON.parse(String(init?.body)))
         return respond({ detail: 'Preview checked in test.' }, 422)
       }
-      if (path === '/api/v1/source-exceptions') return respond({ rows: [], totals: { open: 0 }, filtered_total: 0, next_cursor: null })
+      if (path === '/api/v1/source-exceptions') return respond({
+        rows: [{ id: 7, display_name: 'ZONE-TEST-01', terminal_serial: 'TESTSERIAL1', ordinal: 12, error_code: 'INVALID_TIME', observed_uid: '3', raw_record_digest: 'c'.repeat(64) }],
+        totals: { open: 1 }, filtered_total: 1, next_cursor: null,
+      })
       return respond({ rows: [] })
     }))
     render(<AttendanceRecovery revision={0} toast={toast} />)
-    fireEvent.change(screen.getByLabelText('From (Pakistan time)'), { target: { value: '2026-12-01T09:00' } })
-    fireEvent.change(screen.getByLabelText('To (Pakistan time)'), { target: { value: '2026-12-01T17:30' } })
-    fireEvent.change(screen.getByLabelText('Audit reason'), { target: { value: 'Check the morning deliveries' } })
-    fireEvent.click(screen.getByRole('button', { name: /Preview filtered rows/ }))
+    fireEvent.click(await screen.findByRole('checkbox', { name: /ZONE-TEST-01/ }))
+    fireEvent.change(screen.getByLabelText('Corrected time for ordinal 12 (Pakistan time)'), { target: { value: '2026-12-01T09:00' } })
+    fireEvent.click(screen.getByRole('button', { name: /Preview timestamp corrections/ }))
     await waitFor(() => expect(previews).toHaveLength(1))
-    expect(previews[0].filters.from_at).toBe('2026-12-01T04:00:00.000Z')
-    expect(previews[0].filters.to_at).toBe('2026-12-01T12:30:00.000Z')
+    expect(previews[0].corrections).toEqual([
+      { source_kind: 'ZKT_MANIFEST', source_ref: '7', corrected_device_time: '2026-12-01T04:00:00.000Z' },
+    ])
   })
 })

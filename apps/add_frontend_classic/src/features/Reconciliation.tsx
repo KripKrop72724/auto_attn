@@ -17,12 +17,15 @@ import {
   PageHeader,
   StatusBadge,
   dateTime,
+  elapsedSince,
   idempotency,
+  leaseEndText,
   relativeTime,
   statusPattern,
   useToast,
 } from '../App'
 import { Icon } from '../Icon'
+import { normalizedStatus } from '../status'
 import { AnchoredLayer } from '../AnchoredLayer'
 import { AttendanceRecovery } from './AttendanceRecovery'
 import type {
@@ -48,6 +51,8 @@ import type {
   SourceExceptionTotals,
 } from '../types'
 import { withBase } from '../classic'
+import { useThrottledRunner } from '../lib/throttle'
+import { plural } from '../status'
 
 type Toast = ReturnType<typeof useToast>
 type ExceptionFilters = {
@@ -124,20 +129,25 @@ const newestCondition = (row: SourceException) =>
   row.source_condition === 'TERMINAL_NEWEST_RECORD_UNSETTLED' ||
   row.source_condition === 'TERMINAL_NEWEST_RECORD_UNCONFIRMED'
 
-const reconciliationEtaLabel = (job: ReconciliationJob) => {
-  if (job.eta.high_seconds != null)
-    return `${Math.ceil(job.eta.high_seconds / 60)} min`
-  if (job.eta.unavailable_reason === 'COMPLETED') return 'Complete'
-  if (
-    ['CANCELLED', 'FAILED', 'INVALIDATED'].includes(
-      job.eta.unavailable_reason || '',
-    )
-  )
-    return 'Stopped'
+const timeLeftText = (job: ReconciliationJob) => {
+  if (job.status === 'QUEUED') return job.started_at ? 'Waiting for its turn' : 'Not started yet'
+  if (['PAUSED', 'PAUSE_REQUESTED'].includes(job.status)) return 'Paused'
+  if (job.status === 'NEEDS_ATTENTION') return 'Review needed'
+  if (job.status === 'COMPLETED') return 'Finished'
+  if (terminalJobStates.has(job.status)) return 'Stopped'
+  if (job.status === 'CANCEL_REQUESTED') return 'Stopping'
+  if (job.operator_state === 'WAITING_FOR_DEVICE') return 'Waiting for the device'
+  // A recent tail has no end: it follows new punches until somebody cancels it.
+  if (job.scope === 'RECENT_TAIL') return 'Runs until cancelled'
+  if (job.eta.high_seconds != null) {
+    const minutes = Math.ceil(job.eta.high_seconds / 60)
+    if (minutes < 90) return `About ${minutes} min left`
+    const hours = Math.round(minutes / 60)
+    return hours < 48 ? `About ${hours} h left` : `About ${Math.round(hours / 24)} days left`
+  }
   if (job.eta.unavailable_reason?.includes('REVIEW')) return 'Review needed'
-  if (job.eta.unavailable_reason?.includes('ORACLE')) return 'Oracle verifying'
-  if (job.eta.unavailable_reason === 'WAITING_FOR_DEVICE') return 'Device wait'
-  return 'Measuring'
+  if (job.eta.unavailable_reason?.includes('ORACLE')) return 'Checking Oracle'
+  return 'Time left not known yet'
 }
 
 // Realtime revisions arrive on every chunk and punch. Refetch at most once per
@@ -183,6 +193,23 @@ const mergeJobWindow = (
       : current.slice(boundary + 1).filter((row) => !freshIds.has(row.job_id))
   return { rows: [...fresh, ...tail], keptTail: tail.length > 0 }
 }
+
+// The server renews updated_at at every check, also when nothing moved.
+const lastProgressAt = (job: ReconciliationJob) =>
+  (['RUNNING', 'NEEDS_ATTENTION'].includes(job.status) &&
+    (job.checkpoint?.last_progress_at || job.started_at)) ||
+  job.updated_at
+// Waits for its turn, its device or Oracle: silence is normal, and the state word already says so.
+const isWaiting = (job: ReconciliationJob) =>
+  job.status === 'QUEUED' || Boolean(job.operator_state?.startsWith('WAITING_'))
+const STALLED_AFTER_MS = 30 * 60_000
+const isStalled = (job: ReconciliationJob) =>
+  job.status === 'RUNNING' &&
+  !isWaiting(job) &&
+  job.operator_state !== 'FOLLOWING_TERMINAL_TAIL' &&
+  Date.now() - Date.parse(lastProgressAt(job)) > STALLED_AFTER_MS
+
+const OPEN_JOB_NOTE = 'This machine already has an open job. See it in the list below.'
 
 const bulkOutcomeCopy: Record<ReconciliationBulkResult['outcome'], string> = {
   CREATED: 'Started',
@@ -278,7 +305,7 @@ function BulkReconcilePanel({
             disabled={!shownIds.length}
             onChange={(event) => toggle(shownIds, event.target.checked)}
           />
-          <span>Select all ({shownIds.length.toLocaleString()})</span>
+          <span>Select all{devices.length > 0 ? ` (${shownIds.length.toLocaleString()})` : ''}</span>
         </label>
         <label className="search-field">
           <span className="sr-only">Filter terminals for bulk reconcile</span>
@@ -348,7 +375,8 @@ function BulkReconcilePanel({
             </fieldset>
           )
         })}
-        {!zones.length && (
+        {!devices.length && <div className="empty-state compact is-loading"><Icon name="refresh" /><p>Loading terminals…</p></div>}
+        {devices.length > 0 && !zones.length && (
           <div className="empty-state compact">
             <Icon name="search" />
             <p>No terminals match this filter.</p>
@@ -389,20 +417,21 @@ function WorkspaceTabs({
   onChange,
 }: {
   section: ReconciliationSection
-  activeJobs: number
-  sourceExceptions: number
-  recoveryCount: number
+  activeJobs: number | null
+  sourceExceptions: number | null
+  recoveryCount: number | null
   onChange: (section: ReconciliationSection) => void
 }) {
   const refs = useRef<Array<HTMLButtonElement | null>>([])
   const tabs: Array<{
     id: ReconciliationSection
     label: string
-    count: number
+    count: number | null
+    hint: string
   }> = [
-    { id: 'jobs', label: 'Jobs', count: activeJobs },
-    { id: 'exceptions', label: 'Source exceptions', count: sourceExceptions },
-    { id: 'recovery', label: 'Recovery', count: recoveryCount },
+    { id: 'jobs', label: 'Jobs', count: activeJobs, hint: 'Open jobs: running, waiting, paused or needing attention' },
+    { id: 'exceptions', label: 'Source exceptions', count: sourceExceptions, hint: 'Source exceptions still waiting for review' },
+    { id: 'recovery', label: 'Recovery', count: recoveryCount, hint: 'Saved punches not confirmed in Oracle yet' },
   ]
   const move = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next = index
@@ -435,11 +464,12 @@ function WorkspaceTabs({
           aria-selected={section === tab.id}
           tabIndex={section === tab.id ? 0 : -1}
           className={section === tab.id ? 'active' : ''}
+          title={tab.hint}
           onKeyDown={(event) => move(event, index)}
           onClick={() => onChange(tab.id)}
         >
           {tab.label}
-          <strong>{tab.count.toLocaleString()}</strong>
+          <strong>{tab.count?.toLocaleString() ?? '—'}</strong>
         </button>
       ))}
     </div>
@@ -592,7 +622,8 @@ function TerminalPicker({
                 <Icon name={device.connector_id === selectedId ? 'check' : 'chevron'} />
               </button>
             ))}
-            {!shown.length && (
+            {!devices.length && <div className="empty-state compact is-loading"><Icon name="refresh" /><p>Loading terminals…</p></div>}
+            {devices.length > 0 && !shown.length && (
               <div className="empty-state compact">
                 <Icon name="search" />
                 <p>No authorized terminals match this search.</p>
@@ -626,31 +657,64 @@ function JobDetailDrawer({
   const [error, setError] = useState('')
   const [visibleEventCount, setVisibleEventCount] = useState(25)
   const [expandedEvent, setExpandedEvent] = useState<string | null>(null)
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      setJob(await api<ReconciliationJob>(`/api/v1/reconciliations/${seed.job_id}`))
-      setVisibleEventCount(25)
-      setExpandedEvent(null)
-    } catch (reason) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : 'Reconciliation evidence could not be loaded.',
-      )
-    } finally {
-      setLoading(false)
-    }
-  }, [seed.job_id])
+  const load = useCallback(
+    async (quiet = false) => {
+      if (!quiet) {
+        setLoading(true)
+        setError('')
+      }
+      try {
+        const next = await api<ReconciliationJob>(
+          `/api/v1/reconciliations/${seed.job_id}`,
+        )
+        // Two answers can cross: never replace newer facts by older ones.
+        setJob((current) =>
+          current && Date.parse(current.updated_at) > Date.parse(next.updated_at)
+            ? current
+            : next,
+        )
+        setError('')
+        if (!quiet) {
+          setVisibleEventCount(25)
+          setExpandedEvent(null)
+        }
+      } catch (reason) {
+        // A failed quiet refresh keeps the facts that are already shown.
+        if (!quiet)
+          setError(
+            reason instanceof Error
+              ? reason.message
+              : 'Reconciliation evidence could not be loaded.',
+          )
+      } finally {
+        if (!quiet) setLoading(false)
+      }
+    },
+    [seed.job_id],
+  )
   useEffect(() => {
     void load()
   }, [load])
+  // The list behind this window saw a change of the job: read the job again.
+  const listMark = `${seed.updated_at}|${seed.operator_state}`
+  const seenMarkRef = useRef(listMark)
+  useEffect(() => {
+    if (seenMarkRef.current === listMark) return
+    seenMarkRef.current = listMark
+    void load(true)
+  }, [listMark, load])
   const orderedEvents = useMemo(
     () => (job?.events || []).slice().reverse(),
     [job?.events],
   )
   const shownEvents = orderedEvents.slice(0, visibleEventCount)
+  // A recent tail never gets a certificate, and a job that ended gets no new one.
+  const noCertificate =
+    job?.scope === 'RECENT_TAIL'
+      ? 'Not for a recent tail'
+      : job && terminalJobStates.has(job.status)
+        ? 'Not certified'
+        : 'Pending'
   return (
     <Dialog
       titleId="reconciliation-job-detail-title"
@@ -746,7 +810,7 @@ function JobDetailDrawer({
                 <dd>
                   {job.capture_certified_at
                     ? dateTime(job.capture_certified_at)
-                    : 'Pending'}
+                    : noCertificate}
                 </dd>
               </div>
               <div>
@@ -754,7 +818,7 @@ function JobDetailDrawer({
                 <dd>
                   {job.oracle_certified_at
                     ? dateTime(job.oracle_certified_at)
-                    : 'Pending'}
+                    : noCertificate}
                 </dd>
               </div>
             </dl>
@@ -829,7 +893,7 @@ function JobDetailDrawer({
                 <summary>Capture certificate</summary>
                 <pre>
                   {JSON.stringify(
-                    job.capture_certificate || { state: 'Pending' },
+                    job.capture_certificate || { state: noCertificate },
                     null,
                     2,
                   )}
@@ -839,7 +903,7 @@ function JobDetailDrawer({
                 <summary>Oracle assurance certificate</summary>
                 <pre>
                   {JSON.stringify(
-                    job.oracle_certificate || { state: 'Pending' },
+                    job.oracle_certificate || { state: noCertificate },
                     null,
                     2,
                   )}
@@ -861,7 +925,8 @@ function JobDetailDrawer({
                 </div>
               </div>
               {shownEvents.map((event, index) => {
-                const eventKey = `${event.created_at}-${index}`
+                // Counted from the oldest entry, so an opened one stays open when a new one arrives.
+                const eventKey = `${event.created_at}-${orderedEvents.length - index}`
                 const detailKeys = Object.keys(event.details || {})
                 const expanded = expandedEvent === eventKey
                 return (
@@ -1229,7 +1294,7 @@ function SourceExceptionDrawer({
   )
 }
 
-function ReconciliationDivergenceDrawer({
+export function ReconciliationDivergenceDrawer({
   divergenceId,
   onClose,
   toast,
@@ -1245,6 +1310,7 @@ function ReconciliationDivergenceDrawer({
   const [revealed, setRevealed] =
     useState<ReconciliationDivergenceReveal | null>(null)
   const [busy, setBusy] = useState(false)
+  const [actionError, setActionError] = useState('')
   const load = useCallback(async () => {
     setLoadError('')
     try {
@@ -1279,6 +1345,7 @@ function ReconciliationDivergenceDrawer({
   }, [revealed])
   const reveal = async () => {
     setBusy(true)
+    setActionError('')
     try {
       setRevealed(
         await api<ReconciliationDivergenceReveal>(
@@ -1299,12 +1366,13 @@ function ReconciliationDivergenceDrawer({
         'Protected source-change evidence revealed with an audit entry.',
       )
     } catch (error) {
-      setPassword('')
-      toast.error(
+      const text =
         error instanceof Error
           ? error.message
-          : 'Could not reveal source-change evidence.',
-      )
+          : 'Could not reveal source-change evidence.'
+      setPassword('')
+      setActionError(text)
+      toast.error(text)
     } finally {
       setBusy(false)
     }
@@ -1454,6 +1522,7 @@ function ReconciliationDivergenceDrawer({
                     onChange={(event) => setPassword(event.target.value)}
                   />
                 </label>
+                {actionError && <p className="field-error" role="alert">{actionError}</p>}
                 <div className="dialog-actions">
                   <button
                     className="button primary"
@@ -1491,16 +1560,22 @@ export function ReconciliationView({
       : 'jobs',
   )
   const [rows, setRows] = useState<ReconciliationJob[]>([])
+  // Jobs with a history change, from the last load without a search on the Jobs tab.
+  const [changeJobs, setChangeJobs] = useState<ReconciliationJob[]>([])
   const [scheduler, setScheduler] =
     useState<ReconciliationScheduler>(emptyScheduler)
   const [jobTotals, setJobTotals] =
     useState<ReconciliationJobTotals>(emptyJobTotals)
   const [jobCursor, setJobCursor] = useState<number | null>(null)
   const [jobFilteredTotal, setJobFilteredTotal] = useState(0)
-  const [enabled, setEnabled] = useState(false)
+  // True until the server says otherwise: the readiness check already refuses
+  // a start while reconciliation is switched off.
+  const [enabled, setEnabled] = useState(true)
   const [jobLoading, setJobLoading] = useState(true)
   const [jobLoadingMore, setJobLoadingMore] = useState(false)
   const [jobError, setJobError] = useState('')
+  // False until the first good answer: figures show a dash, not a made-up 0.
+  const [jobsKnown, setJobsKnown] = useState(false)
   const [jobQuery, setJobQuery] = useState('')
   const [jobStatus, setJobStatus] = useState<ReconciliationStatusGroup>('')
   const [jobZone, setJobZone] = useState('')
@@ -1520,6 +1595,14 @@ export function ReconciliationView({
   )
   // One action at a time: 'start', 'bulk', 'clear', or `${job_id}:${action}`.
   const [busyKey, setBusyKey] = useState<string | null>(null)
+  // The tab whose Refresh button was pressed, until its newest answer is in.
+  const [refreshing, setRefreshing] = useState<ReconciliationSection | null>(null)
+  // Pressed while another read was on its way: the read for the press has not started yet.
+  const refreshWaitingRef = useRef<ReconciliationSection | null>(null)
+  const refreshed = (tab: ReconciliationSection) => {
+    if (refreshWaitingRef.current !== tab)
+      setRefreshing((current) => (current === tab ? null : current))
+  }
   const [bulkOpen, setBulkOpen] = useState(false)
   const [bulkResult, setBulkResult] =
     useState<ReconciliationBulkResponse | null>(null)
@@ -1535,9 +1618,10 @@ export function ReconciliationView({
   const [exceptionLoading, setExceptionLoading] = useState(true)
   const [exceptionLoadingMore, setExceptionLoadingMore] = useState(false)
   const [exceptionError, setExceptionError] = useState('')
+  const [exceptionsKnown, setExceptionsKnown] = useState(false)
   const [exceptionDrawer, setExceptionDrawer] =
     useState<SourceException | null>(null)
-  const [recoveryCount, setRecoveryCount] = useState(0)
+  const [recoveryCount, setRecoveryCount] = useState<number | null>(null)
   const [recoveryRefresh, setRecoveryRefresh] = useState(0)
   const [exceptionDraft, setExceptionDraft] = useState<ExceptionFilters>({
     ...defaultExceptionFilters,
@@ -1710,9 +1794,12 @@ export function ReconciliationView({
         rowsRef.current = nextRows
         jobCursorRef.current = nextCursor
         setRows(nextRows)
+        if (!jobQuery.trim() && !jobZone && !jobStatus)
+          setChangeJobs(nextRows.filter((job) => job.recovery?.divergence))
         setEnabled(response.enabled)
         setScheduler(response.scheduler || emptyScheduler)
         setJobTotals(response.totals || emptyJobTotals)
+        setJobsKnown(true)
         setJobCursor(nextCursor)
         setJobFilteredTotal(response.filtered_total)
       } catch (reason) {
@@ -1727,6 +1814,7 @@ export function ReconciliationView({
         if (settled.current) {
           setJobLoading(false)
           setJobLoadingMore(false)
+          if (!settled.rerun) refreshed('jobs')
         }
         if (settled.rerun) void loadJobsRef.current({ quiet: true, refresh: true })
       }
@@ -1785,6 +1873,7 @@ export function ReconciliationView({
         exceptionWindowRef.current = { rows: nextRows, cursor: nextCursor }
         setExceptionRows(nextRows)
         setExceptionTotals(response.totals)
+        setExceptionsKnown(true)
         setExceptionScope(response.scope || null)
         setExceptionFilteredTotal(
           response.filtered_total ?? response.rows.length,
@@ -1802,6 +1891,7 @@ export function ReconciliationView({
         if (settled.current) {
           setExceptionLoading(false)
           setExceptionLoadingMore(false)
+          if (!settled.rerun) refreshed('exceptions')
         }
         if (settled.rerun) void loadExceptionsRef.current({ quiet: true, refresh: true })
       }
@@ -1812,19 +1902,36 @@ export function ReconciliationView({
   loadExceptionsRef.current = loadExceptions
 
   useEffect(() => {
+    setJobLoading(true)
     const timer = window.setTimeout(() => void loadJobs(), 250)
     return () => window.clearTimeout(timer)
   }, [loadJobs])
   // Revisions refresh in place; the first load above is the mount's only load,
   // so a refresh never races it and replaces rows the operator paged in.
-  const listRevisionRef = useRef(refreshRevision)
+  // One refresh at a time per list: a slow answer is shown, the next punch never cancels it.
+  const jobsRefresh = useThrottledRunner(() => {
+    if (refreshWaitingRef.current === 'jobs') refreshWaitingRef.current = null
+    return loadJobs({ quiet: true, refresh: true })
+  }, REVISION_REFRESH_MS)
+  const exceptionsRefresh = useThrottledRunner(() => {
+    if (refreshWaitingRef.current === 'exceptions') refreshWaitingRef.current = null
+    return loadExceptions({ quiet: true, refresh: true })
+  }, REVISION_REFRESH_MS)
+  const listRefresh =
+    section === 'jobs' ? jobsRefresh : section === 'exceptions' ? exceptionsRefresh : null
+  const listRevisionRef = useRef(revision)
   useEffect(() => {
-    if (listRevisionRef.current === refreshRevision) return
-    listRevisionRef.current = refreshRevision
-    if (section === 'jobs') void loadJobs({ quiet: true, refresh: true })
-    else if (section === 'exceptions')
-      void loadExceptions({ quiet: true, refresh: true })
-  }, [refreshRevision]) // eslint-disable-line react-hooks/exhaustive-deps
+    if (listRevisionRef.current === revision) return
+    listRevisionRef.current = revision
+    listRefresh?.schedule()
+  }, [revision, listRefresh])
+  // A tab that was closed missed the live updates: refresh it in place when it opens.
+  const openedSectionRef = useRef(section)
+  useEffect(() => {
+    if (openedSectionRef.current === section) return
+    openedSectionRef.current = section
+    void listRefresh?.runNow()
+  }, [section, listRefresh])
   useEffect(() => {
     void loadExceptions()
   }, [loadExceptions])
@@ -1854,9 +1961,7 @@ export function ReconciliationView({
         .then((result) => {
           if (active) applyRecoverySummary(result)
         })
-        .catch(() => {
-          if (active) setRecoveryCount(0)
-        })
+        .catch(() => undefined) // Keep the last count.
         .finally(() => {
           inFlight = false
         })
@@ -1881,7 +1986,10 @@ export function ReconciliationView({
     if (!id) return
     const controller = new AbortController()
     preflightAbortRef.current = controller
-    if (!quiet) setPreflightLoading(true)
+    if (!quiet) {
+      setPreflightLoading(true)
+      setPreflightError('')
+    }
     const [detail, check] = await Promise.allSettled([
       api<Device>(`/api/v1/devices/${id}`, { signal: controller.signal }),
       api<ReconciliationPreflight>(
@@ -1895,28 +2003,35 @@ export function ReconciliationView({
     if (check.status === 'fulfilled') {
       setPreflight(check.value)
       setPreflightError('')
-    } else if (!quiet)
+    } else
       setPreflightError(
         check.reason instanceof Error
           ? check.reason.message
-          : 'Preflight could not be loaded.',
+          : 'Readiness could not be loaded.',
       )
     setPreflightLoading(false)
   }, [])
   // Only a new terminal clears the readiness panel; revisions refresh it in place.
   useEffect(() => {
     setDeviceDetail(null)
+    setHistoryScope('ALL_RECORDS')
     setPreflight(null)
     setPreflightError('')
     setPreflightLoading(false)
     void loadPreflight(selectedId, false)
   }, [selectedId, loadPreflight])
-  const preflightRevisionRef = useRef(refreshRevision)
+  // One check at a time: a live update never cuts a check that is still running.
+  const preflightRefresh = useThrottledRunner(
+    () => (selectedId && !preflightLoading ? loadPreflight(selectedId, true) : undefined),
+    REVISION_REFRESH_MS,
+  )
+  const preflightRevisionRef = useRef(revision)
   useEffect(() => {
-    if (preflightRevisionRef.current === refreshRevision) return
-    preflightRevisionRef.current = refreshRevision
-    if (selectedId) void loadPreflight(selectedId, true)
-  }, [refreshRevision]) // eslint-disable-line react-hooks/exhaustive-deps
+    // While the first check runs the update waits; it is read right after it.
+    if (preflightRevisionRef.current === revision || preflightLoading) return
+    preflightRevisionRef.current = revision
+    preflightRefresh.schedule()
+  }, [revision, preflightLoading, preflightRefresh])
 
   const failure = (error: unknown, fallback: string) =>
     toast.error(error instanceof Error ? error.message : fallback)
@@ -2069,6 +2184,7 @@ export function ReconciliationView({
       )
       rowsRef.current = []
       setRows([])
+      setChangeJobs([])
       setJobCursor(null)
       const running = Object.values(result.kept_running || {}).reduce((total, count) => total + count, 0)
       const message = `Reconcile history cleared: ${result.cancelled} cancelled, ${result.deleted} deleted, ${result.archived} archived as evidence.${running ? ` ${running} kept running (Hikvision live tail capture or an open attendance repair); cancel them individually if needed.` : ''}${result.busy ? ` ${result.busy} were busy with live device traffic; press Clear reconcile history again to finish them.` : ''}`
@@ -2083,6 +2199,13 @@ export function ReconciliationView({
   }
 
   const isHikvision = selected?.firmware_family === 'hikvision'
+  // The state decides, as in the device window: a line that drops for some seconds is not offline yet.
+  // A box in any other state (never set up, set aside) is offline while it is not connected.
+  const selectedState = normalizedStatus(selected?.state).toUpperCase()
+  const espOffline =
+    selectedState === 'OFFLINE' ||
+    (!selected?.connected &&
+      !['ONLINE', 'ONLINE_WITH_WARNINGS', 'DEGRADED', 'FLAPPING'].includes(selectedState))
   const activeUsersOnly = isHikvision && historyScope === 'ACTIVE_USERS'
   const recentTail = isHikvision && historyScope === 'RECENT_TAIL'
   const canStart = Boolean(
@@ -2092,13 +2215,30 @@ export function ReconciliationView({
       (!activeUsersOnly || preflight?.active_user_history?.eligible !== false) &&
       (!recentTail || preflight?.recent_tail?.eligible === true),
   )
+  // The chosen history has its own readiness: the sign must not promise more than the button.
+  const scopeRefused = Boolean(
+    preflight?.eligible &&
+      ((activeUsersOnly && preflight.active_user_history?.eligible === false) ||
+        (recentTail && preflight.recent_tail?.eligible !== true)),
+  )
+  // Recent tail has its own readiness: it may start while a full history must wait.
+  const startsNow = Boolean(
+    preflight?.eligible &&
+      (recentTail ? preflight.recent_tail?.ready_now : preflight.ready_now),
+  )
+  // A job that is already open is not a fault: it is what the operator just started.
+  const alreadyOpen =
+    preflight?.hard_blockers.length === 1 &&
+    preflight.hard_blockers[0].code === 'RECONCILIATION_ACTIVE'
   const startBlockedReason = !selected
     ? 'Select a terminal first.'
     : !enabled
       ? 'Reconciliation is not enabled on this server.'
       : !preflight
-        ? 'Checking readiness…'
-        : preflight.hard_blockers[0]?.message ||
+        ? preflightError
+          ? 'Readiness could not be checked. Press Retry.'
+          : 'Checking readiness…'
+        : (alreadyOpen ? OPEN_JOB_NOTE : preflight.hard_blockers[0]?.message) ||
           (activeUsersOnly && preflight.active_user_history?.eligible === false
             ? preflight.active_user_history.reason || 'Active-user history is not available.'
             : recentTail && preflight.recent_tail?.eligible !== true
@@ -2115,6 +2255,12 @@ export function ReconciliationView({
     Number(Boolean(jobStatus))
   const activeExceptionFilters =
     Object.values(exceptionFilters).filter(Boolean).length
+  // After a failed search the rows of the old one stay: their number is not the new result,
+  // and older rows of the new search must not be added below them.
+  const jobsOfOtherFilter =
+    jobGate.loadedKey !== JSON.stringify([jobQuery.trim(), jobZone, jobStatus])
+  const exceptionsOfOtherFilter =
+    exceptionGate.loadedKey !== JSON.stringify(exceptionFilters)
   const scopedAssurance =
     exceptionScope?.source_exception_assurance || null
   const scanQueue = rows
@@ -2126,25 +2272,35 @@ export function ReconciliationView({
   const queuePositions = new Map(
     scanQueue.map((job, index) => [job.job_id, index + 1]),
   )
+  const shownChanges = changeJobs.filter(
+    (job) =>
+      !exceptionFilters.device_id ||
+      job.connector?.connector_id === exceptionFilters.device_id,
+  )
 
   return (
     <div className="reconciliation-workspace">
       <PageHeader
         title="Reconciliation"
-        description="Recover complete terminal history, prove Oracle delivery, and review source exceptions. Every checkpoint stays immutable."
+        description={`Recover complete terminal history, prove Oracle delivery, and review source exceptions. Every checkpoint stays immutable.${section === 'jobs' ? ' Clear reconcile history also stops jobs that are still open.' : ''}`}
         action={
           <div className="page-actions">
             <button
               className="button secondary"
-              onClick={() =>
-                void (section === 'jobs'
-                  ? refreshJobsAndReadiness()
-                  : section === 'exceptions'
-                    ? loadExceptions({ quiet: true, refresh: true })
-                    : setRecoveryRefresh((current) => current + 1))
-              }
+              aria-busy={refreshing === section}
+              onClick={() => {
+                if (refreshing === section) return
+                setRefreshing(section)
+                if (!listRefresh) {
+                  setRecoveryRefresh((current) => current + 1)
+                  return
+                }
+                refreshWaitingRef.current = section
+                void listRefresh.runNow()
+                if (section === 'jobs' && selectedId) void loadPreflight(selectedId, true)
+              }}
             >
-              <Icon name="refresh" /> Refresh
+              <Icon name="refresh" /> {refreshing === section ? 'Refreshing…' : 'Refresh'}
             </button>
             {section === 'jobs' && (
               <>
@@ -2173,10 +2329,10 @@ export function ReconciliationView({
       />
       <WorkspaceTabs
         section={section}
-        activeJobs={activeJobCount}
+        activeJobs={jobsKnown ? activeJobCount : null}
         // Only exceptions still waiting for review; reviewed ones stay listed
         // but no longer count as work to do.
-        sourceExceptions={exceptionTotals.open}
+        sourceExceptions={exceptionsKnown ? exceptionTotals.open : null}
         recoveryCount={recoveryCount}
         onChange={setWorkspaceSection}
       />
@@ -2190,6 +2346,7 @@ export function ReconciliationView({
             revision={refreshRevision}
             refreshToken={recoveryRefresh}
             onSummary={applyRecoverySummary}
+            onRefreshed={() => refreshed('recovery')}
             toast={toast}
           />
         </div>
@@ -2202,29 +2359,29 @@ export function ReconciliationView({
           <section className="metric-grid reconciliation-metrics">
             <Metric
               label="Active terminal scans"
-              value={scheduler.active_scan_jobs}
+              value={jobsKnown ? scheduler.active_scan_jobs : '—'}
               detail="Capture slots currently working"
               icon="refresh"
               tone={scheduler.active_scan_jobs ? 'positive' : 'neutral'}
             />
             <Metric
               label="Queued and waiting"
-              value={scheduler.waiting_scan_jobs}
+              value={jobsKnown ? scheduler.waiting_scan_jobs : '—'}
               detail="Safe-window and capacity waits"
               icon="clock"
               tone={scheduler.waiting_scan_jobs ? 'warning' : 'neutral'}
             />
             <Metric
               label="Available scan slots"
-              value={`${scheduler.available_scan_slots}/${scheduler.device_concurrency}`}
+              value={jobsKnown ? `${scheduler.available_scan_slots}/${scheduler.device_concurrency}` : '—'}
               detail="Isolated one-job-per-terminal capacity"
               icon="server"
-              tone="positive"
+              tone={jobsKnown ? 'positive' : 'neutral'}
             />
             <Metric
               label="Oracle history backlog"
-              value={(scheduler.history_backlog ?? 0).toLocaleString()}
-              detail={`Safe limit ${(scheduler.history_backlog_limit ?? 0).toLocaleString()}`}
+              value={jobsKnown ? (scheduler.history_backlog ?? 0).toLocaleString() : '—'}
+              detail={`Safe limit ${jobsKnown ? (scheduler.history_backlog_limit ?? 0).toLocaleString() : '—'}`}
               icon="shield"
               tone={
                 (scheduler.history_backlog ?? 0) >=
@@ -2266,13 +2423,19 @@ export function ReconciliationView({
                 <div className="reconciliation-start-actions">
                   <StatusBadge
                     state={
-                      preflightLoading && !preflight
-                        ? 'CHECKING'
-                        : preflight?.ready_now
-                          ? 'READY'
-                          : preflight?.eligible
-                            ? 'WAITING FOR SAFE WINDOW'
-                            : 'BLOCKED'
+                      !preflight
+                        ? preflightError
+                          ? 'NOT CHECKED'
+                          : 'CHECKING'
+                        : scopeRefused
+                          ? 'NOT AVAILABLE'
+                          : startsNow
+                            ? 'READY'
+                            : preflight.eligible
+                              ? 'WAITING FOR SAFE WINDOW'
+                              : alreadyOpen
+                                ? 'ALREADY STARTED'
+                                : 'BLOCKED'
                     }
                   />
                   {isHikvision && (
@@ -2299,7 +2462,7 @@ export function ReconciliationView({
                     disabled={!canStart || busyKey === 'start'}
                     title={
                       startBlockedReason ||
-                      (preflight?.ready_now
+                      (startsNow
                         ? 'Starts now.'
                         : 'Queues now and starts when the terminal is safe to read.')
                     }
@@ -2333,32 +2496,33 @@ export function ReconciliationView({
                   <i />
                 </div>
               )}
-              {preflightError && (
+              {preflightError && !preflight && (
                 <div className="inline-retry pattern-blocked" role="alert">
                   <Icon name="alert" />
                   <div>
-                    <strong>Preflight is unavailable</strong>
+                    <strong>Readiness could not be checked</strong>
                     <p>{preflightError}</p>
                   </div>
+                  <button className="button secondary" onClick={() => void loadPreflight(selectedId, false)}>Retry</button>
                 </div>
               )}
               {preflight && (
                 <div className="reconciliation-checklist">
                   <article>
-                    <Icon name={selected.connected ? 'check' : 'alert'} />
+                    <Icon name={espOffline ? 'alert' : 'check'} />
                     <span>
                       <strong>ESP connection</strong>
                       <small>
-                        {selected.connected
-                          ? 'Online and authenticated'
-                          : 'Offline; job will wait safely'}
+                        {espOffline
+                          ? 'Offline; job will wait safely'
+                          : 'Online and authenticated'}
                       </small>
                     </span>
                   </article>
                   <article>
                     <Icon
                       name={
-                        preflight.terminal?.connection_state === 'ONLINE'
+                        !espOffline && ['ONLINE', 'STABLE'].includes(preflight.terminal?.connection_state || '')
                           ? 'check'
                           : 'clock'
                       }
@@ -2366,8 +2530,9 @@ export function ReconciliationView({
                     <span>
                       <strong>{selected.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'ZKT terminal'}</strong>
                       <small>
-                        {preflight.terminal?.connection_state ||
-                          'No terminal evidence'}{' '}
+                        {espOffline
+                          ? 'Not known while the ESP is offline'
+                          : preflight.terminal?.connection_state || 'No terminal evidence'}{' '}
                         · {preflight.terminal?.serial || 'serial pending'}
                       </small>
                     </span>
@@ -2423,7 +2588,7 @@ export function ReconciliationView({
                       <strong>Enrollment lease</strong>
                       <small>
                         {deviceDetail?.active_lease
-                          ? `${humanize(deviceDetail.active_lease.state)} · ${relativeTime(deviceDetail.active_lease.expires_at)}`
+                          ? `${humanize(deviceDetail.active_lease.state)} · ${leaseEndText(deviceDetail.active_lease.expires_at, deviceDetail.active_lease.state)}`
                           : 'No active lease'}
                       </small>
                     </span>
@@ -2464,11 +2629,18 @@ export function ReconciliationView({
                   </article>
                 </div>
               )}
-              {preflight &&
+              {preflight && !startsNow &&
                 (preflight.hard_blockers.length > 0 ||
                   preflight.waitable_blockers.length > 0) && (
                   <div className="reconciliation-blockers">
-                    {preflight.hard_blockers.length > 0 && (
+                    {alreadyOpen ? (
+                      <section className="pattern-notice">
+                        <h3>
+                          <Icon name="info" /> Already started
+                        </h3>
+                        <p>{OPEN_JOB_NOTE}</p>
+                      </section>
+                    ) : preflight.hard_blockers.length > 0 && (
                       <section className="pattern-blocked">
                         <h3>
                           <Icon name="alert" /> Hard blockers
@@ -2508,7 +2680,13 @@ export function ReconciliationView({
                 </p>
               </div>
               <span className="badge">
-                {jobFilteredTotal.toLocaleString()} matching
+                {jobLoading || (jobsOfOtherFilter && !jobError)
+                  ? 'Loading…'
+                  : jobError && (!rows.length || jobsOfOtherFilter)
+                    ? 'Not loaded'
+                    : activeJobFilters > 0
+                      ? `${jobFilteredTotal.toLocaleString()} matching`
+                      : `${plural(jobFilteredTotal, 'job')}, ${activeJobCount.toLocaleString()} open`}
               </span>
             </div>
             <div className="reconciliation-toolbar">
@@ -2593,21 +2771,25 @@ export function ReconciliationView({
             <p className="reconciliation-live-status" aria-live="polite">
               {liveStatus}
             </p>
-            <div className="reconciliation-job-list">
+            <div
+              className={`reconciliation-job-list ${jobLoading && rows.length ? 'is-loading' : ''}`}
+              aria-busy={jobLoading}
+            >
               {rows.map((job) => {
                 const cutoff = job.terminal.cutoff_count || 0
                 const capturePercent = job.scope === 'RECENT_TAIL'
                   ? job.recent_tail?.caught_up ? 100 : 0
                   : job.scope === 'ACTIVE_USERS' && job.active_user_scope?.user_count
                   ? job.capture_certified_at ? 100 : Math.min(99, Math.round(100 * job.active_user_scope.completed_users / job.active_user_scope.user_count))
-                  : cutoff ? Math.min(
-                      100,
-                      Math.round((job.progress.scanned / cutoff) * 100),
-                    )
+                  : cutoff
+                  ? (job.capture_certified_at ? 100 : Math.min(99, Math.floor((job.progress.scanned / cutoff) * 100)))
                   : job.capture_certified_at
                     ? 100
                     : 0
                 const oracleTarget = Math.max(job.progress.oracle_target || 0, job.progress.oracle_confirmed + job.progress.oracle_pending + (job.progress.oracle_review_required || 0) + (job.progress.blocked_identity || 0))
+                // The server never counts Oracle deliveries for a recent tail (no capture certificate): its zeros are not results.
+                const oracleNotCounted =
+                  job.scope === 'RECENT_TAIL' && !oracleTarget && !job.oracle_certified_at
                 const rawPending = job.source_exception_assurance?.raw_interpretation_open ?? 0
                 const oraclePercent = oracleTarget
                   ? Math.min(
@@ -2644,6 +2826,7 @@ export function ReconciliationView({
                   (queuePosition
                     ? `Queue position ${queuePosition}`
                     : humanize(job.wait_reason || job.phase))
+                const stalled = isStalled(job)
                 return (
                   <article
                     key={job.job_id}
@@ -2667,7 +2850,7 @@ export function ReconciliationView({
                       </div>
                       <StatusBadge
                         state={job.operator_state || job.status}
-                        live={job.status === 'RUNNING'}
+                        live={job.status === 'RUNNING' && !stalled}
                       />
                     </header>
                     <div className="reconciliation-job-message">
@@ -2675,10 +2858,10 @@ export function ReconciliationView({
                         {humanize(job.operator_state || job.phase)}
                       </strong>
                       <span>{queueCopy}</span>
-                      <small>
-                        Updated {relativeTime(job.updated_at)} · ETA{' '}
-                        {reconciliationEtaLabel(job)} (
-                        {humanize(job.eta.confidence)})
+                      <small className={stalled ? 'is-stalled' : undefined}>
+                        {stalled
+                          ? `No progress for ${elapsedSince(lastProgressAt(job))}`
+                          : `Updated ${relativeTime(lastProgressAt(job))}${isWaiting(job) && job.started_at ? '' : ` · ${timeLeftText(job)}`}`}
                       </small>
                     </div>
                     <div className="reconciliation-progress-grid">
@@ -2700,8 +2883,7 @@ export function ReconciliationView({
                         <p>
                           {job.progress.scanned.toLocaleString()} scanned ·{' '}
                           {job.progress.add_durable.toLocaleString()} durable ·{' '}
-                          {job.progress.blocked_identity.toLocaleString()}{' '}
-                          identity held ·{' '}
+                          {!oracleNotCounted && `${job.progress.blocked_identity.toLocaleString()} identity held · `}
                           {job.progress.quarantined.toLocaleString()}{' '}
                           quarantined
                           {!!job.progress.raw_preserved && ` · ${job.progress.raw_preserved.toLocaleString()} awaiting interpretation`}
@@ -2710,7 +2892,7 @@ export function ReconciliationView({
                       <section>
                         <div>
                           <strong>Oracle assurance</strong>
-                          <span>{oraclePercent}%</span>
+                          <span>{oracleNotCounted ? 'Not counted' : `${oraclePercent}%`}</span>
                         </div>
                         <div
                           className="reconciliation-progress oracle"
@@ -2719,9 +2901,11 @@ export function ReconciliationView({
                           aria-valuemin={0}
                           aria-valuemax={100}
                           aria-valuenow={oraclePercent}
+                          aria-valuetext={oracleNotCounted ? 'Not counted' : undefined}
                         >
-                          <i style={{ width: `${oraclePercent}%` }} />
+                          {!oracleNotCounted && <i style={{ width: `${oraclePercent}%` }} />}
                         </div>
+                        {oracleNotCounted ? <p>Oracle deliveries are not counted for a recent tail.</p> : (
                         <p>
                           {job.progress.oracle_confirmed.toLocaleString()}{' '}
                           confirmed ·{' '}
@@ -2732,6 +2916,7 @@ export function ReconciliationView({
                           ).toLocaleString()}{' '}
                           review · {(job.progress.blocked_identity || 0).toLocaleString()} waiting for identity evidence
                         </p>
+                        )}
                         <p className="muted">For this reconciliation’s records only. <a href={withBase('/attendance?view=needs-review')}>Check all saved attendance</a> for other held punches.</p>
                       </section>
                     </div>
@@ -2870,7 +3055,7 @@ export function ReconciliationView({
                   </article>
                 )
               })}
-              {!jobLoading && !rows.length && (
+              {jobsKnown && !jobLoading && !jobError && !rows.length && (
                 <div className="empty-state">
                   <Icon name="refresh" />
                   <h3>
@@ -2890,7 +3075,7 @@ export function ReconciliationView({
               <div className="load-more">
                 <button
                   className="button secondary"
-                  disabled={jobLoadingMore}
+                  disabled={jobLoadingMore || jobLoading || jobsOfOtherFilter}
                   onClick={() =>
                     void loadJobs({
                       cursor: jobCursor,
@@ -2901,10 +3086,10 @@ export function ReconciliationView({
                 >
                   {jobLoadingMore ? 'Loading older jobs…' : 'Load older jobs'}
                 </button>
-                <small>
+                {!(jobError && jobsOfOtherFilter) && <small>
                   {rows.length.toLocaleString()} of{' '}
                   {jobFilteredTotal.toLocaleString()} matching jobs loaded
-                </small>
+                </small>}
               </div>
             )}
           </section>
@@ -2923,9 +3108,9 @@ export function ReconciliationView({
           <section className="metric-grid reconciliation-metrics">
             <Metric
               label={scopedAssurance ? 'Certified exceptions' : 'Open exceptions'}
-              value={(
+              value={exceptionsKnown ? (
                 scopedAssurance?.total ?? exceptionTotals.open
-              ).toLocaleString()}
+              ).toLocaleString() : '—'}
               detail={
                 scopedAssurance
                   ? 'Exact immutable job cohort'
@@ -2933,43 +3118,53 @@ export function ReconciliationView({
               }
               icon="alert"
               tone={
-                (scopedAssurance?.open ?? exceptionTotals.open)
-                  ? 'warning'
-                  : 'positive'
+                !exceptionsKnown
+                  ? 'neutral'
+                  : (scopedAssurance?.open ?? exceptionTotals.open)
+                    ? 'warning'
+                    : 'positive'
               }
             />
             <Metric
               label={scopedAssurance ? 'Recorded reviews' : 'Invalid timestamps'}
-              value={(
+              value={exceptionsKnown ? (
                 scopedAssurance?.reviewed ?? exceptionTotals.invalid_time
-              ).toLocaleString()}
+              ).toLocaleString() : '—'}
               detail={
                 scopedAssurance
                   ? 'Review alone cannot resolve missing identity'
-                  : 'Excluded fail-closed'
+                  : 'Open and reviewed · excluded fail-closed'
               }
               icon={scopedAssurance ? 'shield' : 'clock'}
-              tone={scopedAssurance ? 'positive' : 'warning'}
+              tone={
+                !exceptionsKnown
+                  ? 'neutral'
+                  : scopedAssurance
+                    ? 'positive'
+                    : exceptionTotals.open > 0 && exceptionTotals.invalid_time > 0
+                      ? 'warning'
+                      : 'neutral'
+              }
             />
             <Metric
               label={scopedAssurance ? 'Unresolved exceptions' : 'Malformed rows'}
-              value={(
+              value={exceptionsKnown ? (
                 scopedAssurance?.open ?? exceptionTotals.malformed
-              ).toLocaleString()}
+              ).toLocaleString() : '—'}
               detail={
                 scopedAssurance
                   ? 'Required evidence remains outstanding'
-                  : 'Raw evidence preserved'
+                  : 'Open and reviewed · raw evidence preserved'
               }
               icon={scopedAssurance ? 'alert' : 'terminal'}
-              tone={scopedAssurance?.open ? 'warning' : 'positive'}
+              tone={!exceptionsKnown ? 'neutral' : scopedAssurance?.open ? 'warning' : 'positive'}
             />
             <Metric
               label={scopedAssurance ? 'Assurance state' : 'Affected terminals'}
               value={
                 scopedAssurance
                   ? humanize(scopedAssurance.state)
-                  : exceptionTotals.affected_terminals.toLocaleString()
+                  : exceptionsKnown ? exceptionTotals.affected_terminals.toLocaleString() : '—'
               }
               detail={
                 scopedAssurance
@@ -2980,10 +3175,10 @@ export function ReconciliationView({
             />
             <Metric
               label="Missing identity references"
-              value={(scopedAssurance ? scopedAssurance.identity_unresolved : exceptionTotals.identity_unresolved)?.toLocaleString() ?? 'Unknown'}
-              detail="Historical source count; review does not prove an employee"
+              value={!exceptionsKnown ? '—' : (scopedAssurance ? scopedAssurance.identity_unresolved : exceptionTotals.identity_unresolved)?.toLocaleString() ?? 'Unknown'}
+              detail="Open and reviewed; review does not prove an employee"
               icon="shield"
-              tone="warning"
+              tone={((scopedAssurance ? scopedAssurance.identity_unresolved : exceptionTotals.identity_unresolved) ?? 0) > 0 ? 'warning' : 'neutral'}
             />
           </section>
           <section className="panel source-exceptions-panel">
@@ -2998,7 +3193,13 @@ export function ReconciliationView({
                 </p>
               </div>
               <span className="badge">
-                {exceptionFilteredTotal.toLocaleString()} matching
+                {exceptionLoading || (exceptionsOfOtherFilter && !exceptionError)
+                  ? 'Loading…'
+                  : exceptionError && (!exceptionRows.length || exceptionsOfOtherFilter)
+                    ? 'Not loaded'
+                    : activeExceptionFilters > 0
+                      ? `${exceptionFilteredTotal.toLocaleString()} matching`
+                      : `${plural(exceptionFilteredTotal, 'row')}, ${exceptionTotals.open.toLocaleString()} open`}
               </span>
             </div>
             {exceptionScope && scopedAssurance && (
@@ -3038,6 +3239,9 @@ export function ReconciliationView({
               className="reconciliation-exception-filters"
               onSubmit={(event) => {
                 event.preventDefault()
+                const advanced = event.currentTarget.querySelector('details')
+                if (advanced?.contains(document.activeElement)) advanced.querySelector('summary')?.focus()
+                advanced?.removeAttribute('open')
                 setExceptionFilters(exceptionDraft)
                 const params = new URLSearchParams({
                   tab: 'source-exceptions',
@@ -3109,7 +3313,14 @@ export function ReconciliationView({
                   <option value="IDENTITY_UNRESOLVED">Missing identity reference</option>
                 </select>
               </label>
-              <details className="reconciliation-advanced-filters">
+              <details
+                className="reconciliation-advanced-filters"
+                onKeyDown={(event) => {
+                  if (event.key !== 'Escape') return
+                  event.currentTarget.querySelector('summary')?.focus()
+                  event.currentTarget.removeAttribute('open')
+                }}
+              >
                 <summary>
                   <Icon name="grid" /> Advanced{' '}
                   <strong>
@@ -3196,18 +3407,17 @@ export function ReconciliationView({
                   ))}
               </div>
             )}
-            {rows.some((job) => job.recovery?.divergence) && (
+            {shownChanges.length > 0 && (
               <div className="info-copy pattern-waiting">
                 <Icon name="shield" />
                 <div>
                   <h3>Preserved terminal-history changes</h3>
                   <p>
-                    These independent observations remain attached to their
-                    source epochs.
+                    These terminals returned a different record than the one ADD saved
+                    earlier. Both are kept. Open one to see what changed.
                   </p>
-                  {rows
-                    .filter((job) => job.recovery?.divergence)
-                    .map((job) => (
+                  <div className="reconciliation-change-links">
+                    {shownChanges.map((job) => (
                       <button
                         key={job.job_id}
                         className="button text-button"
@@ -3221,6 +3431,7 @@ export function ReconciliationView({
                         {job.recovery?.divergence?.ordinal.toLocaleString()}
                       </button>
                     ))}
+                  </div>
                 </div>
               </div>
             )}
@@ -3252,7 +3463,8 @@ export function ReconciliationView({
               </div>
             )}
             <div
-              className="reconciliation-exception-list"
+              className={`reconciliation-exception-list ${exceptionLoading && exceptionRows.length ? 'is-loading' : ''}`}
+              aria-busy={exceptionLoading}
               role="list"
               aria-label="Terminal source exceptions"
             >
@@ -3328,7 +3540,7 @@ export function ReconciliationView({
                   </button>
                 </article>
               ))}
-              {!exceptionLoading && !exceptionRows.length && (
+              {exceptionsKnown && !exceptionLoading && !exceptionError && !exceptionRows.length && (
                 <div className="empty-state">
                   <Icon name="shield" />
                   <h3>
@@ -3336,10 +3548,7 @@ export function ReconciliationView({
                       ? 'No source exceptions match these filters.'
                       : 'No source exceptions have been recorded.'}
                   </h3>
-                  <p>
-                    Valid terminal rows remain in the immutable attendance
-                    ledger.
-                  </p>
+                  <p>{activeExceptionFilters ? 'Press Clear all to see all records again.' : 'Valid terminal rows remain in the immutable attendance ledger.'}</p>
                 </div>
               )}
             </div>
@@ -3347,7 +3556,7 @@ export function ReconciliationView({
               <div className="load-more">
                 <button
                   className="button secondary"
-                  disabled={exceptionLoadingMore}
+                  disabled={exceptionLoadingMore || exceptionLoading || exceptionsOfOtherFilter}
                   onClick={() =>
                     void loadExceptions({
                       cursor: exceptionCursor,
@@ -3360,11 +3569,11 @@ export function ReconciliationView({
                     ? 'Loading older exceptions…'
                     : 'Load older exceptions'}
                 </button>
-                <small>
+                {!(exceptionError && exceptionsOfOtherFilter) && <small>
                   {exceptionRows.length.toLocaleString()} of{' '}
                   {exceptionFilteredTotal.toLocaleString()} matching exceptions
                   loaded
-                </small>
+                </small>}
               </div>
             )}
           </section>
@@ -3372,7 +3581,7 @@ export function ReconciliationView({
       )}
       {jobDrawer && (
         <JobDetailDrawer
-          seed={jobDrawer}
+          seed={rows.find((row) => row.job_id === jobDrawer.job_id) ?? jobDrawer}
           onClose={() => setJobDrawer(null)}
           toast={toast}
           returnFocusRef={jobDrawerReturnFocusRef}

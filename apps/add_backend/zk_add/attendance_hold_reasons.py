@@ -98,8 +98,9 @@ SENTENCES: dict[str, str] = {
         "then sends the punch by itself."
     ),
     "UNKNOWN_USER": (
-        "This user ID is not on the machine any more, or two users have it. Sync the users "
-        "from the machine or add the user again in Users; ADD then sends the punch by itself."
+        "This user ID is not on the machine any more, or two users have it. Add the person "
+        "again on the machine itself with the same user ID, then sync the users; ADD then "
+        "sends the punch by itself."
     ),
     "SOURCE_CHANGED": (
         "The punch or the user's details changed while ADD was getting ready to send it. "
@@ -119,7 +120,8 @@ SENTENCES: dict[str, str] = {
     ),
     "TERMINAL_NEWEST_RECORD_UNCONFIRMED": (
         "This is the newest record on the machine and the machine has not confirmed it yet. "
-        "Nothing to do: ADD sends the punch once a later read of the machine confirms it."
+        "Nothing to do: ADD sends the punch once a later read of the machine confirms it, "
+        "unless an alert asks HR to check it."
     ),
     "PUNCH_TIME_CNIC_DIFFERS": (
         "After ADD decided to send this punch its records changed, so the send was stopped. "

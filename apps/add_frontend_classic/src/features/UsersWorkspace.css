@@ -77,6 +77,11 @@
 .users-directory-toolbar { display: grid; grid-template-columns: minmax(260px, 1.5fr) minmax(180px, .8fr) minmax(170px, .8fr) minmax(150px, .6fr); gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
 .users-directory-toolbar label { margin: 0; }
 .users-directory-toolbar input, .users-directory-toolbar select { min-width: 0; }
+/* The count of typed digits sits on the edge of the box: nothing moves and it never covers the digits. */
+.users-cnic-field { position: relative; }
+.users-cnic-field > small { position: absolute; top: -8px; right: 10px; padding: 0 5px; border-radius: 4px; color: var(--text-secondary); background: var(--surface); line-height: 16px; pointer-events: none; }
+.users-cnic-field > input[aria-invalid="true"] { border-color: var(--critical); }
+.users-cnic-field > input[aria-invalid="true"] + small { color: var(--critical); }
 .active-filter-bar { min-height: 48px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
 .active-filter-bar > span { margin-right: 4px; color: var(--text-tertiary); font-size: 12px; }
 .active-filter-bar > button:not(.text-button) { min-height: 28px; display: inline-flex; align-items: center; gap: 6px; padding: 0 8px 0 10px; border: 1px solid var(--accent-border); border-radius: var(--radius-full); color: var(--accent); background: var(--accent-subtle); font-size: 12px; font-weight: 500; }
@@ -88,6 +93,13 @@
 .users-selection-row > label:has(input:disabled) { color: var(--text-tertiary); cursor: not-allowed; }
 .users-selection-row > small { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .users-selection-row > span { margin-left: auto; color: var(--text-tertiary); font-size: 12px; }
+@media (min-width: 1200px) {
+  /* The grey sentence wraps in its own corner and never falls alone onto a second line. */
+  .users-selection-row { flex-wrap: nowrap; }
+  .users-selection-row > label { flex: none; }
+  .users-selection-row > small { min-width: 0; }
+  .users-selection-row > span { flex: 1 1 300px; min-width: 0; text-align: right; line-height: 1.35; }
+}
 
 .user-directory-head, .user-directory-row { display: grid; grid-template-columns: minmax(240px, 1.4fr) minmax(180px, 1fr) minmax(150px, .8fr) minmax(160px, .85fr) 112px; align-items: center; gap: 16px; }
 .user-directory-head { min-height: 40px; padding: 0 20px; border-bottom: 1px solid var(--border); color: var(--text-tertiary); background: var(--surface-subtle); font-size: 12px; font-weight: 500; }
@@ -130,7 +142,8 @@
 .user-action-menu-panel button span, .user-action-menu-panel button strong, .user-action-menu-panel button small { display: block; }
 .user-action-menu-panel button strong { margin-bottom: 1px; font-size: 13px; font-weight: 500; }
 .user-action-menu-panel button small { color: var(--text-tertiary); font-size: 12px; line-height: 1.35; }
-.user-directory-table { max-height: min(70dvh, 850px); overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+/* No overscroll containment: at the end of the list the wheel or finger must go on to scroll the page. */
+.user-directory-table { max-height: min(70dvh, 850px); overflow: auto; scrollbar-gutter: stable; }
 .user-directory-table .user-directory-head { position: sticky; top: 0; z-index: 4; }
 
 .users-loading-list { overflow: hidden; }
@@ -157,6 +170,8 @@
   box-shadow: var(--shadow-xl);
   animation: toast-enter var(--motion-surface) var(--ease-corporate) both;
 }
+/* Room for the dark bar at the end of the page: “Load more terminal users” must not lie under it. */
+.users-workspace:has(.bulk-selection-bar) { padding-bottom: 48px; }
 .bulk-selection-bar > div { display: flex; align-items: center; gap: 10px; }
 .bulk-selection-bar strong, .bulk-selection-bar small { display: block; color: #fff; }
 .bulk-selection-bar small { margin-top: 1px; color: #98a2b3; }
@@ -214,7 +229,12 @@
   .terminal-picker-current { grid-template-columns: 36px minmax(0, 1fr) auto; gap: 12px; padding: 12px 14px; }
   .terminal-picker-current > .status-badge { grid-column: 3; grid-row: 1; }
   .terminal-picker-current > .button { grid-column: 1 / -1; width: 100%; }
+  /* Full names on phones: machine 01, machine 02 and a -DUP backup must not look the same. */
+  .terminal-picker-current > div strong, .terminal-picker-results > button > span:first-child strong, .user-person strong { white-space: normal; overflow-wrap: anywhere; }
+  /* A row is as high as its name: the rows of the full list must not be pressed together. */
+  .terminal-picker-results { grid-auto-rows: max-content; }
   .terminal-picker-popover { border-width: 1px 0 0; border-radius: 16px 16px 0 0; box-shadow: var(--shadow-xl); }
+  .user-action-menu-panel { width: auto; border-radius: 16px 16px 0 0; box-shadow: var(--shadow-xl); }
   .users-section-tabs { top: var(--app-header-height); }
   .user-directory-panel > .panel-header, .users-review-panel > .panel-header { align-items: stretch; }
   .directory-header-actions { width: 100%; }
@@ -239,6 +259,7 @@
   .terminal-confirmation-evidence .status-badge { grid-column: 1 / -1; justify-self: start; }
   .bulk-selection-bar { left: 12px; right: 12px; bottom: calc(var(--app-bottom-nav-height) + env(safe-area-inset-bottom) + 12px); align-items: stretch; flex-direction: column; }
   .bulk-selection-bar > div:last-child .button { flex: 1; }
+  .users-workspace:has(.bulk-selection-bar) { padding-bottom: 132px; }
 }
 @media (max-width: 520px) {
   .user-directory-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
@@ -248,7 +269,6 @@
   .user-directory-row > .user-directory-cell:nth-child(3) { grid-column: 2 / 4; }
   .user-directory-row > .user-directory-cell:nth-child(4) { display: none; }
   .user-edit-action { padding: 0 10px; }
-  .user-action-menu-panel { width: auto; border-radius: 16px 16px 0 0; box-shadow: var(--shadow-xl); }
   .historical-review-facts { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) { .users-loading-list i { animation: none; } }

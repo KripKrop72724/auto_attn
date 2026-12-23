@@ -373,6 +373,10 @@ def test_identity_holds_count_as_held_and_placeholder_rows_are_not_counted(db: S
         "SOME_FUTURE_STATE": 1,
         "WAITING_FOR_SNAPSHOT": 1,
     }
+    # Fleet shows both numbers side by side: they count the same held punches.
+    metrics = ords_delivery_metrics(db)
+    assert metrics["blocked_identity"] == recovery_summary(db)["delivery"]["identity_held"] == 4
+    assert metrics["backlog"] == 5  # one waiting punch and the four held ones
 
 
 def test_deliverable_states_the_sweep_skips_stay_missing_until_rebuild_outbox(db: Session, monkeypatch):

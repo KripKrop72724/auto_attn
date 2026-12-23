@@ -17,6 +17,7 @@ import {
 } from './holdReasons'
 import {
   AUTO_RELEASE_PATH,
+  countedLongAgo,
   elsewhereText,
   etaText,
   formatAgo,
@@ -40,9 +41,9 @@ type Toast = { notice: (message: string) => void; error: (message: string) => vo
 const REASON_MIN = 3
 const REASON_MAX = 500
 
-const errorText = (code: string, at: string) => {
+const errorText = (code: string, at: string, old: string | null) => {
   if (code === 'ADD_BUSY') return `ADD was busy ${at}; it tries again by itself.`
-  if (code === 'COUNT_BUSY') return `ADD was too busy to count the punches ${at}, so the numbers here may be a little old; it counts again by itself.`
+  if (code === 'COUNT_BUSY') return `ADD was too busy to count the punches ${at}, so ${old ?? 'the numbers here may be a little old'}; it counts again by itself.`
   if (code === 'BATCH_FAILED') return `ADD could not release one group of punches ${at}; it went on with the next ones and keeps going.`
   // Any other code is a technical one: say what happened, not its name.
   return `ADD met a technical problem ${at}; it went on with the next punches and keeps going.`
@@ -153,7 +154,7 @@ function HeldPunchesGuide({ status, summary, retrying, retryFailure, onRetry, on
               Review and release all {count.toLocaleString()}
             </button>
           )}
-          {group === 'FIX' && <a className="text-button" href={withBase('/users')}>Open the Users page</a>}
+          {group === 'FIX' && <a className="text-button" href={withBase('/users')} target="_blank" rel="noreferrer">Open the Users page</a>}
         </header>
         <ul className="held-cards">
           {reasons.map((item) => {
@@ -257,6 +258,7 @@ function stateBadge(status: AutoReleaseStatus) {
 }
 
 function stateSentence(status: AutoReleaseStatus) {
+  if (!status.allowed) return 'IT has turned automatic release off for this ADD, so the switch has no effect now.'
   const when = status.changed_at ? ` since ${dateTime(status.changed_at)}` : ''
   const who = status.changed_by ? ` · turned ${status.enabled ? 'on' : 'off'} by ${status.changed_by}` : ''
   if (status.enabled) {
@@ -365,8 +367,9 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
   const remaining = remainingOf(status)
   const elsewhere = elsewhereText(status)
   const countedAgo = secondsSince(backlog.counted_at, status.server_time)
+  const old = countedLongAgo(status)
   const done = progress.confirmed_total
-  const share = remaining === null || done + remaining === 0 ? null : Math.round((done / (done + remaining)) * 100)
+  const share = remaining === null || done + remaining === 0 ? null : Math.floor((done * 100) / (done + remaining))
   const errorAt = status.last_error_at ? formatAgo(secondsSince(status.last_error_at, status.server_time)) : 'recently'
   const openSwitch = (next: boolean, stopping = false) => { setStopDrain(stopping); setTarget(next) }
 
@@ -417,14 +420,14 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
       {status.resting_until && status.active && !status.backpressure && (
         <p className="unknown-auto-release-note" role="status">Every such punch has been checked. ADD reads the older held ones again from {dateTime(status.resting_until)} (when skipped punches may be retried); new punches are still picked up every few seconds.</p>
       )}
-      {status.last_error_code && <p className="unknown-auto-release-note attention-copy" role="status"><Icon name="alert" /> {errorText(status.last_error_code, errorAt)}</p>}
+      {status.last_error_code && <p className="unknown-auto-release-note attention-copy" role="status"><Icon name="alert" /> {errorText(status.last_error_code, errorAt, old && `${progress.old ? 'the numbers below were' : 'the number still to release was'} ${old}`)}</p>}
 
       {share !== null && (
         <div className="unknown-auto-release-bar">
           <div role="progressbar" aria-label="Confirmed in Oracle out of released and remaining punches" aria-valuemin={0} aria-valuemax={100} aria-valuenow={share}>
             <span style={{ width: `${share}%` }} />
           </div>
-          <small>{share}% confirmed in Oracle · {done.toLocaleString()} of {(done + (remaining ?? 0)).toLocaleString()}</small>
+          <small>{share}% confirmed in Oracle · {done.toLocaleString()} of {(done + (remaining ?? 0)).toLocaleString()}{old && ` · ${old}`}<span className="unknown-auto-release-uncounted"> · not counted: people not on the machine or without a CNIC (add it on the Users page)</span></small>
         </div>
       )}
 
@@ -433,6 +436,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
           <dt>Still to release</dt>
           <dd><strong>{remaining === null ? '…' : remaining.toLocaleString()}</strong>
             <small>{backlog.counted_at ? `counted ${formatAgo(countedAgo)}` : 'counting · the first count arrives within a minute'}</small>
+            <small>only people with a CNIC</small>
             {elsewhere && <small>{`+ ${elsewhere} (not counted above)`}</small>}</dd>
         </div>
         <div>
@@ -443,7 +447,7 @@ export function UnknownIdentityAutoRelease({ toast, onChanged, onShowPunches }: 
         <div>
           <dt>Confirmed in Oracle</dt>
           <dd><strong>{progress.confirmed_total.toLocaleString()}</strong>
-            <small>{progress.confirmed_last_hour.toLocaleString()} in the last hour</small></dd>
+            <small>{progress.old ? `last hour not known · ${old}` : `${progress.confirmed_last_hour.toLocaleString()} in the last hour`}</small></dd>
         </div>
         <div>
           <dt>Waiting for a person</dt>

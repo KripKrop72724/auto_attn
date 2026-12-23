@@ -152,6 +152,8 @@ export function countsSummary(job: CnicChangeJob) {
   if (!total) {
     if (job.status === 'AWAITING_DECISION') return 'Not started'
     if (job.status === 'COMPLETED') return 'No past punches'
+    // Paused before the start, or Oracle is not ready: nothing was counted, and nothing is being counted.
+    if (job.status === 'PAUSED' || shownStatus(job) === 'WAITING_ORACLE') return 'Not started'
     // Left as it is, replaced, or on hold: the punches are not being counted.
     return job.status === 'KEPT' || job.status === 'SUPERSEDED' || isOnHold(job) ? '' : 'Counting the punches'
   }
@@ -172,7 +174,10 @@ export function outcomeWords(job: CnicChangeJob) {
   if (job.status === 'COMPLETED_WITH_ATTENTION') {
     return `${formatCount(Math.max(0, total - attention))} corrected, ${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look.`
   }
-  if (job.status === 'KEPT') return 'Past attendance was left as it is. To correct it later, open Past CNICs… from this person’s row in the Directory.'
+  // Past CNICs moves the old punches to the person who has the ID now, so it
+  // is only named for the case that the answer was a slip. The cards of the
+  // changes it stopped say “Do not use Past CNICs”: never say the opposite.
+  if (job.status === 'KEPT') return 'The old punches stay with the person before. Same person after all? Open Past CNICs… from this person’s row in the Directory.'
   if (job.status === 'SUPERSEDED') return replacedWords(job)[0]
   return ''
 }
@@ -211,10 +216,17 @@ export const punchLabel = (punch?: string | null) => {
   return /^\d+$/.test(punch) ? `Punch ${punch}` : punch
 }
 
-/** The note for HR when the old CNIC belongs to another employee there. */
+/** The note for HR when HR has an employee with the old CNIC. */
 export function hrNote(job: CnicChangeJob) {
   if (job.oracle.old_cnic_in_hr !== true) return ''
   const days = job.oracle.old_employee_days
+  // HR only says that it has a CNIC, not whose it is. Two employees are certain only when it has both.
+  if (job.oracle.new_cnic_in_hr !== true) {
+    const same = 'Same person? Check the new CNIC.'
+    return days
+      ? `HR has an employee with the old CNIC (${formatCount(days)} ${days === 1 ? 'day' : 'days'} used these punches). Another person? Ask HR for a punch resync. ${same}`
+      : `HR has an employee with the old CNIC (no day used these punches so far). ${same}`
+  }
   const lead = 'The old CNIC belongs to another employee in HR.'
   if (!days) return `${lead} None of their days used these punches so far.`
   return days === 1

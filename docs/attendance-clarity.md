@@ -231,7 +231,7 @@ Wording rules for classic: short sentences, no code names, say "punch", "machine
 | `person` | Repeatable, `"<connector_id>:<user_id>"`: punches of that user ID on that machine (the machine's backup and replaced boards included, as `device_id` does). OR-ed. Max 50. |
 | `identity` | Repeatable, OR-ed: `saved` (CNIC saved with the punch), `synced` (`synced_cnic_available_expression`), `held_synced` (`held_synced_cnic_expression`, same as `unknown_synced_cnic=true`), `not_linked` (`cnic_not_linked_expression`), `named`, `unnamed` (name saved with the punch or not). |
 | `punch`, `source` | Now repeatable (one value keeps working). |
-| `manual` | `only` or `exclude` (forced sends). `forced=true` stays an alias of `only`. |
+| `manual` | `only` or `exclude` (sends a person approved; what the automatic release sent does not count). `forced=true` stays an alias of `only`. |
 | `auto_release_skip` | Repeatable, OR-ed: a group key in lower case (`decide`, `hr`, `fix`, `wait`, `never`, `tech`, `any`) or an exact code. Punches still held whose latest automatic-release attempt inside the retry window was skipped with a code of that group / that code. |
 | `auto_release_review` | `true`: punches whose automatic approval ended `NEEDS_REVIEW` and that Oracle has not confirmed. |
 | `after` | Only rows with `id > after` (cheap live refresh; no cursor needed). |

@@ -3,7 +3,7 @@ import { AnchoredLayer } from '../../AnchoredLayer'
 import { Icon } from '../../Icon'
 import { isSpareDevice, spareDeviceCount } from '../../lib/devicePickers'
 import type { Device } from '../../types'
-import { deviceDivision, MAX_DEVICES, type Division } from './filters'
+import { attendanceConnectorIds, deviceDivision, expandConnectorIds, MAX_DEVICES, type Division } from './filters'
 import { makeRoomBelow, usePopoverFocus } from './popover'
 
 export type MachineChoice = { device_ids: string[]; division: Division }
@@ -102,6 +102,9 @@ export function DeviceMultiSelect({ devices, value, onChange }: {
       ? `Select the first ${room.toLocaleString()} shown`
       : `Select all shown (${listed.length.toLocaleString()})`
   const summary = machineSummary(devices, value)
+  // Replaced boards the request has no room for (expandConnectorIds stops at the limit): the note must not promise them.
+  const leftOut = new Set(value.device_ids.slice(0, MAX_DEVICES).flatMap((id) => attendanceConnectorIds(devices, id))).size
+    - expandConnectorIds(devices, value.device_ids).length
 
   return (
     <div className="attendance-machines">
@@ -138,9 +141,9 @@ export function DeviceMultiSelect({ devices, value, onChange }: {
               </div>
               <p className="attendance-machines-note" role="status">
                 {full
-                  ? `${MAX_DEVICES} machines is the most one list can combine.`
+                  ? `${MAX_DEVICES} machines is the most one list can combine.${leftOut > 0 ? ' Their replaced boards are left out.' : ''}`
                   : value.device_ids.length
-                    ? `${value.device_ids.length.toLocaleString()} chosen. Their replaced boards are included.`
+                    ? `${value.device_ids.length.toLocaleString()} chosen. ${leftOut > 0 ? `${leftOut} of their replaced boards ${leftOut === 1 ? 'is' : 'are'} left out: ${MAX_DEVICES} is the most one list can combine.` : 'Their replaced boards are included.'}`
                     : value.division ? `Every ${value.division === 'life' ? 'Life' : 'Health'} machine is included. Tick machines to narrow it down.` : 'Nothing ticked means every machine.'}
               </p>
             </header>
@@ -159,7 +162,9 @@ export function DeviceMultiSelect({ devices, value, onChange }: {
                   })}
                 </fieldset>
               ))}
-              {!listed.length && <div className="empty-state compact"><Icon name="search" /><p>No machine matches this search.</p></div>}
+              {!devices.length
+                ? <div className="empty-state compact is-loading"><Icon name="refresh" /><p>Loading machines…</p></div>
+                : !listed.length && <div className="empty-state compact"><Icon name="search" /><p>No machine matches this search.</p></div>}
             </div>
             <footer>
               {spares > 0 && <label className="attendance-machines-spares"><input type="checkbox" checked={showSpares} onChange={(event) => setShowSpares(event.target.checked)} /> Show spare devices ({spares.toLocaleString()})</label>}

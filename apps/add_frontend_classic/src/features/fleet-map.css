@@ -162,7 +162,7 @@
 .fleet-location-device-main > svg { width: 14px; height: 14px; color: var(--text-tertiary); }
 .fleet-location-device-copy { min-width: 0; display: grid; gap: 1px; }
 .fleet-location-device-copy strong, .fleet-location-device-copy small, .fleet-location-device-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fleet-location-device-copy strong { font-size: 13px; }
+.fleet-location-device-copy strong { font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
 .fleet-location-device-copy small { color: var(--text-secondary); font-size: 12px; }
 .fleet-location-device-copy > span { color: var(--text-tertiary); font-size: 12px; }
 .fleet-location-device-actions { min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 12px; border-top: 1px solid var(--border); background: var(--surface-subtle); }
@@ -223,6 +223,10 @@
   .fleet-map-location-list { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-inline: contain; padding: 12px; scrollbar-width: none; }
   .fleet-map-location-list::-webkit-scrollbar { display: none; }
   .fleet-location-sheet { margin: 8px 8px 0; }
+  /* A phone has no mouse-over: the reason and the last contact of a card go on to a second line. */
+  .fleet-location-device-copy small, .fleet-location-device-copy > span { white-space: normal; }
+  /* A very long reason ends after four lines; the device window shows it in full. */
+  .fleet-location-device-copy small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow-wrap: anywhere; }
 }
 
 @media (max-width: 480px) {
@@ -240,6 +244,8 @@
   .fleet-map-loading { width: calc(100% - 32px); white-space: normal; }
   .fleet-location-metrics > span { padding: 8px 12px; }
   .fleet-location-device-actions > span { display: none; }
+  /* A long status word ("Terminal disconnected") takes two lines, so that the name keeps its room. */
+  .fleet-location-device-main > .fleet-map-status { max-width: 112px; height: auto; min-height: 24px; padding-block: 3px; border-radius: 12px; line-height: 16px; white-space: normal; }
 }
 
 @media (prefers-reduced-motion: reduce) {

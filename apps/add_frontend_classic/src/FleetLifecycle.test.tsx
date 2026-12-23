@@ -52,11 +52,13 @@ const overview: Overview = {
 let fleet: Device[] = []
 let fleetStatus = 200
 let overviewStatus = 200
+let liveCounts: Overview | null = null
 
 const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
   const path = String(input)
   if (path.includes('/api/v1/auth/session')) return json({ username: 'StateHealthAdmin', csrf_token: 'csrf' })
   if (path.includes('/api/v1/auth/login')) return json({ username: 'StateHealthAdmin', csrf_token: 'csrf-2' })
+  if (path === '/api/v1/overview?sections=fleet') return liveCounts ? json(liveCounts) : json({ detail: 'Live counts unavailable' }, 503)
   if (path === '/api/v1/overview') return overviewStatus === 200 ? json(overview) : json({ detail: 'Overview service unavailable' }, overviewStatus)
   if (path === '/api/v1/devices') return fleetStatus === 200 ? json({ rows: fleet }) : json({ detail: 'Device service unavailable' }, fleetStatus)
   if (path.endsWith('/removal-preview')) {
@@ -102,6 +104,7 @@ beforeEach(() => {
   fleet = [main, dup, swat]
   fleetStatus = 200
   overviewStatus = 200
+  liveCounts = null
   fetchMock.mockClear()
   deviceSnapshots.clear()
   queryClient.clear()

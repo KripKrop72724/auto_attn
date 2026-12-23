@@ -34,6 +34,8 @@ export type AutoReleaseStatus = {
     remaining_estimate: number | null
     /** Held punches another release run or check still holds READY; left out of remaining_estimate. */
     held_by_other_approval: number
+    /** The saved count is too old to be called current. */
+    old: boolean
   }
   progress: {
     ready: number
@@ -54,6 +56,8 @@ export type AutoReleaseStatus = {
     retry_from: string | null
     checked_total: number
     counted_at: string | null
+    /** The saved figures are too old to be called current: no "last hour" and no speed from them. */
+    old: boolean
   }
   rate_per_min: number | null
   eta_minutes: number | null
@@ -130,6 +134,7 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
       counted_at: text(backlog.counted_at),
       remaining_estimate: maybeNumber(backlog.remaining_estimate),
       held_by_other_approval: count(backlog.held_by_other_approval),
+      old: backlog.old === true,
     },
     progress: {
       ready,
@@ -146,6 +151,7 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
       retry_from: text(progress.retry_from) ?? text(value.retry_from),
       checked_total: count(progress.checked_total),
       counted_at: text(progress.counted_at),
+      old: progress.old === true,
     },
     rate_per_min: maybeNumber(value.rate_per_min),
     eta_minutes: maybeNumber(value.eta_minutes),
@@ -303,12 +309,21 @@ export function elsewhereText(status: AutoReleaseStatus) {
   return held > 0 ? `${held.toLocaleString()} in another release run or check` : null
 }
 
+/** "last counted 10 h ago" once the saved figures are too old to be called current, else null. */
+export function countedLongAgo(status: AutoReleaseStatus) {
+  const from = status.progress.old ? status.progress.counted_at : status.backlog.old ? status.backlog.counted_at : null
+  return from ? `last counted ${formatAgo(secondsSince(from, status.server_time))}` : null
+}
+
 export function etaText(status: AutoReleaseStatus) {
+  const old = countedLongAgo(status)
+  if (old) return `${status.rate_per_min === null ? 'speed' : 'time left'} not known · ${old}`
   const remaining = remainingOf(status)
   if (remaining === 0 || status.eta_minutes === 0) {
     const elsewhere = elsewhereText(status)
-    return elsewhere ? `nothing left here · ${elsewhere}` : 'nothing left to release'
+    return elsewhere ? `nothing left here · ${elsewhere}` : 'nothing left for ADD to release'
   }
+  if (!status.active) return 'not releasing now'
   if (status.eta_minutes === null) return status.rate_per_min === null ? 'speed is measured after the first count' : 'no confirmations in the last hour yet'
   return `about ${formatDuration(status.eta_minutes)} left`
 }
@@ -320,7 +335,7 @@ export function autoReleaseHeadline(status: AutoReleaseStatus): { value: string;
   const remaining = remainingOf(status)
   const elsewhere = elsewhereText(status)
   const left = remaining === null ? 'counting' : `${remaining.toLocaleString()} left${elsewhere ? ` here · ${elsewhere}` : ''}`
-  const flow = `${status.progress.in_flight.toLocaleString()} waiting for Oracle · ${status.progress.confirmed_last_hour.toLocaleString()} confirmed last hour`
+  const flow = `${status.progress.in_flight.toLocaleString()} waiting for Oracle · ${countedLongAgo(status) ?? `${status.progress.confirmed_last_hour.toLocaleString()} confirmed last hour`}`
   if (!status.allowed) {
     return { value: 'Blocked', tone: 'warning', detail: 'Turned off for this ADD by IT; nothing is released automatically.' }
   }

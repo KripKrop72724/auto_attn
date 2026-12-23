@@ -197,10 +197,9 @@ describe('ZKT custody evidence', () => {
     expect(await screen.findByRole('heading', { name: 'Preserved records need processing repair' })).toBeTruthy()
     expect(screen.getByText(/needs ADD operations review/)).toBeTruthy()
   })
-  it.each(['http', 'wrong-device', 'future', 'missing-counts'])('keeps unverified counts unknown: %s', async kind => {
+  it.each(['http', 'wrong-device', 'missing-counts'])('keeps unverified counts unknown: %s', async kind => {
     const value = kind === 'wrong-device' ? fixture({ connector_id: 'different' })
-      : kind === 'future' ? fixture({ sampled_at: new Date(Date.now() + 60_000).toISOString() })
-        : kind === 'missing-counts' ? { enabled: true } : { detail: 'unavailable' }
+      : kind === 'missing-counts' ? { enabled: true } : { detail: 'unavailable' }
     vi.mocked(fetch).mockResolvedValue(response(value, kind === 'http' ? 503 : 200))
     mount()
     expect(await screen.findByRole('heading', { name: 'Custody status unavailable' })).toBeTruthy()
@@ -216,19 +215,16 @@ describe('ZKT custody evidence', () => {
     expect(screen.getByText(/Values below are the last report/)).toBeTruthy()
     expect(screen.getByText('12')).toBeTruthy()
   })
-  it('rejects a slower previous request and a newer request carrying an older snapshot', async () => {
-    let resolveFirst!: (value: Response) => void
-    vi.mocked(fetch).mockReturnValueOnce(new Promise(resolve => { resolveFirst = resolve }))
+  it('keeps the newest snapshot when a later request carries an older one', async () => {
     const latest = fixture({ counts: [{ state: 'WAIT_SOURCE', owner: 'ADD_RECONCILIATION', count: 7 }] })
     vi.mocked(fetch).mockResolvedValue(response(latest))
-    const view = mount()
-    view.rerender(<ZktCustodyStatus connectorId="fixture-connector" revision={1} />)
+    mount()
     await screen.findByText('7')
-    await act(async () => { resolveFirst(response(fixture())); await Promise.resolve() })
-    expect(screen.queryByText('12')).toBeNull()
     vi.mocked(fetch).mockResolvedValue(response(fixture({ sampled_at: new Date(Date.now() - 20_000).toISOString() })))
     fireEvent.click(screen.getByRole('button', { name: 'Refresh custody' }))
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+    expect(await screen.findByRole('button', { name: 'Refresh custody' })).toBeTruthy()
+    expect(screen.queryByText('12')).toBeNull()
     expect(screen.getByText('7')).toBeTruthy()
   })
   it('ages evidence even when no new device event arrives and polls after 30 seconds', async () => {

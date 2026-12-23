@@ -183,7 +183,7 @@ describe('HealthCleanupDialog', () => {
     fillApply(dialog, 'RESOLVE 2 ALERTS ON 2 DEVICES')
     fireEvent.click(within(dialog).getByRole('button', { name: 'Apply cleanup' }))
     expect(await within(dialog).findByText(/Device evidence changed after the preview/)).toBeTruthy()
-    expect(within(dialog).getByText('Device evidence changed since the preview.')).toBeTruthy()
+    expect(within(dialog).queryByText('Device evidence changed since the preview.')).toBeNull()
     expect((within(dialog).getByLabelText('Administrator password') as HTMLInputElement).value).toBe('')
     expect(within(dialog).getAllByRole('button', { name: /Run the preview again/ }).length).toBeGreaterThan(0)
 

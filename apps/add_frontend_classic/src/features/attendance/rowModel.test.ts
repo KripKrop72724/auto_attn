@@ -74,14 +74,14 @@ describe('attendance row rules', () => {
     expect(rowHold(excluded)?.code).toBe('UNKNOWN_USER')
     expect(rowHold(excluded)?.words.group).toBe('FIX')
     const decide = heldRow({ direct_ords_identity: hint({ cnic_choice_required: true, punch_time_cnic: 'NONE' }) })
-    expect(rowHold(decide)).toMatchObject({ code: 'CNIC_CHOICE_REQUIRED', why: holdWords('CNIC_CHOICE_REQUIRED').why, todo: holdWords('CNIC_CHOICE_REQUIRED').todo })
+    expect(rowHold(decide)).toMatchObject({ code: 'CNIC_CHOICE_REQUIRED', why: holdWords('CNIC_CHOICE_REQUIRED').why, todo: 'Check the name, then press “Send to Oracle” and tick the CNIC if it is right.' })
     // When ADD does have a record and the CNIC changed, the line says that instead of "no record".
     const changed = heldRow({ direct_ords_identity: hint({ cnic_choice_required: true, punch_time_cnic: 'CHANGED_NEAR_PUNCH' }) })
     expect(rowHold(changed)?.code).toBe('CNIC_CHOICE_REQUIRED')
     expect(rowHold(changed)?.why).toMatch(/changed near the time of this punch/)
     // Only an HR-confirmed send is open: the line says to ask HR, not to check the name.
     const askHr = heldRow({ direct_ords_identity: hint({ cnic_choice_required: true, hr_confirmation_required: true }) })
-    expect(rowHold(askHr)).toMatchObject({ code: 'CNIC_CONFLICT', why: holdWords('CNIC_CONFLICT').why, todo: holdWords('CNIC_CONFLICT').todo })
+    expect(rowHold(askHr)).toMatchObject({ code: 'CNIC_CONFLICT', why: holdWords('CNIC_CONFLICT').why, todo: 'Ask HR who punched. If it was today’s person, press “Send to Oracle” and tick “HR confirmed”.' })
     expect(rowHold(askHr)?.todo).toMatch(/HR confirmed/)
     // The send check still refuses the conflict (that release is switched off, or an older ADD):
     // the line never tells anyone to tick "HR confirmed", whoever named the reason first.

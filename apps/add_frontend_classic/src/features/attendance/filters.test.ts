@@ -322,10 +322,10 @@ describe('attendance filters: what a filter can and cannot list', () => {
     ])
     expect(filterNotes(filters({ people: [hamza], cnic: '3520212345671' }))[0]).toMatch(/Remove that chip to search everyone/)
     expect(filterNotes(filters({ people: [hamza, { connector_id: 'connector-two', user_id: '7' }], q: 'sana' }))[0]).toContain('of 2 chosen people')
-    expect(filterNotes(filters({ people: [hamza], device_ids: ['connector-two'] }))).toEqual([
+    expect(filterNotes(filters({ people: [hamza], device_ids: ['connector-two'] }), true)).toEqual([
       'Hamza Qadir · user 259 · ZONE-LAHORE-01 is on another machine than the one chosen. Nothing can match: remove one of the two.',
     ])
-    expect(filterNotes(filters({ people: [hamza], device_ids: ['connector-two', 'connector-one'] }))).toEqual([])
+    expect(filterNotes(filters({ people: [hamza], device_ids: ['connector-two', 'connector-one'] }), true)).toEqual([])
   })
 
   it('knows when no sent punch can be in the list, so the count is also what "select all" takes', () => {

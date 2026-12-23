@@ -31,7 +31,7 @@ describe('device refresh and stream recovery', () => {
     const topics = vi.fn()
     const { result, unmount } = renderHook(() => useRealtime(true, topics))
     act(() => { Stream.latest.onopen?.(); vi.advanceTimersByTime(120) })
-    expect(topics).toHaveBeenLastCalledWith(new Set(['resync']))
+    expect(topics).not.toHaveBeenCalled()
     act(() => { Stream.latest.dispatchEvent(new Event('heartbeat')); vi.advanceTimersByTime(120) })
     expect(topics).toHaveBeenLastCalledWith(new Set(['device']))
     const transportAt = result.current.lastSyncAt
@@ -60,7 +60,7 @@ describe('device refresh and stream recovery', () => {
     const topics = vi.fn()
     renderHook(() => useRealtime(true, topics))
     act(() => { Stream.latest.onopen?.(); vi.advanceTimersByTime(120) })
-    expect(topics).toHaveBeenLastCalledWith(new Set(['resync']))
+    expect(topics).not.toHaveBeenCalled()
     topics.mockClear()
     const resyncs = () => topics.mock.calls.filter(([set]) => (set as Set<string>).has('resync')).length
     // Keepalives every 10 s keep the stream healthy.

@@ -1,4 +1,4 @@
-import { isOnlineState } from '../status'
+import { humanizeStatus, isOnlineState, normalizedStatus } from '../status'
 import type { Device, RedundancyGroupState } from '../types'
 
 // Main/backup (-DUP) pairs. The server decides the roles; these helpers only
@@ -11,6 +11,13 @@ export const isPrimary = (device: Device) => redundancyRole(device) === 'PRIMARY
 
 /** Online in the sense the fleet uses: the ESP is delivering attendance. */
 export const isDeviceOnline = (device: Device) => isOnlineState(device.state)
+
+/** The ESP is talking to ADD now, also when ADD reports a problem with it (Degraded, Quarantined). */
+export const isDeviceConnected = (device: Device) => isDeviceOnline(device)
+  || (Boolean(device.connected) && !['OFFLINE', 'ONBOARDING'].includes(normalizedStatus(device.state).toUpperCase()))
+
+/** The word for a board named on another device's card: the same word its own badge shows. */
+export const stateWord = (device: Device) => isDeviceOnline(device) ? 'Online' : humanizeStatus(device.state)
 
 /** The main device of a backup, when the server could resolve one. */
 export const primaryIdOf = (device: Device) =>
@@ -40,9 +47,13 @@ export function groupFor(device: Device, devices: readonly Device[]) {
 
 /** The main device is down, but one of its backups is still sending attendance. */
 export function runningOnBackup(device: Device, devices: readonly Device[]) {
-  if (isBackup(device) || isDeviceOnline(device)) return false
+  if (isBackup(device) || isDeviceConnected(device)) return false
   return backupsOf(device, devices).some(isDeviceOnline)
 }
+
+/** The map's colour rule: the main device has a problem, but a backup is online, so it is a warning and not an outage. */
+export const coveredByBackup = (device: Device, devices: readonly Device[]) =>
+  !isBackup(device) && !isDeviceOnline(device) && backupsOf(device, devices).some(isDeviceOnline)
 
 /**
  * Keeps each backup directly after its main device, whatever the sort order.
@@ -94,7 +105,7 @@ export function groupProblem(state: RedundancyGroupState | undefined | null): st
     case 'UNSUPPORTED_FAMILY':
       return 'Backups work only with ZKT terminals. This board stays a separate device.'
     case 'NAME_MISMATCH':
-      return 'The backup name does not match its main device. Rename it to the main device name followed by -DUP.'
+      return 'The name of the backup does not end in -DUP. This is only a name: the pair works as normal and nothing needs to be done.'
     default:
       return null
   }

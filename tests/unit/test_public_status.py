@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from test_add_backend import connector_fixture, db as db  # noqa: F401
 from zk_add import public_status, web
+from zk_add.hikvision_delivery import HikvisionPolicy
 from zk_add.models import PublicDeviceStatus
 from zk_add.public_status import (
     OFFLINE,
@@ -372,6 +373,8 @@ def _failing_hikvision(db, code, number, *, delivered):
         "last_stream_message_epoch": int(delivered.timestamp()) if delivered else 0,
         "last_successful_poll_epoch": 0,
     }}
+    db.add(HikvisionPolicy(connector_id=connector.id, enabled=True, terminal_serial=zkt.serial or code,
+                           source_epoch="epoch-1", profile_id="profile-1"))
     db.commit()
     return connector
 

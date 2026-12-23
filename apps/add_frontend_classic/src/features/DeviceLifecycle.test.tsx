@@ -232,7 +232,7 @@ describe('RemovedDevices', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Restore Swat LF 52' }))
     fireEvent.change(await screen.findByLabelText('Why are you restoring it?'), { target: { value: 'Removed by mistake' } })
     fireEvent.click(screen.getByRole('button', { name: 'Restore device' }))
-    expect(await screen.findByText('This board has already been set up again as a new device, so it cannot be restored.')).toBeTruthy()
+    expect(await screen.findByText('This board has already been set up again as a new device, so it cannot be restored now.')).toBeTruthy()
   })
 
   it('shows an error with a retry instead of an empty list when loading fails', async () => {
@@ -355,19 +355,18 @@ describe('DeviceDrawer lifecycle and pairing', () => {
 
   it('links a backup that has lost its main device, same zone first', async () => {
     const orphan: Device = { ...backupDevice, redundancy: { ...backupDevice.redundancy!, primary_connector_id: null, group_state: 'NO_PRIMARY' } }
-    const elsewhere: Device = { ...base, connector_id: 'connector-far', display_name: 'Abbottabad 01', zone_id: 'ZONE-ABBOTTABAD-01' }
+    const elsewhere: Device = { ...base, connector_id: 'connector-far', display_name: 'Abbottabad 01', zone_id: 'ZONE-ABBOTTABAD-01', zkt: { serial: 'OTHER-1', capabilities: {} } as unknown as Device['zkt'] }
     const spare: Device = { ...base, connector_id: 'connector-spare', display_name: 'Reserve', is_spare: true }
     deviceSnapshots.replaceFleet([elsewhere, base, spare, orphan])
     details = { 'connector-dup': orphan }
     open(orphan)
-    expect(await screen.findByRole('heading', { name: "Named as a backup, but ADD can't find its main device" })).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: 'Named as a backup, but not linked to a main device' })).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Link to main device…' }))
     const dialog = await screen.findByRole('dialog', { name: 'Link to main device' })
     const options = within(dialog).getAllByRole('option').map((option) => option.textContent)
-    expect(options.slice(1)).toEqual(['Peshawar 06 · Peshawar 06 · Online', 'Abbottabad 01 · Peshawar 06 · Online'])
+    expect(options.slice(1)).toEqual(['Peshawar 06 · Online · same terminal', 'Abbottabad 01 · Peshawar 06 · Online'])
     const submit = within(dialog).getByRole('button', { name: 'Link as backup' }) as HTMLButtonElement
-    expect(submit.disabled).toBe(true)
-    fireEvent.change(within(dialog).getByLabelText('Main device'), { target: { value: 'connector-main' } })
+    expect((within(dialog).getByLabelText('Main device') as HTMLSelectElement).value).toBe('connector-main')
     fireEvent.click(submit)
     await waitFor(() => expect(posts('/connector-dup/redundancy')[0]).toMatchObject({ action: 'LINK', primary_connector_id: 'connector-main' }))
   })
@@ -381,7 +380,7 @@ describe('DeviceDrawer lifecycle and pairing', () => {
     const { toast } = open(mainDevice)
     fireEvent.click(await screen.findByRole('button', { name: 'Move to spare inventory' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Move to spare' }))
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/Unlink it first/)))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/press Unlink there/)))
   })
 
   it('names the device that reads the same terminal and offers both fixes', async () => {
@@ -391,7 +390,7 @@ describe('DeviceDrawer lifecycle and pairing', () => {
     const { onRemoved, toast } = open(blocked)
     const card = (await screen.findByText('BLOCKED AS A DUPLICATE')).closest('article') as HTMLElement
     expect(within(card).getByText('Peshawar 06')).toBeTruthy()
-    expect(within(card).getByText(/Removing it lets this board send attendance/)).toBeTruthy()
+    expect(within(card).getByText(/Removing it ends the block on this board/)).toBeTruthy()
     expect(within(card).getByText(/This board becomes the backup for Peshawar 06/)).toBeTruthy()
     expect(screen.getByText(/Moving to spare does not free the terminal/)).toBeTruthy()
 
@@ -452,7 +451,7 @@ describe('DeviceDrawer lifecycle and pairing', () => {
     const card = (await screen.findByText('BLOCKED AS A DUPLICATE')).closest('article') as HTMLElement
     expect(await within(card).findByText(/ADD could not find the other device that reads this terminal/)).toBeTruthy()
     expect(within(card).queryByText(/may be a spare/)).toBeNull()
-    expect(within(card).getByText(/Removing it does not get attendance flowing/)).toBeTruthy()
+    expect(within(card).getByText(/A removed board cannot send attendance any more/)).toBeTruthy()
     const previews = () => fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/connector-new/removal-preview')).length
     const before = previews()
     fireEvent.click(within(card).getByRole('button', { name: 'Check again' }))

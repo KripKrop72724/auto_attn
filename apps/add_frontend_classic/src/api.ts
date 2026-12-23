@@ -29,14 +29,32 @@ export function setCsrfToken(value: string) {
 const CSRF_REFUSAL = 'Invalid CSRF token.'
 export const SESSION_CHANGED_CODE = 'SESSION_CHANGED'
 export const SESSION_CHANGED_MESSAGE = 'Your session changed in another tab — please retry.'
+/** True when the typed administrator password was wrong. A changed session is also a 403, but then the password was never checked. */
+export const passwordRejected = (error: unknown) =>
+  error instanceof ApiError && error.status === 403 && error.code !== SESSION_CHANGED_CODE
 
 const isMutation = (init: RequestInit) => Boolean(init.method && init.method.toUpperCase() !== 'GET')
 
-const send = (path: string, init: RequestInit) => {
+// These send data but only read or sign in: pressing again is always safe.
+const READS_ONLY = /\/auth\/|preview$|\/(query|search|suggest|validate-selection|reveal)$/
+// After an action without an answer nobody can say whether it was done.
+const noAnswer = (path: string, init: RequestInit, text: string) =>
+  isMutation(init) && !READS_ONLY.test(path.split('?')[0])
+    ? 'ADD did not answer. It may still have done this. Look at the page before you press again.'
+    : text
+
+const send = async (path: string, init: RequestInit) => {
   const headers = new Headers(init.headers)
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
   if (isMutation(init) && csrfToken) headers.set('X-CSRF-Token', csrfToken)
-  return fetch(path, { ...init, headers, credentials: 'include' })
+  try {
+    return await fetch(path, { ...init, headers, credentials: 'include' })
+  } catch (error) {
+    // No answer reached the browser. It stays a TypeError, because callers test
+    // for that. An abort is a DOMException and passes unchanged.
+    if (error instanceof TypeError) throw new TypeError(noAnswer(path, init, 'ADD cannot be reached. Check your internet connection and try again.'))
+    throw error
+  }
 }
 
 async function isCsrfRefusal(response: Response) {
@@ -68,7 +86,7 @@ async function refreshCsrfToken(signal?: AbortSignal | null) {
   }
 }
 
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string, init: RequestInit): Promise<T> {
   let response = await send(path, init)
   if (isMutation(init) && await isCsrfRefusal(response)) {
     // The server refuses a bad token before any handler runs, so the first
@@ -83,7 +101,11 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (response.status === 401 && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('add:session-expired'))
     }
-    let message = `Request failed (${response.status})`
+    let message = [502, 503, 504].includes(response.status)
+      ? noAnswer(path, init, 'ADD is not answering right now. Try again in a minute.')
+      : response.status === 500
+        ? 'ADD could not do this. Try again. If it happens again, tell IT (error 500).'
+        : `Request failed (${response.status})`
     let fieldErrors: Record<string, string[]> = {}
     let code: string | null = null
     let detail: Record<string, unknown> | null = null
@@ -117,6 +139,30 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
+}
+
+// The web server gives up after 60 s. An answer that is not here after 90 s will not come.
+const READ_LIMIT_MS = 90_000
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  // An action has no limit: nobody could tell whether ADD did it, and nothing may be sent twice.
+  if (isMutation(init)) return request<T>(path, init)
+  const caller = init.signal
+  const limit = new AbortController()
+  let late = false
+  const timer = setTimeout(() => { late = true; limit.abort() }, READ_LIMIT_MS)
+  const cancel = () => { clearTimeout(timer); limit.abort(caller?.reason) }
+  if (caller?.aborted) cancel()
+  else caller?.addEventListener('abort', cancel, { once: true })
+  try {
+    return await request<T>(path, { ...init, signal: limit.signal })
+  } catch (error) {
+    if (late) throw new TypeError('ADD did not answer. Check the connection and try again.')
+    throw error
+  } finally {
+    clearTimeout(timer)
+    caller?.removeEventListener('abort', cancel)
+  }
 }
 
 export function queryString(values: Record<string, string | number | boolean | null | undefined>) {

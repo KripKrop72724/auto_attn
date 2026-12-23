@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { api, ApiError, queryString } from '../api'
+import { api, ApiError, passwordRejected, queryString } from '../api'
 import { dateTime, Dialog, idempotency } from '../App'
 import { formatCnic } from '../lib/cnic'
 import { humanizeStatus } from '../status'
 import type { AttendanceEvent, DirectOrdsCnicChoice, DirectOrdsCnicDecision, DirectOrdsPreview, DirectOrdsPreviewRow } from '../types'
 import { withBase } from '../classic'
+import { holdInView } from './attendance/holdInView'
+import { useShownRuns } from './attendance/shownRuns'
 import { hasHoldWords, holdWords, serverSentence } from './holdReasons'
 import './DirectOrdsSend.css'
 
@@ -17,6 +19,7 @@ type DirectItem = { item_id: string; attendance_event_id: number; status: string
 type ItemPage = { rows: DirectItem[]; next_cursor: number | null }
 const root = '/api/v2/attendance-direct-ords'
 const finished = new Set(['COMPLETED', 'COMPLETED_WITH_REVIEW'])
+const HISTORY_LIMIT = 30 // the most ADD lists in one answer
 const count = (value: number) => `${value.toLocaleString()} ${value === 1 ? 'punch' : 'punches'}`
 // Only ADD's own answer is shown as it came. No connection, or an answer that could not be read, is said in plain words,
 // never in the browser's ("Failed to fetch").
@@ -417,6 +420,9 @@ const mergeChecks = (before: Checks, fresh: Checks): Checks => {
     unchecked: fresh.unchecked,
   }
 }
+/** These punches and ADD's answer about them, word for word: a tick is kept only while this stays the same. */
+const decisionBasis = (ids: number[], checks: Checks) =>
+  JSON.stringify([ids, [...checks.rows].sort((left, right) => left.event_id - right.event_id)])
 const STILL_BUSY = 'ADD stayed busy with earlier punches, so nothing of this was saved. Wait a minute and try again.'
 /** A refusal every part would get too (wrong password, signed out, no connection): stop instead of repeating it. */
 const stopsEveryPart = (failure: unknown) => !(failure instanceof ApiError) || failure.status === 401 || failure.status === 403 || isAddBusy(failure)
@@ -425,21 +431,31 @@ const runTotals = (runs: DirectRun[]) => runs.reduce((total, item) => ({
   confirmed: total.confirmed + item.confirmed, skipped: total.skipped + item.skipped, attention: total.attention + item.attention,
 }), { selected: 0, ready: 0, waiting: 0, confirmed: 0, skipped: 0, attention: 0 })
 
-export function DirectOrdsSend({ selected, single, clearSelection, refresh, openRequest, selectControl, selectedIds }: {
+export function DirectOrdsSend({ selected, single, clearSelection, refresh, openRequest, selectControl, selectedIds, emptyHint, toast }: {
   selected: AttendanceEvent[];
   /** One punch to send from its own row. It never replaces or clears the bulk selection. */
   single?: AttendanceEvent | null;
   clearSelection: () => void; refresh: () => void; openRequest: number; selectControl?: ReactNode;
   /** Every selected punch by id, including punches beyond the rows loaded in the ledger. */
   selectedIds?: number[];
+  /** Said in place of "Tick the punches to send…" when none of them can be ticked. */
+  emptyHint?: string;
+  /** Short messages at the edge of the screen: this section can be many screens away from the row that was sent. */
+  toast?: { notice: (message: string) => void; error: (message: string) => void };
 }) {
+  const notice = toast?.notice
   const [open, setOpen] = useState(false)
   // The punches the open dialog sends: one row's own punch, or (null) the selection.
   const [target, setTarget] = useState<AttendanceEvent[] | null>(null)
   // The selection by id is the truth; `selected` only has the rows the ledger has loaded.
   // Each punch counts once: ADD refuses a request that names a punch twice.
   const selectedCount = selectedIds ? new Set(selectedIds).size : selected.length
-  const selectionKey = [...new Set(target ? target.map((row) => row.id) : selectedIds ?? selected.map((row) => row.id))].join(',')
+  const liveKey = [...new Set(target ? target.map((row) => row.id) : selectedIds ?? selected.map((row) => row.id))].join(',')
+  // The open box keeps the punches it was opened with. A punch that Oracle confirms meanwhile leaves the
+  // selection, but it must not empty the ticks: ADD skips it when the send is saved.
+  const openedWith = useRef({ open: false, key: '' })
+  if (!open || !openedWith.current.open) openedWith.current = { open, key: liveKey }
+  const selectionKey = openedWith.current.key
   const ids = useMemo(() => (selectionKey ? selectionKey.split(',').map(Number) : []), [selectionKey])
   const [reason, setReason] = useState('')
   const [password, setPassword] = useState('')
@@ -449,7 +465,8 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   const [runs, setRuns] = useState<DirectRun[]>([])
   const [focus, setFocus] = useState<string | null>(null)
   const run = runs.find((item) => item.job_id === focus) || runs[0] || null
-  const [history, setHistory] = useState<DirectRun[]>([])
+  const [history, setHistory] = useState<DirectRun[] | null>(null)
+  const [historyFailed, setHistoryFailed] = useState(false)
   const [items, setItems] = useState<ItemPage>({ rows: [], next_cursor: null })
   const [cursor, setCursor] = useState(0)
   const [disconnected, setDisconnected] = useState(false)
@@ -478,7 +495,14 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   const partKeys = useRef(new Map<number, { signature: string; key: string }>())
   // A second click before the button is redrawn as busy must not start a second send.
   const approving = useRef(false)
+  // What the ticks and choices were made on: these punches and ADD's answer about them, word for word.
+  const decidedOn = useRef('')
   const activeId = useRef<string | null>(null)
+  // A run opened from the address is far below the top of the page: bring it, or its message, into view once.
+  const fromAddress = useRef(false)
+  const sectionRef = useRef<HTMLElement>(null)
+  const letGo = useRef<() => void>(() => undefined)
+  const shownRuns = useShownRuns()
   // The punches of a part ADD already saved are closed: that part is never sent again, so nothing
   // on screen may look as if it could still change them. Only what is left can be decided.
   const closedIds = useMemo(
@@ -527,15 +551,22 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
     return { result, failure }
   }, [])
   useEffect(() => {
-    // Every open re-reads the server's checks; a decision never carries over to another selection.
-    setChecks(null); setChecksError(''); setChecked(0); setChoices({}); setConfirmed({}); setHrConfirmed({}); setSendNow(false)
+    // Every open re-reads the server's checks. Ticks and choices stay only for the same punches with the same
+    // answer from ADD (Escape, a click beside the box); anything else starts without a tick.
+    setChecks(null); setChecksError(''); setChecked(0)
     setSavedParts(new Map()); setPartFailures([]); setListOpen(false); partKeys.current = new Map()
     setCheckingAgain(false); setRechecked(null)
     if (!open || !ids.length) return
     const controller = new AbortController()
     checking.current = controller
     void readChecks(ids, controller).then((answer) => {
-      if (answer) { setChecks(answer.result); setChecksError(answer.failure) }
+      if (!answer) return
+      const basis = decisionBasis(ids, answer.result)
+      if (basis !== decidedOn.current) {
+        decidedOn.current = basis
+        setChoices({}); setConfirmed({}); setHrConfirmed({}); setSendNow(false)
+      }
+      setChecks(answer.result); setChecksError(answer.failure)
     })
     return () => { controller.abort(); checking.current?.abort() }
   }, [open, ids, readChecks])
@@ -551,6 +582,8 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
     if (!answer) return
     setCheckingAgain(false)
     setChecks((current) => (current ? mergeChecks(current, answer.result) : current))
+    // Ticks made from now on also rest on this answer.
+    if (checks) decidedOn.current = decisionBasis(ids, mergeChecks(checks, answer.result))
     setChecksError(answer.failure)
     // The message with the button goes away once every punch is checked; the result takes the focus it had.
     if (!answer.failure) setRechecked(unchecked.length)
@@ -559,17 +592,20 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
 
   const loadHistory = useCallback(async () => {
     // The automatic releaser saves a run every few seconds; this list is for runs a person approved.
-    const response = await api<{ rows: DirectRun[] }>(`${root}${queryString({ exclude_automatic: true })}`)
+    const response = await api<{ rows: DirectRun[] }>(`${root}${queryString({ exclude_automatic: true, limit: HISTORY_LIMIT })}`)
     setHistory(Array.isArray(response.rows) ? response.rows.filter((row) => row.job_id && typeof row.selected === 'number') : [])
+    setHistoryFailed(false)
   }, [])
+  const readHistory = () => { setHistoryFailed(false); void loadHistory().catch(() => setHistoryFailed(true)) }
   const focusRun = useCallback((value: DirectRun) => {
     activeId.current = value.job_id
+    shownRuns.add(value.job_id)
     setFocus(value.job_id); setCursor(0); setItems({ rows: [], next_cursor: null })
     const url = new URL(window.location.href)
     url.searchParams.set('direct_run', value.job_id)
     url.searchParams.set('view', 'all-events')
-    window.history.replaceState({}, '', url)
-  }, [])
+    window.history.replaceState(window.history.state, '', url)
+  }, [shownRuns])
   const showRuns = useCallback((values: DirectRun[]) => {
     if (!values.length) return
     setRuns(values)
@@ -577,14 +613,23 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   }, [focusRun])
   const openRun = useCallback((value: DirectRun) => showRuns([value]), [showRuns])
   useEffect(() => {
-    const restore = () => {
+    const restore = (back?: PopStateEvent) => {
       const id = new URLSearchParams(window.location.search).get('direct_run')
-      if (id && id !== activeId.current) void api<DirectRun>(`${root}/${encodeURIComponent(id)}`).then(openRun).catch((failure) => setError(message(failure)))
+      if (id && id !== activeId.current) {
+        fromAddress.current = !back && shownRuns.isNew(id)
+        void api<DirectRun>(`${root}/${encodeURIComponent(id)}`).then(openRun).catch((failure) => { shownRuns.add(id); setError(message(failure)) })
+      }
     }
     restore()
     window.addEventListener('popstate', restore)
     return () => window.removeEventListener('popstate', restore)
-  }, [openRun])
+  }, [openRun, shownRuns])
+  useEffect(() => {
+    if (!fromAddress.current || (!run && !error)) return
+    fromAddress.current = false
+    letGo.current = holdInView(sectionRef.current)
+  }, [run, error])
+  useEffect(() => () => letGo.current(), [])
   const unfinished = runs.filter((item) => !finished.has(item.status)).map((item) => item.job_id).join(',')
   useEffect(() => {
     if (!unfinished) return
@@ -598,13 +643,18 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
           // A run that is no longer on screen is simply not in the list to update.
           setRuns((current) => current.map((item) => fresh.find((value) => value.job_id === item.job_id) || item))
           setDisconnected(false); refresh()
+          if (fresh.every((value) => finished.has(value.status))) {
+            const sum = runTotals(runs.map((item) => fresh.find((value) => value.job_id === item.job_id) || item))
+            notice?.(`Sending finished: ${sum.confirmed.toLocaleString()} confirmed, ${sum.skipped.toLocaleString()} skipped, ${sum.attention.toLocaleString()} need attention.`)
+          }
         }
       } catch { if (!cancelled) setDisconnected(true) }
       if (!cancelled) timer = setTimeout(poll, 2500)
     }
     timer = setTimeout(poll, 2500)
-    return () => { cancelled = true; clearTimeout(timer) }
-  }, [unfinished, refresh])
+    return () => { cancelled = true; clearTimeout(timer); setDisconnected(false) }
+    // `runs` is left out on purpose: the effect starts again whenever a run finishes.
+  }, [unfinished, refresh, notice])
   useEffect(() => {
     if (!run) return
     const controller = new AbortController()
@@ -651,6 +701,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
           index: part.index, punches: part.sending, known,
           message: !known ? NOT_KNOWN : failure instanceof ApiError && failure.code === 'ADD_BUSY' ? STILL_BUSY : message(failure),
         })
+        if (passwordRejected(failure)) setPassword('')
         if (stopsEveryPart(failure)) break
       }
     }
@@ -659,16 +710,19 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
     const savedRuns = parts.flatMap((part) => saved.get(part.index)?.run ?? [])
     try {
       if (!failures.length) {
+        decidedOn.current = ''
         showRuns(savedRuns); setOpen(false); setTarget(null); setPassword(''); setReason('')
         if (sentSelection) clearSelection()
         partKeys.current = new Map()
+        const sum = runTotals(savedRuns)
+        notice?.(`${count(sum.selected - sum.skipped)} accepted for sending${sum.skipped ? `, ${sum.skipped.toLocaleString()} skipped` : ''}. Progress is shown above the list.`)
       } else {
         // The dialog stays open on what is left; the saved parts already show their progress behind it.
         setSavedParts(saved); setPartFailures(failures)
         if (parts.length === 1) setError(failures[0].message)
         showRuns(savedRuns)
       }
-      if (savedRuns.length) await loadHistory()
+      if (savedRuns.length) void loadHistory().catch(() => undefined)
       refresh()
     } catch (failure) { setError(message(failure)) }
   }
@@ -683,7 +737,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
       })
       setRuns((current) => current.map((item) => (item.job_id === saved.job_id ? saved : item)))
       focusRun(saved); setRecheckOpen(false); setRecheckPassword(''); refresh()
-    } catch (failure) { setError(message(failure)) }
+    } catch (failure) { if (passwordRejected(failure)) setRecheckPassword(''); setError(message(failure)) }
     finally { setRechecking(false) }
   }
 
@@ -782,7 +836,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
   const heading = runs.some((item) => item.status === 'RUNNING') ? 'Preparing delivery'
     : runs.some((item) => item.status === 'WAITING_ORACLE') ? 'Waiting for Oracle'
       : totals.attention || totals.skipped ? 'Finished with items to review' : 'Finished'
-  const runLink = (item: DirectRun) => <a href={withBase(`/attendance?view=all-events&direct_run=${encodeURIComponent(item.job_id)}`)}>Saved run link</a>
+  const runLink = (item: DirectRun) => <a href={withBase(`/attendance?view=all-events&direct_run=${encodeURIComponent(item.job_id)}`)} target="_blank" rel="noreferrer">Saved run link</a>
   const approveLabel = busy
     ? sendProgress && sendProgress.parts > 1
       ? `${sendProgress.waiting ? 'ADD is busy, trying again' : 'Saving'} part ${sendProgress.part} of ${sendProgress.parts}…`
@@ -790,14 +844,15 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
     : checks === null ? `Approve and send ${count(ids.length)}`
       : `${savedParts.size ? 'Try again: approve' : 'Approve'} and send ${count(willSend)}`
 
-  return <section className={`attendance-direct-send ${selectedCount ? 'has-selection' : ''}`} aria-label="Send selected punches to Oracle">
+  return <section ref={sectionRef} className={`attendance-direct-send ${selectedCount ? 'has-selection' : ''}`} aria-label="Send selected punches to Oracle">
     <div className="attendance-direct-toolbar">
       {selectControl}
-      <div className="attendance-direct-summary"><strong>{selectedCount ? `${count(selectedCount)} selected` : 'Send saved punches to Oracle'}</strong><small>{selectedCount > DIRECT_SEND_CHUNK ? `ADD checks and saves them in parts of ${DIRECT_SEND_CHUNK}; Oracle confirmation decides the final status.` : selectedCount ? 'ADD saves one audited run; Oracle confirmation decides the final status.' : 'Tick the punches to send. ADD checks every punch again before it goes to Oracle.'}</small></div>
+      <div className="attendance-direct-summary"><strong>{selectedCount ? `${count(selectedCount)} selected` : 'Send saved punches to Oracle'}</strong><small>{selectedCount > DIRECT_SEND_CHUNK ? `ADD checks and saves them in parts of ${DIRECT_SEND_CHUNK}; Oracle confirmation decides the final status.` : selectedCount ? 'ADD saves one audited run; Oracle confirmation decides the final status.' : emptyHint || 'Tick the punches to send. ADD checks every punch again before it goes to Oracle.'}</small></div>
       <div className="attendance-direct-actions">{selectedCount > 0 && <button className="button secondary" type="button" onClick={clearSelection}>Clear selection</button>}<button className="button primary" type="button" disabled={!selectedCount} onClick={() => { setTarget(null); setOpen(true); setError('') }}>Send {selectedCount ? count(selectedCount) : 'selected punches'}</button></div>
     </div>
     {run && <div className="attendance-direct-progress" role="status" aria-live="polite">
       <div className="attendance-direct-heading"><strong>{heading}</strong>{runs.length === 1 && runLink(run)}</div>
+      <p>{dateTime(run.created_at)} · {run.actor} · {count(totals.selected)}</p>
       {runs.length > 1 && <p>Saved in {runs.length} parts of up to {DIRECT_SEND_CHUNK} punches. The numbers are all parts together.</p>}
       <div className="attendance-direct-counts"><span><strong>{totals.ready}</strong> preparing</span><span><strong>{totals.waiting}</strong> waiting</span><span><strong>{totals.confirmed}</strong> confirmed</span><span><strong>{totals.skipped}</strong> skipped</span><span><strong>{totals.attention}</strong> need attention</span></div>
       {runs.length > 1 && <ul className="direct-send-parts">{runs.map((item, index) => <li key={item.job_id}><button className="text-button" type="button" aria-pressed={item.job_id === run.job_id} onClick={() => focusRun(item)}>Part {index + 1} · {count(item.selected)} · {item.confirmed.toLocaleString()} confirmed · {item.skipped.toLocaleString()} skipped</button> {runLink(item)}</li>)}</ul>}
@@ -808,7 +863,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
       {items.rows.length > 0 && <details><summary>See punch results{runs.length > 1 ? ` of part ${runs.indexOf(run) + 1}` : ''}</summary><ul>{items.rows.map((item) => <li key={item.item_id}>Punch {item.attendance_event_id}: <strong>{humanizeStatus(item.status)}</strong>{hasHoldWords(item.error_code) ? ` · ${holdWords(item.error_code).title}` : item.reason ? ` · ${item.reason}` : ''}</li>)}</ul><div className="attendance-direct-pages"><button className="button secondary" type="button" disabled={!cursor} onClick={() => setCursor(0)}>First</button><button className="button secondary" type="button" disabled={!items.next_cursor} onClick={() => setCursor(items.next_cursor || 0)}>Next</button></div></details>}
     </div>}
     {error && !open && <p className="message pattern-blocked" role="alert">{error}</p>}
-    <details className="attendance-direct-history" onToggle={(event) => { if (event.currentTarget.open) void loadHistory().catch((failure) => setError(message(failure))) }}><summary>Saved Oracle send runs</summary><ul>{history.map((item) => <li key={item.job_id}><button className="text-button" type="button" onClick={() => openRun(item)}>{dateTime(item.created_at)} · {count(item.selected)} · {item.confirmed} confirmed</button></li>)}</ul>{!history.length && <p>No saved runs yet.</p>}</details>
+    <details className="attendance-direct-history" onToggle={(event) => { if (event.currentTarget.open) readHistory() }}><summary>Saved Oracle send runs</summary><ul>{(history ?? []).map((item) => <li key={item.job_id}><button className="text-button" type="button" aria-current={item.job_id === run?.job_id ? 'true' : undefined} onClick={() => openRun(item)}>{dateTime(item.created_at)} · {count(item.selected)} · {item.confirmed} confirmed</button></li>)}</ul>{history?.length === HISTORY_LIMIT && <p>The newest {HISTORY_LIMIT} runs are shown.</p>}{historyFailed ? <p role="alert">The saved runs could not be loaded. <button className="text-button" type="button" onClick={readHistory}>Retry</button></p> : history === null ? <p>Loading…</p> : !history.length && <p>No saved runs yet.</p>}</details>
     {open && <Dialog titleId="direct-ords-title" title={`Send ${count(ids.length)} to Oracle`} description="ADD will submit these saved punches under your administrator decision and show actual Oracle results." className="direct-send-panel" onClose={close}><form className="dialog-body direct-send" onSubmit={approve}>
       <details className="direct-send-rules"><summary>How ADD decides which CNIC is sent</summary><p>ADD uses a CNIC saved with the punch when available. Otherwise it compares the CNIC the terminal held for this user ID at punch time with today's CNIC, and asks you when they differ or when it has no record: today's CNIC alone does not prove who owned the terminal user ID when an older punch happened. A punch whose records show another CNIC or person is never sent on your choice alone: HR must confirm who punched. Punches with a wrong clock or an impossible date are never sent. Punches of a person who is not on the terminal now, or who has no CNIC, are skipped. Older damaged punch IDs are checked against records already in Oracle; they are never sent as new punches. Any other reason ADD was holding a punch for is set aside by your approval. Oracle may still refuse a punch, or flag one that does not match what it has; punches Oracle has confirmed, or that are on their way, are not sent twice.</p></details>
       {checks === null && <p className="message pattern-waiting" role="status">Checking punch times, CNICs and automatic releases…{ids.length > DIRECT_SEND_CHUNK ? ` ${Math.min(checked, ids.length).toLocaleString()} of ${ids.length.toLocaleString()} checked.` : ''}</p>}

@@ -321,6 +321,10 @@ export function recoveryCard(job: RecoveryJobFacts, extra: { queuePosition?: num
   if (status === 'RUNNING' || operator) {
     if (operator === 'VERIFYING_SOURCE_CHANGE') return { ...base, stageState: 'active', live: true, chip: 'Double-checking a record', tone: 'neutral', sentence: 'A record looks different from before; reading it again to be sure.', ...action('pause', 'Pause') }
     if (operator === 'WAITING_FOR_DEVICE') return { ...base, stageState: 'active', chip: 'Waiting for the link box', tone: 'warning', sentence: 'It is offline. The recovery carries on by itself when it is back.', ...action('pause', 'Pause') }
+    if (operator === 'WAITING_FOR_ITS_TURN') {
+      const reason = waitReasonText(job.wait_reason, extra.running)
+      return { ...base, stageState: 'active', chip: 'Waiting for its turn', tone: 'warning', sentence: reason ? `${reason}.` : 'Continues by itself when it is its turn.', ...action('pause', 'Pause') }
+    }
     if (operator === 'WAITING_FOR_ORACLE_CAPACITY') return { ...base, stageState: 'active', chip: 'Waiting for the HR system', tone: 'warning', sentence: 'Many check-ins are still being sent. This carries on when they are through.', ...action('pause', 'Pause') }
     if (operator === 'VERIFYING_ORACLE' || stage === 'checking') return { ...base, stage: 'checking', stageState: 'active', live: true, chip: 'Checking with the HR system', tone: 'neutral', sentence: 'All check-ins are copied. Making sure each one reached the HR system.', ...action('pause', 'Pause') }
     if (operator === 'RECOVERING') return { ...base, stageState: 'active', live: true, chip: 'Reading the machine', tone: 'neutral', sentence: 'It was interrupted and carries on from where it stopped.', ...action('pause', 'Pause') }

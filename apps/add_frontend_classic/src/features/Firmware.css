@@ -35,6 +35,8 @@
 .firmware-campaign-toolbar { display: grid; grid-template-columns: minmax(240px, 1fr) repeat(3, minmax(150px, .3fr)) auto; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
 .firmware-toolbar label, .firmware-campaign-toolbar label { margin: 0; }
 .firmware-release-list, .firmware-campaign-list { display: grid; }
+/* While a new filter loads, the previous cards stay, dimmed and out of reach, as on the Attendance list. */
+.firmware-release-list.is-loading > *, .firmware-campaign-list.is-loading > * { opacity: .55; pointer-events: none; }
 .firmware-release-card, .firmware-campaign-card { position: relative; display: grid; gap: 14px; padding: 20px; border-top: 1px solid var(--border); background: var(--surface); }
 .firmware-release-card:first-child, .firmware-campaign-card:first-child { border-top: 0; }
 .firmware-release-card::before, .firmware-campaign-card::before { content: ""; position: absolute; left: 0; top: 20px; width: 3px; height: 40px; border-radius: 0 3px 3px 0; background: var(--tone-solid, var(--brand)); }
@@ -83,6 +85,7 @@
 .firmware-campaign-card > footer { align-items: center; justify-content: flex-end; gap: 8px; }
 
 .firmware-inline-error { min-height: 64px; display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 12px; margin: 12px 16px; padding: 12px 14px; border: 1px solid var(--tone-border, var(--border)); border-radius: var(--radius-md); background: var(--tone-bg, var(--surface)); }
+#firmware-overview-panel > .firmware-inline-error { margin: 0 0 16px; }
 .firmware-inline-error > svg { width: 18px; height: 18px; color: var(--tone-fg, var(--critical)); }
 .firmware-inline-error > div { display: grid; gap: 2px; }
 .firmware-inline-error p { margin: 0; color: var(--text-secondary); font-size: 13px; }
@@ -91,7 +94,8 @@
 @keyframes firmware-shimmer { to { background-position: -200% 0; } }
 
 
-.firmware-campaign-detail { display: grid; gap: 16px; }
+.firmware-campaign-detail { display: flex; flex-direction: column; gap: 16px; }
+.firmware-campaign-detail > * { flex: none; }
 .firmware-assurance-card { display: flex; gap: 12px; padding: 16px; border: 1px solid var(--tone-border, var(--border)); border-radius: var(--radius-lg); background: var(--tone-bg, var(--surface)); }
 .firmware-assurance-card > svg { width: 20px; height: 20px; flex: 0 0 auto; margin-top: 2px; color: var(--tone-fg, var(--accent)); }
 .firmware-assurance-card h3 { margin: 2px 0 4px; font-size: 15px; }
@@ -126,7 +130,8 @@
 .firmware-deployment li { min-height: 40px; display: grid; grid-template-columns: minmax(150px, .6fr) minmax(130px, .4fr) minmax(0, 1fr); align-items: center; gap: 10px; border-top: 1px solid var(--border); font-size: 13px; }
 .firmware-deployment time { color: var(--text-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .firmware-deployment code { font-size: 12px; }
-.firmware-drawer-actions { position: sticky; bottom: -20px; display: flex; justify-content: flex-end; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-lg) var(--radius-lg) 0 0; background: rgba(255, 255, 255, .96); box-shadow: 0 -6px 16px rgba(16, 24, 40, .08); backdrop-filter: blur(12px); }
+/* Flush with the window's lower edge: the offsets undo the bottom padding of .drawer-content (48px, phones 88px in styles.css). */
+.firmware-drawer-actions { position: sticky; bottom: -48px; margin: auto 0 -48px; display: flex; justify-content: flex-end; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-lg) var(--radius-lg) 0 0; background: var(--surface); box-shadow: 0 -6px 16px rgba(16, 24, 40, .08); }
 
 .firmware-provisioning-readiness { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
 .firmware-provisioning-readiness article { min-width: 0; min-height: 76px; display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: start; gap: 4px 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-xs); }
@@ -182,7 +187,8 @@
   .firmware-release-card > header, .firmware-campaign-card > header { align-items: flex-start; flex-direction: column; gap: 8px; }
   .firmware-campaign-card > footer { align-items: stretch; flex-direction: column; }
   .firmware-campaign-card > footer .button { width: 100%; }
-  .firmware-drawer-actions { bottom: 52px; align-items: stretch; flex-direction: column; }
+  /* Never lower than the padding it undoes: with one button the bar would stop above the edge. */
+  .firmware-drawer-actions { bottom: -88px; margin-bottom: -88px; min-height: 88px; justify-content: center; align-items: stretch; flex-direction: column; }
   .firmware-provisioning-workspace .provisioning-actions { bottom: 72px; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 }
 @media (max-width: 520px) {
@@ -228,6 +234,7 @@
 .firmware-campaign-waiting > span { display: grid; gap: 2px; font-size: 13px; }
 .firmware-history-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .firmware-history-actions .check-row { margin: 0; color: var(--text-secondary); font-size: 13px; }
+.firmware-history-actions > .badge { min-width: 88px; justify-content: center; }
 .firmware-history-actions > small { color: var(--text-tertiary); font-size: 12px; }
 .firmware-history-result { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: start; margin: 12px 16px; }
 .firmware-history-result p { margin: 2px 0 0; color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }

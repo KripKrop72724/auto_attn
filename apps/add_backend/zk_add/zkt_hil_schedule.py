@@ -80,7 +80,7 @@ def _capability_untested(connector):
             and not connector.ota_secure_boot and not connector.ota_rollback_enabled)
 
 
-def _known_hold(session, connector):
+def _known_hold(session, connector, reservations=None):
     """Never reinterpret a recorded safety defect or uncertain install as offline."""
     from zk_add.ota import ACTIVE_DEPLOYMENT_STATES, FirmwareCampaign, FirmwareDeployment, capability_is_eligible
     if connector.firmware_family != "zkt" or (not capability_is_eligible(connector)
@@ -109,7 +109,7 @@ def _known_hold(session, connector):
     if journal.get("hil_reboot_persistence_incident") is True:
         return "JOURNAL_PERSISTENCE_INCIDENT"
     from zk_add.zkt_ota_admission import reservation_snapshot
-    snapshot = reservation_snapshot(session)
+    snapshot = reservations() if reservations else reservation_snapshot(session)
     if not snapshot["scan_complete"]:
         return "INSTALLATION_RESERVATION_SCAN_LIMIT"
     if any(row["connector_id"] == connector.connector_id and not row["later_installation"]
@@ -131,7 +131,14 @@ def _known_hold(session, connector):
     return None
 
 
-def _row(session, release, item, connector, exposed):
+def _reservations_once(session):
+    """The fleet-wide reservation scan, read at most once for one schedule (it never depends on the target)."""
+    from functools import cache
+    from zk_add.zkt_ota_admission import reservation_snapshot
+    return cache(lambda: reservation_snapshot(session))
+
+
+def _row(session, release, item, connector, exposed, reservations=None):
     target = item.identity
     row = {"target": target.model_dump(), "name": item.name, "wave": item.wave,
            "exposed": exposed, "status": "PENDING", "reason": "AWAITING_TURN", "accepted": None,
@@ -148,7 +155,7 @@ def _row(session, release, item, connector, exposed):
         row.update(status="PASSED", reason="STORED_QUALIFIED_VERDICT", accepted=accepted)
         row["current_hold"] = _post_verdict_hold(session, connector, run_completed_at=accepted["completed_at"])
         return row
-    hold = _known_hold(session, connector)
+    hold = _known_hold(session, connector, reservations)
     if release.version == "2.7.0" and not hold:
         from zk_add.zkt_writer_contract import qualified_bridge_hold
         qualification = qualified_bridge_hold(session, connector)
@@ -313,7 +320,8 @@ def schedule(session, release):
     exposed = bridge_hil_targets((release.manifest or {}).get("_hil_targets"))
     connectors = {row.connector_id: row for row in session.scalars(select(Connector)
         .where(Connector.connector_id.in_([item.identity.connector_id for item in TARGETS])))}
-    rows = [_row(session, release, item, connectors.get(item.identity.connector_id), index < len(exposed))
+    reservations = _reservations_once(session)
+    rows = [_row(session, release, item, connectors.get(item.identity.connector_id), index < len(exposed), reservations)
             for index, item in enumerate(TARGETS)]
     reservation, hold = _reservation(session, release, rows)
     expansion_hold = next((row["target"]["connector_id"] + ":" + row["current_hold"]
@@ -362,9 +370,10 @@ def _factory_schedule(session, release):
     connectors = {row.connector_id: row for row in session.scalars(select(Connector).where(
         Connector.connector_id.in_([item.identity.connector_id for item in TARGETS])))}
     rows = []
+    reservations = _reservations_once(session)
     for item in TARGETS:
         row = _row(session, release, item, connectors.get(item.identity.connector_id),
-                   item.identity.connector_id in exposed_ids) if item.identity.connector_id in pins else {
+                   item.identity.connector_id in exposed_ids, reservations) if item.identity.connector_id in pins else {
             "target": item.identity.model_dump(), "name": item.name, "wave": item.wave,
             "exposed": False, "status": "NOT_APPLICABLE_TO_THIS_BRIDGE", "reason": "USES_OTHER_QUALIFIED_READER",
             "accepted": None, "prerequisites": [], "current_hold": None, "connected": None, "last_seen_at": None}

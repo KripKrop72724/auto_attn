@@ -588,6 +588,7 @@ export function retryRefusalSentence(message: string | null | undefined): string
 /** Server text for update actions (3f), matched by text; unknown text gets the fallback. */
 export const UPDATE_ACTION_ERRORS: Array<{ match: RegExp; sentence: string }> = [
   { match: /already runs campaign/, sentence: 'This device already has an update running.' },
+  { match: /already runs \d/, sentence: 'This device already has this version.' },
   { match: /No device in this zone is eligible/, sentence: "This device can't take this version." },
   { match: /started in zone .* meanwhile/, sentence: 'Someone started an update for this device at the same moment.' },
   { match: /^Already created by this request/, sentence: 'Already started.' },

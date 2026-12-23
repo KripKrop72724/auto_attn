@@ -369,7 +369,10 @@ describe('punches ADD could not release by itself', () => {
     expect(within(card('Wrong time on the machine')).getByRole('button').className).toBe('text-button')
     expect(within(card('Needs your OK on the CNIC')).getByRole('button').className).toContain('primary')
     // Fixing a person happens on the Users page.
-    expect(screen.getByRole('link', { name: 'Open the Users page' }).getAttribute('href')).toBe('/users')
+    const usersPage = screen.getByRole('link', { name: 'Open the Users page' })
+    expect(usersPage.getAttribute('href')).toBe('/users')
+    // A new tab: the ticks and the loaded punches of this page stay as they are.
+    expect(usersPage.getAttribute('target')).toBe('_blank')
   })
 
   it('keeps what needs nothing from a person last, small, and without a button', async () => {
@@ -923,6 +926,6 @@ describe('automatic release helpers', () => {
     const off = normalizeAutoReleaseStatus(status({ backlog, eta_minutes: 0, enabled: false })) as AutoReleaseStatus
     expect(autoReleaseHeadline(off).detail).toBe('Turned off · 0 held · 7,462 in another release run or check')
     const none = normalizeAutoReleaseStatus(status({ backlog: { ...backlog, held_by_other_approval: 0 }, eta_minutes: 0 })) as AutoReleaseStatus
-    expect(etaText(none)).toBe('nothing left to release')
+    expect(etaText(none)).toBe('nothing left for ADD to release')
   })
 })

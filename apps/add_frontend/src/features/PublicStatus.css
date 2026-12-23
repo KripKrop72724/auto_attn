@@ -106,6 +106,17 @@
   padding-block: 24px 32px;
 }
 
+.ps-stale {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-lg);
+  background: var(--warning-subtle);
+  color: var(--warning);
+  font-size: 14px;
+  font-weight: 500;
+}
+
 .ps-summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -257,7 +268,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.ps-device-duration { color: var(--text-tertiary); }
+.ps-device-duration { color: var(--text-tertiary); white-space: nowrap; }
 
 .ps-device-reason {
   margin-top: 4px;

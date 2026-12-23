@@ -9,8 +9,8 @@ import { holdGroupWords, type HoldGroup } from '../holdReasons'
 import { DeviceMultiSelect } from './DeviceMultiSelect'
 import {
   CLOCK_OPTIONS, DELIVERY_GROUP_OPTIONS, HOLD_FILTER_NAME, HOLD_GROUP_KEYS, IDENTITY_OPTIONS, MANUAL_OPTIONS, NOTIFY_OPTIONS,
-  PUNCH_OPTIONS, RANGE_OPTIONS, customRangeError, filterNotes, holdChoiceLabel, panelFilterCount, searchText, sourceLabels,
-  toggled, withCustomTimes, withHold, withHoldReview, withPerson, withRange, withSearch, type AttendanceFilters,
+  PUNCH_OPTIONS, RANGE_OPTIONS, YEAR_ERROR, customRangeError, filterNotes, holdChoiceLabel, panelFilterCount, searchText, sourceLabels,
+  toggled, withHold, withHoldReview, withPerson, withRange, withSearch, yearUnfinished, type AttendanceFilters,
 } from './filters'
 import { makeRoomBelow, usePopoverFocus } from './popover'
 import { SEARCH_DEBOUNCE_MS, SearchBox, type MachineSuggestion } from './SearchBox'
@@ -23,6 +23,7 @@ export type FilterUpdate = (current: AttendanceFilters) => AttendanceFilters
  */
 function CustomRange({ from, to, onCommit }: { from: string; to: string; onCommit: (from: string, to: string) => void }) {
   const [draft, setDraft] = useState({ from, to })
+  const [typing, setTyping] = useState<'from' | 'to' | null>(null)
   const committed = useRef({ from, to })
   const timer = useRef<number | null>(null)
   const cancel = () => {
@@ -37,20 +38,27 @@ function CustomRange({ from, to, onCommit }: { from: string; to: string; onCommi
     setDraft({ from, to })
   }, [from, to])
   useEffect(() => cancel, [])
-  const error = customRangeError(draft.from, draft.to)
-  const change = (next: { from: string; to: string }) => {
+  // Nothing is said while the year is being typed. A year left like 0026 is explained.
+  const unfinished = yearUnfinished(draft.from) || yearUnfinished(draft.to)
+  const leftUnfinished = (typing !== 'from' && yearUnfinished(draft.from)) || (typing !== 'to' && yearUnfinished(draft.to))
+  const error = leftUnfinished ? YEAR_ERROR : unfinished ? '' : customRangeError(draft.from, draft.to)
+  // A wrong year marks its own box only: the other date is right.
+  const wrong = (value: string) => (error && (error !== YEAR_ERROR || yearUnfinished(value) || customRangeError(value, '')) ? true : undefined)
+  const change = (box: 'from' | 'to', value: string) => {
+    const next = { ...draft, [box]: value }
     setDraft(next)
+    setTyping(box)
     cancel()
-    if (customRangeError(next.from, next.to)) return
+    if (yearUnfinished(next.from) || yearUnfinished(next.to) || customRangeError(next.from, next.to)) return
     timer.current = window.setTimeout(() => {
       committed.current = next
       onCommit(next.from, next.to)
     }, SEARCH_DEBOUNCE_MS)
   }
   return (
-    <div className="attendance-custom-range">
-      <label>From (PKT)<input type="datetime-local" value={draft.from} aria-invalid={error ? true : undefined} onChange={(event) => change({ ...draft, from: event.target.value })} /></label>
-      <label>To (PKT)<input type="datetime-local" value={draft.to} aria-invalid={error ? true : undefined} onChange={(event) => change({ ...draft, to: event.target.value })} /></label>
+    <div className="attendance-custom-range" onBlur={() => setTyping(null)}>
+      <label>From (PKT)<input type="datetime-local" max="9999-12-31T23:59" value={draft.from} aria-invalid={wrong(draft.from)} onChange={(event) => change('from', event.target.value)} /></label>
+      <label>To (PKT)<input type="datetime-local" max="9999-12-31T23:59" value={draft.to} aria-invalid={wrong(draft.to)} onChange={(event) => change('to', event.target.value)} /></label>
       {error && <p className="field-error" role="alert">{error} The list still shows the last range.</p>}
     </div>
   )
@@ -98,9 +106,10 @@ function Choices<T extends string>({ legend, hint, compact, options, chosen, onT
 }
 
 /** Everything that is not on the bar itself: status, identity, why held, and the rest. */
-function FilterPanel({ id, filters, statusOptions, onChange, onClear, onClose }: {
+function FilterPanel({ id, filters, noneFound, statusOptions, onChange, onClear, onClose }: {
   id: string
   filters: AttendanceFilters
+  noneFound: boolean
   statusOptions: readonly string[]
   onChange: (update: FilterUpdate) => void
   onClear: () => void
@@ -116,7 +125,7 @@ function FilterPanel({ id, filters, statusOptions, onChange, onClear, onClose }:
     hint: HOLD_GROUP_KEYS.includes(value) ? holdGroupWords(value.toUpperCase() as HoldGroup).summary : undefined,
   }))
   const stopped: Choice<string> = { value: 'stopped', label: 'Stopped after approval', hint: 'ADD started sending these punches after an approval, then stopped.' }
-  const notes = filterNotes(filters)
+  const notes = filterNotes(filters, noneFound)
   // Keyboard users land inside the panel and Tab stays in it; Escape brings them back to the button.
   usePopoverFocus(panelRef)
   const list = <K extends 'delivery_groups' | 'ords_statuses' | 'identity' | 'punch' | 'sources' | 'clock' | 'notify_statuses'>(key: K) =>
@@ -186,8 +195,10 @@ function FilterPanel({ id, filters, statusOptions, onChange, onClear, onClose }:
  * change applies at once (typed text after a short pause). It is memoised and
  * given stable callbacks, so live punches arriving below never re-render it.
  */
-export const FilterBar = memo(function FilterBar({ filters, devices, machines, statusOptions, resetKey, onChange, onClear }: {
+export const FilterBar = memo(function FilterBar({ filters, noneFound, devices, machines, statusOptions, resetKey, onChange, onClear }: {
   filters: AttendanceFilters
+  /** The count says that no punch matches these filters. */
+  noneFound: boolean
   devices: readonly Device[]
   machines: readonly MachineSuggestion[]
   statusOptions: readonly string[]
@@ -224,10 +235,10 @@ export const FilterBar = memo(function FilterBar({ filters, devices, machines, s
       <button ref={filtersButton} className="button secondary attendance-filters-trigger" type="button" aria-haspopup="dialog" aria-expanded={panelOpen} aria-controls={panelOpen ? panelId : undefined} onClick={() => { if (!panelOpen) makeRoomBelow(filtersButton.current); setPanelOpen(!panelOpen) }}>
         <Icon name="list" /> Filters {inPanel > 0 && <span className="attendance-filter-count">{inPanel}</span>}
       </button>
-      {filters.range === 'custom' && <CustomRange from={filters.from_time} to={filters.to_time} onCommit={(from, to) => onChange((current) => withCustomTimes(current, from, to))} />}
+      {filters.range === 'custom' && <CustomRange from={filters.from_time} to={filters.to_time} onCommit={(from, to) => onChange((current) => ({ ...current, range: 'custom', from_time: from, to_time: to }))} />}
       {panelOpen && (
         <AnchoredLayer anchorRef={filtersButton} className="attendance-popover-layer" mobileSheet preferredWidth={680} onDismiss={(reason) => closePanel(reason === 'escape')}>
-          <FilterPanel id={panelId} filters={filters} statusOptions={statusOptions} onChange={onChange} onClear={() => { onClear(); closePanel(true) }} onClose={() => closePanel(true)} />
+          <FilterPanel id={panelId} filters={filters} noneFound={noneFound} statusOptions={statusOptions} onChange={onChange} onClear={() => { onClear(); closePanel(true) }} onClose={() => closePanel(true)} />
         </AnchoredLayer>
       )}
     </div>

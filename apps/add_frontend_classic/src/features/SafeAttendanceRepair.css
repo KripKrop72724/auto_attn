@@ -42,8 +42,8 @@
 .safe-repair-devices li + li { border-top: 1px solid var(--border); }
 .safe-repair-devices strong { font-size: 14px; font-weight: 500; }
 .safe-repair-devices span { color: var(--text-secondary); font-size: 13px; }
-.safe-repair-history { display: grid; gap: 6px; margin-top: 8px; }
-.safe-repair-history li .button { width: 100%; justify-content: flex-start; font-weight: 400; }
+.safe-repair-history { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 8px; }
+.safe-repair-history li .button { width: 100%; justify-content: flex-start; padding-block: 8px; font-weight: 400; text-align: left; white-space: normal; }
 .safe-repair small { color: var(--text-tertiary); }
 @media (max-width: 600px) {
   .safe-repair-header, .safe-repair-body { padding: 14px 16px; }

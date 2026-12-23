@@ -22,7 +22,7 @@ export class DeviceSnapshots {
       const prior = this.rows.get(row.connector_id)
       const revision = (value: Device) => Date.parse(value.snapshot_at || value.firmware_diagnostics_at || value.last_seen_at || '')
       if (prior && Number.isFinite(revision(prior)) && (!Number.isFinite(revision(row)) || revision(row) < revision(prior))) continue
-      this.rows.set(row.connector_id, { ...prior, ...row })
+      this.rows.set(row.connector_id, { ...prior, ...row, clock_skew_ms: Date.parse(row.snapshot_at || '') - Date.now() || 0 })
       changed = true
     }
     if (changed) this.notify()

@@ -74,7 +74,7 @@ describe('automatic release of held punches with a CNIC on the synced user', () 
     const groups = within(skips).getAllByRole('listitem')
     expect(groups.map((item) => item.querySelector('p')?.textContent)).toEqual(['9,000 · Ask HR who checked in', "3,000 · Can't be sent"])
     // An older server has no "HR confirmed" tick: nothing here tells the admin to tick or to send these.
-    expect(groups[0].textContent).toContain("Ask HR who checked in and give HR's answer to IT. These check-ins can't be sent from here.")
+    expect(groups[0].textContent).toContain("These check-ins can't be sent from the dashboard. Ask HR who checked in and give HR's answer to IT.")
     expect(groups[0].textContent).not.toMatch(/tick that HR confirmed/)
     expect(within(groups[0]).getByText('9,000 someone else had this Employee ID')).toBeTruthy()
     expect(within(groups[1]).getByText('3,000 wrong time on the machine')).toBeTruthy()
@@ -86,7 +86,9 @@ describe('automatic release of held punches with a CNIC on the synced user', () 
     expect(screen.queryByRole('button', { name: /Send all now/i })).toBeNull()
   })
 
-  const grouped = () => status({
+  // A server of today: it groups the reasons and says whether it offers the "HR confirmed" tick (on by default).
+  const grouped = (hrRelease: boolean | undefined = true) => status({
+    ...(hrRelease === undefined ? {} : { hr_confirmed_release_allowed: hrRelease }),
     progress: {
       ...status().progress, skipped_total: 337, needs_review: 1, retry_from: null,
       skipped_by_reason: [
@@ -110,7 +112,7 @@ describe('automatic release of held punches with a CNIC on the synced user', () 
       '140 · Waiting for your choice', '120 · Ask HR who checked in', '52 · Fix the person on the People page first', '5 · Needs a check by IT', '20 · Nothing to do',
     ])
     expect(groups[0].textContent).toContain("The dashboard didn't choose a CNIC by itself for these check-ins. Open them, check the names, select all and send them by hand.")
-    // True whether this server offers the "HR confirmed" tick or has it switched off.
+    // This server offers the "HR confirmed" tick.
     expect(groups[1].textContent).toContain("Ask HR who checked in. Then open them: where a check-in can be chosen, tick that HR confirmed it and send it by hand; where it can't, give HR's answer to IT.")
     expect(groups[2].textContent).toContain('Correct the person on the People page. Their check-ins are then sent by themselves.')
     expect(within(groups[2]).getByText('52 two people share the CNIC')).toBeTruthy()
@@ -125,6 +127,24 @@ describe('automatic release of held punches with a CNIC on the synced user', () 
     expect(screen.getByText(/1 check-in was approved by automatic sending, then stopped before the HR system confirmed it\. Open it and use Send by hand\./)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Show these check-ins: automatic sending stopped' }))
     expect(show).toHaveBeenLastCalledWith('review')
+    expectPlainText(container)
+  })
+
+  it('says plainly the HR group cannot be sent from the dashboard when the server has the HR tick switched off', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => response(grouped(false))))
+    const show = vi.fn()
+    const { container } = render(<UnknownIdentityAutoRelease onShowSkipped={show} />)
+    const skips = await screen.findByRole('region', { name: 'Why 337 check-ins were not sent, and what to do' })
+    const hr = within(skips).getAllByRole('listitem')[1]
+    expect(hr.querySelector('p')?.textContent).toBe('120 · Ask HR who checked in')
+    expect(hr.textContent).toContain("These check-ins can't be sent from the dashboard. Ask HR who checked in and give HR's answer to IT.")
+    // Nothing promises a tick that is not there.
+    expect(hr.textContent).not.toMatch(/tick|send it by hand|send them by hand/)
+    // The admin can still see which check-ins to ask HR about.
+    fireEvent.click(within(hr).getByRole('button', { name: 'Show these check-ins: Ask HR who checked in' }))
+    expect(show).toHaveBeenLastCalledWith('hr')
+    // The other groups keep their own words.
+    expect(within(skips).getAllByRole('listitem')[0].textContent).toContain('select all and send them by hand')
     expectPlainText(container)
   })
 
@@ -382,6 +402,22 @@ describe('automatic release helpers', () => {
     expect(old.skipped_groups).toBeNull()
     expect(skipGroups(old).map((entry) => [entry.group, entry.count])).toEqual([['DECIDE', 6], ['TECH', 2], ['DONE', 3]])
     expect(skipGroups(progress({ skipped_by_reason: [] }))).toEqual([])
+  })
+
+  it('reads whether the server offers the "HR confirmed" tick, and assumes not when an older server does not say', () => {
+    const read = (value: Record<string, unknown>) => (normalizeAutoReleaseStatus(value) as AutoReleaseStatus).hr_release
+    expect(read(status({ hr_confirmed_release_allowed: true }))).toBe(true)
+    expect(read(status({ hr_confirmed_release_allowed: false }))).toBe(false)
+    // The server's own answer wins over any sentence.
+    const ticking = { code: 'CNIC_CONFLICT', count: 1, reason: 'Ask HR who punched, then send the punch by hand and tick that HR confirmed it.' }
+    expect(read(status({ hr_confirmed_release_allowed: false, progress: { ...status().progress, skipped_by_reason: [ticking] } }))).toBe(false)
+    // No answer: only the server's own sentence for that reason can say the tick is offered.
+    const older = (reason?: string) => status({ progress: { ...status().progress, skipped_by_reason: reason === undefined ? [] : [{ code: 'CNIC_CONFLICT', count: 1, reason }] } })
+    expect(read(older(ticking.reason))).toBe(true)
+    expect(read(older('It is never sent by hand; confirm with HR who punched.'))).toBe(false)
+    expect(read(older('It cannot be sent from ADD; ask HR who punched and give the answer to IT.'))).toBe(false)
+    expect(read(older('Another CNIC or person is on record.'))).toBe(false)
+    expect(read(older())).toBe(false)
   })
 
   it('ignores answers that are not a status', () => {

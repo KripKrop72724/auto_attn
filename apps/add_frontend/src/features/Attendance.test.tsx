@@ -688,6 +688,109 @@ describe('Attendance check-ins', () => {
     expect(listCalls(fetchMock).at(-1)!.searchParams.get('unknown_synced_cnic')).toBe('true')
   })
 
+  /** A list whose server reads a stretch of 100 at a time and runs out of time on each (`partial`), from 1000 down. */
+  const unfinishedList = (answers: Record<number, { rows: AttendanceEvent[]; next_cursor: number | null; partial?: boolean }>) => stub(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://add.test')
+    if (url.pathname === '/api/v2/attendance-direct-ords/unknown-synced') return response({ count: 1, devices: [] })
+    if (url.pathname !== '/api/v1/attendance') return response({ rows: [], next_cursor: null })
+    const cursor = Number(url.searchParams.get('cursor') || 1000)
+    return response(answers[cursor] ?? { rows: [], next_cursor: cursor - 100, partial: true })
+  })
+  const waitingOne = () => event({
+    id: 450, event_uid: 'found-450', display_name: 'Ali Raza', cnic_masked: null, cnic: null, ords_status: 'BLOCKED_IDENTITY', identity_link: 'SYNCED',
+    direct_ords_identity: { eligible: true, cnic_source: 'SYNCED_USER', exclusion: null },
+  })
+
+  it('never says nothing matches while the server has not finished looking, and looks further by itself a few times', async () => {
+    window.history.replaceState(null, '', '/attendance?machine_match=1&when=all')
+    const fetchMock = unfinishedList({
+      500: { rows: [waitingOne()], next_cursor: 400, partial: true },
+      400: { rows: [], next_cursor: null },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { container } = renderView()
+    // The first page and four more stretches read by itself found nothing yet: it says so, and offers to go on.
+    expect(await screen.findByRole('heading', { name: 'None found yet' })).toBeTruthy()
+    expect(screen.getByText('Still looking: the dashboard has checked part of the check-ins so far. Older ones may still match.')).toBeTruthy()
+    expect(screen.queryByText('No check-ins match')).toBeNull()
+    expect(listCalls(fetchMock).map((url) => url.searchParams.get('cursor'))).toEqual([null, '900', '800', '700', '600'])
+    // Only one way on is offered.
+    expect(screen.queryByRole('button', { name: 'Show older check-ins' })).toBeNull()
+    expectPlainText(container)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Look further' }))
+    expect(await screen.findByRole('article', { name: /Ali Raza/i })).toBeTruthy()
+    // One found is too few: the next stretch is read by itself, and that one finishes the list.
+    await waitFor(() => expect(listCalls(fetchMock).map((url) => url.searchParams.get('cursor'))).toEqual([null, '900', '800', '700', '600', '500', '400']))
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Look further|Show older check-ins|Loading/ })).toBeNull())
+    expect(screen.queryByText(/Still looking/)).toBeNull()
+    expect(screen.queryByText('No check-ins match')).toBeNull()
+  })
+
+  it('keeps what was found so far and offers to look further when the server has not finished', async () => {
+    window.history.replaceState(null, '', '/attendance?machine_match=1&when=all')
+    const fetchMock = unfinishedList({
+      1000: { rows: [waitingOne()], next_cursor: 900, partial: true },
+      500: { rows: [], next_cursor: null },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderView()
+    expect(await screen.findByRole('article', { name: /Ali Raza/i })).toBeTruthy()
+    // Pages that add nothing are not left for the admin to click through one by one.
+    const further = await screen.findByRole('button', { name: 'Look further' })
+    expect(listCalls(fetchMock).map((url) => url.searchParams.get('cursor'))).toEqual([null, '900', '800', '700', '600'])
+    expect(screen.getByText('Still looking: the dashboard has checked part of the check-ins so far. Older ones may still match.')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Show older check-ins' })).toBeNull()
+    fireEvent.click(further)
+    await waitFor(() => expect(listCalls(fetchMock).at(-1)?.searchParams.get('cursor')).toBe('500'))
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Look further|Loading/ })).toBeNull())
+    expect(screen.queryByText(/Still looking/)).toBeNull()
+    expect(screen.getAllByRole('article', { name: /Ali Raza/i })).toHaveLength(1)
+  })
+
+  it('opens the HR group without Select when the server has the HR tick switched off', async () => {
+    queryClient.removeQueries({ queryKey: autoReleaseQueryKey })
+    const held = event({
+      id: 91, event_uid: 'held-91', display_name: 'Ali Raza', cnic_masked: null, cnic: null, ords_status: 'BLOCKED_IDENTITY', identity_link: 'SYNCED',
+      direct_ords_identity: { eligible: false, cnic_source: 'SYNCED_USER', exclusion: 'CNIC_CONFLICT', punch_time_cnic: 'CONFLICT', cnic_choice_required: false },
+      auto_release: { status: 'SKIPPED', code: 'CNIC_CONFLICT', group: 'HR', at: '2026-08-12T09:00:00Z' },
+    })
+    const fetchMock = stub(async (path: RequestInfo | URL) => {
+      const url = new URL(String(path), 'https://add.test')
+      if (url.pathname === '/api/v2/attendance-direct-ords/unknown-synced') return response({ count: 0, devices: [] })
+      if (url.pathname === '/api/v2/unknown-identity-auto-release') {
+        return response({
+          allowed: true, enabled: true, active: true, changed_by: null, changed_at: null, reason: null, drain_active: false,
+          hr_confirmed_release_allowed: false,
+          backlog: { count: 12, counted_at: '2026-08-12T10:00:00Z', remaining_estimate: 0 },
+          progress: {
+            ready: 0, waiting_oracle: 0, in_flight: 0, confirmed_total: 0, confirmed_last_hour: 0, skipped_total: 12, skipped_window_hours: 24,
+            skipped_by_reason: [{ code: 'CNIC_CONFLICT', reason: 'It cannot be sent from ADD; ask HR who punched and give the answer to IT.', count: 12, group: 'HR' }],
+            skipped_groups: [{ group: 'HR', count: 12 }], needs_review: 0, retry_from: null,
+          },
+          rate_per_min: 0, eta_minutes: null, batch_size: 50, min_interval_seconds: 5, in_flight_limit: 1500, backpressure: false,
+          server_time: '2026-08-12T10:00:30Z',
+        })
+      }
+      if (url.pathname !== '/api/v1/attendance') return response({ enabled: true, rows: [], next_cursor: null })
+      return response({ rows: url.searchParams.get('auto_release_skip') === 'hr' ? [held] : [event()], next_cursor: null })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    window.history.replaceState(null, '', '/attendance?view=fix-tools&tool=auto-send')
+    renderView()
+    const open = await screen.findByRole('button', { name: 'Show these check-ins: Ask HR who checked in' })
+    expect(screen.getByText(/These check-ins can't be sent from the dashboard\. Ask HR who checked in and give HR's answer to IT\./)).toBeTruthy()
+    expect(screen.queryByText(/tick that HR confirmed/)).toBeNull()
+    fireEvent.click(open)
+    const row = await screen.findByRole('article', { name: /Ali Raza/i })
+    expect(listCalls(fetchMock).at(-1)!.searchParams.getAll('auto_release_skip')).toEqual(['hr'])
+    // Nothing in it can be ticked, so it does not open ready to tick.
+    expect(screen.getByRole('button', { name: 'Select' }).getAttribute('aria-pressed')).toBe('false')
+    expect(within(row).queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByLabelText('Select all shown')).toBeNull()
+    expect(within(row).getByText("Someone else had this Employee ID then · can't be sent")).toBeTruthy()
+  })
+
   it("shows the machine person's name for a check-in saved without one, and says where the name is from", async () => {
     const unnamed = event({
       display_name: null, person_name: 'Hina Baig', person_name_source: 'MACHINE_USER', cnic_masked: null, cnic: null,
@@ -1123,7 +1226,7 @@ describe('Attendance check-ins', () => {
     const ticks = within(hr).getAllByLabelText(/^HR confirmed: Nadia Farooq · Employee ID 2210/) as HTMLInputElement[]
     expect(ticks).toHaveLength(2)
     // Who else the records show, with the full CNIC and the date, in plain words.
-    expect(hr.textContent).toMatch(/Sent with today's CNIC 61101-7654321-9\. Records: name on the record at that time: Nadia F; a record at that time belongs to another person on the machine; other CNIC on record: 61101-7654322-7; the old CNIC's record ended /)
+    expect(hr.textContent).toMatch(/Sent with today's CNIC 61101-7654321-9\. Records: name on the record at that time: Nadia F; a record at that time belongs to another person on the machine; other CNIC on record: 61101-7654322-7; the record before the check-in ended /)
     expect(within(dialog).getByRole('status').textContent).toBe('0 check-ins will be sent. 4 check-ins will not be sent: 2 not ticked, 2 not confirmed by HR.')
     expectPlainText(dialog)
 

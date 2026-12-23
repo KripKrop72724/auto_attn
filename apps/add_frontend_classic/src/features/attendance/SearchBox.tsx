@@ -2,7 +2,8 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as Reac
 import { api } from '../../api'
 import { AnchoredLayer } from '../../AnchoredLayer'
 import { Icon } from '../../Icon'
-import { formatCnic } from '../../lib/cnic'
+import { cnicTooLong, formatCnic } from '../../lib/cnic'
+import { bare } from '../../lib/deviceSearch'
 import { searchIntent, type PersonPick } from './filters'
 
 export interface PersonSuggestion {
@@ -61,7 +62,7 @@ const isMachine = (value: unknown): value is MachineSuggestion => {
  */
 function useSuggestions(text: string, wanted: boolean, machines: readonly MachineSuggestion[]) {
   const cache = useRef(new Map<string, Suggestions>())
-  const [answer, setAnswer] = useState<{ key: string; data: Suggestions } | null>(null)
+  const [answer, setAnswer] = useState<{ key: string; data: Suggestions; failed?: boolean } | null>(null)
   const [loading, setLoading] = useState(false)
   const key = normalized(text).toLowerCase()
   const usable = wanted && key.length >= 2 && key.length <= 100
@@ -75,7 +76,7 @@ function useSuggestions(text: string, wanted: boolean, machines: readonly Machin
     const timer = window.setTimeout(() => {
       // A POST, so a typed CNIC never lands in an access log.
       api<Partial<Suggestions>>('/api/v1/attendance/suggest', {
-        method: 'POST', body: JSON.stringify({ q: normalized(text) }), signal: controller.signal,
+        method: 'POST', body: JSON.stringify({ q: appliedForm(text) }), signal: controller.signal,
       }).then((value) => {
         if (controller.signal.aborted) return
         const data: Suggestions = {
@@ -89,7 +90,7 @@ function useSuggestions(text: string, wanted: boolean, machines: readonly Machin
       }).catch(() => {
         // An older server has no suggestions: the machines known here still show.
         if (controller.signal.aborted) return
-        setAnswer({ key, data: { people: [], devices: [] } })
+        setAnswer({ key, data: { people: [], devices: [] }, failed: true })
         setLoading(false)
       })
     }, SUGGEST_DEBOUNCE_MS)
@@ -99,7 +100,7 @@ function useSuggestions(text: string, wanted: boolean, machines: readonly Machin
   }, [key, usable])
 
   return useMemo(() => {
-    if (!usable) return { options: [] as Option[], loading: false }
+    if (!usable) return { options: [] as Option[], loading: false, failed: false }
     const words = key.split(' ')
     const local = machines.filter((machine) => {
       const haystack = `${machine.display_name} ${machine.zone_name || ''}`.toLowerCase()
@@ -121,7 +122,7 @@ function useSuggestions(text: string, wanted: boolean, machines: readonly Machin
       ...people.map((person) => ({ kind: 'person' as const, key: `p:${person.connector_id}:${person.user_id}`, person })),
       ...devices.map((machine) => ({ kind: 'machine' as const, key: `m:${machine.connector_id}`, machine })),
     ]
-    return { options, loading }
+    return { options, loading, failed: Boolean(own && answer?.failed) }
   }, [answer, key, loading, machines, usable])
 }
 
@@ -157,7 +158,7 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
   const hintId = `${baseId}-hint`
   const intent = searchIntent(text)
   const open = focused && !dismissed && normalized(text).length >= 2
-  const { options, loading } = useSuggestions(text, open, machines)
+  const { options, loading, failed } = useSuggestions(text, open, machines)
 
   const cancelPending = () => {
     if (timer.current !== null) window.clearTimeout(timer.current)
@@ -237,16 +238,25 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
       setActive((current) => current < 0 ? (step > 0 ? 0 : options.length - 1) : (current + step + options.length) % options.length)
     } else if (event.key === 'Enter') {
       event.preventDefault()
+      // The whole name of a machine: its punches are wanted. The text search never looks at machine names.
+      const typed = bare(text)
+      const named = typed ? machines.find((machine) => bare(machine.display_name) === typed) : undefined
       if (open && active >= 0 && options[active]) pick(options[active], event.shiftKey)
+      else if (named) pick({ kind: 'machine', key: `m:${named.connector_id}`, machine: named }, false)
       else { search(text); setDismissed(true) }
     } else if (event.key === 'Tab') setDismissed(true)
   }
 
+  // Once this search is in force, do not ask for it again.
+  const applied = Boolean(value) && appliedForm(text) === value
+  // A number with too many digits is searched as text by itself, so its line stays when the search is in force.
+  const tooLong = intent.kind === 'text' && /^[\d\s-]+$/.test(intent.text) ? cnicTooLong(intent.text.replace(/\D/g, '')) : ''
   const hint = intent.kind === 'cnic'
     ? `Searching by CNIC ${formatCnic(intent.cnic)}.`
-    : intent.kind === 'number'
-      ? 'A CNIC has 13 digits. Keep typing, or press Enter to search for this number as it is.'
-      : intent.kind === 'short' ? 'Type one more letter, or press Enter to search.' : ''
+    : tooLong || (applied ? ''
+      : intent.kind === 'number'
+        ? 'A CNIC has 13 digits. Keep typing, or press Enter to search for this number as it is.'
+        : intent.kind === 'short' ? 'Type one more letter, or press Enter to search.' : '')
   const firstMachine = options.findIndex((option) => option.kind === 'machine')
   const optionId = (index: number) => `${baseId}-option-${index}`
   // The list scrolls inside its box: the highlighted option is kept in sight, so Enter never picks one that cannot be seen.
@@ -313,9 +323,11 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
                 </div>
               ))}
             </div>
-            {!options.length && <p className="attendance-suggest-empty" role="status">{loading ? 'Looking…' : 'No person or machine matches.'}</p>}
+            {(failed || !options.length) && <p className="attendance-suggest-empty" role="status">{loading ? 'Looking…' : failed ? 'ADD could not look up people just now.' : 'No person or machine matches.'}</p>}
             <p className="attendance-suggest-foot">
-              {options.length > 0 ? 'Pick a person or a machine, or press' : 'Press'} Enter to search punches for “{normalized(text)}”.
+              {applied
+                ? <>{options.length > 0 ? 'Pick a person or a machine. ' : ''}The list shows the punches for “{normalized(text)}”.</>
+                : <>{options.length > 0 ? 'Pick a person or a machine, or press' : 'Press'} Enter to search punches for “{normalized(text)}”.</>}
               {/* A keyboard hint: hidden on a touch screen, which has no Shift key. */}
               {options.some((option) => option.kind === 'person') && <span className="attendance-suggest-shift"> Hold Shift to add a person to the ones already chosen.</span>}
             </p>

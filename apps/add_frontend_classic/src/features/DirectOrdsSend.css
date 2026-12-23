@@ -1,5 +1,5 @@
 /* The "Send N punches to Oracle" dialog: sections with counts, long lists that scroll inside their section, and the outcome pinned beside the buttons. */
-.dialog-panel.direct-send-panel { width: min(760px, 100%); }
+.dialog-panel.direct-send-panel { width: min(760px, 100%); scroll-padding-bottom: 220px; }
 .direct-send > section, .direct-send > details, .direct-send > .check-field { margin-bottom: 12px; }
 .direct-send-rules { color: var(--text-secondary); font-size: 13px; }
 .direct-send-rules summary { color: var(--accent); font-weight: 500; cursor: pointer; }
@@ -43,7 +43,7 @@
 
 .direct-send-parts { display: grid; gap: 2px; margin: 0 0 8px; padding: 0; list-style: none; max-height: none !important; font-size: 13px; }
 .direct-send-parts li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 0; }
-.direct-send-parts .text-button { min-height: var(--control-height-sm, 32px); font-size: 13px; }
+.direct-send-parts .text-button { min-height: var(--control-height-sm, 32px); font-size: 13px; text-align: left; white-space: normal; }
 .direct-send-parts .text-button[aria-pressed="true"] { color: var(--text); font-weight: 600; }
 
 @media (max-width: 520px) {

@@ -1,17 +1,21 @@
 import type { ReactNode } from 'react'
 import {
   StatusBadge, TerminalLinkBadge, dateTime, healthReasonLine, healthTierPattern, primaryHealthReason,
-  relativeTime, statusIcon,
+  relativeTime, statusIcon, withPktTimes,
 } from '../App'
 import { Icon } from '../Icon'
+import { notInUseYet, offlineReason, plainWords } from '../lib/offlineReason'
 import { humanizeStatus, normalizedStatus, statusPattern, type StatusPattern } from '../status'
 import type { Coverage, Device, DeviceHealth, HealthReason } from '../types'
 import './DeviceHealth.css'
+import { nextStep } from './problemWords'
 
 export interface HealthAlertTarget {
   id: number
   code: string
   message: string
+  plain_title?: string | null
+  plain_detail?: string | null
 }
 
 const headlinePhrases: Record<string, string> = {
@@ -35,12 +39,13 @@ export function healthHeadline(health: Pick<DeviceHealth, 'tier' | 'derived_life
 const shortBoot = (value?: string | null) => value ? `${value.slice(0, 8)}…` : null
 const firmwareVersion = (value?: string | null) => value ? value.replace(/^zone-lite-/i, '') : null
 
-export function currencyLabel(reason: Pick<HealthReason, 'currency' | 'firmware_version' | 'boot_id' | 'latch' | 'code'>) {
+export function currencyLabel(reason: Pick<HealthReason, 'currency' | 'firmware_version' | 'boot_id' | 'latch' | 'code'>, offline = false) {
   const latch = normalizedStatus(reason.latch?.kind).toUpperCase()
   if (latch === 'LED_LATCH_NO_IO_ERRORS') return 'Latched until reboot — no I/O errors this boot'
   if (latch === 'LED_LATCH_STORAGE_VERIFIED') return 'Latched until reboot — storage verified this boot'
   switch (normalizedStatus(reason.currency).toUpperCase()) {
-    case 'CURRENT': return 'Current'
+    // A silent device cannot confirm its own faults. The outage itself is current.
+    case 'CURRENT': return offline && !['ESP_OFFLINE', 'BACKUP_OFFLINE'].includes(reason.code) ? 'At last report' : 'Current'
     case 'HELD': return 'Held: waiting for verified evidence'
     case 'PREVIOUS_BOOT': {
       const facts = [
@@ -81,11 +86,13 @@ function coverageText(item: Coverage, firmware?: string | null) {
 
 function ReasonRow({
   reason,
+  offline,
   busy,
   onAcknowledge,
   onResolve,
 }: {
   reason: HealthReason
+  offline: boolean
   busy: boolean
   onAcknowledge?: (alertId: number) => void
   onResolve?: (target: HealthAlertTarget) => void
@@ -98,22 +105,27 @@ function ReasonRow({
   const acknowledged = Boolean(reason.acknowledged_at || reason.acknowledged_by)
   const canAcknowledge = reason.alert_id != null && normalizedStatus(reason.alert_state).toUpperCase() === 'OPEN' && !acknowledged
   const alertId = reason.alert_id
+  // Alerts without a health level keep the word and colour of the Alerts tab.
+  const pattern = reason.tier ? healthTierPattern(reason.tier) : statusPattern(reason.severity)
+  const plainTitle = plainWords(reason.plain_title)
+  const step = nextStep(reason)
   return (
-    <li className={`device-health-reason pattern-${reason.tier ? healthTierPattern(reason.tier) : 'notice'}`} aria-labelledby={titleId}>
+    <li className={`device-health-reason pattern-${acknowledged && !reason.tier ? 'notice' : pattern}`} aria-labelledby={titleId}>
       <div className="device-health-reason-head">
         <div>
-          <h4 id={titleId}>{humanizeStatus(reason.code)}</h4>
-          <p>{reason.message}</p>
+          <h4 id={titleId}>{plainTitle || humanizeStatus(reason.code)}</h4>
+          <p>{plainTitle ? plainWords(reason.plain_detail) : withPktTimes(reason.message)}</p>
         </div>
         <div className="device-health-pills">
-          <Pill pattern={reason.tier ? healthTierPattern(reason.tier) : 'notice'}>{tierLabels[tier] || (reason.tier ? humanizeStatus(reason.tier) : 'No health effect')}</Pill>
-          <Pill pattern="notice" icon={currencyIcon(reason)}>{currencyLabel(reason)}</Pill>
+          <Pill pattern={pattern}>{tierLabels[tier] || humanizeStatus(reason.tier || reason.severity)}</Pill>
+          <Pill pattern="notice" icon={currencyIcon(reason)}>{currencyLabel(reason, offline)}</Pill>
         </div>
       </div>
+      {step && <p className="alert-next"><strong>What to do:</strong> {step}</p>}
       <dl className="device-health-facts">
         <div><dt>Since</dt><dd>{reason.since ? <time dateTime={reason.since}>{dateTime(reason.since)} · {relativeTime(reason.since)}</time> : 'Not recorded'}</dd></div>
-        <div><dt>Last seen</dt><dd>{reason.last_seen_at ? <time dateTime={reason.last_seen_at}>{relativeTime(reason.last_seen_at)}</time> : 'Live condition'}</dd></div>
-        {reason.evidence_summary && <div className="wide"><dt>Evidence</dt><dd>{reason.evidence_summary}</dd></div>}
+        <div><dt>Problem last seen</dt><dd>{reason.last_seen_at ? <time dateTime={reason.last_seen_at}>{relativeTime(reason.last_seen_at)}</time> : 'Live condition'}</dd></div>
+        {reason.evidence_summary && !reason.message?.includes(reason.evidence_summary) && <div className="wide"><dt>Evidence</dt><dd>{reason.evidence_summary}</dd></div>}
       </dl>
       {reason.clear_condition && <p className="device-health-clears">{reason.clear_condition}</p>}
       {acknowledged && <p>Acknowledged{reason.acknowledged_by ? ` by ${reason.acknowledged_by}` : ''}{reason.acknowledged_at ? ` · ${dateTime(reason.acknowledged_at)}` : ''}. It stays active until it clears.</p>}
@@ -125,10 +137,11 @@ function ReasonRow({
           className="button secondary small"
           disabled={busy || !resolvable}
           aria-describedby={resolvable ? undefined : refusalId}
-          onClick={() => onResolve({ id: alertId, code: reason.code, message: reason.message })}
+          onClick={() => onResolve({ id: alertId, code: reason.code, message: reason.message, plain_title: reason.plain_title, plain_detail: reason.plain_detail })}
         ><Icon name="shield" /> Resolve with reason</button>}
         {!resolvable && <p className="device-health-refusal" id={refusalId}>{reason.operator?.refusal || 'ADD does not allow resolving this alert by hand.'}</p>}
       </div>}
+      {plainTitle && <p>{humanizeStatus(reason.code)} · {withPktTimes(reason.message)}</p>}
     </li>
   )
 }
@@ -163,6 +176,7 @@ export function DeviceHealthPanel({
     )
   }
   const headline = healthHeadline(health)
+  const offline = headline === 'OFFLINE'
   const shadow = normalizedStatus(health.mode).toUpperCase() === 'SHADOW'
   const title = shadow ? `New health model (preview): ${sentenceCase(phrase(headline))}` : `Why this device is ${phrase(headline)}`
   const reasons = health.reasons
@@ -171,6 +185,11 @@ export function DeviceHealthPanel({
   const coverage = health.coverage || []
   const link = health.terminal_link ?? device.terminal_link
   const deviceError = health.device_error
+  // The status page's reason, in the same words as in the Fleet list. A device whose machine does not
+  // answer has that fault in the list below, so the reason is not said twice.
+  const down = offlineReason(device)
+  const why = down && (offline || notInUseYet(down.code) || !(reasons?.length || primary)) ? down : null
+  const emptyText = offline || why ? null : <p>No health problem found.{others.length > 0 && ' See the other open items below.'}</p>
   return (
     <article className={`detail-card wide device-health-panel pattern-${statusPattern(headline)}`} aria-labelledby="device-health-title">
       <div className="detail-title">
@@ -184,20 +203,22 @@ export function DeviceHealthPanel({
         </div>
       </div>
       {shadow && <p>Preview only. The current status above still drives fleet counts, holds and alerts until the derived model is enforced.</p>}
-      {headline === 'OFFLINE' && <p>ADD marks a connector offline when it accepts no heartbeat for 45 seconds; the next accepted heartbeat brings it back.</p>}
+      {why ? <p><strong>{why.heading}{why.since && !notInUseYet(why.code) ? ` since ${dateTime(why.since)} (${relativeTime(why.since)})` : ''}.</strong> {why.sentence}</p>
+        : offline && !device.connected && device.last_seen_at && <p><strong>No contact since {dateTime(device.last_seen_at)} ({relativeTime(device.last_seen_at)}).</strong></p>}
+      {offline && <p>ADD marks a connector offline when it accepts no heartbeat for 45 seconds; the next accepted heartbeat brings it back.</p>}
       {health.evaluated_at && <p>Evaluated {relativeTime(health.evaluated_at)}.</p>}
       {reasons ? (
         reasons.length
           ? <ul className="device-health-reasons" aria-label="Health reasons">
-            {reasons.map((reason) => <ReasonRow key={reason.alert_id ?? reason.code} reason={reason} busy={busy} onAcknowledge={onAcknowledge} onResolve={onResolve} />)}
+            {reasons.map((reason) => <ReasonRow key={reason.alert_id ?? reason.code} reason={reason} offline={offline} busy={busy} onAcknowledge={onAcknowledge} onResolve={onResolve} />)}
           </ul>
-          : <p>No active health reasons.</p>
-      ) : primary ? <p>{healthReasonLine(primary)}{health.degraded_count + health.warning_count > 1 ? ` · ${health.degraded_count + health.warning_count} reasons in total` : ''}</p> : <p>No active health reasons.</p>}
+          : emptyText
+      ) : primary ? <p>{healthReasonLine(primary)}{health.degraded_count + health.warning_count > 1 ? ` · ${health.degraded_count + health.warning_count} reasons in total` : ''}</p> : emptyText}
       {deviceError?.code && <section className="device-health-section" aria-labelledby="device-health-error-title">
         <h4 id="device-health-error-title">Stored device error: {humanizeStatus(deviceError.code)}</h4>
-        {deviceError.message && <p>{deviceError.message}</p>}
+        {deviceError.message && !reasons?.some((reason) => reason.message === deviceError.message) && <p>{deviceError.message}</p>}
         <p>{deviceError.backed
-          ? `Backed by active alert${deviceError.backing_alert_ids.length === 1 ? '' : 's'} ${deviceError.backing_alert_ids.map((id) => `#${id}`).join(', ')}; it clears with ${deviceError.backing_alert_ids.length === 1 ? 'that alert' : 'those alerts'}.`
+          ? `It clears together with the alert${deviceError.backing_alert_ids.length === 1 ? '' : 's'} above (${deviceError.backing_alert_ids.map((id) => `#${id}`).join(', ')}).`
           : `No active alert backs this error. ADD derives ${deviceError.derived_code ? humanizeStatus(deviceError.derived_code) : 'no device error'} from the active alerts.`}</p>
         {!deviceError.backed && onClearError && <div className="device-health-actions"><button type="button" className="button secondary small" disabled={busy} onClick={onClearError}><Icon name="refresh" /> Re-evaluate device error</button></div>}
       </section>}
@@ -214,14 +235,14 @@ export function DeviceHealthPanel({
         </div>
         {link.message && <p>{link.message}</p>}
         <dl>
-          <div><dt>Reported state</dt><dd>{link.raw_state ? humanizeStatus(link.raw_state) : 'Not reported'}</dd></div>
+          <div><dt>{offline ? 'Last reported state' : 'Reported state'}</dt><dd>{link.raw_state ? humanizeStatus(link.raw_state) : 'Not reported'}</dd></div>
           <div><dt>Since</dt><dd>{link.since ? `${dateTime(link.since)} · ${relativeTime(link.since)}` : 'Not recorded'}</dd></div>
         </dl>
       </section>}
       {others.length > 0 && <section className="device-health-section" aria-labelledby="device-health-other-title">
-        <h4 id="device-health-other-title">Other open items (no health effect)</h4>
+        <h4 id="device-health-other-title">Other open items</h4>
         <ul className="device-health-reasons">
-          {others.map((reason) => <ReasonRow key={reason.alert_id ?? reason.code} reason={reason} busy={busy} onAcknowledge={onAcknowledge} onResolve={onResolve} />)}
+          {others.map((reason) => <ReasonRow key={reason.alert_id ?? reason.code} reason={reason} offline={offline} busy={busy} onAcknowledge={onAcknowledge} onResolve={onResolve} />)}
         </ul>
       </section>}
     </article>

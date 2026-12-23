@@ -67,7 +67,26 @@ export type AutoReleaseStatus = {
   last_error_code: string | null
   last_error_at: string | null
   server_time: string | null
+  /**
+   * The server lets an admin send a check-in with another person or CNIC on
+   * record once HR confirmed who checked in (its `hr_confirmed_release_allowed`).
+   * False: those check-ins can't be sent from the dashboard at all.
+   */
+  hr_release: boolean
   outcome?: AutoReleaseOutcome
+}
+
+/**
+ * Whether the server offers the "HR confirmed" tick. It says so itself
+ * (`hr_confirmed_release_allowed`); an older server does not, and then only its
+ * own sentence for that reason (code CNIC_CONFLICT) can say the tick is
+ * offered. Anything else counts as not offered, so the page never tells an
+ * admin to tick a check-in that can't be ticked.
+ */
+export function hrReleaseOffered(flag: unknown, sentence: string | null | undefined): boolean {
+  if (typeof flag === 'boolean') return flag
+  const text = sentence || ''
+  return /tick that HR confirmed/i.test(text) && !/cannot be sent from ADD|never sent by hand/i.test(text)
 }
 
 type Loose = Record<string, unknown>
@@ -85,6 +104,9 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
   const ready = count(progress.ready)
   const waiting = count(progress.waiting_oracle)
   const outcome = value.outcome
+  const reasons = (Array.isArray(progress.skipped_by_reason) ? progress.skipped_by_reason : [])
+    .map(record)
+    .filter((item) => typeof item.code === 'string')
   return {
     allowed: value.allowed !== false,
     enabled: value.enabled,
@@ -112,9 +134,7 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
       confirmed_last_hour: count(progress.confirmed_last_hour),
       skipped_total: count(progress.skipped_total),
       skipped_window_hours: maybeNumber(progress.skipped_window_hours) ?? 24,
-      skipped_by_reason: (Array.isArray(progress.skipped_by_reason) ? progress.skipped_by_reason : [])
-        .map(record)
-        .filter((item) => typeof item.code === 'string')
+      skipped_by_reason: reasons
         .map((item) => ({ code: String(item.code), reason: text(item.reason) || String(item.code), count: count(item.count), group: text(item.group) })),
       skipped_groups: Array.isArray(progress.skipped_groups)
         ? progress.skipped_groups.map(record).filter((item) => typeof item.group === 'string').map((item) => ({ group: String(item.group), count: count(item.count) }))
@@ -139,6 +159,7 @@ export function normalizeAutoReleaseStatus(raw: unknown): AutoReleaseStatus | nu
     last_error_code: text(value.last_error_code),
     last_error_at: text(value.last_error_at),
     server_time: text(value.server_time),
+    hr_release: hrReleaseOffered(value.hr_confirmed_release_allowed, text(reasons.find((item) => item.code === 'CNIC_CONFLICT')?.reason)),
     outcome: outcome === 'STARTED' || outcome === 'ALREADY_RUNNING' || outcome === 'ALREADY_AUTOMATIC' ? outcome : undefined,
   }
 }

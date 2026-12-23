@@ -1,15 +1,20 @@
 import { deviceActivity } from '../hikvisionHealth'
 import { useEffect, useMemo, useState, type CSSProperties } from 'react'
 import pakistanMapUrl from '../assets/pakistan-operations-map.svg'
-import { deviceNeedsAttention, fleetDevicePattern, fleetPattern, groupFleetLocations, type FleetLocationGroup, type FleetLocationId } from '../fleetLocations'
-import { isBackup, isDeviceOnline, runningOnBackup } from '../lib/redundancy'
+import { deviceNeedsAttention, devicePattern, fleetDevicePattern, fleetPattern, groupFleetLocations, type FleetLocationGroup, type FleetLocationId } from '../fleetLocations'
+import { offlineReason } from '../lib/offlineReason'
+import { isBackup, runningOnBackup, stateWord } from '../lib/redundancy'
 import { Icon } from '../Icon'
-import { firmwareLabel, humanizeStatus, type StatusPattern } from '../status'
+import { zoneBeside } from '../lib/zoneText'
+import { firmwareLabel, humanizeStatus, statusPattern, terminalLinkLabel, type StatusPattern } from '../status'
 import type { Device } from '../types'
 import './fleet-map.css'
 
 export interface FleetMapProps {
   devices: Device[]
+  /** The whole active fleet; `devices` may be only the ones that match a search or state. */
+  allDevices?: Device[]
+  filtered?: boolean
   loading: boolean
   onInspect: (device: Device) => void
   onManageUsers: (device: Device) => void
@@ -53,21 +58,22 @@ function DeviceRows({
       const onBackup = runningOnBackup(device, allDevices)
       const pattern = fleetDevicePattern(device, allDevices)
       const backup = isBackup(device)
+      const serialLine = [device.zkt?.serial, device.firmware_version && firmwareLabel(device.firmware_version)].filter(Boolean).join(' · ')
       return <article className={`fleet-location-device pattern-${pattern} ${backup ? 'is-backup' : ''}`} key={device.connector_id}>
         <button className="fleet-location-device-main" onClick={() => onInspect(device)} aria-label={`Inspect ${device.display_name}`}>
           <span className="fleet-location-device-copy">
             <strong>{device.display_name}{backup && <span className="device-chip">Backup</span>}</strong>
-            <small>{device.zkt?.model || (device.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'Awaiting terminal')} · {deviceActivity(device)}</small>
-            <span>{device.zone_id} · {formatRelativeTime(device.last_seen_at)}</span>
+            <small>{device.zkt?.model || (device.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'Awaiting terminal')} · {offlineReason(device)?.heading || deviceActivity(device)}</small>
+            <span>{zoneBeside(device.display_name, device.zone_id) && `${device.zone_id} · `}{formatRelativeTime(device.last_seen_at)}</span>
           </span>
-          <MapStatus pattern={pattern} label={onBackup ? 'Running on backup' : humanizeStatus(device.state)} />
+          <MapStatus pattern={pattern} label={onBackup ? 'Running on backup' : devicePattern(device) !== statusPattern(device.state) ? terminalLinkLabel(device.terminal_link?.state) : humanizeStatus(device.state)} />
           <Icon name="chevron" />
         </button>
         <div className="fleet-location-device-actions">
           {backup
-            ? <span>Backup · {isDeviceOnline(device) ? 'Online' : 'Offline'}</span>
+            ? <span>Backup · {stateWord(device)}</span>
             : <button className="text-button" onClick={() => onManageUsers(device)}><Icon name="users" /> Manage users</button>}
-          <span>{[device.zkt?.serial, device.firmware_version && firmwareLabel(device.firmware_version)].filter(Boolean).join(' · ')}</span>
+          <span title={serialLine || undefined}>{serialLine}</span>
         </div>
       </article>
     })}
@@ -88,8 +94,8 @@ function LocationSummary({ group, onSelect, selected = false }: { group: FleetLo
   </button>
 }
 
-export function FleetMap({ devices, loading, onInspect, onManageUsers, formatRelativeTime }: FleetMapProps) {
-  const { groups, unmapped } = useMemo(() => groupFleetLocations(devices), [devices])
+export function FleetMap({ devices, allDevices = devices, filtered = false, loading, onInspect, onManageUsers, formatRelativeTime }: FleetMapProps) {
+  const { groups, unmapped } = useMemo(() => groupFleetLocations(devices, allDevices), [devices, allDevices])
   const [selectedId, setSelectedId] = useState<FleetLocationId | null>(null)
   const selected = groups.find((group) => group.definition.id === selectedId) || null
 
@@ -97,16 +103,19 @@ export function FleetMap({ devices, loading, onInspect, onManageUsers, formatRel
     if (selectedId && !groups.some((group) => group.definition.id === selectedId)) setSelectedId(null)
   }, [groups, selectedId])
 
-  // The headline counts every shown device, mapped or not, with the list's
-  // ATTENTION rule. Backups are not devices of their own.
-  const counted = devices.filter((device) => !isBackup(device))
+  // The headline counts the whole fleet, mapped or not and also while a search
+  // or state is chosen, with the list's ATTENTION rule. Backups are not devices
+  // of their own.
+  const counted = allDevices.filter((device) => !isBackup(device))
   const attention = counted.filter(deviceNeedsAttention).length
   const unmappedAttention = unmapped.filter((device) => !isBackup(device) && deviceNeedsAttention(device)).length
   const unmappedCount = unmapped.filter((device) => !isBackup(device)).length
+  // The same count as the box below the map; only backups found: count those.
+  const foundBelow = unmappedCount || unmapped.length
   // Same predicate and pattern rule as each location, so the headline and the
   // markers agree; a site running on its backup is a warning, not critical.
   const nationalPattern: StatusPattern = attention
-    ? fleetPattern(counted, devices)
+    ? fleetPattern(counted, allDevices)
     : counted.length ? 'confirmed' : 'notice'
   const markerStyle = (group: FleetLocationGroup) => ({
     '--marker-x': `${group.definition.mapX}%`,
@@ -117,8 +126,8 @@ export function FleetMap({ devices, loading, onInspect, onManageUsers, formatRel
     <div className="fleet-map-surface">
       <div className="fleet-map-canvas">
         <header className="fleet-map-overview">
-          <h3>{groups.length} operating location{groups.length === 1 ? '' : 's'}</h3>
-          <MapStatus pattern={nationalPattern} label={attention ? `${attention} of ${counted.length} device${counted.length === 1 ? '' : 's'} need${attention === 1 ? 's' : ''} attention` : counted.length ? 'Network healthy' : 'Awaiting devices'} />
+          <h3>{loading ? 'Operating locations' : `${groups.length} ${filtered ? 'location' : 'operating location'}${groups.length === 1 ? '' : 's'}${filtered ? ' shown' : ''}`}</h3>
+          <MapStatus pattern={nationalPattern} label={loading ? 'Loading…' : attention ? `${attention} of ${counted.length} device${counted.length === 1 ? '' : 's'} need${attention === 1 ? 's' : ''} attention` : counted.length ? 'Network healthy' : 'Awaiting devices'} />
         </header>
         <div className="fleet-map-stage">
           <img src={pakistanMapUrl} alt="" aria-hidden="true" />
@@ -141,7 +150,7 @@ export function FleetMap({ devices, loading, onInspect, onManageUsers, formatRel
         </div>
 
         {loading && <div className="fleet-map-loading" role="status"><Icon name="refresh" /> Synchronizing national fleet…</div>}
-        {!loading && !groups.length && <div className="fleet-map-loading"><Icon name="map" /> No mapped devices match this view.</div>}
+        {!loading && !groups.length && <div className="fleet-map-loading"><Icon name={filtered && !devices.length ? 'search' : 'map'} /> {filtered && foundBelow ? (foundBelow === 1 ? '1 matching device is listed below the map.' : `${foundBelow} matching devices are listed below the map.`) : filtered ? 'No devices match these filters' : 'No mapped devices match this view.'}</div>}
 
         {selected && <aside className="fleet-location-sheet" id="fleet-location-panel" key={selected.definition.id} aria-live="polite">
           <header className="fleet-location-sheet-head">
@@ -156,7 +165,7 @@ export function FleetMap({ devices, loading, onInspect, onManageUsers, formatRel
             <span><strong>{selected.online}</strong><small>Online</small></span>
             <span className={selected.attention ? 'needs-attention' : ''}><strong>{selected.attention}</strong><small>Attention</small></span>
           </div>
-          <DeviceRows devices={selected.devices} allDevices={devices} onInspect={onInspect} onManageUsers={onManageUsers} formatRelativeTime={formatRelativeTime} />
+          <DeviceRows devices={selected.devices} allDevices={allDevices} onInspect={onInspect} onManageUsers={onManageUsers} formatRelativeTime={formatRelativeTime} />
         </aside>}
 
         <footer className="fleet-map-legend" aria-label="Map health legend">
@@ -175,7 +184,7 @@ export function FleetMap({ devices, loading, onInspect, onManageUsers, formatRel
 
     {unmapped.length > 0 && <section className="fleet-unmapped">
       <header><Icon name="alert" /><div><strong>Location not mapped</strong><span>{unmappedCount} device{unmappedCount === 1 ? '' : 's'} without a map location{unmappedAttention ? ` · ${unmappedAttention} need${unmappedAttention === 1 ? 's' : ''} attention` : ''}</span></div></header>
-      <DeviceRows devices={unmapped} allDevices={devices} onInspect={onInspect} onManageUsers={onManageUsers} formatRelativeTime={formatRelativeTime} />
+      <DeviceRows devices={unmapped} allDevices={allDevices} onInspect={onInspect} onManageUsers={onManageUsers} formatRelativeTime={formatRelativeTime} />
     </section>}
   </section>
 }

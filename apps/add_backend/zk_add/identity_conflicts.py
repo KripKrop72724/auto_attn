@@ -166,7 +166,8 @@ def classify_identity_group(rows: list[DeviceUser]) -> str:
         for index, left in enumerate(names)
         for right in names[index + 1 :]
     ]
-    if ratios and min(ratios) < 0.4:
+    # 0.4 called one in four pairs of plainly different names a variant.
+    if ratios and min(ratios) < 0.65:
         return "MIXED_NAMES_HIGH_RISK"
     return "POSSIBLE_NAME_VARIANT"
 

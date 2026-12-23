@@ -16,7 +16,7 @@ concurrency:
 jobs:
   windows-publication:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,13 +69,33 @@ jobs:
           python -c "import hashlib,pathlib; from scripts.invoke_factory_audit import AUDITOR_SHA256; digest=hashlib.sha256(pathlib.Path('scripts/audit_factory_bundle.py').read_bytes()).hexdigest(); raise SystemExit(0 if digest == AUDITOR_SHA256 else 'AUDITOR_CHECKOUT_HASH_MISMATCH')"
           if ($LASTEXITCODE -ne 0) { throw 'Pinned factory auditor checkout did not verify.' }
 
+      - name: Saved copy of the Zig archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zig-archive
+          key: zig-x86_64-windows-0.14.1
       - name: Get digest-pinned Zig compiler
         shell: powershell
         run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $archive = Join-Path $env:RUNNER_TEMP 'zig.zip'
-          Invoke-WebRequest -Uri 'https://ziglang.org/download/0.14.1/zig-x86_64-windows-0.14.1.zip' -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c') { throw 'Zig digest mismatch' }
+          # The Zig project asks build machines to use its mirrors: its own
+          # server can take 13 minutes and more. Wherever the archive comes
+          # from, only the pinned digest is accepted.
+          $digest = '554f5378228923ffd558eac35e21af020c73789d87afeabf4bfd16f2e6feed2c'
+          $folder = Join-Path $env:RUNNER_TEMP 'zig-archive'
+          $archive = Join-Path $folder 'zig.zip'
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          function Test-Archive {
+            (Test-Path -LiteralPath $archive) -and (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -eq $digest
+          }
+          $sources = @('https://zig.chainsafe.dev', 'https://zig.squirl.dev', 'https://pkg.earth/zig', 'https://ziglang.org/download/0.14.1')
+          foreach ($source in $sources) {
+            if (Test-Archive) { break }
+            $limit = if ($source -like 'https://ziglang.org/*') { 1200 } else { 180 }
+            & curl.exe --fail --location --silent --connect-timeout 20 --max-time $limit --output $archive "$source/zig-x86_64-windows-0.14.1.zip"
+            Write-Host "$source ended with code $LASTEXITCODE"
+          }
+          if (-not (Test-Archive)) { throw 'Zig digest mismatch' }
+          $global:LASTEXITCODE = 0
           Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
       - name: Verify tools and build offline executable
         shell: powershell
@@ -930,6 +950,9 @@ jobs:
           # UI layout (docs/add-ui-paths.md): the main screens at /, the new
           # screens as a preview at /new/, and /status from the new screens.
           base=http://127.0.0.1:8095
+          # Text answers are packed before sending.
+          headers="$(curl --fail --silent --show-error --output /dev/null --dump-header - --header 'Accept-Encoding: gzip' "$base/")"
+          grep -qi '^content-encoding: gzip' <<<"$headers"
           for path in / /fleet; do
             page="$(curl --fail --silent --show-error "$base$path")"
             grep -q 'Attendance Device Dashboard' <<<"$page"

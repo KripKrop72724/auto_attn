@@ -1,7 +1,8 @@
 // Attendance words (02-words Appendix D): the five delivery groups used by the
 // Attendance status chip and filter, check-in type words, and a re-export of
 // the fix-tool reasons. Only ACKED and ACKED_CHECK count as sent (fixes the
-// `startsWith('ACK')` count that included ACKED_FIRMWARE).
+// `startsWith('ACK')` count that included ACKED_FIRMWARE), and a confirmed
+// punch stays sent while the daily check asks Oracle about it again.
 
 import { plainStatus } from './states'
 import type { PlainStatus, Tone } from './types'
@@ -25,8 +26,8 @@ export const DELIVERY_GROUPS: Record<string, DeliveryGroup> = {
   ACKED_FIRMWARE: 'waiting',
   FIRMWARE_RECEIPT_UNVERIFIED: 'waiting',
   FIRMWARE_RECEIPT_VERIFYING: 'waiting',
-  MEMBERSHIP_REVERIFYING: 'waiting',
-  MEMBERSHIP_REVERIFY_RETRY: 'waiting',
+  MEMBERSHIP_REVERIFYING: 'sent',
+  MEMBERSHIP_REVERIFY_RETRY: 'sent',
   PENDING: 'waiting',
   IN_FLIGHT: 'waiting',
   FAILED_RETRYABLE: 'waiting',

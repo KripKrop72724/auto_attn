@@ -214,6 +214,9 @@ export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
         }
       })
       .filter((item) => item.device_name),
+    taken_by: (Array.isArray(body.new_cnic_taken_by) ? body.new_cnic_taken_by : [])
+      .map((item) => ({ user_id: text(record(item).user_id), display_name: text(record(item).display_name) }))
+      .filter((item) => item.user_id),
     oracle_ready: flag(firstDefined(body.oracle_ready, oracle.ready)),
     same_cnic: flag(body.same_cnic),
     active_job: normalizeCnicChangeJob(body.active_job),
@@ -223,7 +226,7 @@ export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
 /** The answer for the CNIC that is already saved: nothing would change, so there is nothing to count. */
 const unchangedCnicPreview = (): CnicChangePreview => ({
   total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: null, old_cnic_in_hr: null,
-  other_devices: [], oracle_ready: null, same_cnic: true, active_job: null,
+  taken_by: [], other_devices: [], oracle_ready: null, same_cnic: true, active_job: null,
 })
 
 export function normalizePastCnics(value: unknown): PastCnicList {
@@ -240,6 +243,7 @@ export function normalizePastCnics(value: unknown): PastCnicList {
           first_at: time(firstDefined(row.first_at, row.first_event_at)),
           last_at: time(firstDefined(row.last_at, row.last_event_at)),
           display_name: textOrNull(firstDefined(row.display_name, row.name)),
+          other_name: textOrNull(row.other_name),
         }
       })
       .filter((row) => row.group_token),

@@ -86,6 +86,7 @@
 .attendance-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--border); }
 .attendance-pagination small { color: var(--text-secondary); font-size: 13px; }
 .attendance-pagination .button { min-height: 44px; }
+.attendance-pagination .attendance-still-looking { flex-basis: 100%; margin: 0; color: var(--text-secondary); font-size: 13px; }
 .attendance-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .attendance-unknown-synced-devices { margin: 0 0 12px; font-size: 13px; color: var(--text-secondary); }
 .attendance-unknown-synced-devices ul { margin: 4px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; }

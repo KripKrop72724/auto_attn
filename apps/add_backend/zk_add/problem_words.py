@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 from zk_add.activity_words import MESSAGE_TYPE_OTHER, MESSAGE_TYPES
+from zk_add.time_utils import plain_duration
 
 # code -> (group, title, sentence, what to do)
 # fmt: off
@@ -224,13 +225,12 @@ WORDS: dict[str, tuple[str, str, str, str]] = {'ADD_MESSAGE_PROCESSING_FAILED': 
  'TERMINAL_NEWEST_RECORD_CHANGED': ('machine',
                                     'A check-in may belong to someone else',
                                     'A record read from the machine changed later, so one check-in may be for the '
-                                    'wrong person; it is set aside.',
+                                    'wrong person.',
                                     'Ask HR to check this check-in with the person, then mark this problem as '
                                     'fixed.'),
  'TERMINAL_NEWEST_RECORD_CORRECTED': ('machine',
                                       'A corrected check-in needs HR to confirm',
-                                      'A check-in time was corrected using a record that later proved wrong; the '
-                                      'corrected check-in is set aside.',
+                                      'A check-in time was corrected using a record that later proved wrong.',
                                       'Ask HR to confirm it, then mark this problem as fixed.'),
  'TERMINAL_NEWEST_RECORD_PUNCH_UNRECEIVED': ('machine',
                                              'Recent check-ins may be missing',
@@ -394,7 +394,8 @@ def plain(code: str | None, details: Any = None, *, minutes: int | None = None,
     elif code in {"ZKT_CLOCK_DRIFT", "HIK_CLOCK_DRIFT"}:
         drift = _int(details.get("drift_seconds"))
         if drift:
-            title = f"Machine clock is {max(1, round(abs(drift) / 60))} min {'fast' if drift > 0 else 'slow'}"
+            size = plain_duration(max(1, round(abs(drift) / 60)))
+            title = f"Machine clock is {size} {'fast' if drift > 0 else 'slow'}"
     elif code == "ORDS_DELIVERY_FAILED":
         category = str(details.get("failure_category") or "").upper()
         if "CHECK" in category or "VERIF" in category:
@@ -436,9 +437,9 @@ def plain(code: str | None, details: Any = None, *, minutes: int | None = None,
             title = f"{_people(count, 'person has', 'people have')} a wrongly typed CNIC"
     elif code in {"HEARTBEAT_STALE", "TERMINAL_DISCONNECTED", "TERMINAL_STABILIZING_STALLED"} and minutes:
         detail = {
-            "HEARTBEAT_STALE": f"It is connected but has not reported for {minutes} min.",
-            "TERMINAL_DISCONNECTED": f"The link box has not reached the machine for {minutes} min.",
-            "TERMINAL_STABILIZING_STALLED": f"The machine came back but is not steady yet ({minutes} min).",
+            "HEARTBEAT_STALE": f"It is connected but has not reported for {plain_duration(minutes)}.",
+            "TERMINAL_DISCONNECTED": f"The link box has not reached the machine for {plain_duration(minutes)}.",
+            "TERMINAL_STABILIZING_STALLED": f"The machine came back but is not steady yet ({plain_duration(minutes)}).",
         }[code]
     return {"plain_title": title, "plain_detail": detail, "next_step": next_step, "group": group}
 

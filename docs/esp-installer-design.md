@@ -223,8 +223,8 @@ Writing rules:
 Screens:
 
 1. **Sign in.** Username and password with a show/hide eye.
-   - After 3 wrong tries in 10 minutes, the app pauses sign-in for 10 minutes and explains why. ADD locks the account for 15 minutes after 5 tries, which would also lock the dashboard.
-   - The pause is timed on the monotonic clock, so putting the computer's clock right cannot stretch it. The end saved for a restart is dropped if it lies more than 15 minutes ahead (ADD's own lock, the longest pause).
+   - After 3 wrong tries in 10 minutes, the app pauses sign-in for 10 minutes and explains why. ADD stops an account’s sign-in for 2 minutes after 5 tries from one address, which would also stop the dashboard there.
+   - The pause is timed on the monotonic clock, so putting the computer's clock right cannot stretch it. The end saved for a restart is dropped if it lies more than 15 minutes ahead (the longest pause the app itself makes).
    - The password is kept in memory only, for step-up calls and silent re-login on 401.
 2. **Home.** "Set up a new board", "Check or fix a board", and "How to connect a board".
 3. **Machine type.** Two big cards: ZKTeco and Hikvision.

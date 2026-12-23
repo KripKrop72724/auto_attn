@@ -202,7 +202,9 @@ A UID slot of the machine handed to another terminal user ID is another
 person, not a CNIC change: nothing is recorded, and an unfinished change of
 the first user ID goes on hold ("This person is no longer on the machine").
 A change is never carried on into a change of another user ID or another
-terminal serial.
+terminal serial. The result of an edit or a removal that lands after the
+machine's list gave the slot to another user ID is not written onto that
+row either: the row keeps the name, the CNIC and the state the list gave it.
 
 A change is one `add_cnic_change_jobs` row. The old and new CNIC are stored the
 usual three ways (encrypted, lookup hash, last 4). A newer change for the same
@@ -214,10 +216,77 @@ one is not "leave past attendance as it is". (Going back to the CNIC a paused
 job moved away from still undoes what it did.) Otherwise the old job's punches
 stay under the old CNIC. A correction the operator had decided, replaced
 without being finished, is listed under `state=attention` while it has
-punches left, and its `detail_text` says what was left and whether "Past
-CNICs…" is the way to correct them: never after "a different person now
-uses this ID", because that would move the earlier person's punches to the
-person who has the ID now.
+punches left (except as below), and its `detail_text` says what was left and
+whether "Past CNICs…" is the way to correct them. For one that never
+started, those are the punches under its old CNIC, from its start date when
+it has one (the punches before that date were never its own). A change that
+can still be decided says that such a correction is not part of its
+decision, and only while that correction is listed.
+
+The rule: the dashboard never advises "Past CNICs…" for punches that, by the
+operator's own answers for the terminal user ID, belong to someone else than
+the person who has the ID now, because "Past CNICs…" would move them to
+that person. The answers read are those of every change of the same
+terminal user ID on the same terminal (the same serial, or the same board
+when the change has no serial: the punches "Past CNICs…" reads; a change of
+the same saved row counts too). "Same person" (a decided correction, also
+one started under "Past CNICs…") ties the CNICs it moves away from to its
+new CNIC; "a different person now uses this ID" keeps its old and its new
+CNIC apart. They are read newest first, and an answer a newer one
+contradicts is left out. The card of a replaced change says "Do not use
+Past CNICs", and what to do instead (below), when
+
+- by those answers, a CNIC it moves away from is another person's than the
+  CNIC the ID has now. That holds both ways: "a different person" answered
+  after the change, and one answered before it when the ID went back to the
+  person who had it then (Ali, then Bilal as "a different person", then
+  Ali's CNIC again on the machine: the changes made for Bilal's CNICs in
+  between never point to "Past CNICs…", which would move Bilal's punches to
+  Ali);
+- or "a different person" was answered after the change (a later change,
+  higher id, ended `KEPT`), unless that answer was undone (below): its
+  punches belong to whoever had the ID before that answer. So it holds
+  whatever replaced the earlier change first: "a different person" itself,
+  a pause, changes nobody answered, or a "same person" change long before
+  the ID changed hands.
+
+After the answer, "Past CNICs…" is named only to undo it: the answer's own
+card and message say to use it only if it turns out to be the same person
+after all, and once the answer is undone the earlier correction's card
+points to it again (next paragraph).
+
+When the answer is undone. A `KEEP` reversed by a later decided "same
+person" change back to the CNIC a decided correction was moving its punches
+to (the answer was a slip), or the ID going back to that person, leaves the
+ID with that very CNIC. "Past CNICs…" then moves the correction's punches
+exactly where the operator had decided they go, so while the person who has
+the ID (on the change's own saved row) carries that very CNIC, the
+correction's card points to "Past CNICs…" again, and it is listed as any
+other dropped correction. That needs the ID to have left that CNIC and come
+back: when "a different person" was the answer for that very move (the edit
+dialog said "a different person", and the card said "same person" before
+the edit's result landed), the ID carries that CNIC because of that answer,
+the answers keep it apart from those punches, and the warning stands. With
+any other CNIC on the ID the warning stands, also after a later "same
+person" change: to lift it the dashboard does not follow such chains, and it
+never points the punches to a CNIC the operator did not choose for them.
+Nothing lifts the warning for a change nobody decided: nobody said whose
+punches those are.
+
+A correction stopped this way is listed under `state=attention` only while
+Oracle may already hold the new CNIC for some of its punches: it had started
+(its punches are frozen in the step that sends its first request, and an
+answer that never arrived leaves no trace on them) and some of them still
+carry the CNIC it saw. Its card says to ask IT to correct them for the
+person who had the ID before, in the dashboard and in Oracle. One that never
+started is not listed: nothing was sent to Oracle for it, its card says to
+leave the punches as they are (and to ask IT if they still have to be
+corrected for the person who had the ID before), and "Past CNICs…", the only
+thing that would take it off the list, is the one thing its card forbids.
+The summary count and the list use the same condition: the replaced
+corrections that never started (few) are decided one by one, with the same
+reading of the answers as the card, and handed to the list's SQL as row
+IDs.
 
 ### Which punches
 
@@ -280,15 +349,22 @@ the job, its status and the device, never a CNIC.
   current CNIC for this terminal user (`total`, `in_oracle`, `first_at`,
   `last_at`), Oracle's `new_cnic_in_hr` / `old_cnic_in_hr` (null when Oracle
   could not be asked), `other_devices` where a user has the same old CNIC,
-  and `oracle_ready`.
+  `new_cnic_taken_by` (up to five other people on this machine who already
+  have the typed CNIC: saving it is refused) and `oracle_ready`.
 - `PATCH /api/v2/devices/{connector_id}/users/{user_key}` gains the optional
   `past_attendance: "UPDATE" | "KEEP"`, used only when the CNIC changes.
   There is no default: left out, nothing is moved and the change waits for
-  the operator's decision. The classic edit dialog always sends it.
+  the operator's decision. The classic edit dialog always sends it, and only
+  after the choice was on the operator's screen.
 - `GET /api/v2/cnic-changes?connector_id=&state=&limit=&cursor=`: newest
   first; `state` is `all`, `active`, `awaiting` or `attention`. `attention`
   is every change with punches that need a look, and every decided correction
-  that was replaced without being finished and still has punches left.
+  that was replaced without being finished and still has punches left (one
+  whose punches belong to someone else than the person who has the ID now
+  only when it had already started).
+  With `connector_id` it holds every change of that machine: a main device and
+  its -DUP backup read the same machine and a change is recorded once, so both
+  list the changes of both boards (matched by terminal serial).
 - `GET /api/v2/cnic-changes/summary`: counts and Oracle readiness.
 - `GET /api/v2/cnic-changes/{job_id}?cursor=`: the job and its items that need
   attention.
@@ -297,11 +373,12 @@ the job, its status and the device, never a CNIC.
 - `POST /api/v2/cnic-changes/{job_id}/pause`, `/resume`, `/retry` body
   `{"idempotency_key": ...}`.
 - `GET /api/v2/devices/{connector_id}/users/{user_key}/past-cnics`: older
-  CNICs still on this user's punches (each in full, with counts, date range
-  and the name on those punches), each with a server-signed `group_token`.
+  CNICs still on this user's punches (each in full, with counts, date range,
+  the name on those punches and `other_name`, a second name on them or null),
+  each with a server-signed `group_token`.
 - `POST /api/v2/devices/{connector_id}/users/{user_key}/cnic-changes` body
   `{"group_token": ..., "from_date": null, "idempotency_key": ...}`: start a
-  `MANUAL` change.
+  `MANUAL` change. Refused with 409 `BACKUP_READ_ONLY` on a -DUP backup board.
 
 Answers:
 
@@ -311,13 +388,18 @@ Answers:
   {"current_cnic_masked": "35202-1234567-8", "new_cnic_masked": "35202-1234567-1",
    "punches": {"total": 212, "in_oracle": 209, "first_at": "...", "last_at": "..."},
    "oracle_ready": true, "new_cnic_in_hr": true, "old_cnic_in_hr": false,
+   "new_cnic_taken_by": [],
    "other_devices": [{"connector_id": "uuid", "device_name": "LF-ZONE-DIR-05"}],
    "active_job": null}
   ```
 
   `active_job` is the job JSON of this user's unfinished change, if there is
-  one. Oracle is given 5 seconds; when it cannot be asked, `new_cnic_in_hr`
-  and `old_cnic_in_hr` are null and the preview still answers. It refuses
+  one, also when the main or -DUP backup board of the same machine recorded
+  it. (Not one of the other board that has not started and is about the
+  punches under the CNIC this board's list still has: the choice sent with the
+  edit is about those very punches.) Oracle is given 5 seconds; when it cannot
+  be asked, `new_cnic_in_hr` and `old_cnic_in_hr` are null and the preview
+  still answers. It refuses
   with 409 `CNIC_UNCHANGED` when the CNIC is the one the user already has and
   422 `CNIC_INVALID` when it is not 13 digits.
 - List: `{"rows": [job, ...], "next_cursor": "..." | null}`, `limit` 1 to 100
@@ -327,7 +409,7 @@ Answers:
   "attention": 0, "counts": {"active": 2, "awaiting": 1, "attention": 0,
   "total": 14}}`. `oracle.ready` is null until Oracle was asked; the summary
   asks it at most once a minute. `connector_id` narrows the counts to one
-  device.
+  machine, as in the list.
 - One change: `{"job": job, "items": [attention item, ...], "next_cursor":
   "..." | null}`, oldest punch first.
 - Decision, pause, resume, retry and the manual start: `{"job": job}`. Sending
@@ -337,7 +419,7 @@ Answers:
   the same person, the same start date and a token for the same older CNIC.
 - Past CNICs: `{"current_cnic_masked": "...", "rows": [{"cnic_masked": "...",
   "total": 3, "first_at": "...", "last_at": "...", "display_name": "...",
-  "group_token": "..."}]}`. A token is good for 15 minutes.
+  "other_name": null, "group_token": "..."}]}`. A token is good for 15 minutes.
 - A refusal: `{"detail": {"code": "CNIC_CHANGE_...", "message": "<plain
   sentence>"}}` with 409 (the change is not in a state for this action), 404
   (`CNIC_CHANGE_NOT_FOUND`, `CNIC_CHANGE_USER_NOT_FOUND`,
@@ -380,7 +462,11 @@ Job JSON:
  "can": {"decide": false, "pause": true, "resume": false, "retry": false}}
 ```
 
-`waiting` is null unless the job is waiting. The `*_cnic_masked` fields keep
+`waiting` is null unless the job is waiting. In a replaced change
+`counts.remaining` holds only the punches that are still under the old CNIC
+today, 0 when the newer change took them over. `oracle.new_cnic_in_hr` is the
+answer HR gave while the change ran; when it was false and no punch of a
+finished change carries that CNIC any more, it is null. The `*_cnic_masked` fields keep
 their older names but hold the full CNIC as written (`crypto.format_cnic`,
 read from the saved ciphertext); only when a saved CNIC cannot be read does a
 field fall back to the masked last four digits. Audit rows use
@@ -396,7 +482,9 @@ field fall back to the masked last four digits. Audit rows use
   whether HR knows the new CNIC, and a choice: "Same person: also correct past
   attendance" (default) or "A different person now uses this ID: leave past
   attendance as it is". A new CNIC HR does not know shows a warning, not a
-  block.
+  block. The save button waits until the choice is on the form (2.4 s at most,
+  also when the count fails). A choice that is still below the button bar is
+  brought into view by the first press; the next press saves.
 - **Progress card** in the Users workspace for every unfinished change on this
   machine: name, old and new CNIC, a progress bar, plain status, Pause /
   Resume / Try again now. It is loaded from the API, so it survives a reload,
@@ -404,8 +492,10 @@ field fall back to the masked last four digits. Audit rows use
 - **"CNIC changes" section** in the Users workspace (next to Directory,
   Identity, History): all changes for this machine, newest first, with the
   decision buttons for changes found on the terminal, the list of punches that
-  need attention in plain words, and the note for HR when the old CNIC is
-  another employee.
+  need attention in plain words, and the note for HR when HR has an employee
+  with the old CNIC. The question "Is this still the same person?" shows how
+  many punches are saved under the old CNIC, from when to when, and the name
+  (or both names) on them.
 - **Row menu "Past CNICs…"**: older CNICs still on this user's punches, with
   "Correct these punches" (starts a `MANUAL` change after a confirm).
 
@@ -419,7 +509,10 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
    already has the new one.
 2. Choose "Same person" (the default) to move those punches to the new CNIC,
    or "A different person now uses this ID" to leave them. Save with your
-   password as usual.
+   password as usual. After "a different person" the screens name "Past
+   CNICs…" only for the case that it turns out to be the same person after
+   all: for a different person it would move the old punches to the wrong
+   one.
 3. When the machine confirms the edit, a progress card appears. Nothing else
    is needed: the dashboard corrects the punches in Oracle in the background,
    and HR's own 5-minute job then builds the attendance.
@@ -427,12 +520,14 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
    "CNIC changes" as "Waiting for your decision". Pick one of the two choices.
    Nothing is moved before you answer. If the CNIC is changed again before
    you answer, the first question is closed and its punches stay where they
-   are; they can still be corrected under "Past CNICs…". When a correction
-   you already started is still running, the card of the new change says so:
+   are; as long as it is the same person they can still be corrected under
+   "Past CNICs…". When a correction you already started is still running,
+   the card of the new change says so:
    "Same person" then also finishes that correction. A correction you
    started that was closed this way without being finished shows under
-   "Needs a look" until its punches are corrected, and the card that can
-   still be decided says that it is not part of that decision. The same
+   "Needs a look" until its punches are corrected (with a start date: its
+   punches from that date), and while it does, the card that can still be
+   decided says that it is not part of that decision. The same
    "Waiting for your decision" appears when a CNIC was edited from a screen
    that does not ask about past attendance.
 5. "Waiting for Oracle" means Oracle did not answer. The dashboard keeps
@@ -443,7 +538,7 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
    work now. Two reasons to know: "Oracle could not correct this punch" (Oracle
    failed on that one punch every time; the others were corrected) and "The
    dashboard has this punch as delivered, but Oracle does not have it" (the
-   punch was left exactly as it is; tell the dashboard team).
+   punch was left exactly as it is; ask IT).
 7. "On hold" means the dashboard will not move punches right now because of
    the person on the machine: the person's CNIC there is no longer the one
    this change corrects to, the person was removed from the machine (also
@@ -451,21 +546,43 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
    same CNIC is also on another person of that machine. Fix it on the machine.
    The dashboard checks again by itself, and a CNIC that changed again shows
    as a new change after the machine's next user list.
-8. If the old CNIC belongs to another employee in HR, the card says how many
-   of that employee's days used the moved punches. Ask HR to resync those days.
+8. If HR has an employee with the old CNIC, the card says how many of that
+   employee's days used the moved punches. If that is someone else, ask HR to
+   resync those days. HR only says that it has a CNIC, not whose it is: while
+   HR does not have the new CNIC, it can be this same person, and the new CNIC
+   may have a typing mistake. The green card of a finished change says so too
+   when HR still has work, and then stays until you close it.
 9. To correct punches left under an older CNIC, open the person's row menu,
    "Past CNICs…", and choose "Correct these punches". They go to the CNIC the
    person has now. If a change of this person still waits for your decision,
    decide that one first. A list that was open while the person's CNIC changed
    is out of date: open it again.
+   On a backup (-DUP) board this is switched off: open the main device. The
+   backup's people list can be older, and a CNIC that was already corrected
+   would look like the older one there.
 10. Choosing "A different person now uses this ID" while an earlier correction
     for that ID is unfinished stops that correction. Its card then says how
-    many punches stayed under the old CNIC, and it shows under "Needs a
-    look". Those punches belong to the person who had the ID before: do not
-    use "Past CNICs…" for them, it would move them to the person who has the
-    ID now. When that correction had already started, Oracle may hold the new
-    CNIC for some of them.
+    many punches stayed under the old CNIC. Those punches belong to the
+    person who had the ID before: do not use "Past CNICs…" for them, it would
+    move them to the person who has the ID now. The same is said on every
+    earlier change of that ID that left punches behind, also one that
+    stopped long before, and on the changes made for the other person when
+    the ID later goes back to the person who had it before that answer (Ali,
+    then Bilal, then Ali again: Bilal's punches stay Bilal's). If the
+    correction had not started, nothing was sent to Oracle: leave the
+    punches as they are (ask IT if they still have to be corrected for the
+    person who had the ID before); it needs no look. If it had started,
+    Oracle may hold the new CNIC for some of them: it shows under "Needs a
+    look", and its card asks you to have IT correct them for the person who
+    had the ID before, in the dashboard and in Oracle. If "a different
+    person" was a slip and it is the same person after all, "Past CNICs…"
+    corrects the punches that answer left, as its own card says. And once
+    the ID carries again the very CNIC the earlier correction was moving to,
+    that correction's own card points to "Past CNICs…" again (not when "a
+    different person" was the answer for that very change, as when the
+    edit dialog and the card disagree).
 11. "Pause" also keeps a correction from being finished by a later change:
     a new CNIC saved while it is paused replaces it, and the punches it had
-    not moved stay under the older CNIC ("Past CNICs…" corrects them).
+    not moved stay under the older CNIC ("Past CNICs…" corrects them, as
+    long as the ID still belongs to the same person).
 12. To undo a correction, change the CNIC back the same way.

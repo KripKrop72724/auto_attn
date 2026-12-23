@@ -271,8 +271,10 @@ describe('Past attendance in the edit user form', () => {
     typeCnic(NEW_CNIC)
     expect(screen.getByText('The current CNIC belongs to another employee in HR.')).toBeTruthy()
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    // It is a fact about the current CNIC, which did not change.
-    expect(screen.getByText('The current CNIC belongs to another employee in HR.')).toBeTruthy()
+    // It is a fact about the current CNIC, which did not change. Whether HR has both
+    // CNICs is not known now, so nobody is called another employee.
+    expect(screen.getByText('HR has an employee with the current CNIC.')).toBeTruthy()
+    expect(screen.queryByText(/another employee/)).toBeNull()
   })
 
   it('offers the choice as two radio cards and sends the chosen value with the edit', async () => {
@@ -294,12 +296,20 @@ describe('Past attendance in the edit user form', () => {
     expect(bodyOf(patch)).toMatchObject({ cnic: NEW_CNIC, past_attendance: 'KEEP', display_name: 'Hamid Khan', expected_version: 3 })
   })
 
-  it('sends UPDATE by default, even when saved before the answer arrives', async () => {
+  it('saves a new CNIC only once the question about past attendance is on the form, and sends UPDATE by default', async () => {
     const fetchMock = stubFetch()
     render(<Harness state={{ mode: 'edit', user: user() }} />)
+    // The password is there first, as when the browser fills it in.
+    fireEvent.change(screen.getByLabelText('Confirm administrator password'), { target: { value: 'test-password' } })
     typeCnic(NEW_CNIC)
-    await save()
-    expect(calls(fetchMock, '/cnic-change-preview')).toHaveLength(0)
+    const confirm = screen.getByRole('button', { name: 'Confirm operation' }) as HTMLButtonElement
+    expect(radios()).toHaveLength(0)
+    expect(confirm.disabled).toBe(true)
+    await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
+    expect(radios()).toHaveLength(2)
+    expect(confirm.disabled).toBe(false)
+    fireEvent.click(confirm)
+    await settle()
     expect(bodyOf(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH') as unknown[]).past_attendance).toBe('UPDATE')
   })
 
@@ -652,7 +662,7 @@ describe('Past attendance in the edit user form', () => {
     expect(block()?.textContent).not.toContain('Your choice below covers its punches too')
     expect(block()?.textContent).not.toContain('the earlier change has not moved yet')
     expect(block()?.textContent).not.toContain('the earlier change stops')
-    expect(screen.getByText('No punches are saved under the current CNIC, so nothing moves now. The punches of the earlier change stay where they are. To correct them afterwards, open Past CNICs… from this person’s row in the Directory.')).toBeTruthy()
+    expect(screen.getByText('No punches are saved under the current CNIC, so nothing moves now. The punches of the earlier change stay where they are. Only if they are this person’s, open Past CNICs… from this person’s row in the Directory afterwards to correct them.')).toBeTruthy()
     expect(screen.getByText('The old punches stay with the previous person. Only new punches use the new CNIC.')).toBeTruthy()
     // The operator can say "a different person", and that is what is sent.
     fireEvent.click(screen.getByRole('radio', { name: 'A different person now uses this ID. Leave past attendance as it is' }))
@@ -698,7 +708,7 @@ describe('Past attendance in the edit user form', () => {
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
     const note = screen.getByText('An earlier CNIC change for this person is paused').closest('[role="note"]')
     expect(seen(note)).toBe('An earlier CNIC change for this person is paused (from 35202-1234111-2 to 35202-1234567-8). 88 of its 212 punches are still to be corrected. Saving a new CNIC replaces it. The punches it has not moved stay under the older CNIC.')
-    expect(screen.getByText('The 40 punches move to the new CNIC, in the dashboard and in Oracle. The punches of the earlier change stay where they are. To correct them afterwards, open Past CNICs… from this person’s row in the Directory.')).toBeTruthy()
+    expect(screen.getByText('The 40 punches move to the new CNIC, in the dashboard and in Oracle. The punches of the earlier change stay where they are. Only if they are this person’s, open Past CNICs… from this person’s row in the Directory afterwards to correct them.')).toBeTruthy()
     expect(screen.getByText('The old punches stay with the previous person. Only new punches use the new CNIC.')).toBeTruthy()
     expect(block()?.textContent).not.toContain('Your choice below covers its punches too')
   })

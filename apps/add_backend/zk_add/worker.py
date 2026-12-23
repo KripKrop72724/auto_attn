@@ -33,11 +33,12 @@ from zk_add.models import (
 from zk_add.ords_states import (
     ORDS_ACKNOWLEDGED_STATUSES,
     ORDS_ACTIVE_STATUSES,
+    ORDS_DELIVERY_ACTIVE_STATUSES,
     ORDS_FIRMWARE_UNVERIFIED_STATUSES,
     ORDS_MEMBERSHIP_REVERIFY_STATUSES,
 )
 from zk_add.identity_states import VERIFIED_IDENTITY_RESOLUTION_STATUSES
-from zk_add.ords_outbox_coverage import ords_outbox_coverage
+from zk_add.ords_outbox_coverage import IDENTITY_HELD_WITHOUT_OUTBOX_STATUSES, ords_outbox_coverage
 from zk_add.realtime import browser_events, connector_hub
 from zk_add.redundancy import dispatch_refusal
 from zk_add.provisioning import (
@@ -200,8 +201,10 @@ def ords_delivery_metrics(
     """Delivery backlog figures for the overview.
 
     ``event_status_counts`` maps the raw stored attendance ords_status to its
-    count (see ``event_ords_status_counts``). When given, BLOCKED_IDENTITY is
-    read from it by exact key, the same equality the fallback query uses.
+    count (see ``event_ords_status_counts``). When given, the identity holds
+    are read from it by exact key, the same equality the fallback query uses.
+    They are the states of the recovery summary's ``identity_held``: Fleet
+    shows both numbers side by side.
     """
 
     rows = session.execute(
@@ -222,12 +225,15 @@ def ords_delivery_metrics(
         if status.upper() in ORDS_MEMBERSHIP_REVERIFY_STATUSES
     )
     if event_status_counts is not None:
-        blocked_identity = int(event_status_counts.get("BLOCKED_IDENTITY", 0))
+        blocked_identity = sum(
+            int(event_status_counts.get(status, 0))
+            for status in IDENTITY_HELD_WITHOUT_OUTBOX_STATUSES
+        )
     else:
         blocked_identity = int(
             session.scalar(
                 select(func.count(AttendanceEvent.id)).where(
-                    AttendanceEvent.ords_status == "BLOCKED_IDENTITY"
+                    AttendanceEvent.ords_status.in_(IDENTITY_HELD_WITHOUT_OUTBOX_STATUSES)
                 )
             )
             or 0
@@ -250,6 +256,17 @@ def ords_delivery_metrics(
         default=None,
     )
     last_attempt_at = session.scalar(select(func.max(OrdsOutbox.last_attempt_at)))
+    # Since when a live punch waits. Held punches, old history and the daily
+    # re-check of sent punches are left out: they may be old by design.
+    oldest_live_waiting_at = session.scalar(
+        select(func.min(func.coalesce(AttendanceEvent.identity_resolved_at, OrdsOutbox.created_at)))
+        .select_from(OrdsOutbox)
+        .join(AttendanceEvent, AttendanceEvent.id == OrdsOutbox.attendance_event_id)
+        .where(
+            OrdsOutbox.status.in_(ORDS_DELIVERY_ACTIVE_STATUSES),
+            OrdsOutbox.delivery_type == "LIVE",
+        )
+    )
     acknowledged = sum(
         count
         for status, count in counts.items()
@@ -272,6 +289,7 @@ def ords_delivery_metrics(
         "membership_reverify": membership_reverify,
         "oldest_backlog_at": oldest_backlog_at,
         "last_attempt_at": last_attempt_at,
+        "oldest_live_waiting_at": oldest_live_waiting_at,
         # Only deliverable punches, and held punches that already have a
         # release decision, are missing an outbox row; other identity holds
         # and review quarantines get no Oracle work item by design.
@@ -626,8 +644,10 @@ def refresh_main_offline_severity(session: Session) -> int:
         if code != row.code:
             close_alert_row(row, resolution={"reason": "ROLE_CHANGED", "replaced_by": code}, now=now)
             session.flush()
-            replacement = upsert_alert(session, connector, code=code, severity=severity,
-                                       message=message, details=dict(row.details or {}))
+            # The closing note belongs to the closed alert, not to the one that takes its place.
+            replacement = upsert_alert(session, connector, code=code, severity=severity, message=message,
+                                       details={key: value for key, value in (row.details or {}).items()
+                                                if key != "resolution"})
             replacement.severity = severity
             changed += 1
             continue
@@ -819,7 +839,8 @@ def prepare_maintenance_tick(
                 continue
             if refusal is not None:
                 continue
-            if command.attempt_count > 0:
+            # An order the machine has already taken is repeated without a step back.
+            if command.attempt_count > 0 and command.status not in {"ACKNOWLEDGED", "RUNNING"}:
                 command.status = "RETRYING"
             dispatch.append((connector.connector_id, serialize_command(command)))
         for command in queue_due_revokes(session):
@@ -885,7 +906,7 @@ def mark_command_dispatched(command_id: str) -> None:
             "RUNNING",
             "CANCEL_REQUESTED",
         }:
-            if command.status != "CANCEL_REQUESTED":
+            if command.status not in {"CANCEL_REQUESTED", "ACKNOWLEDGED", "RUNNING"}:
                 command.status = "DISPATCHED"
             command.dispatched_at = utc_now()
             command.attempt_count += 1

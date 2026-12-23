@@ -409,7 +409,7 @@ describe('DeviceDrawer device health', () => {
     expect(within(worker).getByRole('button', { name: 'Acknowledge' })).toBeTruthy()
 
     // A backed device error can only clear with its alert.
-    expect(screen.getByText(/Backed by active alert #42/)).toBeTruthy()
+    expect(screen.getByText('It clears together with the alert above (#42).')).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Re-evaluate device error' })).toBeNull()
     expect(screen.getByText('What ADD can verify on this firmware')).toBeTruthy()
   })

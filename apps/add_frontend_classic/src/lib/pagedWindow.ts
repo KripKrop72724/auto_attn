@@ -29,12 +29,32 @@ export function mergeWindow<T>(
   return { rows: [...fresh, ...tail], keptTail: tail.length > 0 }
 }
 
+/**
+ * A refresh must not shuffle cards under the mouse. Rows already on screen keep
+ * their places inside their group; new rows come first in their group; rows that
+ * only slid in at the end of the page come last.
+ */
+export function keepPlaces<T>(
+  shown: readonly T[],
+  next: readonly T[],
+  key: (row: T) => string | number,
+  group: (row: T) => string,
+): T[] {
+  const place = new Map(shown.map((row, index) => [key(row), index] as const))
+  const groups = [...new Set(next.map(group))]
+  const lastKnown = Math.max(-1, ...next.map((row, index) => place.has(key(row)) ? index : -1))
+  return next
+    .map((row, index) => ({ row, group: groups.indexOf(group(row)), place: place.get(key(row)) ?? (index < lastKnown ? -1 : shown.length) }))
+    .sort((a, b) => a.group - b.group || a.place - b.place)
+    .map((item) => item.row)
+}
+
 export type WindowLoadKind = 'replace' | 'append' | 'refresh'
 
 export type WindowLoadGate = {
   /**
-   * Starts a load and returns its abort controller, or null when a refresh
-   * must wait. A refresh never cancels a first load, a filter change or
+   * Starts a load and returns its abort controller, or null when it must not
+   * start now. A refresh never cancels a first load, a filter change or
    * "Load more": it is remembered and runs once that load settles. "Load
    * more" may cancel a refresh in flight; the refresh then runs again after
    * it, so it covers the page the operator added.
@@ -62,6 +82,9 @@ export function createWindowLoadGate(): WindowLoadGate {
         deferred = true
         return null
       }
+      // "Load more" belongs to the list on screen. While a first load or a new
+      // filter is on its way it would cancel that list, so it does not start.
+      if (next === 'append' && kind === 'replace') return null
       if (next === 'append' && kind === 'refresh') deferred = true
       controller?.abort()
       controller = new AbortController()

@@ -3,6 +3,7 @@
 
 import { withBase } from '../../classic'
 import { formatCnic } from '../../lib/cnic'
+import { statusPattern } from '../../status'
 import type { AttendanceEvent } from '../../types'
 import { holdWords, type HoldWords } from '../holdReasons'
 import { DELIVERY_GROUP_OPTIONS } from './filters'
@@ -33,6 +34,12 @@ export const canSelectRow = (row: AttendanceEvent) =>
   (row.direct_ords_identity?.eligible ?? Boolean(row.cnic_masked)) &&
   !row.oracle_confirmed_at && !row.ords_status.startsWith('ACK') && row.ords_status !== 'IN_FLIGHT' &&
   (!row.force_release || stoppedAndHeldAgain(row))
+
+/** What to do, said for the one punch of a row; the shared words speak of many punches. Only for a row that has its own "Send to Oracle" link. */
+const ROW_TODO: Record<string, string> = {
+  CNIC_CHOICE_REQUIRED: 'Check the name, then press “Send to Oracle” and tick the CNIC if it is right.',
+  CNIC_CONFLICT: 'Ask HR who punched. If it was today’s person, press “Send to Oracle” and tick “HR confirmed”.',
+}
 
 export interface RowPerson {
   /** '' when nobody is known: the row then says "Unknown identity". */
@@ -69,6 +76,9 @@ export function rowCnicNotLinked(row: AttendanceEvent, person: RowPerson) {
   return !person.cnic && !row.direct_ords_identity?.cnic_source
 }
 
+/** Capitals, spaces and dots do not make another name. */
+const nameKey = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+
 /**
  * The line under the name for a punch with no CNIC of its own. It names the
  * synced user's CNIC when the dashboard sent it (an older server does not).
@@ -76,7 +86,12 @@ export function rowCnicNotLinked(row: AttendanceEvent, person: RowPerson) {
 export function rowCnicLine(row: AttendanceEvent) {
   if (rowIdentityLink(row) !== 'SYNCED') return `User ${row.user_id} · CNIC not linked to punch`
   const cnic = formatCnic(row.direct_ords_identity?.current_cnic)
-  return cnic ? `User ${row.user_id} · CNIC ${cnic} on synced user` : `User ${row.user_id} · CNIC on synced user`
+  if (!cnic) return `User ${row.user_id} · CNIC on synced user`
+  // The CNIC is the one of today's user. When the punch was saved under another name, say whose CNIC it is.
+  const today = row.direct_ords_identity?.current_name?.trim() ?? ''
+  const saved = rowPerson(row).name
+  const other = today && saved && nameKey(today) !== nameKey(saved) ? ` · today's name: ${today}` : ''
+  return `User ${row.user_id} · CNIC ${cnic} on synced user${other}`
 }
 
 /**
@@ -88,6 +103,23 @@ export function rowDelivery(row: AttendanceEvent): { group: string; label: strin
   const option = DELIVERY_GROUP_OPTIONS.find((item) => item.value === row.delivery_group)
   return option ? { group: option.value, label: option.label } : null
 }
+
+/**
+ * How the line above the list counts a punch: by the label on its row, so the
+ * two never contradict each other. Without a group (an older server) the
+ * delivery code decides, as before.
+ */
+export function rowCountedAs(row: AttendanceEvent): 'confirmed' | 'waiting' | 'held' {
+  if (row.force_release?.needs_attention && !isConfirmed(row)) return 'held'
+  const group = rowDelivery(row)?.group
+  if (group) return group === 'sent' ? 'confirmed' : group === 'waiting' ? 'waiting' : 'held'
+  if (isConfirmed(row)) return 'confirmed'
+  return statusPattern(row.ords_status) === 'blocked' ? 'held' : 'waiting'
+}
+
+/** "Need a look": no name, no CNIC on the punch, or a wrong clock. A clock nobody checked is no fault. */
+export const rowNeedsLook = (row: AttendanceEvent, person = rowPerson(row)) =>
+  !person.name || !person.cnic || row.clock_quality === 'DRIFTED' || row.clock_quality === 'INVALID'
 
 export interface RowHold {
   code: string
@@ -122,7 +154,8 @@ export function rowHold(row: AttendanceEvent): RowHold | null {
   const code = known || (hint?.cnic_choice_required ? 'CNIC_CHOICE_REQUIRED' : null)
   if (!code) {
     // The punch could be sent as it is: no check stands in its way.
-    if (canSelectRow(row)) return { code: 'NOT_SENT_YET', words: NOT_SENT_YET, why: NOT_SENT_YET.why, todo: NOT_SENT_YET.todo }
+    // A punch set aside (refused by Oracle, or its user ID given to somebody else) is never sent by the automatic release.
+    if (canSelectRow(row) && !row.ords_status.startsWith('QUARANTINED')) return { code: 'NOT_SENT_YET', words: NOT_SENT_YET, why: NOT_SENT_YET.why, todo: NOT_SENT_YET.todo }
     // No reason on record. A punch set aside is explained by its status; for
     // any other the technical-check words stand in (the dictionary's words for
     // a held status describe an approval that stopped, which this is not).
@@ -142,7 +175,7 @@ export function rowHold(row: AttendanceEvent): RowHold | null {
       todo: 'Press “Send to Oracle” and choose which CNIC to send.',
     }
   }
-  return { code, words, why: words.why, todo: words.todo }
+  return { code, words, why: words.why, todo: (canSelectRow(row) && ROW_TODO[code]) || words.todo }
 }
 
 /** The Users screen opened on one person of one machine. */

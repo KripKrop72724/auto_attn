@@ -12,6 +12,18 @@ describe('device health status patterns', () => {
     expect(statusPattern('QUARANTINED_DUPLICATE_SERIAL')).toBe('blocked')
   })
 
+  it.each([
+    ['REVIEW REQUIRED', 'blocked'], ['NEEDS ATTENTION', 'blocked'], ['NEEDS REVIEW', 'blocked'],
+    ['UNRESOLVED', 'blocked'], ['ROLLED BACK', 'blocked'], ['BLOCKED', 'blocked'], ['OVERDUE', 'blocked'],
+    ['ACTION REQUIRED', 'waiting'], ['COMPLETED WITH ATTENTION', 'waiting'], ['PUNCHES HELD', 'waiting'],
+    ['SUSPECT', 'waiting'], ['RETRY WAIT', 'waiting'], ['CONNECTING', 'waiting'], ['DISCOVERING', 'waiting'],
+    ['COMPLETED WITH REVIEW', 'notice'], ['REVIEWED', 'notice'], ['PREVIEW ONLY', 'notice'],
+    ['NOT REQUIRED', 'notice'], ['CERTIFICATION REQUIRED', 'notice'], ['MEDIUM', 'notice'],
+  ])('colours the whole word %s as %s', (state, pattern) => {
+    expect(statusPattern(state)).toBe(pattern)
+    expect(statusPattern(state.replaceAll(' ', '_'))).toBe(pattern)
+  })
+
   it('keeps the global ACKNOWLEDGED mapping for non-alert workflow statuses', () => {
     expect(statusPattern('ACKNOWLEDGED')).toBe('confirmed')
     expect(statusPattern('ORDS_ACKED')).toBe('confirmed')

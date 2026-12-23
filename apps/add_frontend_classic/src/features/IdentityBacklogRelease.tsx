@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { api, ApiError, queryString } from '../api'
+import { api, ApiError, passwordRejected, queryString } from '../api'
 import { dateTime, Dialog, idempotency, Metric } from '../App'
 import { Icon } from '../Icon'
 import type { Device } from '../types'
@@ -61,6 +61,8 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
   const [progress, setProgress] = useState({ scanned: 0, total: 0 })
   const [result, setResult] = useState<Check | null>(null)
   const [chosen, setChosen] = useState<Set<string>>(new Set())
+  // Groups of the check on the page that were released since: their numbers are used up.
+  const [usedGroups, setUsedGroups] = useState<Set<string>>(new Set())
   const [run, setRun] = useState<BacklogRun | null>(null)
   const [dialog, setDialog] = useState<'START' | 'STOP' | null>(null)
   const [reason, setReason] = useState('')
@@ -74,11 +76,14 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
 
   const loadRun = useCallback(async (zoneId: string) => {
     const response = await api<{ rows: BacklogRun[] }>(`${root}/releases${queryString({ zone_id: zoneId, limit: 1 })}`)
-    setRun(response.rows[0] || null)
+    return response.rows[0] || null
   }, [])
   useEffect(() => {
-    setResult(null); setRun(null); setError(''); setChosen(new Set())
-    if (zone) void loadRun(zone).catch((failure) => setError(message(failure)))
+    setResult(null); setRun(null); setError(''); setChosen(new Set()); setUsedGroups(new Set())
+    // A slow answer for the zone chosen before must not show, or stop, that zone's release here.
+    let stale = false
+    if (zone) void loadRun(zone).then((value) => { if (!stale) setRun(value) }).catch((failure) => { if (!stale) setError(message(failure)) })
+    return () => { stale = true }
   }, [zone, loadRun])
   useEffect(() => {
     if (!run || !active.has(run.status)) return
@@ -104,7 +109,7 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
 
   const check = async () => {
     if (!zone || checking) return
-    setChecking(true); setError(''); setResult(null); setChosen(new Set()); stopChecking.current = false
+    setChecking(true); setError(''); setResult(null); setChosen(new Set()); setUsedGroups(new Set()); stopChecking.current = false
     const totals = new Map<string, Group>()
     let after = 0; let scanned = 0; let total = 0
     try {
@@ -147,6 +152,7 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
   const releasing = run?.status === 'RELEASING'
   const running = Boolean(run && active.has(run.status))
   const canApprove = Boolean(result?.releaseEnabled && result.approval.signature && selectedProvable && !running)
+  const runZone = run ? zones.find(([id]) => id === run.zone_id)?.[1] || run.zone_id : ''
   const closeDialog = () => { if (!busy) { setDialog(null); setPassword(''); setTyped(''); setError('') } }
   const toggle = (key: string) => setChosen((old) => {
     const next = new Set(old)
@@ -171,12 +177,14 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
         : await api<BacklogRun>(`${root}/releases/${encodeURIComponent(run?.job_id || '')}/stop`, {
           method: 'POST', body: JSON.stringify({ password }),
         })
-      setRun(value); setDialog(null); setPassword(''); setTyped(''); setReason('')
+      setRun(value)
+      if (dialog === 'START') { setUsedGroups((old) => new Set([...old, ...chosen])); setChosen(new Set()) }
+      setDialog(null); setPassword(''); setTyped(''); setReason('')
       approvalKey.current = idempotency('identity-backlog')
       toast.notice(dialog === 'START'
         ? 'Approval saved. ADD is releasing the proven punches in small batches.'
         : 'Release stopped. No more punches will be released; ADD keeps following the released ones to Oracle.')
-    } catch (failure) { setError(message(failure)) } finally { setBusy(false) }
+    } catch (failure) { if (passwordRejected(failure)) setPassword(''); setError(message(failure)) } finally { setBusy(false) }
   }
 
   return <section className="panel safe-repair identity-backlog" aria-label="Release older recovery holds">
@@ -212,7 +220,7 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
           <tbody>{result.groups.map((group) => {
             const label = `${result.names[group.connector_id] || group.connector_id}, ${sources[group.source] || group.source}, ${ageLabel(group.age, result.windowHours, result.automatic)}`
             return <tr key={groupKey(group)}>
-              <td><input type="checkbox" aria-label={`Release ${label}`} checked={chosen.has(groupKey(group))} disabled={!group.provable} onChange={() => toggle(groupKey(group))} /></td>
+              <td><input type="checkbox" aria-label={`Release ${label}`} checked={chosen.has(groupKey(group))} disabled={!group.provable || usedGroups.has(groupKey(group))} onChange={() => toggle(groupKey(group))} /></td>
               <td>{result.names[group.connector_id] || group.connector_id}</td>
               <td>{sources[group.source] || group.source}</td><td>{ageLabel(group.age, result.windowHours, result.automatic)}</td>
               <td>{group.held.toLocaleString()}</td><td>{group.provable.toLocaleString()}</td><td>{group.next_snapshot.toLocaleString()}</td>
@@ -222,10 +230,12 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
         <button className="button primary" type="button" disabled={!canApprove} onClick={() => { setDialog('START'); setError('') }}>
           Release {punches(selectedProvable)}
         </button>
-        {running && <p>A release for this zone is still running or following its punches to Oracle.</p>}
+        {running
+          ? <p>A release for this zone is still running or following its punches to Oracle.</p>
+          : usedGroups.size > 0 && <p>The groups you released are switched off. Press “Check zone” again for new numbers.</p>}
       </>}
       {run && <div className="safe-repair-run" role="status" aria-live="polite">
-        <div className="safe-repair-heading"><h3>{run.paused ? 'Paused: release proof turned off' : runLabel[run.status] || run.status}</h3><span>Approved by {run.actor} · {dateTime(run.created_at)}</span></div>
+        <div className="safe-repair-heading"><h3>{run.paused ? 'Paused: release proof turned off' : runLabel[run.status] || run.status}</h3><span>{runZone} · Approved by {run.actor} · {dateTime(run.created_at)}</span></div>
         <p>{run.delivered.toLocaleString()} confirmed by Oracle · {run.waiting_oracle.toLocaleString()} waiting for Oracle · {run.released.toLocaleString()} of {run.approved.toLocaleString()} approved released · {run.kept_held.toLocaleString()} kept held{run.left_to_snapshot ? ` · ${run.left_to_snapshot.toLocaleString()} left to the next user list` : ''}{run.no_longer_held ? ` · ${run.no_longer_held.toLocaleString()} no longer held when reached` : ''}{run.needs_review ? ` · ${run.needs_review.toLocaleString()} need review` : ''}</p>
         {run.waiting_reason && <p>{waitingLabel[run.waiting_reason] || run.waiting_reason}</p>}
         <p>{run.reason}</p>
@@ -234,7 +244,7 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
     </div>
     {dialog && <Dialog
       titleId="identity-backlog-title"
-      title={dialog === 'START' ? `Release up to ${punches(selectedProvable)}` : 'Stop this release'}
+      title={dialog === 'START' ? `Release up to ${punches(selectedProvable)}` : `Stop the release of ${runZone}`}
       description={dialog === 'START'
         ? `Only punches of the ${selected.length === 1 ? 'chosen group' : `${selected.length} chosen groups`} that are held when you approve, and no more than ${punches(selectedProvable)}. ADD checks every punch again, with the same proof, as it releases it. A punch that no longer matches stays held.`
         : 'No more punches are released. Punches already released stay released: ADD keeps following them to Oracle and checks again any that delivery holds. The rest stay held.'}

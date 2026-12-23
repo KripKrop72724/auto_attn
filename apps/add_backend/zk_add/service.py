@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, literal_column, or_, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from zk_add.audit import append_audit
@@ -97,7 +97,7 @@ from zk_add.identity_states import (
     VERIFIED_IDENTITY_RESOLUTION_STATUSES,
 )
 from zk_add.identity_provenance import historical_identity_is_supported
-from zk_add.time_utils import ensure_utc, parse_datetime, utc_now
+from zk_add.time_utils import ensure_utc, parse_datetime, plain_duration, utc_now
 
 
 ACTIVE_COMMAND_STATES = {
@@ -969,7 +969,7 @@ def apply_firmware_diagnostics(session: Session, connector: Connector, payload: 
             and payload.uptime_seconds >= settings.journal_startup_grace_seconds):
         upsert_alert(session, connector, code="DELIVERY_AUTHORITY_UNKNOWN", severity="WARNING",
                      message=(f"Journal delivery authority is still {evidence.get('delivery_authority') or 'unknown'} "
-                              f"{payload.uptime_seconds} s after boot; worker faults cannot clear until it is ADD."),
+                              f"{plain_duration(payload.uptime_seconds // 60)} after boot; worker faults cannot clear until it is ADD."),
                      details={"boot_id": connector.boot_id, "firmware_version": connector.firmware_version,
                               "delivery_authority": evidence.get("delivery_authority")})
     elif runtime is not None:
@@ -1680,6 +1680,7 @@ def _replace_user_snapshot(
     if snapshot.state_hash and snapshot.state_hash != computed_state_hash:
         raise ValueError("User snapshot state hash does not match its terminal rows.")
     stable_complete = snapshot.complete and snapshot.stable
+    previous_list_at = zkt.identity_snapshot_received_at
     latest_recorded_revision = session.scalar(
         select(func.max(DeviceUserSnapshot.revision)).where(
             DeviceUserSnapshot.zkt_device_id == zkt.id
@@ -1811,6 +1812,20 @@ def _replace_user_snapshot(
         if changes_user_id or claimed_by_other_uid:
             row.lifecycle_state = "STAGING"
     session.flush()
+    # Adds whose result is still on its way (the board sends its list first) and
+    # adds that failed. When the machine lists their number, that entry is used.
+    # A second entry would make the result clash and late punches unmatchable.
+    # Kept apart from rows_by_uid: the CNIC typed in such an add is not the
+    # person's old CNIC and must never start a CNIC change.
+    unfinished_adds = {
+        row.user_id: row
+        for row in session.scalars(
+            select(DeviceUser).where(
+                DeviceUser.zkt_device_id == zkt.id,
+                DeviceUser.lifecycle_state.in_(["CREATE_FAILED", "PENDING"]),
+            )
+        ).all()
+    }
     seen: set[str] = set()
     identity_changed: list[DeviceUser] = []
     # Users whose valid CNIC became a different valid CNIC (docs/cnic-change.md).
@@ -1859,19 +1874,24 @@ def _replace_user_snapshot(
                 conflicting.deleted_by = "device:snapshot-replacement"
                 conflicting.row_version += 1
                 session.flush()
-            row = DeviceUser(
-                zkt_device_id=zkt.id,
-                uid=incoming.uid,
-                user_id=incoming.user_id,
-                machine_name_encrypted=encrypt_text(incoming.name),
-                terminal_identity_fingerprint=incoming.terminal_identity_fingerprint,
-                terminal_state_fingerprint=incoming.terminal_state_fingerprint,
-                display_name=parsed.display_name,
-                row_version=1,
-                lifecycle_state="ACTIVE",
-                source="DEVICE_SNAPSHOT",
-            )
-            session.add(row)
+            row = unfinished_adds.get(incoming.user_id)
+            if row is not None:
+                row.uid = incoming.uid
+                row.created_at = updated_at  # on the machine from now on, not since the old try
+            else:
+                row = DeviceUser(
+                    zkt_device_id=zkt.id,
+                    uid=incoming.uid,
+                    user_id=incoming.user_id,
+                    machine_name_encrypted=encrypt_text(incoming.name),
+                    terminal_identity_fingerprint=incoming.terminal_identity_fingerprint,
+                    terminal_state_fingerprint=incoming.terminal_state_fingerprint,
+                    display_name=parsed.display_name,
+                    row_version=1,
+                    lifecycle_state="ACTIVE",
+                    source="DEVICE_SNAPSHOT",
+                )
+                session.add(row)
             session.flush()
             rows_by_uid[incoming.uid] = row
         elif terminal_state_changed:
@@ -2099,6 +2119,20 @@ def _replace_user_snapshot(
                         ),
                     },
                 )
+        try:
+            with session.begin_nested():
+                _requeue_punches_of_confirmed_terminal(
+                    session, connector=connector, zkt=zkt, previous_list_at=previous_list_at
+                )
+        except OperationalError:
+            raise  # The database is busy: the board's next list repeats this step.
+        except Exception:
+            import logging
+
+            # The list itself is good and must be saved; the punches stay set aside.
+            logging.getLogger(__name__).exception(
+                "Set-aside punches were not checked again for connector %s", connector.id,
+            )
     if cnic_changes:
         # Last, when every user row of this snapshot is settled. The operator
         # decides what happens to past attendance (docs/cnic-change.md).
@@ -2722,6 +2756,9 @@ def create_historical_event_group_identity(
     normalized_directory_name = _normalized_identity_name(directory_employee_name)
     if len(normalized_directory_name) < 5:
         raise ValueError("Authoritative HR employee name is too short to verify.")
+    # The backlog card's own words for "no name known" are not a name.
+    if normalized_directory_name == _normalized_identity_name("Unknown historical user"):
+        raise ValueError("Enter the employee name from the HR record.")
 
     uid_condition = (
         AttendanceEvent.uid == source_uid
@@ -3235,6 +3272,7 @@ def build_historical_identity_report(
     active_users_by_user_id: dict[str, list[DeviceUser]] = {}
     for active_user in active_users:
         active_users_by_user_id.setdefault(active_user.user_id, []).append(active_user)
+    active_uids = {active_user.uid for active_user in active_users if active_user.uid}
     unresolved_events = list(
         session.scalars(
             select(AttendanceEvent)
@@ -3368,8 +3406,12 @@ def build_historical_identity_report(
         )
         exact_name = len(display_names) == 1
         service_number_shape = bool(re.fullmatch(r"[A-Za-z0-9._-]+", user_id))
+        # create_historical_event_group_identity refuses a group whose user ID or
+        # UID a person on the terminal has today: do not offer the HR form for it.
+        claimed_today = user_id in active_users_by_user_id or bool(uid and uid in active_uids)
         exact_orphan = (
-            not linked_user_ids
+            not claimed_today
+            and not linked_user_ids
             and len(display_names) <= 1
             and service_number_shape
             and (bool(uid) or exact_name)
@@ -5652,23 +5694,19 @@ def duplicate_cnic_message(claims: list[DeviceUser]) -> str:
     active = [row for row in claims if row.lifecycle_state == "ACTIVE"]
     pending = [row for row in claims if row.lifecycle_state == "PENDING"]
 
-    def user_ids(rows: list[DeviceUser]) -> str:
+    def users(rows: list[DeviceUser]) -> str:
         shown = ", ".join(row.user_id for row in rows[:5])
-        remaining = len(rows) - 5
-        return f"{shown} (+{remaining} more)" if remaining > 0 else shown
+        more = f" (+{len(rows) - 5} more)" if len(rows) > 5 else ""
+        return f"{'user' if len(rows) == 1 else 'users'} {shown}{more}"
 
     if active:
-        noun = "record" if len(active) == 1 else "records"
-        message = (
-            "The terminal currently encodes this exact CNIC on active user "
-            f"{noun} {user_ids(active)}."
-        )
+        message = f"This CNIC is already on {users(active)} on this machine."
         if pending:
-            message += f" It is also reserved by pending user {user_ids(pending)}."
-        return message + " Correct the listed terminal record before reusing the CNIC."
+            message += f" It is also being added for {users(pending)}."
+        return message + " Check the number you typed, or correct the other user first."
     return (
-        f"This exact CNIC is reserved by pending terminal user {user_ids(pending)}. "
-        "Wait for that operation to finish or cancel it before retrying."
+        f"This CNIC is being added for {users(pending)} on this machine right now. "
+        "Wait until that is finished, or cancel it, then try again."
     )
 
 
@@ -5708,11 +5746,12 @@ def apply_verified_terminal_fingerprints(user: DeviceUser, result: dict) -> None
 
 
 def allocate_device_identifiers(
-    session: Session, *, zkt: ZKTDevice, user_id_override: str | None
+    session: Session, *, zkt: ZKTDevice, user_id_override: str | None,
+    reuse: DeviceUser | None = None,
 ) -> tuple[str, str]:
-    rows = session.scalars(
+    rows = [row for row in session.scalars(
         select(DeviceUser).where(DeviceUser.zkt_device_id == zkt.id)
-    ).all()
+    ).all() if row is not reuse]
     if zkt.connector.firmware_family == "hikvision":
         # Hikvision has one string employee number, not a second 16-bit ZKT UID.
         # Include tombstones and failed reservations so identifiers are never
@@ -5816,8 +5855,15 @@ def create_device_user_command(
     claims = find_terminal_cnic_claims(session, zkt=zkt, lookup=lookup)
     if claims:
         raise ValueError(duplicate_cnic_message(claims))
+    # A typed number whose only entry is an add that failed may be used again,
+    # in that same entry. The machine still checks that the number is free.
+    same_number = session.scalars(select(DeviceUser).where(
+        DeviceUser.zkt_device_id == zkt.id, DeviceUser.user_id == user_id_override
+    )).all() if user_id_override else []
+    failed_add = (same_number[0] if len(same_number) == 1
+                  and same_number[0].lifecycle_state == "CREATE_FAILED" else None)
     uid, user_id = allocate_device_identifiers(
-        session, zkt=zkt, user_id_override=user_id_override
+        session, zkt=zkt, user_id_override=user_id_override, reuse=failed_add
     )
     name_limit = int(zkt.capability_profile.get("name_bytes", 24))
     # The CNIC is stored once, as the name suffix; a CNIC-like suffix typed
@@ -5833,7 +5879,7 @@ def create_device_user_command(
         byte_limit=name_limit,
     )
     now = utc_now()
-    user = DeviceUser(
+    values = dict(
         zkt_device_id=zkt.id,
         uid=uid,
         user_id=user_id,
@@ -5848,8 +5894,12 @@ def create_device_user_command(
         lifecycle_state="PENDING",
         source="ADD_MANAGED",
         observed_at=now,
+        created_at=now,  # an entry of a failed add starts again
         updated_at=now,
     )
+    user = failed_add or DeviceUser()
+    for key, value in values.items():
+        setattr(user, key, value)
     session.add(user)
     session.flush()
     audit = append_audit(
@@ -6726,6 +6776,11 @@ def upsert_alert(
     return row
 
 
+# Alerts acknowledged before 10 October still have the state ACKNOWLEDGED. They close with the same
+# evidence as open ones. A storage fault does not: a person decides on that one (Stranded alert review).
+LEGACY_REVIEW_CODES = frozenset({"ESP_DURABILITY_FAULT", "ESP_PRESERVATION_UNVERIFIED"})
+
+
 def resolve_alert(
     session: Session,
     connector: Connector,
@@ -6734,21 +6789,27 @@ def resolve_alert(
     resolution: dict | None = None,
     touch_last_seen: bool = True,
 ) -> int:
-    """Resolve the OPEN alert for a code, optionally recording why.
+    """Resolve the active alert for a code, optionally recording why.
 
     Evidence-driven resolutions pass touch_last_seen=False so an old alert
     is not mistaken for one observed inside a later HIL evidence window.
     """
     now = utc_now()
     resolved = 0
+    # Written into the question itself: a prepared question can then use the small indexes of active alerts.
+    active = DeviceAlert.state == literal_column("'OPEN'")
+    if code not in LEGACY_REVIEW_CODES:
+        active = or_(active, DeviceAlert.state == literal_column("'ACKNOWLEDGED'"))
     for row in session.scalars(
         select(DeviceAlert).where(
             DeviceAlert.connector_id == connector.id,
             DeviceAlert.code == code,
-            DeviceAlert.state == "OPEN",
+            active,
         )
     ).all():
-        close_alert_row(row, resolution=resolution, touch_last_seen=touch_last_seen, now=now)
+        legacy = row.state == "ACKNOWLEDGED"
+        close_alert_row(row, resolution=resolution or ({"kind": "CONDITION_CLEARED"} if legacy else None),
+                        touch_last_seen=touch_last_seen and not legacy, now=now)
         resolved += 1
     return resolved
 
@@ -7232,6 +7293,96 @@ def reconcile_admin_lease_states(session: Session) -> int:
     return repaired
 
 
+def _requeue_punches_of_confirmed_terminal(
+    session: Session, *, connector: Connector, zkt: ZKTDevice, previous_list_at: datetime | None
+) -> None:
+    """Punches this very terminal made before it was confirmed were set aside only for that.
+
+    The first complete list after the confirmation decides. A punch was matched
+    with the list ADD had when it arrived, and after a swap that can still be
+    the old machine's list. So a punch goes back to the queue only when the list
+    of people has not changed since the punch, the punch carries the CNIC itself
+    and the list names the same person for the number; the sender then checks it
+    again in full. All others stay set aside for a person to decide.
+    """
+    if (
+        zkt.terminal_binding_state != "CONFIRMED"
+        or not zkt.confirmed_serial
+        or zkt.serial != zkt.confirmed_serial
+    ):
+        return
+    confirmed_at = session.scalar(
+        select(func.max(DeviceCommand.completed_at)).where(
+            DeviceCommand.connector_id == connector.id,
+            DeviceCommand.command_type == "PIN_TERMINAL_SERIAL",
+            DeviceCommand.status == "SUCCEEDED",
+        )
+    )
+    if confirmed_at is None or (
+        previous_list_at is not None and ensure_utc(previous_list_at) >= ensure_utc(confirmed_at)
+    ):
+        return
+    rows = session.execute(
+        select(AttendanceEvent, OrdsOutbox)
+        .join(OrdsOutbox, OrdsOutbox.attendance_event_id == AttendanceEvent.id)
+        .where(
+            AttendanceEvent.zkt_device_id == zkt.id,
+            AttendanceEvent.device_serial == zkt.confirmed_serial,
+            AttendanceEvent.ords_status == "QUARANTINED_MISSING_TERMINAL_PROVENANCE",
+            AttendanceEvent.oracle_confirmed_at.is_(None),
+            OrdsOutbox.status == "QUARANTINED_MISSING_TERMINAL_PROVENANCE",
+        )
+        .with_for_update(skip_locked=True)
+    ).all()
+    if not rows:
+        return
+    people = {
+        user.user_id: user
+        for user in session.scalars(
+            select(DeviceUser).where(
+                DeviceUser.zkt_device_id == zkt.id, DeviceUser.lifecycle_state == "ACTIVE"
+            )
+        ).all()
+    }
+    unchanged_since = zkt.last_identity_change_at and ensure_utc(zkt.last_identity_change_at)
+    requeued = 0
+    for event, outbox in rows:
+        # Before the last change of the list the number may have been somebody else's, for example a
+        # test finger while the machine was set up. The arrival counts too: a machine's clock can be wrong.
+        made_at = min(ensure_utc(event.device_event_time), ensure_utc(event.received_at))
+        if unchanged_since is None or made_at < unchanged_since:
+            continue
+        user = people.get(event.user_id)
+        # A punch without a CNIC may go on: the sender holds it for its identity.
+        if (event.cnic_lookup_hash or event.cnic_encrypted) and (
+            event.captured_cnic_lookup_hash != event.cnic_lookup_hash
+            or user is None
+            or user.identity_conflict_code
+            or user.cnic_lookup_hash != event.cnic_lookup_hash
+        ):
+            continue
+        event.ords_status = outbox.status = "PENDING"
+        outbox.next_attempt_at = outbox.last_error = None
+        # The background lane: old punches never go ahead of anybody's live ones.
+        outbox.delivery_type = "FULL_HISTORY"
+        requeued += 1
+    if requeued:
+        session.flush()  # written before the shared audit row is locked
+        append_audit(
+            session,
+            actor=f"connector:{connector.connector_id}",
+            action="ATTENDANCE_REQUEUED_AFTER_TERMINAL_CONFIRMATION",
+            target_type="zkt_device",
+            target_id=str(zkt.id),
+            outcome="SUCCEEDED",
+            after={
+                "requeued_events": requeued,
+                "still_held_events": len(rows) - requeued,
+                "serial": zkt.confirmed_serial,
+            },
+        )
+
+
 def apply_command_update(
     session: Session,
     *,
@@ -7309,7 +7460,9 @@ def apply_command_update(
         elif status in TERMINAL_COMMAND_STATES and status != "SUCCEEDED":
             error_message = "COMM Key operation did not satisfy its verified postconditions."
     now = utc_now()
-    command.status = status
+    # A repeated order is acknowledged again while the machine still works on it.
+    if not (status == "ACKNOWLEDGED" and command.status == "RUNNING"):
+        command.status = status
     if status == "ACKNOWLEDGED":
         command.acknowledged_at = command.acknowledged_at or now
     elif status == "RUNNING":
@@ -7379,6 +7532,19 @@ def apply_user_command_terminal_state(
         if command.command_type == "CREATE_USER" and user.lifecycle_state == "PENDING":
             user.lifecycle_state = "CREATE_FAILED"
         return
+    edited_user_id = payload.get("user_id")
+    if (
+        command.command_type in {"CREATE_USER", "UPDATE_USER", "DELETE_USER"}
+        and edited_user_id is not None
+        and str(edited_user_id) != user.user_id
+    ):
+        # The machine's user list gave this place (UID) to another terminal
+        # user ID while the command was on its way: the saved row is another
+        # person's now. Nothing of the command is written onto it, neither
+        # the edit's name, CNIC, role and fingerprints nor "deleted"; only
+        # the finished command lets go of the row. (Also for CREATE_USER: the
+        # user list makes an added person ACTIVE before the result arrives.)
+        return
     zkt = session.get(ZKTDevice, user.zkt_device_id)
     if command.command_type == "CREATE_USER":
         user.present = True
@@ -7410,7 +7576,7 @@ def apply_user_command_terminal_state(
     if command.command_type == "UPDATE_USER":
         record_user_update_cnic_change(
             session, command=command, user=user, desired=desired, cnic_before=cnic_before,
-            edited_user_id=payload.get("user_id"),
+            edited_user_id=edited_user_id,
         )
 
 

@@ -46,11 +46,11 @@
     },
     {
       "ords_status": "MEMBERSHIP_REVERIFYING",
-      "delivery_group": "waiting"
+      "delivery_group": "sent"
     },
     {
       "ords_status": "MEMBERSHIP_REVERIFY_RETRY",
-      "delivery_group": "waiting"
+      "delivery_group": "sent"
     },
     {
       "ords_status": "PENDING",

@@ -150,7 +150,7 @@ const WORDS: Record<string, HoldWords> = {
     'Add the CNIC on the Users page; ADD then sends the punches by itself.', 'OPEN_USERS'),
   UNKNOWN_USER: word('FIX', 'The person is not on the machine',
     'This user ID is not on the machine now, or two people share it, so ADD does not know whose punch it is.',
-    'Add the person again on the machine or on the Users page; ADD then sends the punches by itself.', 'OPEN_USERS'),
+    'Add the person again on the machine itself with the same user ID, then sync the Users page; ADD then sends the punches by itself.', 'OPEN_USERS'),
 
   // Nothing to do: ADD tries again by itself.
   SOURCE_CHANGED: word('WAIT', 'Changed while ADD was checking',
@@ -165,7 +165,7 @@ const WORDS: Record<string, HoldWords> = {
     AGAIN, 'NONE'),
   TERMINAL_NEWEST_RECORD_UNCONFIRMED: word('WAIT', 'The machine has not confirmed this punch yet',
     'It is the newest punch read from the machine, and the machine may still change it.',
-    'Nothing to do: ADD sends it once the machine confirms it.', 'NONE'),
+    'Nothing to do: ADD sends it once the machine confirms it, unless an alert asks HR to check it.', 'NONE'),
   PUNCH_TIME_CNIC_DIFFERS: word('WAIT', 'New information arrived',
     'After ADD approved this punch, new information about this user ID arrived, so ADD stopped to be safe.', AGAIN, 'NONE'),
 

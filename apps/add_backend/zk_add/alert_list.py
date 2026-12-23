@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from zk_add import connector_naming, problem_words
 from zk_add.device_health import alert_reason, duplicate_serial_claimed, evaluate_health_batch, operator_policy
-from zk_add.models import Connector, DeviceAlert
+from zk_add.models import AttendanceEvent, AttendanceSourceCorrection, Connector, DeviceAlert
 from zk_add.time_utils import parse_datetime, utc_now
 
 SEVERITIES = ("CRITICAL", "HIGH", "WARNING", "MEDIUM", "INFO")
@@ -271,6 +271,37 @@ def operators_for_page(db: Session, page: list[tuple[DeviceAlert, Connector]]) -
             "refusal": policy["refusal"],
         }
     return result
+
+
+# These alerts ask HR to check punches, so the card names them.
+PUNCH_ALERT_CODES = frozenset({"TERMINAL_NEWEST_RECORD_CHANGED", "TERMINAL_NEWEST_RECORD_CORRECTED"})
+PUNCHES_LISTED = 50
+
+
+def punches_for_page(db: Session, alerts: Iterable[DeviceAlert]) -> dict[int, dict]:
+    """The punches an HR alert is about, oldest first (at most 50), and how many there are."""
+
+    wanted = {row.id: row.details or {} for row in alerts if row.code in PUNCH_ALERT_CODES}
+    corrections = {alert_id: [item for item in details.get("correction_ids") or [] if isinstance(item, str)]
+                   for alert_id, details in wanted.items()}
+    correction_ids = {item for items in corrections.values() for item in items}
+    corrected = {row.correction_id: row.derived_attendance_event_id for row in db.execute(select(
+        AttendanceSourceCorrection.correction_id, AttendanceSourceCorrection.derived_attendance_event_id,
+    ).where(AttendanceSourceCorrection.correction_id.in_(correction_ids)))} if correction_ids else {}
+    ids = {alert_id: list(dict.fromkeys(item for item in [
+        *(details.get("attendance_event_ids") or []),
+        *(corrected.get(item) for item in corrections[alert_id]),
+    ] if isinstance(item, int))) for alert_id, details in wanted.items()}
+    listed = {item for items in ids.values() for item in items[:PUNCHES_LISTED]}
+    events = db.execute(select(
+        AttendanceEvent.id, AttendanceEvent.display_name, AttendanceEvent.user_id,
+        AttendanceEvent.device_event_time, AttendanceEvent.oracle_confirmed_at,
+    ).where(AttendanceEvent.id.in_(listed)).order_by(
+        AttendanceEvent.device_event_time, AttendanceEvent.id)).all() if listed else []
+    return {alert_id: {"total": len(items), "rows": [{
+        "event_id": event.id, "display_name": event.display_name, "user_id": event.user_id,
+        "device_event_time": event.device_event_time, "in_oracle": event.oracle_confirmed_at is not None,
+    } for event in events if event.id in items[:PUNCHES_LISTED]]} for alert_id, items in ids.items() if items}
 
 
 def device_fields(connector: Connector) -> dict:

@@ -1663,6 +1663,7 @@ class HistoricalCurrentIdentityRequest(BaseModel):
 
 class AdminLeaseRequest(BaseModel):
     uid: str
+    user_id: str | None = None
     idempotency_key: str = Field(min_length=8, max_length=120)
     password: str
 

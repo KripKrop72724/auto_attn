@@ -5,6 +5,7 @@ import { Icon } from '../Icon'
 import {
   explainLifecycleError, listRemovedDevices, restoreDevice, type LifecycleFailure,
 } from '../lib/deviceLifecycleApi'
+import { zoneBeside } from '../lib/zoneText'
 import type { RemovedDevice } from '../types'
 import { OperatorFailureMessage } from './AlertResolveDialog'
 import { REMOVAL_REASON_MIN } from './RemoveDeviceDialog'
@@ -18,7 +19,7 @@ export function RestoreDeviceDialog({
 }: {
   device: RemovedDevice
   onClose: () => void
-  onRestored: () => void | Promise<void>
+  onRestored: (blocked: boolean) => void | Promise<void>
 }) {
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)
@@ -33,9 +34,9 @@ export function RestoreDeviceDialog({
     setBusy(true)
     setFailure(null)
     try {
-      await restoreDevice(device.connector_id, { reason: trimmed, idempotency_key: key.current })
+      const answer = await restoreDevice(device.connector_id, { reason: trimmed, idempotency_key: key.current })
       setBusy(false)
-      await onRestored()
+      await onRestored(answer?.duplicate_serial_quarantine === true)
       return
     } catch (error) {
       const explained = explainLifecycleError(error, 'The device could not be restored.')
@@ -45,14 +46,14 @@ export function RestoreDeviceDialog({
     setBusy(false)
   }
   return (
-    <Dialog titleId={titleId} title={`Restore ${device.display_name}?`} description={device.zone_name || undefined} onClose={() => { if (!busy) onClose() }} className="operator-action-dialog">
+    <Dialog titleId={titleId} title={`Restore ${device.display_name}?`} description={zoneBeside(device.display_name, device.zone_name) || undefined} onClose={() => { if (!busy) onClose() }} className="operator-action-dialog">
       <form className="dialog-body" onSubmit={(event) => void submit(event)}>
         <div className="info-copy">
           <Icon name="info" />
           <div>
             <h3>What happens</h3>
             <p>ADD accepts this board again with its old name and history. It comes back as soon as it connects.</p>
-            <p>If another board has taken over the same terminal since, one of them is blocked as a duplicate until you sort it out.</p>
+            <p>If another board has taken over the same terminal since, ADD blocks both of them as duplicates until one is removed or they are linked as a pair. Its own backup (-DUP) is linked again by itself.</p>
           </div>
         </div>
         <label>
@@ -73,7 +74,7 @@ export function RestoreDeviceDialog({
 }
 
 /** Fleet › Removed: devices taken out of ADD, with a way back. */
-export function RemovedDevices({ toast, onRestored }: { toast: Toast; onRestored: () => Promise<void> }) {
+export function RemovedDevices({ toast, onRestored, fleetSize }: { toast: Toast; onRestored: () => Promise<void>; fleetSize?: number }) {
   const [rows, setRows] = useState<RemovedDevice[] | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [target, setTarget] = useState<RemovedDevice | null>(null)
@@ -88,15 +89,17 @@ export function RemovedDevices({ toast, onRestored }: { toast: Toast; onRestored
       if (current === request.current) setFailure(explainLifecycleError(error, 'Removed devices could not be loaded.').summary)
     }
   }, [])
+  // A device that leaves or joins the fleet changes this list too, also when a colleague did it.
   useEffect(() => {
     void load()
     return () => { ++request.current }
-  }, [load])
+  }, [load, fleetSize])
 
-  const restored = async () => {
+  const restored = async (blocked: boolean) => {
     const name = target?.display_name || 'The device'
     setTarget(null)
-    toast.notice(`${name} is back in ADD.`)
+    if (blocked) toast.error(`${name} is back, but another board reads the same terminal. User changes and restarts are now blocked on both until one is removed or they are linked as a pair. Open ${name} to choose.`)
+    else toast.notice(`${name} is back in ADD.`)
     await Promise.all([load(), onRestored()])
   }
 
@@ -122,7 +125,7 @@ export function RemovedDevices({ toast, onRestored }: { toast: Toast; onRestored
         {rows.map((row) => <li key={row.connector_id} className="removed-device-row">
           <div className="removed-device-identity">
             <strong>{row.display_name}</strong>
-            <small>{[row.zone_name, row.original_hardware_id && `MAC ${row.original_hardware_id}`, row.terminal_serial && `Terminal ${row.terminal_serial}`].filter(Boolean).join(' · ') || 'No board details'}</small>
+            <small>{[zoneBeside(row.display_name, row.zone_name), row.original_hardware_id && `MAC ${row.original_hardware_id}`, row.terminal_serial && `Terminal ${row.terminal_serial}`].filter(Boolean).join(' · ') || 'No board details'}</small>
           </div>
           <div className="removed-device-meta">
             <span>Removed {row.removed_at ? <time dateTime={row.removed_at} title={dateTime(row.removed_at)}>{relativeTime(row.removed_at)}</time> : 'at an unknown time'}{row.removed_by ? ` by ${row.removed_by}` : ''}</span>

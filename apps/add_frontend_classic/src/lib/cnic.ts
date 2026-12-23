@@ -18,3 +18,12 @@ export const formatCnic = (value: string | null | undefined): string => {
  * name and sent to the server (`90000-1234567-1` gives `9000012345671`).
  */
 export const cnicDigitsOf = (value: string | null | undefined): string => (value || '').replace(/\D/g, '')
+
+/**
+ * The digits a CNIC box keeps. It is never cut to 13: a digit too many must be
+ * seen, or it silently becomes the CNIC of somebody else.
+ */
+export const typedCnicDigits = (value: string): string => cnicDigitsOf(value).slice(0, 20)
+
+/** Said under a CNIC box that holds too many digits, else ''. */
+export const cnicTooLong = (digits: string): string => digits.length > 13 ? `This CNIC has ${digits.length >= 20 ? 'too many' : digits.length} digits. It must have exactly 13.` : ''

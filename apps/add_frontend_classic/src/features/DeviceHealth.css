@@ -33,8 +33,12 @@
 .device-alerts > section { display: grid; gap: 10px; }
 .device-alerts > section > h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; }
 .device-alerts-empty { margin: 0; padding: 12px 14px; border: 1px dashed var(--border-strong); border-radius: var(--radius-md); color: var(--text-secondary); font-size: 13px; }
+.alert-card .alert-next, .device-health-reason .alert-next { color: var(--text); }
+/* Keeps its 40/44 px click area without making the line taller. */
+.text-button.try-again { margin-block: calc((20px - var(--control-height)) / 2); }
 .alert-card .alert-annotation { margin-top: 6px; color: var(--text-secondary); font-size: 13px; overflow-wrap: anywhere; }
 .alert-card .alert-refusal { margin-top: 6px; color: var(--text-secondary); font-size: 12px; }
+.alert-card .alert-actions .button.is-held:hover { color: var(--text-disabled); border-color: var(--border); background: var(--surface-sunken); cursor: default; }
 .alert-card h3, .alert-card h4 { margin: 6px 0 2px; font-size: 15px; line-height: 1.4; }
 
 /* Step-up operator actions */
@@ -48,6 +52,7 @@
 .health-cleanup { display: grid; gap: 22px; }
 .health-cleanup h3 { margin: 0 0 10px; font-size: 15px; }
 .health-cleanup p { margin: 0; color: var(--text-secondary); font-size: 13px; line-height: 1.55; }
+.health-cleanup p + .message { margin: 10px 0 0; }
 .health-cleanup-scope { display: grid; gap: 8px; margin: 0 0 12px; padding: 0; border: 0; }
 .health-cleanup-scope label, .health-cleanup-picker label { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
 .health-cleanup-scope label { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); }
@@ -87,3 +92,6 @@
   .device-health-section .detail-title { align-items: flex-start; flex-direction: column; gap: 8px; }
   .device-health-actions .button { flex: 1 1 auto; }
 }
+
+/* Own line under the button: the fields and the button of the card stay where they are. */
+.control-card > p.restart-offline-note { grid-column: 2 / -1; margin: 0; }

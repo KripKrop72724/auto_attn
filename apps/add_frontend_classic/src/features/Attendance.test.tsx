@@ -5,7 +5,7 @@ import type {
   AttendanceRepairJob,
   Device,
 } from '../types'
-import { AttendanceView, attendanceTimeBounds, capNewest, LIVE_REFRESH_MS } from './Attendance'
+import { AttendanceView, attendanceTimeBounds, capNewest, FULL_PAGE_REFRESH_MS, LIVE_REFRESH_MS, SEARCH_ROUNDS } from './Attendance'
 import { queryClient } from '../data'
 import { autoReleaseQueryKey } from './unknownAutoRelease'
 import { directSendDecisions, evidenceText } from './DirectOrdsSend'
@@ -161,7 +161,7 @@ describe('Live attendance workspace', () => {
     const row = await screen.findByRole('article', { name: /Ayesha Khan, Check in/i })
     expect(within(row).getByText('SLICTOWER · 3rd Floor')).toBeTruthy()
     expect(within(row).getByText('Live capture')).toBeTruthy()
-    expect(within(row).getByText('Clock verified')).toBeTruthy()
+    expect(within(row).getByText('Clock correct')).toBeTruthy()
     expect(within(row).getByLabelText('Status: ACKNOWLEDGED')).toBeTruthy()
     const loaded = screen.getByLabelText('Loaded attendance results').textContent
     expect(loaded).toContain('1 on screen')
@@ -1467,6 +1467,131 @@ describe('Live attendance feed under realtime load', () => {
     expect(await screen.findByRole('article', { name: /Burst Forty/i })).toBeTruthy()
     expect(screen.queryByRole('article', { name: /Ayesha Khan/i })).toBeNull()
     expect(screen.getByRole('button', { name: /Load older events/i })).toBeTruthy()
+  })
+
+  /**
+   * A ledger that answers like the server: newest first, `limit` rows, ids
+   * below `cursor` and above `after`, and a `next_cursor` when more remain.
+   * Tests save new punches and change saved ones in `saved`.
+   */
+  const ledger = (rows: AttendanceEvent[]) => {
+    const saved = [...rows]
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (!isFeed(input)) return other()
+      const url = new URL(String(input), 'https://add.test')
+      const after = Number(url.searchParams.get('after') || 0)
+      const cursor = Number(url.searchParams.get('cursor') || 0)
+      const limit = Number(url.searchParams.get('limit') || 100)
+      const matching = saved.filter((row) => row.id > after && (!cursor || row.id < cursor)).sort((left, right) => right.id - left.id)
+      const rowsOut = matching.slice(0, limit)
+      return Promise.resolve(response({ rows: rowsOut, next_cursor: matching.length > limit ? rowsOut.at(-1)!.id : null }))
+    })
+    return { saved, fetchMock }
+  }
+  const bilal = event({ id: 2, event_uid: 'event-two', display_name: 'Bilal Ahmed', user_id: '1008', uid: '8', punch: '1' })
+  const ayeshaConfirmed = event({ ords_status: 'ACKNOWLEDGED', oracle_confirmed_at: '2026-08-12T08:01:00Z' })
+
+  it('reads only the punches newer than the newest one listed on a live event, and the whole newest page on Refresh', async () => {
+    const { saved, fetchMock } = ledger([event()])
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<AttendanceView {...attendanceProps} />)
+    const ayesha = await screen.findByRole('article', { name: /Ayesha Khan/i })
+
+    // A new punch is saved and Oracle confirms the one on screen.
+    saved.push(bilal)
+    saved[0] = ayeshaConfirmed
+    view.rerender(<AttendanceView {...attendanceProps} revision={1} />)
+    expect(await screen.findByRole('article', { name: /Bilal Ahmed, Check out/i })).toBeTruthy()
+    const live = feedUrls(fetchMock).at(-1)!
+    expect(live.searchParams.get('after')).toBe('1')
+    expect(live.searchParams.has('cursor')).toBe(false)
+    expect(feedUrls(fetchMock)).toHaveLength(2)
+    expect(screen.getAllByRole('article', { name: /Ayesha Khan|Bilal Ahmed/i })).toHaveLength(2)
+    // The row already shown is brought up to date by the next whole page, not by every live event.
+    expect(within(ayesha).queryByLabelText('Status: ACKNOWLEDGED')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh/ }))
+    await waitFor(() => expect(within(ayesha).getByLabelText('Status: ACKNOWLEDGED')).toBeTruthy())
+    const full = feedUrls(fetchMock).at(-1)!
+    expect(full.searchParams.has('after')).toBe(false)
+    expect(full.searchParams.has('cursor')).toBe(false)
+    expect(screen.getAllByRole('article', { name: /Ayesha Khan|Bilal Ahmed/i })).toHaveLength(2)
+  })
+
+  it('reads the whole newest page again now and then while punches keep arriving, so statuses still change', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-08-12T10:00:00Z'))
+    const { saved, fetchMock } = ledger([event()])
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<AttendanceView {...attendanceProps} />)
+    const ayesha = await screen.findByRole('article', { name: /Ayesha Khan/i })
+
+    saved.push(bilal)
+    saved[0] = ayeshaConfirmed
+    vi.setSystemTime(new Date('2026-08-12T10:00:10Z'))
+    view.rerender(<AttendanceView {...attendanceProps} revision={1} />)
+    expect(await screen.findByRole('article', { name: /Bilal Ahmed/i })).toBeTruthy()
+    expect(feedUrls(fetchMock).at(-1)!.searchParams.get('after')).toBe('1')
+    expect(within(ayesha).queryByLabelText('Status: ACKNOWLEDGED')).toBeNull()
+
+    vi.setSystemTime(new Date(Date.parse('2026-08-12T10:00:00Z') + FULL_PAGE_REFRESH_MS + 1000))
+    view.rerender(<AttendanceView {...attendanceProps} revision={2} />)
+    await waitFor(() => expect(within(ayesha).getByLabelText('Status: ACKNOWLEDGED')).toBeTruthy())
+    expect(feedUrls(fetchMock)).toHaveLength(3)
+    expect(feedUrls(fetchMock).at(-1)!.searchParams.has('after')).toBe(false)
+  })
+
+  it('reads the whole newest page when the new punches fill a page, and never joins them onto old rows', async () => {
+    const { saved, fetchMock } = ledger([event()])
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<AttendanceView {...attendanceProps} />)
+    await screen.findByRole('article', { name: /Ayesha Khan/i })
+    fireEvent.change(screen.getByLabelText('Rows per load'), { target: { value: '25' } })
+
+    // Exactly one page of new punches: the next one may be just behind them.
+    saved.push(...Array.from({ length: 25 }, (_, index) => event({
+      id: 100 + index, event_uid: `new-${100 + index}`, display_name: `Person ${100 + index}`, user_id: String(100 + index),
+    })))
+    view.rerender(<AttendanceView {...attendanceProps} revision={1} />)
+    expect(await screen.findByRole('article', { name: /Person 124/i })).toBeTruthy()
+    const [live, full] = feedUrls(fetchMock).slice(-2)
+    expect(live.searchParams.get('after')).toBe('1')
+    expect(live.searchParams.get('limit')).toBe('25')
+    expect(full.searchParams.has('after')).toBe(false)
+    expect(full.searchParams.get('limit')).toBe('25')
+    expect(feedUrls(fetchMock)).toHaveLength(3)
+    // The whole page is all new with more behind it: the older row is one Load older away, not joined on.
+    expect(screen.queryByRole('article', { name: /Ayesha Khan/i })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /Load older events/i }))
+    expect(await screen.findByRole('article', { name: /Ayesha Khan/i })).toBeTruthy()
+    expect(feedUrls(fetchMock).at(-1)!.searchParams.get('cursor')).toBe('100')
+  })
+
+  it('does not repeat an unfinished search on every live event while nothing is listed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-08-12T10:00:00Z'))
+    // Every read runs out of the server's budget with nothing found.
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (!isFeed(input)) return other()
+      const cursor = Number(new URL(String(input), 'https://add.test').searchParams.get('cursor') || 1000)
+      return Promise.resolve(response({ rows: [], next_cursor: cursor - 100, partial: true }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<AttendanceView {...attendanceProps} />)
+    expect(await screen.findByRole('button', { name: 'Keep looking' })).toBeTruthy()
+    // The first page and the stretches read by themselves.
+    expect(feedUrls(fetchMock)).toHaveLength(SEARCH_ROUNDS + 2)
+
+    view.rerender(<AttendanceView {...attendanceProps} revision={1} />)
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 50)) })
+    expect(feedUrls(fetchMock)).toHaveLength(SEARCH_ROUNDS + 2)
+
+    vi.setSystemTime(new Date(Date.parse('2026-08-12T10:00:00Z') + FULL_PAGE_REFRESH_MS + 1000))
+    view.rerender(<AttendanceView {...attendanceProps} revision={2} />)
+    await waitFor(() => expect(feedUrls(fetchMock)).toHaveLength(SEARCH_ROUNDS + 3))
+    const full = feedUrls(fetchMock).at(-1)!
+    expect(full.searchParams.has('after')).toBe(false)
+    expect(full.searchParams.has('cursor')).toBe(false)
   })
 
   it('drops a Load older answer when Show newest replaced the list while it was loading', async () => {

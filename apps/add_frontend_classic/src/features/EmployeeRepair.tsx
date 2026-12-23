@@ -499,7 +499,7 @@ function JobProgress({
                 <small>
                   {item.error_code || item.outcome || humanize(item.oracle_classification)} · database{' '}
                   {item.oracle_attempt_count} · reports {item.downstream_attempt_count}
-                  {item.next_attempt_at ? ` · retry ${relativeTime(item.next_attempt_at)}` : ''}
+                  {item.next_attempt_at ? ` · retry ${relativeTime(item.next_attempt_at, true)}` : ''}
                 </small>
               </article>
             ))}

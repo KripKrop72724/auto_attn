@@ -21,6 +21,7 @@ export const OFFLINE_REASONS: Record<string, { heading: string; sentence: string
   machine_settings_wrong: { heading: 'Wrong machine settings', sentence: "The attendance machine's password or settings do not match, so its attendance cannot be read." },
   machine_problem: { heading: 'Machine problem', sentence: 'The attendance machine is not giving its attendance properly, so it needs to be checked.' },
   not_set_up: { heading: 'Not set up yet', sentence: 'No attendance machine has been linked to this device yet.' },
+  attendance_off: { heading: 'Attendance not switched on yet', sentence: 'The machine is connected, but its attendance is not taken in yet.' },
 }
 
 /** be/public_status.py TERMINAL_ERROR_REASONS. */

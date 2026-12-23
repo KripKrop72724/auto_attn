@@ -55,7 +55,7 @@ def test_dictionary_covers_policy():
 
 def test_numbers_come_from_details():
     assert plain("ESP_RESTART_LOOP", SAMPLE_DETAILS)["plain_title"] == "Link box keeps restarting (3 times in 15 min)"
-    assert plain("ZKT_CLOCK_DRIFT", SAMPLE_DETAILS)["plain_title"] == "Machine clock is 7 min slow"
+    assert plain("ZKT_CLOCK_DRIFT", SAMPLE_DETAILS)["plain_title"] == "Machine clock is 7 minutes slow"
     assert plain("DUPLICATE_USER_CNIC", {"affected_users": 1})["plain_title"] == "1 person shares one CNIC"
     assert plain("HIK_CAPTURE_UNHEALTHY", {"reason": "HIK_NETWORK"})["plain_title"] == "Machine not responding"
     assert plain("ORDS_DELIVERY_FAILED", {"failure_category": "HTTP_403"})["next_step"] == (
@@ -84,7 +84,7 @@ def test_health_payloads_keep_their_keys_and_add_the_words():
     payload = reason_payload(reason)
     assert {"code", "message", "clear_condition", "operator"} <= set(payload)
     assert payload["plain_title"] == "Machine not responding"
-    assert payload["plain_detail"] == "The link box has not reached the machine for 12 min."
+    assert payload["plain_detail"] == "The link box has not reached the machine for 12 minutes."
     primary = _primary_payload(SimpleNamespace(primary=reason))
     assert set(primary) == {"code", "error_code", "tier", "message", "since", "plain_title", "plain_detail",
                             "next_step"}

@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { api } from '../api'
 import { Dialog, dateTime, relativeTime } from '../App'
 import { Icon } from '../Icon'
-import { formatCnic } from '../lib/cnic'
+import { cnicTooLong, formatCnic, typedCnicDigits } from '../lib/cnic'
 import type {
   AttendanceEvent,
   CheckinNotification,
@@ -122,7 +122,7 @@ export function CheckinNotifyPill({
         onClick={() => setOpen(true)}
       >
         <Icon name={statusIcons[value.status]} />
-        <span>{text}</span>
+        <span>Phone: {text.charAt(0).toLowerCase() + text.slice(1)}</span>
       </button>
       {open && (
         <CheckinNotifyDetails
@@ -182,7 +182,7 @@ function CheckinNotifyDetails({
   if (value.reason) facts.push(['Reason', explainNotifyReason(value.reason)])
   if (value.detail) facts.push(['Service detail', value.detail])
   if (value.sent_at) facts.push(['Sent', dateTime(value.sent_at)])
-  if (value.next_attempt_at) facts.push(['Next attempt', `${dateTime(value.next_attempt_at)} (${relativeTime(value.next_attempt_at)})`])
+  if (value.next_attempt_at) facts.push(['Next attempt', `${dateTime(value.next_attempt_at)} (${relativeTime(value.next_attempt_at, true)})`])
   if (value.attempts) facts.push(['Attempts', String(value.attempts)])
   if (value.last_http_status) facts.push(['Last HTTP status', String(value.last_http_status)])
   if (value.host) facts.push(['Host', value.host === 'FALLBACK' ? 'Public fallback host' : 'Internal ORDS host'])
@@ -364,10 +364,10 @@ export function CheckinNotifySettingsDialog({
               {current.pilot_cnics.map((item) => (
                 <label key={item.id}><input type="checkbox" checked={removeIds.includes(item.id)} onChange={(event) => setRemoveIds(event.target.checked ? [...removeIds, item.id] : removeIds.filter((id) => id !== item.id))} />Remove {formatCnic(item.masked) || 'employee'}</label>
               ))}
-              <label>Add employee CNIC<input inputMode="numeric" autoComplete="off" value={addCnic} placeholder="13 digits" onChange={(event) => setAddCnic(event.target.value.replace(/\D/g, '').slice(0, 13))} /></label>
-              {!cnicValid && <small className="attention-copy">Enter all 13 digits of the CNIC.</small>}
+              <label>Add employee CNIC<input inputMode="numeric" autoComplete="off" value={addCnic} placeholder="13 digits" onChange={(event) => setAddCnic(typedCnicDigits(event.target.value))} /></label>
+              {!cnicValid && <small className="attention-copy">{cnicTooLong(addCnic) || 'Enter all 13 digits of the CNIC.'}</small>}
             </div>
-            <p className="notify-copy">Old punches are never notified: a punch confirmed by Oracle more than {current.stale_window_hours} hours after it happened is marked “Not sent · old punch”. Repeat punches within {Math.round(current.coalesce_seconds / 60)} minutes are grouped into one message. Host: {current.endpoint_host || 'not set'}{current.fallback_host ? `, fallback ${current.fallback_host}` : ''}.</p>
+            <p className="notify-copy">Old punches are never notified: a punch confirmed by Oracle more than {current.stale_window_hours} hours after it happened is marked “Phone: not sent · old punch”. Repeat punches within {Math.round(current.coalesce_seconds / 60)} minutes are grouped into one message. Host: {current.endpoint_host || 'not set'}{current.fallback_host ? `, fallback ${current.fallback_host}` : ''}.</p>
             <label>Audited reason<textarea value={reason} maxLength={300} placeholder="At least 10 characters" onChange={(event) => setReason(event.target.value)} /></label>
             <label>Administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
           </>

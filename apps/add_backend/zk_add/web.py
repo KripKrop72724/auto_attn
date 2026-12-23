@@ -10,7 +10,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import uuid4
 
@@ -28,6 +28,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -48,7 +49,7 @@ from zk_add import device_removal
 from zk_add import people_read
 from zk_add import public_status
 from zk_add import source_newest_slot as newest_slot
-from zk_add.attendance_cnic_link import unknown_synced_cnic_expression
+from zk_add.attendance_cnic_link import held_synced_punches
 from zk_add.attendance_release_safety import safe_cnic
 # Read-side page helpers (UI/UX revamp): status groups, totals, plain words, names.
 from zk_add import attendance_groups
@@ -261,6 +262,7 @@ from zk_add.reconciliation import (
     control_reconciliation_job,
     create_bulk_reconciliation_jobs,
     ReconciliationBlocked,
+    WORKING_PHASES,
     create_reconciliation_job,
     preflight_reconciliation,
     reconciliation_manifest_authority,
@@ -542,18 +544,26 @@ def health_ready(db: Session = Depends(get_db)):
 def login(request: Request, body: LoginRequest, response: Response, db: Session = Depends(get_db)):
     key = f"{body.username}:{client_ip(request)}"
     if not login_rate_limiter.allow(key):
-        raise HTTPException(status_code=429, detail="Too many login attempts. Try again later.")
+        wait = login_rate_limiter.wait_minutes(key)
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many wrong passwords. Wait {wait} minute{'' if wait == 1 else 's'}, then try again.",
+        )
     if not verify_admin_password(body.username, body.password):
         login_rate_limiter.fail(key)
-        append_audit(
-            db,
-            actor=body.username,
-            action="ADMIN_LOGIN",
-            target_type="session",
-            target_id=None,
-            outcome="FAILED",
-            ip_address=client_ip(request),
-        )
+        # Only tries with the real name are kept: any other text can be a password typed
+        # into the wrong box, and the limiter above does not bound invented names.
+        if body.username == settings.admin_username:
+            append_audit(
+                db,
+                actor=body.username,
+                action="ADMIN_LOGIN",
+                target_type="session",
+                target_id=None,
+                outcome="FAILED",
+                ip_address=client_ip(request),
+            )
+            db.commit()  # The 401 below makes get_db roll back.
         raise HTTPException(status_code=401, detail="Invalid username or password.")
     login_rate_limiter.success(key)
     raw, row = create_admin_session(
@@ -817,13 +827,12 @@ def unknown_synced_summary(
     the filter.
     """
     db, _context = auth
-    condition = unknown_synced_cnic_expression()
+    held = held_synced_punches(AttendanceEvent.id, AttendanceEvent.connector_id)
     devices = db.execute(
-        select(Connector.connector_id, Connector.display_name, Connector.zone_id, func.count(AttendanceEvent.id))
-        .join(Connector, Connector.id == AttendanceEvent.connector_id)
-        .where(condition)
+        select(Connector.connector_id, Connector.display_name, Connector.zone_id, func.count(held.c.id))
+        .join(Connector, Connector.id == held.c.connector_id)
         .group_by(Connector.connector_id, Connector.display_name, Connector.zone_id)
-        .order_by(func.count(AttendanceEvent.id).desc())
+        .order_by(func.count(held.c.id).desc())
     ).all()
     total = sum(row[3] for row in devices)
     event_ids = direct_ords.unknown_synced_event_ids(db, limit=UNKNOWN_SYNCED_ID_LIMIT) if ids else []
@@ -850,7 +859,7 @@ def quick_release_direct_ords(
         job, not_matching = direct_ords.quick_release(
             db, actor=context.username, event_ids=body.event_ids, idempotency_key=body.idempotency_key,
         )
-        db.flush()
+        db.commit()
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
     except OperationalError as exc:
@@ -888,7 +897,7 @@ def control_unknown_identity_auto_release(
     require_step_up(body.password.get_secret_value(), db, context)
     try:
         unknown_auto_release.control(db, actor=context.username, request=body, ip_address=client_ip(request))
-        db.flush()
+        db.commit()
     except unknown_auto_release.AutoReleaseError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
     return unknown_auto_release.status(db)
@@ -906,7 +915,7 @@ def release_all_unknown_identity(
         outcome = unknown_auto_release.request_drain(
             db, actor=context.username, request=body, ip_address=client_ip(request),
         )
-        db.flush()
+        db.commit()
     except unknown_auto_release.AutoReleaseError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
     return {**unknown_auto_release.status(db), "outcome": outcome}
@@ -924,7 +933,7 @@ def retry_skipped_unknown_identity(
         outcome = unknown_auto_release.request_retry(
             db, actor=context.username, request=body, ip_address=client_ip(request),
         )
-        db.flush()
+        db.commit()
     except unknown_auto_release.AutoReleaseError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
     return {**unknown_auto_release.status(db), "outcome": outcome}
@@ -950,7 +959,7 @@ def start_direct_ords_run(
     require_step_up(body.password.get_secret_value(), db, context)
     try:
         job = direct_ords.create(db, actor=context.username, request=body)
-        db.flush()
+        db.commit()
         return direct_ords.serialize(db, job)
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -1006,7 +1015,7 @@ def recheck_direct_ords_legacy(
     job = _direct_ords_job(db, job_id)
     try:
         direct_ords.recheck_legacy(db, job, actor=context.username)
-        db.flush()
+        db.commit()
         return direct_ords.serialize(db, job)
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -1078,7 +1087,7 @@ def start_identity_backlog_release(
             approved_count=body.approved_count, previewed_held=body.previewed_held,
             ip_address=client_ip(request),
         )
-        db.flush()
+        db.commit()
         return identity_backlog.serialize(db, job)
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -1113,7 +1122,7 @@ def stop_identity_backlog_release(
         db, _identity_backlog_job(db, job_id), actor=context.username,
         ip_address=client_ip(request),
     )
-    db.flush()
+    db.commit()
     return identity_backlog.serialize(db, job)
 
 
@@ -1124,7 +1133,7 @@ def create_force_check(body: ForceCheckRequest,
     invalidate_dashboard_metrics_after_commit(db)
     try:
         job = force_release.create_check(db, actor=context.username, request=body)
-        db.flush()
+        db.commit()
         return force_release.serialize(db, job, context.username)
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -1161,7 +1170,7 @@ def start_force_run(job_id: str, body: ForceStartRequest,
     try:
         job = force_release.start(db, _force_job(db, job_id), actor=context.username,
             signature=body.signature, reason=body.reason, key=body.idempotency_key)
-        db.flush()
+        db.commit()
         return force_release.serialize(db, job, context.username)
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -1176,7 +1185,7 @@ def control_force_run(job_id: str, body: ForceControlRequest,
     try:
         job = force_release.control(db, _force_job(db, job_id), actor=context.username,
             action=body.action, key=body.idempotency_key)
-        db.flush()
+        db.commit()
         return force_release.serialize(db, job, context.username)
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -1311,6 +1320,7 @@ def control_attendance_recovery_job(
             raise HTTPException(status_code=404, detail="Repair run not found.")
         try:
             safe_repair.control(db, job, action=body.action, actor=context.username)
+            db.commit()
         except RecoveryError as exc:
             raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
         return safe_repair.serialize(db, job, context.username)
@@ -1328,7 +1338,7 @@ def control_attendance_recovery_job(
         )
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
-    db.flush()
+    db.commit()
     return serialize_recovery_job(db, job, include_items=True)
 
 
@@ -1426,7 +1436,7 @@ def create_source_correction_recovery_job(
         )
     except RecoveryError as exc:
         raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc)}) from exc
-    db.flush()
+    db.commit()
     return serialize_recovery_job(db, job, include_items=True)
 
 
@@ -1581,13 +1591,17 @@ def list_devices(
         # Every connector is loaded: refresh the remembered fleet for names.
         device_names.remember_fleet(rows)
     healths = evaluate_health_batch(db, rows)
+    # Written out in this worker thread. FastAPI would do the same two steps on the
+    # event loop, where every page and every board waits for them.
     if include_removed:
-        return {"rows": [
+        return JSONResponse(jsonable_encoder({"rows": [
             {**serialize_connector(row, health=healths[row.id], view=view),
              **device_removal.removal_fields(row)}
             for row in rows
-        ]}
-    return {"rows": [serialize_connector(row, health=healths[row.id], view=view) for row in rows]}
+        ]}))
+    return JSONResponse(jsonable_encoder({"rows": [
+        serialize_connector(row, health=healths[row.id], view=view) for row in rows
+    ]}))
 
 
 def connector_or_404(db: Session, connector_id: str) -> Connector:
@@ -1607,6 +1621,19 @@ def get_device(connector_id: str, auth: tuple[Session, AdminContext] = Depends(r
             DeviceCommand.status.in_(ACTIVE_COMMAND_STATES),
         ).order_by(DeviceCommand.created_at.asc()).limit(1)
     )
+    # A change of a person that was dropped or failed stays readable for three
+    # days (over a weekend), until a newer change is made. It has its own key:
+    # active_command means "busy" for every page that reads it.
+    ended_user_command = None if active_command else db.scalar(
+        select(DeviceCommand).where(
+            DeviceCommand.connector_id == connector.id,
+            DeviceCommand.command_type.in_(["CREATE_USER", "UPDATE_USER", "DELETE_USER", "GRANT_TEMP_ADMIN"]),
+            DeviceCommand.created_at >= utc_now() - timedelta(hours=72),
+            ~DeviceCommand.idempotency_key.like("bulk-delete:%"),
+        ).order_by(DeviceCommand.created_at.desc(), DeviceCommand.id.desc()).limit(1)
+    )
+    if ended_user_command and ended_user_command.status not in {"EXPIRED", "FAILED"}:
+        ended_user_command = None
     active_lease = None
     if connector.zkt_device:
         active_lease = db.scalar(
@@ -1622,6 +1649,7 @@ def get_device(connector_id: str, auth: tuple[Session, AdminContext] = Depends(r
         **row,
         "health": health_detail(db, connector, health),
         "active_command": command_response(active_command) if active_command else None,
+        "ended_user_command": command_response(ended_user_command) if ended_user_command else None,
         "active_lease": (
             serialize_lease(active_lease, db.get(DeviceUser, active_lease.device_user_id))
             if active_lease else None
@@ -1961,7 +1989,7 @@ async def confirm_device_terminal_binding(
         and zkt.confirmed_serial == zkt.serial
         and zkt.serial_confirmed_by == "MIGRATED_PREEXISTING"
     )
-    # An expired pin can leave the old binding pending even after firmware
+    # An expired or cancelled pin can leave the old binding pending even after firmware
     # recovery. Reissue only the same previously confirmed identity, retaining
     # password step-up and a new authenticated device acknowledgement.
     previous_pin = db.scalar(select(DeviceCommand).where(
@@ -1970,8 +1998,10 @@ async def confirm_device_terminal_binding(
     ).order_by(DeviceCommand.id.desc()).limit(1))
     expired_matching_pin = bool(
         zkt.terminal_binding_state == "PENDING_DEVICE_ACK"
-        and zkt.expected_serial == zkt.confirmed_serial == zkt.serial == body.observed_serial
-        and previous_pin is not None and previous_pin.status == "EXPIRED"
+        and zkt.expected_serial == zkt.serial == body.observed_serial
+        # Empty after a replacement whose request ran out.
+        and zkt.confirmed_serial in (None, zkt.serial)
+        and previous_pin is not None and previous_pin.status in {"EXPIRED", "CANCELLED"}
         and decrypt_json(previous_pin.desired_state_encrypted).get("expected_serial") == zkt.serial
         and db.scalar(select(DeviceCommand.id).where(
             DeviceCommand.connector_id == connector.id,
@@ -2348,9 +2378,19 @@ def list_reconciliations(
                 ReconciliationJob.terminal_serial.ilike(term),
             )
         )
+    open_job = ReconciliationJob.status.in_(["QUEUED", "RUNNING"])
+    # Same rule as the tile in reconciliation_scheduler_state.
+    waiting_job = and_(
+        open_job,
+        ReconciliationJob.capture_certified_at.is_(None),
+        or_(
+            ReconciliationJob.wait_reason.is_not(None),
+            ReconciliationJob.phase.not_in(WORKING_PHASES),
+        ),
+    )
     status_groups = {
-        "ACTIVE": ReconciliationJob.status == "RUNNING",
-        "QUEUED_WAITING": ReconciliationJob.status == "QUEUED",
+        "ACTIVE": and_(open_job, ~waiting_job),
+        "QUEUED_WAITING": waiting_job,
         "PAUSED": ReconciliationJob.status.in_(
             ["PAUSED", "PAUSE_REQUESTED", "CANCEL_REQUESTED"]
         ),
@@ -2443,7 +2483,7 @@ def list_reconciliations(
         "scheduler": reconciliation_scheduler_state(db),
         "rows": [
             {
-                **serialize_job(db, row),
+                **serialize_job(db, row, reuse_assurance=_dashboard_cache_applies(db)),
                 **(connector_naming.naming(row_connectors[row.connector_id])
                    if row.connector_id in row_connectors else {}),
             }
@@ -2997,6 +3037,19 @@ def reveal_reconciliation_divergence(
     }
 
 
+async def _reconciliation_action(db: Session, job_id: str, act) -> ReconciliationJob:
+    """One job button. Off the event loop: it may wait for a row that a device message holds."""
+    def persist() -> ReconciliationJob:
+        job = act(reconciliation_or_404(db, job_id))
+        db.commit()
+        return job
+
+    try:
+        return await run_in_threadpool(persist)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 # Registered before the generic {action} route below, which would match first.
 @app.post("/api/v1/reconciliations/{job_id}/archive")
 async def archive_reconciliation(
@@ -3005,19 +3058,14 @@ async def archive_reconciliation(
     auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
 ):
     db, context = auth
-    job = reconciliation_or_404(db, job_id)
-    try:
-        job = archive_reconciliation_job(
-            db, job=job, actor=context.username,
-            request_id=body.idempotency_key if body else None,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    db.commit()
+    job = await _reconciliation_action(db, job_id, lambda job: archive_reconciliation_job(
+        db, job=job, actor=context.username,
+        request_id=body.idempotency_key if body else None,
+    ))
     await browser_events.publish(
         "reconciliation", {"job_id": job.job_id, "status": job.status, "archived": True}
     )
-    return serialize_job(db, job)
+    return await run_in_threadpool(serialize_job, db, job)
 
 
 @app.post("/api/v1/reconciliations/{job_id}/cancel-and-archive")
@@ -3027,19 +3075,14 @@ async def cancel_and_archive_reconciliation(
     auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
 ):
     db, context = auth
-    job = reconciliation_or_404(db, job_id)
-    try:
-        job = cancel_and_archive_reconciliation_job(
-            db, job=job, actor=context.username,
-            idempotency_key=(body.idempotency_key if body else None) or str(uuid4()),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    db.commit()
+    job = await _reconciliation_action(db, job_id, lambda job: cancel_and_archive_reconciliation_job(
+        db, job=job, actor=context.username,
+        idempotency_key=(body.idempotency_key if body else None) or str(uuid4()),
+    ))
     await browser_events.publish(
         "reconciliation", {"job_id": job.job_id, "status": job.status, "archived": True}
     )
-    return serialize_job(db, job)
+    return await run_in_threadpool(serialize_job, db, job)
 
 
 @app.post("/api/v1/reconciliations/{job_id}/{action}")
@@ -3053,23 +3096,14 @@ async def control_reconciliation(
         raise HTTPException(status_code=404, detail="Unknown reconciliation action.")
     # One click: no reason or password. A guarded retry still binds expected_state.
     db, context = auth
-    job = reconciliation_or_404(db, job_id)
-    try:
-        job = control_reconciliation_job(
-            db,
-            job=job,
-            action=action,
-            actor=context.username,
-            idempotency_key=body.idempotency_key,
-            expected_state=body.expected_state,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    db.commit()
+    job = await _reconciliation_action(db, job_id, lambda job: control_reconciliation_job(
+        db, job=job, action=action, actor=context.username,
+        idempotency_key=body.idempotency_key, expected_state=body.expected_state,
+    ))
     await browser_events.publish(
         "reconciliation", {"job_id": job.job_id, "status": job.status}
     )
-    return serialize_job(db, job, include_events=True)
+    return await run_in_threadpool(serialize_job, db, job, include_events=True)
 
 
 @app.get("/api/v1/users")
@@ -3159,13 +3193,14 @@ def list_device_users_v2(
     )
     if cursor:
         statement = statement.where(DeviceUser.id > cursor)
-    if q:
-        like = f"%{q.strip()}%"
+    # Every typed word must match, so two spaces between names do no harm.
+    for word in (q or "").split():
+        like = people_read._like(word)
         statement = statement.where(
             or_(
-                DeviceUser.display_name.ilike(like),
-                DeviceUser.user_id.ilike(like),
-                DeviceUser.uid.ilike(like),
+                DeviceUser.display_name.ilike(like, escape="\\"),
+                DeviceUser.user_id.ilike(like, escape="\\"),
+                DeviceUser.uid.ilike(like, escape="\\"),
             )
         )
     if cnic:
@@ -3294,6 +3329,8 @@ class PeopleSearchRequest(BaseModel):
     """A name or Employee ID, or a 13-digit CNIC. Kept out of the URL on purpose."""
 
     q: str = Field(min_length=2, max_length=100)
+    # Read only this device's own list (the Users page of one device).
+    connector_id: str | None = Field(default=None, max_length=100)
 
 
 @app.post("/api/v2/people/search")
@@ -3313,7 +3350,11 @@ def search_people(
             raise HTTPException(status_code=503, detail=str(exc)) from exc
     elif len(text) < 2:
         raise HTTPException(status_code=422, detail="Type at least 2 letters or numbers.")
-    return {"rows": people_read.search_people(db, q=text, cnic_hash=cnic_hash), "limit": people_read.SEARCH_LIMIT}
+    rows = people_read.search_people(db, q=text, cnic_hash=cnic_hash, connector_id=body.connector_id)
+    # Nobody on the device asked about: say on which other devices the person is.
+    elsewhere = (people_read.search_people(db, q=text, cnic_hash=cnic_hash)
+                 if body.connector_id and not rows else [])
+    return {"rows": rows, "elsewhere": elsewhere, "limit": people_read.SEARCH_LIMIT}
 
 
 @app.post("/api/v2/devices/{connector_id}/users/validate-selection")
@@ -3368,6 +3409,7 @@ def resolve_identity_conflict(
     connector_id: str,
     body: IdentityConflictResolveRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
 ):
     db, context = auth
@@ -3391,6 +3433,7 @@ def resolve_identity_conflict(
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.commit()
+    background_tasks.add_task(browser_events.publish, "identity_conflict", {"connector_id": connector_id})
     return {
         "resolution": serialize_identity_resolution(resolution),
         "report": build_identity_conflict_report(db, zkt=zkt),
@@ -3405,6 +3448,7 @@ def revoke_resolved_identity_conflict(
     resolution_id: str,
     body: IdentityConflictRevokeRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
 ):
     db, context = auth
@@ -3426,6 +3470,7 @@ def revoke_resolved_identity_conflict(
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.commit()
+    background_tasks.add_task(browser_events.publish, "identity_conflict", {"connector_id": connector_id})
     return {
         "resolution": serialize_identity_resolution(resolution),
         "report": build_identity_conflict_report(db, zkt=zkt),
@@ -3955,8 +4000,13 @@ async def grant_admin_lease(
     zkt = connector.zkt_device
     if zkt is None:
         raise HTTPException(status_code=409, detail="No assigned ZKT device.")
-    user = db.scalar(select(DeviceUser).where(DeviceUser.zkt_device_id == zkt.id, DeviceUser.uid == body.uid))
-    if user is None:
+    # Only the person who has this UID on the machine now: removed people and
+    # failed adds keep their UID, and the machine may give it to somebody else.
+    user = db.scalar(select(DeviceUser).where(
+        DeviceUser.zkt_device_id == zkt.id, DeviceUser.uid == body.uid,
+        DeviceUser.lifecycle_state == "ACTIVE", DeviceUser.present.is_(True),
+    ))
+    if user is None or (body.user_id is not None and body.user_id != user.user_id):
         raise HTTPException(status_code=404, detail="Device user not found.")
     try:
         lease, command = create_admin_lease(
@@ -3987,6 +4037,11 @@ async def revoke_admin_lease(
     user = db.get(DeviceUser, lease.device_user_id)
     if connector is None or user is None:
         raise HTTPException(status_code=409, detail="Lease target is unavailable.")
+    # Ask again only after the last try failed, ran out or was cancelled,
+    # the same rule as the automatic revoke (service.queue_due_revokes).
+    previous = db.get(DeviceCommand, lease.revoke_command_id) if lease.revoke_command_id else None
+    if previous is not None and previous.status not in {"FAILED", "EXPIRED", "CANCELED", "CANCELLED"}:
+        return {"lease": serialize_lease(lease, user), "command": command_response(previous)}
     command = create_command(
         db,
         connector=connector,
@@ -4000,7 +4055,7 @@ async def revoke_admin_lease(
             **terminal_fingerprint_preconditions(user),
         },
         desired_state={"privilege": 0},
-        idempotency_key=f"manual-revoke:{lease.lease_id}",
+        idempotency_key=f"manual-revoke:{lease.lease_id}:{lease.revoke_command_id or 0}",
         actor=context.username,
         expires_in_seconds=None,
     )
@@ -4584,7 +4639,13 @@ def attendance_summary_totals(
     if len(device_ids) > 50:
         raise HTTPException(status_code=422, detail={
             "code": "TOO_MANY_PLACES", "message": "Choose 50 places or fewer."})
-    connector_ids = _place_connector_ids(db, device_ids) or None
+    # As the list: with several places one ADD no longer knows (removed
+    # meanwhile) is left out, and if none is left the totals are zero, never
+    # every place. One unknown place alone still answers 404.
+    connector_ids = (
+        _place_connector_ids(db, device_ids, skip_unknown=len(device_ids) > 1)
+        if device_ids else None
+    )
     use_cache = _dashboard_cache_applies(db)
     if use_cache:
         # End the request's transaction before a possible wait on the cache.
@@ -4872,8 +4933,10 @@ def alerts(
         .limit(limit)
     ).all()
     operators = alert_list.operators_for_page(db, [(row, connector) for row in rows])
+    punches = alert_list.punches_for_page(db, rows)
     return {"rows": [
-        {**serialize_alert(row), **({"operator": operators[row.id]} if row.id in operators else {})}
+        {**serialize_alert(row), **({"operator": operators[row.id]} if row.id in operators else {}),
+         **({"punches": punches[row.id]} if row.id in punches else {})}
         for row in rows
     ]}
 
@@ -4991,24 +5054,27 @@ def global_alerts(
     rows = db.execute(
         select(DeviceAlert, Connector)
         .join(Connector, Connector.id == DeviceAlert.connector_id)
+        .options(selectinload(Connector.zkt_device))
         .where(*page_filters)
         .order_by(*ordering)
         .limit(limit + 1)
     ).all()
     page = rows[:limit]
-    def count_where(filters: list) -> int:
-        return int(
-            db.scalar(
-                select(func.count(DeviceAlert.id))
-                .select_from(DeviceAlert)
-                .join(Connector, Connector.id == DeviceAlert.connector_id)
-                .where(*scope_filters, *filters)
-            )
-            or 0
-        )
+    # One grouped question gives all eight totals below; same rules as alert_queue_filters.
+    unseen_column = DeviceAlert.acknowledged_at.is_(None)
+    state_rows = db.execute(
+        select(DeviceAlert.state, unseen_column, func.count(DeviceAlert.id))
+        .select_from(DeviceAlert)
+        .join(Connector, Connector.id == DeviceAlert.connector_id)
+        .where(*scope_filters)
+        .group_by(DeviceAlert.state, unseen_column)
+    ).all()
 
-    def count_for(alert_state: str | None = None) -> int:
-        return count_where([DeviceAlert.state == alert_state] if alert_state else [])
+    def counted(state: str | None = None, unseen: bool | None = None) -> int:
+        return sum(
+            int(count) for row_state, row_unseen, count in state_rows
+            if (state is None or row_state == state) and (unseen is None or bool(row_unseen) == unseen)
+        )
 
     next_cursor = None
     if len(rows) > limit and page and order != "serious":
@@ -5031,11 +5097,13 @@ def global_alerts(
         ).rstrip(b"=").decode()
 
     operators = alert_list.operators_for_page(db, list(page))
+    punches = alert_list.punches_for_page(db, [row for row, _connector in page])
     return {
         "rows": [
             {
                 **serialize_alert(row),
                 **({"operator": operators[row.id]} if row.id in operators else {}),
+                **({"punches": punches[row.id]} if row.id in punches else {}),
                 "device": {
                     "connector_id": connector.connector_id,
                     "display_name": connector.display_name,
@@ -5048,16 +5116,16 @@ def global_alerts(
         ],
         "next_cursor": next_cursor,
         "totals": {
-            "all": count_for(),
-            "open": count_for("OPEN"),
-            "acknowledged": count_for("ACKNOWLEDGED"),
-            "resolved": count_for("RESOLVED"),
+            "all": counted(),
+            "open": counted("OPEN"),
+            "acknowledged": counted("ACKNOWLEDGED"),
+            "resolved": counted("RESOLVED"),
         },
         "queue_totals": {
-            "needs_action": count_where(alert_queue_filters("NEEDS_ACTION")),
-            "acknowledged": count_where(alert_queue_filters("ACKNOWLEDGED")),
-            "resolved": count_where(alert_queue_filters("RESOLVED")),
-            "all": count_for(),
+            "needs_action": counted("OPEN", True),
+            "acknowledged": counted("OPEN", False) + counted("ACKNOWLEDGED"),
+            "resolved": counted("RESOLVED"),
+            "all": counted(),
         },
         # Tab and chip counts; each ignores only the filter it counts.
         "counts": alert_list.counts(
@@ -5079,6 +5147,7 @@ def acknowledge_alert(
     request: Request,
     alert_id: int,
     body: AlertAcknowledgeRequest,
+    background_tasks: BackgroundTasks,
     auth: tuple[Session, AdminContext] = Depends(require_admin_mutation),
 ):
     db, context = auth
@@ -5101,6 +5170,7 @@ def acknowledge_alert(
             detail={"code": "ALERT_NOT_ACTIVE", "message": "This alert is already resolved."},
         )
     if row.state == "ACKNOWLEDGED" or row.acknowledged_at is not None:
+        db.commit()  # A second press changes nothing; let go of the two locked rows now.
         return serialize_alert(row)
     # Acknowledgement is an annotation: the alert stays OPEN, keeps driving
     # device health, and later evidence refreshes the same row.
@@ -5121,6 +5191,11 @@ def acknowledge_alert(
         before={"state": "OPEN", "acknowledged_at": None},
         after={"state": "OPEN", "acknowledged_at": row.acknowledged_at.isoformat(), "note": body.note},
     )
+    # Saved here, in this request's own thread: get_db would save only after the
+    # answer, on the event loop, where another press may already wait for the audit row.
+    db.commit()
+    # Only after the save: the notice makes other open pages read this row again.
+    _publish_health_action(background_tasks, None, row)
     return serialize_alert(row)
 
 
@@ -6669,6 +6744,7 @@ async def dispatch_command(connector: Connector, command: DeviceCommand) -> None
 def command_response(row: DeviceCommand) -> dict:
     return {
         "command_id": row.command_id,
+        "user_id": (row.payload_summary or {}).get("user_id"),
         "type": row.command_type,
         "status": row.status,
         "created_at": row.created_at,
@@ -6680,6 +6756,8 @@ def command_response(row: DeviceCommand) -> dict:
         "result": row.result,
         "error_code": row.error_code,
         "error_message": row.error_message,
+        # One person of a deletion of several people (its Cancel stops only this one).
+        "bulk_deletion": (row.idempotency_key or "").startswith("bulk-delete:"),
     }
 
 

@@ -30,3 +30,15 @@ def utc_to_device_local(value: datetime, timezone_name: str) -> datetime:
 
 def iso_utc(value: datetime) -> str:
     return ensure_utc(value).isoformat().replace("+00:00", "Z")
+
+
+def plain_duration(minutes: int) -> str:
+    """'37 minutes', '5 hours', '11 h 38 min', '3 days': the one way long times are written in plain sentences."""
+    if minutes < 60:
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    hours, rest = divmod(minutes, 60)
+    if hours >= 48:
+        return f"{hours // 24} days"
+    if rest:
+        return f"{hours} h {rest} min"
+    return f"{hours} hour{'s' if hours != 1 else ''}"

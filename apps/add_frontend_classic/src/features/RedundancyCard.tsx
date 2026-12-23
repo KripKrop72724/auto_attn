@@ -1,16 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { Dialog, idempotency, relativeTime } from '../App'
+import { Dialog, idempotency, lastContact } from '../App'
 import { Icon } from '../Icon'
 import { changeRedundancy, explainLifecycleError, fetchRemovalPreview, type LifecycleFailure } from '../lib/deviceLifecycleApi'
 import {
-  backupsOf, groupProblem, isBackup, isDeviceOnline, isPrimary, offlineLongerThan, primaryOf,
+  backupsOf, groupProblem, isBackup, isDeviceConnected, isDeviceOnline, isPrimary, offlineLongerThan, primaryIdOf, primaryOf,
+  runningOnBackup, stateWord,
 } from '../lib/redundancy'
 import type { Device, DeviceRef, RedundancyAction } from '../types'
 import { OperatorFailureMessage } from './AlertResolveDialog'
 
 type Notify = { notice: (text: string) => void; error: (text: string) => void }
-
-const onlineWord = (device: Device) => isDeviceOnline(device) ? 'Online' : 'Offline'
 
 /** One pairing change: link, unlink or promote, confirmed in a small dialog. */
 function RedundancyActionDialog({
@@ -32,7 +31,9 @@ function RedundancyActionDialog({
   onClose: () => void
   onDone: (message: string) => void | Promise<void>
 }) {
-  const [primaryId, setPrimaryId] = useState(action === 'LINK' && candidates.length === 1 ? candidates[0].connector_id : '')
+  // ADD accepts only a board on the same terminal, so the list says which ones are.
+  const sameTerminal = candidates.length > 1 ? sameTerminalDevices(device, candidates) : []
+  const [primaryId, setPrimaryId] = useState((candidates.length === 1 ? candidates : sameTerminal.length === 1 ? sameTerminal : [])[0]?.connector_id || '')
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<LifecycleFailure | null>(null)
   const key = useRef(idempotency(`redundancy-${action.toLowerCase()}`))
@@ -73,7 +74,7 @@ function RedundancyActionDialog({
               <select value={primaryId} onChange={(event) => setPrimaryId(event.target.value)}>
                 <option value="">Choose the main device…</option>
                 {candidates.map((row) => <option key={row.connector_id} value={row.connector_id}>
-                  {row.display_name} · {row.zone_name || row.zone_id} · {onlineWord(row)}
+                  {[row.display_name, (row.zone_name || row.zone_id) !== row.display_name && (row.zone_name || row.zone_id), stateWord(row), sameTerminal.includes(row) && 'same terminal'].filter(Boolean).join(' · ')}
                 </option>)}
               </select>
             </label>
@@ -125,6 +126,7 @@ export function RedundancyCard({
   }
   const mainName = main?.display_name || device.redundancy?.primary_display_name || 'its main device'
   const mainStale = offlineLongerThan(main, 10)
+  const selfOffline = !isDeviceConnected(device)
   const unlinked = groupState === 'NO_PRIMARY' || groupState === 'AMBIGUOUS_PRIMARY'
   return (
     <article className="detail-card wide redundancy-card" aria-labelledby={`redundancy-${device.connector_id}`}>
@@ -133,25 +135,25 @@ export function RedundancyCard({
         <h3 id={`redundancy-${device.connector_id}`}>This is the main device</h3>
         {backups.length ? <ul className="redundancy-list">
           {backups.map((backup) => <li key={backup.connector_id}>
-            <span>Backup ESP: <strong>{backup.display_name}</strong> — {onlineWord(backup)}, reading the same terminal{isDeviceOnline(backup) ? '' : ` · last contact ${relativeTime(backup.last_seen_at)}`}.</span>
+            <span>Backup ESP: <strong>{backup.display_name}</strong> — {stateWord(backup)}{groupState === 'SERIAL_DIFFERS' ? '' : isDeviceConnected(backup) ? ', reading the same terminal' : ', set up for the same terminal'}{isDeviceOnline(backup) ? '' : ` · last contact ${lastContact(backup.last_seen_at)}`}.</span>
             <button type="button" className="text-button" onClick={() => onOpenDevice(backup.connector_id)}>Open {backup.display_name}</button>
           </li>)}
         </ul> : <p>Its backup is not in the device list right now.</p>}
-        {!isDeviceOnline(device) && backups.some(isDeviceOnline) && <p className="message pattern-waiting" role="note"><Icon name="alert" /> Running on backup: this device is offline, but its backup is still sending attendance.</p>}
+        {runningOnBackup(device, devices) && <p className="message pattern-waiting" role="note"><Icon name="alert" /> Running on backup: this device is offline, but its backup is still sending attendance.</p>}
       </>}
       {isBackup(device) && !unlinked && <>
         <h3 id={`redundancy-${device.connector_id}`}>Backup for {mainName}</h3>
         <p>It sends attendance only; user changes go through the main device.</p>
-        {main && <p>Main device: <strong>{main.display_name}</strong> — {onlineWord(main)}{isDeviceOnline(main) ? '' : ` · last contact ${relativeTime(main.last_seen_at)}`}.</p>}
-        {mainStale && <p className="message pattern-waiting" role="note"><Icon name="alert" /> The main device has been offline for more than 10 minutes. If it is not coming back, make this backup the main device.</p>}
+        {main && <p>Main device: <strong>{main.display_name}</strong> — {stateWord(main)}{isDeviceOnline(main) ? '' : ` · last contact ${lastContact(main.last_seen_at)}`}.</p>}
+        {mainStale && <p className="message pattern-waiting" role="note"><Icon name="alert" /> The main device has been offline for more than 10 minutes. {selfOffline ? 'This backup is offline too, so making it the main device does not help now. First get one of the boards online again.' : 'If it is not coming back, make this backup the main device.'}</p>}
         <div className="redundancy-actions">
           {main && <button type="button" className="button secondary small" onClick={() => onOpenDevice(main.connector_id)}>Open {main.display_name}</button>}
-          <button type="button" className={`button small ${mainStale ? 'primary' : 'secondary'}`} onClick={() => setPending({ action: 'PROMOTE' })}>Make this the main device</button>
+          <button type="button" className={`button small ${mainStale && !selfOffline ? 'primary' : 'secondary'}`} onClick={() => setPending({ action: 'PROMOTE' })}>Make this the main device</button>
           <button type="button" className="button secondary small" onClick={() => setPending({ action: 'UNLINK' })}>Unlink</button>
         </div>
       </>}
       {!isPrimary(device) && unlinked && <>
-        <h3 id={`redundancy-${device.connector_id}`}>Named as a backup, but ADD can't find its main device</h3>
+        <h3 id={`redundancy-${device.connector_id}`}>{groupState === 'AMBIGUOUS_PRIMARY' ? 'Named as a backup, but ADD found more than one possible main device' : 'Named as a backup, but not linked to a main device'}</h3>
         <p>Link it to the main device that reads the same terminal. Until then ADD may block it as a duplicate.</p>
         <div className="redundancy-actions">
           <button type="button" className="button primary small" onClick={() => setPending({ action: 'LINK', candidates: mainDeviceCandidates(device, devices) })}>Link to main device…</button>
@@ -163,7 +165,7 @@ export function RedundancyCard({
         device={device}
         action="PROMOTE"
         title="Make this the main device?"
-        explanation={`${device.display_name} becomes the main device for this terminal, and ${mainName} becomes its backup. User changes then go through ${device.display_name}.`}
+        explanation={`${device.display_name} becomes the main device for this terminal, and ${mainName} becomes its backup. User changes then go through ${device.display_name}.${selfOffline ? ` ${device.display_name} is offline now${device.last_seen_at ? ` (last contact ${lastContact(device.last_seen_at)})` : ''}. User changes cannot reach the terminal while it is offline.` : ''}`}
         confirmLabel="Make main device"
         onClose={() => setPending(null)}
         onDone={done}
@@ -172,7 +174,7 @@ export function RedundancyCard({
         device={device}
         action="UNLINK"
         title="Unlink this backup?"
-        explanation={`${device.display_name} stops being the backup for ${mainName}. Because both boards read the same terminal, ADD then blocks one of them as a duplicate until one is removed.`}
+        explanation={`${device.display_name} stops being the backup for ${mainName}.${groupState === 'SERIAL_DIFFERS' ? '' : ' Because both boards read the same terminal, ADD then blocks both of them as duplicates until one is removed or they are linked again. While blocked, user changes, restarts and reconciliation do not work on either board. Attendance is still received.'}`}
         confirmLabel="Unlink"
         onClose={() => setPending(null)}
         onDone={done}
@@ -198,10 +200,14 @@ export function sameTerminalDevices(device: Device, devices: readonly Device[]) 
   return devices.filter((row) => row.connector_id !== device.connector_id && row.zkt?.serial === serial)
 }
 
+/** The other board carries the -DUP name and is free, this one does not: then the other board is the backup. */
+const otherIsBackup = (device: Device, other: Device) => Boolean(other.redundancy?.dup_name)
+  && !device.redundancy?.dup_name && !isBackup(device) && !isPrimary(other) && !primaryIdOf(other)
+
 /** Why "Keep both" cannot be used with this other board, or null when it can. */
-const linkBlockedReason = (other: Device) => other.is_spare
+const linkBlockedReason = (device: Device, other: Device) => other.is_spare
   ? `${other.display_name} is a spare. Return it to the active fleet first.`
-  : isBackup(other) ? `${other.display_name} is already a backup, so it cannot be a main device.` : null
+  : isBackup(other) && !otherIsBackup(device, other) ? `${other.display_name} is already a backup, so it cannot be a main device.` : null
 
 /**
  * The other board is not in the device list (for example it was hidden, or the
@@ -250,7 +256,7 @@ function UnlistedClaimants({
       <div className="quarantine-resolution-options">
         <section>
           <h4>Replace the old board</h4>
-          <p>Use this when {other.display_name || 'that board'} was taken off the terminal. Removing it lets this board send attendance.</p>
+          <p>Use this when {other.display_name || 'that board'} was taken off the terminal. Removing it ends the block on this board.</p>
           <button type="button" className="button destructive-outline small" onClick={() => onRemoveDevice({ ...other, display_name: other.display_name || other.connector_id })}>Remove the old board from ADD</button>
         </section>
         <section>
@@ -273,7 +279,7 @@ function UnlistedClaimants({
       </section>
       <section>
         <h4>This board is not used any more</h4>
-        <p>Only if this board was taken off the terminal. Removing it does not get attendance flowing.</p>
+        <p>Only if this board was taken off the terminal. A removed board cannot send attendance any more.</p>
         <button type="button" className="button destructive-outline small" onClick={() => onRemoveDevice(device)}>Remove this board from ADD</button>
       </section>
     </div>
@@ -299,10 +305,10 @@ export function QuarantineResolution({
   onRemoveDevice: (target: DeviceRef & Partial<Device>) => void
   onChanged: () => Promise<void>
 }) {
-  const [linkTarget, setLinkTarget] = useState<Device | null>(null)
+  const [pair, setPair] = useState<{ backup: Device; main: Device } | null>(null)
   const others = sameTerminalDevices(device, devices)
   const done = async (message: string) => {
-    setLinkTarget(null)
+    setPair(null)
     toast.notice(message)
     await onChanged()
   }
@@ -312,36 +318,37 @@ export function QuarantineResolution({
       <h3 id={`quarantine-${device.connector_id}`}>Another device reads the same terminal{device.zkt?.serial ? ` (${device.zkt.serial})` : ''}</h3>
       {others.length === 0 && <UnlistedClaimants device={device} onOpenDevice={onOpenDevice} onRemoveDevice={onRemoveDevice} onChanged={onChanged} />}
       {others.map((other) => {
-        const blockedReason = linkBlockedReason(other)
+        const blockedReason = linkBlockedReason(device, other)
+        const turned = otherIsBackup(device, other)
         const reasonId = `link-blocked-${device.connector_id}-${other.connector_id}`
         return <div className="quarantine-resolution-other" key={other.connector_id}>
         <p>
-          <strong>{other.display_name}</strong>{other.is_spare ? ' (spare)' : ''} — {onlineWord(other)}, last contact {relativeTime(other.last_seen_at)}.{' '}
+          <strong>{other.display_name}</strong>{other.is_spare ? ' (spare)' : ''} — {stateWord(other)}, last contact {lastContact(other.last_seen_at)}.{' '}
           <button type="button" className="text-button" onClick={() => onOpenDevice(other.connector_id)}>Open {other.display_name}</button>
         </p>
         <div className="quarantine-resolution-options">
           <section>
             <h4>Replace the old board</h4>
-            <p>Use this when {other.display_name} was taken off the terminal. Removing it lets this board send attendance.</p>
+            <p>Use this when {other.display_name} was taken off the terminal. Removing it ends the block on this board.</p>
             <button type="button" className="button destructive-outline small" onClick={() => onRemoveDevice(other)}>Remove the old board from ADD</button>
           </section>
           <section>
             <h4>Keep both</h4>
-            <p>Use this when both boards stay on the terminal. This board becomes the backup for {other.display_name}.</p>
-            <button type="button" className="button secondary small" disabled={Boolean(blockedReason)} aria-describedby={blockedReason ? reasonId : undefined} onClick={() => setLinkTarget(other)}>Keep both: link as backup</button>
+            <p>Use this when both boards stay on the terminal. {turned ? `${other.display_name} becomes the backup for this board.` : `This board becomes the backup for ${other.display_name}.`}</p>
+            <button type="button" className="button secondary small" disabled={Boolean(blockedReason)} aria-describedby={blockedReason ? reasonId : undefined} onClick={() => setPair(turned ? { backup: other, main: device } : { backup: device, main: other })}>Keep both: link as backup</button>
             {blockedReason && <p id={reasonId}>{blockedReason}</p>}
           </section>
         </div>
       </div>
       })}
-      {linkTarget && <RedundancyActionDialog
-        device={device}
+      {pair && <RedundancyActionDialog
+        device={pair.backup}
         action="LINK"
         title="Keep both boards?"
-        explanation={`${device.display_name} becomes the backup for ${linkTarget.display_name}. It keeps sending attendance, and user changes go through ${linkTarget.display_name}.`}
+        explanation={`${pair.backup.display_name} becomes the backup for ${pair.main.display_name}. ADD still accepts attendance from both boards, and user changes go through ${pair.main.display_name}.`}
         confirmLabel="Link as backup"
-        candidates={[linkTarget]}
-        onClose={() => setLinkTarget(null)}
+        candidates={[pair.main]}
+        onClose={() => setPair(null)}
         onDone={done}
       />}
     </article>
