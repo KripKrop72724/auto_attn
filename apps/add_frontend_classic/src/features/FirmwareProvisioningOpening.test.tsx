@@ -57,6 +57,9 @@ function open(answers: Answers = {}, { maxTouchPoints = 0 } = {}) {
   return { fetchMock, toast, revise: (value: number) => act(() => next(value)) }
 }
 
+// The part beside the step list; the Installer box above has a “Try again” of its own.
+const stepCards = () => document.querySelector<HTMLElement>('.provisioning-main')!
+
 afterEach(() => {
   cleanup()
   deviceSnapshots.clear()
@@ -95,17 +98,69 @@ describe('Prepare page while it loads', () => {
     expect(screen.queryByText('Live ADD updates are temporarily unavailable')).toBeNull()
     expect(toast.error).toHaveBeenCalledTimes(1)
     fails = false
-    fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: 'Try again' }))
+    fireEvent.click(within(stepCards()).getByRole('button', { name: 'Try again' }))
     // The button is gone while ADD answers; the keyboard stays on the card.
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Checking…' }))
-    expect(await screen.findByRole('heading', { name: 'Connect the provisioning companion' })).toBeTruthy()
+    // The card is gone; the keyboard goes on at the card that took its place.
+    const next = await screen.findByRole('heading', { name: 'Connect the provisioning companion' })
+    await waitFor(() => expect(document.activeElement).toBe(next))
+  })
+
+  it('keeps the keyboard on the card after Retry in the tile of the bundle, without moving the page', async () => {
+    let fails = true
+    open({ 'GET /api/v1/provisioning/companions': () => fails ? json({ detail: 'Away' }, 502) : json({ rows: [] }) })
+    await screen.findByRole('heading', { name: 'This page could not be loaded' })
+    fails = false
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus')
+    const retry = screen.getByRole('button', { name: 'Retry' })
+    fireEvent.click(retry)
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Checking…' }))
+    const next = await screen.findByRole('heading', { name: 'Connect the provisioning companion' })
+    await waitFor(() => expect(document.activeElement).toBe(next))
+    expect(focus.mock.calls).toEqual([[{ preventScroll: true }], [{ preventScroll: true }]])
+  })
+
+  it('leaves the keyboard alone when it went elsewhere after Try again', async () => {
+    let fails = true
+    let answer = () => {}
+    const gate = new Promise<void>((resolve) => { answer = resolve })
+    open({ 'GET /api/v1/provisioning/companions': async () => { if (fails) return json({ detail: 'Away' }, 502); await gate; return json({ rows: [] }) } })
+    await screen.findByRole('heading', { name: 'This page could not be loaded' })
+    fails = false
+    fireEvent.click(within(stepCards()).getByRole('button', { name: 'Try again' }))
+    const refresh = screen.getByRole('button', { name: 'Refresh' })
+    refresh.focus()
+    answer()
+    await screen.findByRole('heading', { name: 'Connect the provisioning companion' })
+    await waitFor(() => expect(document.querySelector('.provisioning-layout')!.getAttribute('aria-busy')).toBe('false'))
+    expect(document.activeElement).toBe(refresh)
+  })
+
+  it('says in the card what ADD answered, and only without an answer that there was none', async () => {
+    const card = async () => (await screen.findByRole('heading', { name: 'This page could not be loaded' })).closest('section')!.textContent
+    open({ 'GET /api/v1/provisioning/sessions': () => json({ detail: 'ADD is busy at the moment. Try again in a few seconds.' }, 503) })
+    expect(await card()).toContain('ADD is busy at the moment. Try again in a few seconds. Nothing was changed.')
+    expect(await card()).not.toContain('did not answer')
+    cleanup()
+    open({ 'GET /api/v1/provisioning/sessions': () => json({ detail: 'You are not allowed to see this' }, 403) })
+    expect(await card()).toContain('You are not allowed to see this. Nothing was changed.')
+    cleanup()
+    open({ 'GET /api/v1/provisioning/capabilities': () => json({}) })
+    expect(await card()).toContain('ADD sent an answer this page does not understand. Reload the page. If it happens again, tell IT. Nothing was changed.')
+    cleanup()
+    // A refusal without words must not leave the card at “Checking…” for good.
+    open({ 'GET /api/v1/provisioning/sessions': () => json({ detail: '' }, 409) })
+    expect(await card()).toContain('ADD could not answer this. Nothing was changed.')
+    cleanup()
+    open({ 'GET /api/v1/provisioning/sessions': () => Promise.reject(new TypeError('Failed to fetch')) })
+    expect(await card()).toContain('ADD did not answer. Nothing was changed.')
   })
 
   it('still says when preparing is really switched off', async () => {
     open({ 'GET /api/v1/provisioning/capabilities': () => json(capabilities(false)) })
     expect(await screen.findByRole('heading', { name: 'Physical provisioning is disabled' })).toBeTruthy()
     expect(screen.getByText('Preparing boards from this page is switched off on this server. Ask IT.')).toBeTruthy()
-    expect(within(screen.getByRole('main')).queryByRole('button', { name: 'Try again' })).toBeNull()
+    expect(within(stepCards()).queryByRole('button', { name: 'Try again' })).toBeNull()
   })
 
   it('uses only the yellow note when a reload that ADD started fails', async () => {
@@ -178,6 +233,25 @@ describe('Prepare page', () => {
     })
     await screen.findByRole('heading', { name: 'Looking for one ESP32-S3…' })
     expect(document.activeElement).toBe(document.body)
+  })
+
+  it('shows a running set-up also when its details are refused', async () => {
+    const { toast, revise } = open({
+      'GET /api/v1/provisioning/companions': () => json({ rows: [companion] }),
+      'GET /api/v1/provisioning/sessions': () => json({ rows: [session('s-1', 'WAITING_FOR_DEVICE')], next_cursor: null, filtered_total: 1 }),
+      'GET /api/v1/provisioning/sessions/s-1': () => json({ detail: 'ADD is busy at the moment.' }, 503),
+    })
+    expect(await screen.findByRole('heading', { name: 'Looking for one ESP32-S3…' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Connect through/ })).toBeNull()
+    expect(screen.getByText('Live ADD updates are temporarily unavailable')).toBeTruthy()
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    expect(toast.error).toHaveBeenCalledWith('ADD is busy at the moment.')
+    expect(document.activeElement).toBe(document.body)
+    // A later reading by ADD itself adds no second message.
+    revise(1)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)) })
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('heading', { name: 'Looking for one ESP32-S3…' })).toBeTruthy()
   })
 
   it('stays where it is when a failed first load heals by itself and a set-up is running', async () => {

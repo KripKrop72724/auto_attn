@@ -277,7 +277,7 @@ export interface FirmwareStabilityWarning {
 }
 
 export interface AlertQueueResponse {
-  rows: Array<Alert & { device: Pick<Device, 'connector_id' | 'display_name' | 'zone_id' | 'hardware_id'> }>
+  rows: Array<Alert & { device: Pick<Device, 'connector_id' | 'display_name' | 'zone_id' | 'hardware_id'> & { removed?: boolean } }>
   next_cursor: string | null
   totals: { all: number; open: number; acknowledged: number; resolved: number }
   queue_totals?: AlertQueueTotals
@@ -537,6 +537,7 @@ export interface Device {
   zone_name: string
   device_id: string
   display_name: string
+  friendly_name?: string | null
   state: DeviceState
   connected: boolean
   firmware_version: string | null
@@ -704,6 +705,8 @@ export interface Overview {
   open_unacknowledged_alerts?: number
   terminal_attention?: number
   active_leases: number
+  /** Names of up to five machines with an open temporary access; missing on an older server. */
+  active_lease_devices?: string[]
   /** Backup (-DUP) boards; total/online/offline do not count them. */
   backups_total?: number
   backups_online?: number
@@ -2108,6 +2111,8 @@ export interface DirectOrdsPreviewRow {
   decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_HR' | null
   /** The punch can only be sent with HR_CONFIRMED_CURRENT. Absent from an older server. */
   hr_confirmation_required?: boolean
+  /** HR's saved details name this person, who is no longer on the machine: sent by hand only. */
+  person_left?: boolean
   /** How the name saved with the punch compares with today's name. Absent from an older server. */
   name_check?: 'SAME' | 'SHORTER' | 'DIFFERENT' | null
   /** Rows with identical evidence share one decision; mixed evidence is one row per group. */
@@ -2215,6 +2220,8 @@ export interface AttendanceEvent {
      * from an older server, and false when that release is switched off.
      */
     hr_confirmation_required?: boolean
+    /** Only sent when true: the person HR named is no longer on the machine. */
+    person_left?: boolean
     /** Today's name of the one active synced machine user. Absent from an older server. */
     current_name?: string | null
   } | null

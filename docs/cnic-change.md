@@ -262,7 +262,10 @@ ID with that very CNIC. "Past CNICs…" then moves the correction's punches
 exactly where the operator had decided they go, so while the person who has
 the ID (on the change's own saved row) carries that very CNIC, the
 correction's card points to "Past CNICs…" again, and it is listed as any
-other dropped correction. That needs the ID to have left that CNIC and come
+other dropped correction. (Not while only that row's board still lists it
+and the other board of the same machine, where "a different person" was
+answered, lists the next person already: that is an older list, not a way
+back.) That needs the ID to have left that CNIC and come
 back: when "a different person" was the answer for that very move (the edit
 dialog said "a different person", and the card said "same person" before
 the edit's result landed), the ID carries that CNIC because of that answer,
@@ -395,8 +398,8 @@ Answers:
 
   `active_job` is the job JSON of this user's unfinished change, if there is
   one, also when the main or -DUP backup board of the same machine recorded
-  it. (Not one of the other board that has not started and is about the
-  punches under the CNIC this board's list still has: the choice sent with the
+  it. (Not one of the other board that has not started, or was paused, and is
+  about the punches under the CNIC this board's list still has: the choice sent with the
   edit is about those very punches.) Oracle is given 5 seconds; when it cannot
   be asked, `new_cnic_in_hr` and `old_cnic_in_hr` are null and the preview
   still answers. It refuses
@@ -472,7 +475,7 @@ read from the saved ciphertext); only when a saved CNIC cannot be read does a
 field fall back to the masked last four digits. Audit rows use
 `crypto.mask_cnic`. Attention item JSON:
 `{"event_time": "...", "punch": "...", "state": "NEEDS_REVIEW",
-"code": "OTHER_CNIC", "text": "Oracle holds a different CNIC for this punch."}`.
+"code": "OTHER_CNIC", "text": "Oracle holds a different CNIC for this punch. Ask HR which CNIC is right."}`.
 
 ## Classic screens
 
@@ -538,7 +541,7 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
    work now. Two reasons to know: "Oracle could not correct this punch" (Oracle
    failed on that one punch every time; the others were corrected) and "The
    dashboard has this punch as delivered, but Oracle does not have it" (the
-   punch was left exactly as it is; ask IT).
+   punch was left exactly as it is; ask IT to look at it).
 7. "On hold" means the dashboard will not move punches right now because of
    the person on the machine: the person's CNIC there is no longer the one
    this change corrects to, the person was removed from the machine (also

@@ -189,7 +189,7 @@ describe('Alerts queues', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Stranded alert review/ }))
     expect(await screen.findByRole('dialog', { name: 'Stranded alert review' })).toBeTruthy()
-    expect(screen.getByRole('radio', { name: /Peshawar 02 \+ 06/ })).toHaveProperty('checked', true)
+    expect(screen.getByRole('radio', { name: /Peshawar 02 \+ 06/ })).toHaveProperty('checked', false)
   })
 
   it('clears only a rejected password and keeps the reason', async () => {
@@ -280,9 +280,9 @@ describe('Alerts queue refreshes', () => {
 
   it('keeps pages loaded with Load more and the quarantine panel through a live refresh', async () => {
     const { rerender } = render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
-    expect(await screen.findByText('100 alerts loaded')).toBeTruthy()
+    expect(await screen.findByText('100 of 250 alerts loaded')).toBeTruthy()
     fireEvent.click(screen.getByText('Load more alerts'))
-    expect(await screen.findByText('200 alerts loaded')).toBeTruthy()
+    expect(await screen.findByText('200 of 250 alerts loaded')).toBeTruthy()
     expect(await screen.findByText('2 open')).toBeTruthy()
 
     let release = () => {}
@@ -296,7 +296,7 @@ describe('Alerts queue refreshes', () => {
     // The quarantine panel keeps its numbers while it reloads.
     expect(screen.getByText('2 open')).toBeTruthy()
     release()
-    await waitFor(() => expect(screen.getByText('200 alerts loaded')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('200 of 250 alerts loaded')).toBeTruthy())
     expect(screen.getByText('Alert 199')).toBeTruthy()
     expect(screen.getByText('Load more alerts')).toBeTruthy()
   }, 30_000)
@@ -311,14 +311,14 @@ describe('Alerts queue refreshes', () => {
     await new Promise((resolve) => setTimeout(resolve, 20))
     expect(alertRequests().length).toBe(1)
     release()
-    expect(await screen.findByText('100 alerts loaded')).toBeTruthy()
+    expect(await screen.findByText('100 of 250 alerts loaded')).toBeTruthy()
     // …and then runs, instead of being dropped.
     await waitFor(() => expect(alertRequests().length).toBe(2))
   })
 
   it('keeps a page added with Load more when a live refresh arrives while it loads', async () => {
     const { rerender } = render(<AlertsView devices={[device]} toast={toast()} revision={0} />)
-    expect(await screen.findByText('100 alerts loaded')).toBeTruthy()
+    expect(await screen.findByText('100 of 250 alerts loaded')).toBeTruthy()
     let release = () => {}
     queueGate = new Promise((resolve) => { release = resolve })
     fireEvent.click(screen.getByText('Load more alerts'))
@@ -326,11 +326,11 @@ describe('Alerts queue refreshes', () => {
     const before = alertRequests().length
     rerender(<AlertsView devices={[device]} toast={toast()} revision={1} />)
     release()
-    expect(await screen.findByText('200 alerts loaded')).toBeTruthy()
+    expect(await screen.findByText('200 of 250 alerts loaded')).toBeTruthy()
     await waitFor(() => expect(alertRequests().length).toBe(before + 1))
     expect(alertRequests().at(-1)?.searchParams.get('limit')).toBe('200')
     await new Promise((resolve) => setTimeout(resolve, 50))
-    expect(screen.getByText('200 alerts loaded')).toBeTruthy()
+    expect(screen.getByText('200 of 250 alerts loaded')).toBeTruthy()
     expect(screen.getByText('Alert 199')).toBeTruthy()
   })
 

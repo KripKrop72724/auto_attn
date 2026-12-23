@@ -270,7 +270,8 @@ export const previewCnicChange = (connectorId: string, userKey: string, cnic: st
 
 export const listCnicChanges = (
   { connectorId, state = 'all', limit, cursor: after, signal }: {
-    connectorId: string
+    /** Left out: the changes of every machine. */
+    connectorId?: string
     state?: CnicChangeListState
     limit?: number
     cursor?: string | number | null

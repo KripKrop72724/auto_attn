@@ -1,7 +1,7 @@
 import { plainWords } from '../lib/offlineReason'
 
-// The server's advice for these problems is to unplug the ESP for 10 seconds.
-// IT has not agreed to that yet: a power cut at a bad moment can harm its memory.
+// Never ask people to unplug the ESP for these problems, whatever the server says:
+// a power cut at a bad moment can harm its memory.
 const CALL_IT_FIRST = [
   'ADD_SOURCE_TAIL_STALE_GENERATION', 'ESP_DELIVERY_WORKER_FAULT', 'ESP_FATAL', 'ESP_LOCAL_FAILURE', 'HEARTBEAT_STALE',
 ]

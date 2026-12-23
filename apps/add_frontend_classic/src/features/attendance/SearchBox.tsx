@@ -3,7 +3,8 @@ import { api } from '../../api'
 import { AnchoredLayer } from '../../AnchoredLayer'
 import { Icon } from '../../Icon'
 import { cnicTooLong, formatCnic } from '../../lib/cnic'
-import { bare } from '../../lib/deviceSearch'
+import { bare, deviceNameMatches } from '../../lib/deviceSearch'
+import { zoneBeside } from '../../lib/zoneText'
 import { searchIntent, type PersonPick } from './filters'
 
 export interface PersonSuggestion {
@@ -19,6 +20,7 @@ export interface MachineSuggestion {
   connector_id: string
   display_name: string
   zone_name?: string | null
+  friendly_name?: string | null
 }
 type Suggestions = { people: PersonSuggestion[]; devices: MachineSuggestion[] }
 type Option =
@@ -100,11 +102,12 @@ function useSuggestions(text: string, wanted: boolean, machines: readonly Machin
   }, [key, usable])
 
   return useMemo(() => {
-    if (!usable) return { options: [] as Option[], loading: false, failed: false }
+    if (!usable) return { options: [] as Option[], loading: false, failed: false, more: false }
     const words = key.split(' ')
     const local = machines.filter((machine) => {
       const haystack = `${machine.display_name} ${machine.zone_name || ''}`.toLowerCase()
-      return words.every((word) => haystack.includes(word))
+      // "bwp02" is a machine too. Only with a digit: the name of a person has none.
+      return words.every((word) => haystack.includes(word)) || (/\d/.test(key) && deviceNameMatches(machine, key))
     })
     // The options always belong to the text in the box. Until this text's own
     // answer arrives, people of the last answer stay only when they fit the new
@@ -113,16 +116,20 @@ function useSuggestions(text: string, wanted: boolean, machines: readonly Machin
     const own = answer?.key === key ? answer.data : null
     const people = own ? own.people : (answer?.data.people || []).filter((person) => personFits(person, words))
     const seen = new Set<string>()
-    const devices = [...(own ? own.devices : []), ...local].filter((machine) => {
+    const found = [...(own ? own.devices : []), ...local].filter((machine) => {
       if (seen.has(machine.connector_id)) return false
       seen.add(machine.connector_id)
       return true
-    }).slice(0, MAX_MACHINES)
+    })
+    const devices = found.slice(0, MAX_MACHINES)
     const options: Option[] = [
       ...people.map((person) => ({ kind: 'person' as const, key: `p:${person.connector_id}:${person.user_id}`, person })),
       ...devices.map((machine) => ({ kind: 'machine' as const, key: `m:${machine.connector_id}`, machine })),
     ]
-    return { options, loading, failed: Boolean(own && answer?.failed) }
+    // The list is cut: the foot says so. The server sends no more than MAX_PEOPLE people, and no more than MAX_MACHINES
+    // machines: it also knows them by other names, so its full answer can be cut although nothing more is known here.
+    const serverCut = own !== null && own.devices.length >= MAX_MACHINES && own.devices.some((machine) => !local.some((known) => known.connector_id === machine.connector_id))
+    return { options, loading, failed: Boolean(own && answer?.failed), more: people.length >= MAX_PEOPLE || found.length > MAX_MACHINES || serverCut }
   }, [answer, key, loading, machines, usable])
 }
 
@@ -150,6 +157,8 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
   const [active, setActive] = useState(-1)
   const fieldRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  // The whole window was left with the cursor in this box: coming back is not a new start.
+  const windowLeft = useRef(false)
   const timer = useRef<number | null>(null)
   // What this box last asked the page to search, in the form the page reports it back.
   const sent = useRef(value)
@@ -158,7 +167,7 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
   const hintId = `${baseId}-hint`
   const intent = searchIntent(text)
   const open = focused && !dismissed && normalized(text).length >= 2
-  const { options, loading, failed } = useSuggestions(text, open, machines)
+  const { options, loading, failed, more } = useSuggestions(text, open, machines)
 
   const cancelPending = () => {
     if (timer.current !== null) window.clearTimeout(timer.current)
@@ -276,6 +285,7 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
           enterKeyHint="search"
           autoComplete="off"
           autoCapitalize="off"
+          autoCorrect="off"
           spellCheck={false}
           maxLength={100}
           aria-label="Search by name, user ID, CNIC or machine"
@@ -284,12 +294,13 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
           aria-controls={open ? listId : undefined}
           aria-activedescendant={open && active >= 0 ? optionId(active) : undefined}
           aria-describedby={hint ? hintId : undefined}
-          placeholder="Search name, user ID, CNIC or machine"
+          placeholder="Name, ID, CNIC, machine"
           value={text}
           onChange={(event) => change(event.target.value)}
           onKeyDown={onKeyDown}
-          onFocus={() => { setFocused(true); setDismissed(false) }}
-          onBlur={() => setFocused(false)}
+          onFocus={() => { setFocused(true); if (!windowLeft.current) setDismissed(false); windowLeft.current = false }}
+          onClick={() => setDismissed(false)}
+          onBlur={(event) => { setFocused(false); windowLeft.current = document.activeElement === event.currentTarget }}
         />
         {text
           ? <button className="attendance-search-clear" type="button" aria-label="Clear search" onMouseDown={(event) => event.preventDefault()} onClick={() => { change(''); inputRef.current?.focus() }}><Icon name="x" /></button>
@@ -316,8 +327,8 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
                   >
                     <Icon name={option.kind === 'person' ? 'users' : 'server'} />
                     {option.kind === 'person'
-                      ? <span><strong>{option.person.display_name || `User ${option.person.user_id}`}</strong><small>user {option.person.user_id} · {option.person.device_name}{option.person.zone_name ? ` · ${option.person.zone_name}` : ''}</small></span>
-                      : <span><strong>{option.machine.display_name}</strong><small>Machine{option.machine.zone_name ? ` · ${option.machine.zone_name}` : ''}</small></span>}
+                      ? <span><strong>{option.person.display_name || `User ${option.person.user_id}`}</strong><small>user {option.person.user_id} · {option.person.device_name}{zoneBeside(option.person.device_name, option.person.zone_name) && ` · ${option.person.zone_name}`}</small></span>
+                      : <span><strong>{option.machine.display_name}</strong><small>Machine{zoneBeside(option.machine.display_name, option.machine.zone_name) && ` · ${option.machine.zone_name}`}</small></span>}
                     {option.kind === 'person' && option.person.cnic && <small className="attendance-suggest-cnic">{formatCnic(option.person.cnic)}</small>}
                   </div>
                 </div>
@@ -325,6 +336,7 @@ export function SearchBox({ value, resetKey, machines, onSearch, onPickPerson, o
             </div>
             {(failed || !options.length) && <p className="attendance-suggest-empty" role="status">{loading ? 'Looking…' : failed ? 'ADD could not look up people just now.' : 'No person or machine matches.'}</p>}
             <p className="attendance-suggest-foot">
+              {more && 'There may be more. Type more letters to find them. '}
               {applied
                 ? <>{options.length > 0 ? 'Pick a person or a machine. ' : ''}The list shows the punches for “{normalized(text)}”.</>
                 : <>{options.length > 0 ? 'Pick a person or a machine, or press' : 'Press'} Enter to search punches for “{normalized(text)}”.</>}

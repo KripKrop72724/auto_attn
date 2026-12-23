@@ -9,27 +9,34 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
 } from 'react'
 import './Firmware.css'
+import { FirmwareTabs } from './FirmwareTabs'
 import { hilAllowedTargets, hilDevice, hilScopeLabel } from './hilTargets'
 import { RetryTargetDialog, RollbackEvidence, StabilityWarnings } from './FirmwareRetry'
 import { api, passwordRejected, queryString } from '../api'
 import { liveDevices } from '../lib/opsFleet'
 import { createWindowLoadGate, mergeWindow, windowLimit } from '../lib/pagedWindow'
 import { countDevicesAndBackups, devicesAndBackupsLabel } from '../lib/redundancy'
+import { zoneBeside } from '../lib/zoneText'
 import {
   Dialog,
   Metric,
   PageHeader,
   StatusBadge,
+  StillNeeded,
   dateTime,
+  doubleClickOver,
   idempotency,
+  reasonGap,
   relativeTime,
   statusPattern,
   useToast,
 } from '../App'
 import { Icon } from '../Icon'
+import { firmwareLabel, humanizeStatus, plural } from '../status'
+import { useRemembered } from '../pageMemory'
+import type { StatusPattern } from '../status'
 import type {
   Device,
   FirmwareBulkResult,
@@ -54,6 +61,7 @@ type CampaignResponse = FirmwareListResponse<
   FirmwareCampaignTotals
 >
 type CampaignAction = 'pause' | 'resume' | 'cancel'
+type Acting = CampaignAction | 'archive' | 'history'
 
 const emptyReleaseTotals: FirmwareReleaseTotals = {
   all: 0,
@@ -116,62 +124,29 @@ const PAUSE_CAUSES: Record<string, string> = {
   BOOT_CONFIRM_CAP: 'The new version could not finish its health check within 4 hours',
 }
 
+// ADD stores "<connector id>: FAILED (CODE)" when a device's update fails or is undone.
+const DEVICE_PAUSE = /^(.+?): (FAILED|ROLLED_BACK) \(([^()]*)\)$/
+const pausedByHand = (campaign: FirmwareCampaign) => campaign.pause_reason === 'Paused with one click'
+
+/** Why a campaign is paused, with the device's name; any other stored text is shown as it is. */
+const pauseText = (
+  campaign: FirmwareCampaign,
+  devices: Array<{ connector_id: string | null; display_name: string | null }>,
+) => {
+  if (pausedByHand(campaign)) {
+    const canResume = campaign.status === 'PAUSED' && campaign.release_state !== 'REVOKED' && !nothingLeft(campaign)
+    return `Paused by hand.${canResume ? ' Press Resume to go on.' : ''}`
+  }
+  const [, connectorId, state, code] = DEVICE_PAUSE.exec(campaign.pause_reason || '') || []
+  if (!connectorId) return campaign.pause_reason
+  const device = devices.find((row) => row.connector_id === connectorId)?.display_name
+  return `${device || campaign.zone_name || campaign.zone_id}: ${
+    state === 'FAILED' ? 'the update failed' : 'the device went back to its old version'
+  }${PAUSE_CAUSES[code] ? `. ${PAUSE_CAUSES[code]}` : ''} (${code}).`
+}
+
 const formatBytes = (bytes: number) =>
   bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} bytes`
-
-function FirmwareTabs({
-  section,
-  onChange,
-}: {
-  section: FirmwareSection
-  onChange: (section: FirmwareSection) => void
-}) {
-  const refs = useRef<Array<HTMLButtonElement | null>>([])
-  const tabs: Array<{ id: FirmwareSection; label: string }> = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'prepare', label: 'Prepare device' },
-    { id: 'releases', label: 'Signed releases' },
-    { id: 'campaigns', label: 'Campaigns' },
-  ]
-  const move = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    let next = index
-    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
-    else if (event.key === 'ArrowLeft')
-      next = (index - 1 + tabs.length) % tabs.length
-    else if (event.key === 'Home') next = 0
-    else if (event.key === 'End') next = tabs.length - 1
-    else return
-    event.preventDefault()
-    onChange(tabs[next].id)
-    refs.current[next]?.focus()
-  }
-  return (
-    <div
-      className="section-tabs firmware-workspace-tabs"
-      role="tablist"
-      aria-label="Firmware sections"
-    >
-      {tabs.map((tab, index) => (
-        <button
-          key={tab.id}
-          ref={(node) => {
-            refs.current[index] = node
-          }}
-          type="button"
-          role="tab"
-          aria-selected={section === tab.id}
-          aria-controls={`firmware-${tab.id}-panel`}
-          tabIndex={section === tab.id ? 0 : -1}
-          className={section === tab.id ? 'active' : ''}
-          onKeyDown={(event) => move(event, index)}
-          onClick={() => onChange(tab.id)}
-        >
-          {tab.label}
-        </button>
-      ))}
-    </div>
-  )
-}
 
 // Releases and campaigns per page, and the server's cap on one request.
 const FIRMWARE_PAGE = 24
@@ -194,26 +169,51 @@ const isCurrent = (release: FirmwareRelease) => release.current !== false
 const matchingText = (total: number, rows: number, loading: boolean, error: string) =>
   loading ? 'Loading…' : error && !rows ? 'Not loaded' : `${total.toLocaleString()} matching`
 
-const plural = (count: number, word: string) => `${count.toLocaleString()} ${word}${count === 1 ? '' : 's'}`
+// A test build for one device: say which device, not only its hardware address.
+const hilTargetText = (release: FirmwareRelease, devices: Device[]) => {
+  const device = release.hil_schedule || release.hil_targets ? null : hilDevice(release, devices)
+  return device ? `Only for ${device.display_name} · ${hilScopeLabel(release)}` : hilScopeLabel(release)
+}
+
+// "zone-lite-2.8.2" and "2.8.2" are the same version (the server's rule); other forms never match.
+const plainVersion = (version?: string | null) =>
+  /^(?:zone-lite-)?(\d+\.\d+\.\d+)$/.exec((version || '').trim())?.[1]
 
 // Zones with a device this release may reach; the server still decides each zone.
 function releaseZones(release: FirmwareRelease | null, devices: Device[]) {
   if (!release) return []
   const family = release.firmware_family
-  const named = new Map<string, string>()
+  const byZone = new Map<string, Device[]>()
   devices
     .filter((device) => !device.is_spare && device.zone_id && (!family || !device.firmware_family || device.firmware_family === family))
-    .forEach((device) => {
-      if (!named.has(device.zone_id)) named.set(device.zone_id, device.zone_name || device.zone_id)
-    })
-  let ids = [...named.keys()]
+    .forEach((device) => byZone.set(device.zone_id, [...(byZone.get(device.zone_id) || []), device]))
+  let ids = [...byZone.keys()]
   if (release.state === 'HIL_ONLY') {
     const allowed = release.hil_targets
       ? hilAllowedTargets(release).map((target) => devices.find((device) => device.connector_id === target.connector_id)?.zone_id)
       : [hilDevice(release, devices)?.zone_id]
     ids = ids.filter((id) => allowed.includes(id))
   }
-  return ids.sort((left, right) => left.localeCompare(right)).map((id) => ({ id, name: named.get(id) || id }))
+  const target = plainVersion(release.version)
+  return ids.sort((left, right) => left.localeCompare(right)).map((id) => {
+    const rows = byZone.get(id) || []
+    const runs = [
+      ...new Set(rows.map((device) => (device.firmware_version || '').replace(/^zone-lite-/i, '') || 'an unknown version')),
+    ].join(' and ')
+    const done = Boolean(target) && rows.every((device) => plainVersion(device.firmware_version) === target)
+    const offline = rows.filter((device) => !device.connected).length
+    return {
+      id,
+      name: rows[0]?.zone_name || id,
+      runs,
+      done,
+      // What a person must know before ticking the zone.
+      now: [
+        done ? `already on ${runs}` : `runs ${runs}`,
+        offline && (rows.length === 1 ? 'offline' : `${offline} of ${rows.length} devices offline`),
+      ].filter(Boolean).join(' · '),
+    }
+  })
 }
 
 // There is no fleet-wide limit on simultaneous upgrades; a queued device
@@ -243,7 +243,31 @@ const reportText = ({ status, error_code, error_message }: FirmwareDeployment) =
     .join(' ')
 }
 
-function bulkOutcome(row: FirmwareBulkZoneResult) {
+// Why the server refused a zone. Its own code stays behind the sentence, for support.
+const NEEDS_USB = 'ADD cannot update this device over the network. It may need a technician with a USB cable.'
+const REFUSED_TEXT: Record<string, string> = {
+  ALREADY_ON_THIS_VERSION: 'One device here already has this version.',
+  DIRECT_BOOTSTRAP_VERSION_UNQUALIFIED: 'This release cannot go directly onto the version of this device. An older device needs a release in between first.',
+  BOOTSTRAP_VERSION_TOO_OLD: 'The version of this device is too old for this release. It needs a release in between first.',
+  DIRECT_BOOTSTRAP_IMAGE_UNVERIFIED: 'ADD cannot confirm the firmware on this device. A technician must check it first.',
+  STORAGE_REDO_FLOOR: 'This release is too old for this device. Choose 2.7.6 or newer.',
+  FIRMWARE_FAMILY_MISMATCH: 'This release is for the other brand (ZKT or HIK).',
+  HIL_TARGET_MISMATCH: 'This test release is only for its test devices.',
+  HIL_EXACT_IDENTITY_MISMATCH: 'This test release is only for its test devices.',
+  HIL_TARGET_ZONE_MISMATCH: 'This test release is only for its test devices.',
+  OTA_NOT_CAPABLE: NEEDS_USB,
+  SECURE_BOOT_REQUIRED: NEEDS_USB,
+  ROLLBACK_REQUIRED: NEEDS_USB,
+  PARTITION_LAYOUT_MISMATCH: NEEDS_USB,
+}
+function refusedText(message: string, runs?: string) {
+  const codes = /([A-Z][A-Z0-9_]{4,}(?:, [A-Z][A-Z0-9_]{4,})*)\)?\.$/.exec(message)?.[1].split(', ') || []
+  const plain = [...new Set(codes.map((code) => REFUSED_TEXT[code]))]
+  // A reason this list does not know keeps the server's own sentence.
+  return plain.length && plain.every(Boolean) ? `${runs ? `Runs ${runs}. ` : ''}${plain.join(' ')} (${codes.join(', ')})` : message
+}
+
+function bulkOutcome(row: FirmwareBulkZoneResult, zone?: ReturnType<typeof releaseZones>[number]): { badge: string; pattern: StatusPattern; text: string } {
   // The server closes the zone's earlier campaign first and says how it ended.
   const closed = !row.closed.length
     ? ''
@@ -264,7 +288,16 @@ function bulkOutcome(row: FirmwareBulkZoneResult) {
         row.message ||
         `${row.eligible} device${row.eligible === 1 ? '' : 's'} queued${closed}.`,
     }
-  return { badge: row.outcome, pattern: row.outcome === 'BUSY' ? 'waiting' : 'blocked', text: row.message || '' }
+  if (row.outcome === 'BUSY')
+    return {
+      badge: 'BUSY',
+      pattern: 'waiting',
+      text: 'An update is already running or waiting here. Open Campaigns to follow or cancel it.',
+    }
+  const upToDate = 'Nothing to update: this zone already runs'
+  if (row.message?.startsWith(upToDate)) return { badge: 'UP_TO_DATE', pattern: 'notice', text: row.message }
+  if (zone?.done) return { badge: 'UP_TO_DATE', pattern: 'notice', text: `${upToDate} ${zone.runs}.` }
+  return { badge: row.outcome, pattern: 'blocked', text: refusedText(row.message || '', zone?.runs) }
 }
 
 function UpdateFirmwareDialog({
@@ -311,6 +344,9 @@ function UpdateFirmwareDialog({
   useEffect(() => {
     if (results) resultsRef.current?.scrollIntoView?.({ block: 'start' })
   }, [results])
+  // Kept until a complete answer arrives: pressing Update again after a lost
+  // answer then reports what was already started instead of 'Busy'.
+  const requestKey = useRef({ releaseId: '', key: '' })
   const release = options.find((row) => row.release_id === releaseId) || null
   const zones = useMemo(() => releaseZones(release, devices), [release, devices])
   // Only zones that are on the list now count.
@@ -321,7 +357,11 @@ function UpdateFirmwareDialog({
   const running = new Map(
     campaigns.filter((row) => liveCampaignStates.includes(row.status)).map((row) => [row.zone_id, row]),
   )
-  const allSelected = zones.length > 0 && zones.every((zone) => selected.includes(zone.id))
+  // The server refuses a zone whose update still runs, and a device that already has the release.
+  const eligible = zones.filter(
+    (zone) => !zone.done && !sumStates(running.get(zone.id)?.counts || {}, activeDeploymentStates),
+  )
+  const allSelected = selected.length > 0 && eligible.every((zone) => selected.includes(zone.id))
   const chooseRelease = (value: string) => {
     setReleaseId(value)
     setSelected([])
@@ -335,6 +375,8 @@ function UpdateFirmwareDialog({
     setBusy(true)
     setError('')
     setResults(null)
+    if (requestKey.current.releaseId !== release.release_id)
+      requestKey.current = { releaseId: release.release_id, key: idempotency('firmware-bulk') }
     const collected: FirmwareBulkZoneResult[] = []
     try {
       for (let start = 0; start < selected.length; start += BULK_ZONE_LIMIT) {
@@ -343,12 +385,13 @@ function UpdateFirmwareDialog({
           body: JSON.stringify({
             release_id: release.release_id,
             zone_ids: selected.slice(start, start + BULK_ZONE_LIMIT),
-            idempotency_key: idempotency('firmware-bulk'),
+            idempotency_key: requestKey.current.key,
           }),
         })
         collected.push(...response.results)
         setResults([...collected])
       }
+      requestKey.current = { releaseId: '', key: '' }
       const created = collected.filter((row) => row.outcome === 'CREATED').length
       const summary = `${firmwareName(release)}: ${created} of ${collected.length} zone${collected.length === 1 ? '' : 's'} started.`
       if (created) toast.notice(summary)
@@ -392,7 +435,7 @@ function UpdateFirmwareDialog({
             </label>
             {release?.state === 'HIL_ONLY' && (
               <p className="firmware-update-hint">
-                <Icon name="shield" /> {hilScopeLabel(release)}
+                <Icon name="shield" /> {hilTargetText(release, devices)}
               </p>
             )}
             <fieldset className="firmware-zone-picker">
@@ -403,8 +446,12 @@ function UpdateFirmwareDialog({
                 <button
                   type="button"
                   className="button secondary"
-                  disabled={busy}
-                  onClick={() => setSelected(allSelected ? [] : zones.map((zone) => zone.id))}
+                  disabled={busy || (!allSelected && !eligible.length)}
+                  onClick={() =>
+                    setSelected((current) =>
+                      allSelected ? [] : [...new Set([...current, ...eligible.map((zone) => zone.id)])],
+                    )
+                  }
                 >
                   {allSelected ? 'Clear selection' : 'Select all eligible'}
                 </button>
@@ -416,8 +463,11 @@ function UpdateFirmwareDialog({
                     <span>
                       <strong>{zone.name}</strong>
                       <small>
-                        {zone.id}
-                        {running.has(zone.id) ? ` · ${humanize(running.get(zone.id)?.status)} campaign` : ''}
+                        {[
+                          zoneBeside(zone.name, zone.id),
+                          zone.now,
+                          running.has(zone.id) && `${humanize(running.get(zone.id)?.status)} campaign`,
+                        ].filter(Boolean).join(' · ')}
                       </small>
                     </span>
                   </label>
@@ -444,10 +494,10 @@ function UpdateFirmwareDialog({
         {results && (
           <ul ref={resultsRef} className="firmware-update-results" aria-label="Update results">
             {results.map((row) => {
-              const outcome = bulkOutcome(row)
+              const outcome = bulkOutcome(row, zones.find((zone) => zone.id === row.zone_id))
               return (
                 <li key={row.zone_id} className={`pattern-${outcome.pattern}`}>
-                  <StatusBadge state={outcome.badge} />
+                  <StatusBadge state={outcome.badge} pattern={outcome.pattern} />
                   <span>
                     <strong>{zoneName(row.zone_id)}</strong>
                     <small>{outcome.text}</small>
@@ -479,6 +529,9 @@ function UpdateFirmwareDialog({
 // While a campaign is live its drawer re-reads the rollout this often, in case
 // a realtime event was missed.
 const CAMPAIGN_DRAWER_POLL_MS = 5_000
+// A device's progress sends no realtime event: while a listed campaign is
+// active, the list is re-read this often.
+const CAMPAIGN_LIST_POLL_MS = 15_000
 
 function CampaignDetailDrawer({
   seed,
@@ -494,7 +547,7 @@ function CampaignDetailDrawer({
   onClose: () => void
   onControl: (campaign: FirmwareCampaign, action: CampaignAction) => Promise<boolean>
   onArchive: (campaign: FirmwareCampaign) => Promise<boolean>
-  acting: boolean
+  acting: Acting | undefined
   toast: Toast
 }) {
   const [campaign, setCampaign] = useState<FirmwareCampaign | null>(null)
@@ -559,12 +612,31 @@ function CampaignDetailDrawer({
     return () => window.clearInterval(timer)
   }, [live, load])
   // One click; the drawer re-reads the campaign once the action succeeded.
-  const act = async (run: () => Promise<boolean>) => {
-    if (await run()) await load({ quiet: true })
+  // The pressed button keeps its word until the new state is on the screen.
+  const [working, setWorking] = useState<Acting>()
+  const act = async (action: Acting, run: () => Promise<boolean>) => {
+    setWorking(action)
+    try {
+      if (await run()) await load({ quiet: true })
+    } finally {
+      setWorking(undefined)
+    }
   }
+  const doing = working || acting
   const row = campaign || seed
+  // A failure that was not tried again starts open: its reason and Retry are inside.
+  // It stays marked, so a retry or a refresh never closes a row somebody is reading.
+  const startsOpen = useRef(new Set<string>())
+  const deviceOf = (item: FirmwareDeployment) => item.connector_id || item.deployment_id
+  row.deployments.forEach((deployment, index) => {
+    if (
+      attentionDeploymentStates.includes(deployment.status) &&
+      !row.deployments.slice(index + 1).some((later) => deviceOf(later) === deviceOf(deployment))
+    )
+      startsOpen.current.add(deployment.deployment_id)
+  })
   // A retry adds a second row for the same device: count devices, not tries.
-  const deviceCount = new Set(row.deployments.map((item) => item.connector_id || item.deployment_id)).size
+  const deviceCount = new Set(row.deployments.map(deviceOf)).size
   return (
     <Dialog
       titleId="firmware-campaign-detail-title"
@@ -583,10 +655,11 @@ function CampaignDetailDrawer({
       </div>
       <div className="drawer-content firmware-campaign-detail">
         {loading && (
-          <div className="firmware-skeleton">
+          <div className="firmware-skeleton" role="status">
             <i />
             <i />
             <i />
+            <p>Loading this campaign…</p>
           </div>
         )}
         {error && (
@@ -611,7 +684,7 @@ function CampaignDetailDrawer({
                 <p className="eyebrow">ROLLOUT POSTURE</p>
                 <h3>{humanize(row.status)}</h3>
                 <p>
-                  {row.pause_reason ||
+                  {pauseText(row, row.deployments) ||
                     `${row.eligible} eligible device${row.eligible === 1 ? '' : 's'} · ${row.legacy_skipped} excluded by the signed scope`}
                   {row.status === 'PAUSED' && nothingLeft(row) && <><br />{NOTHING_LEFT}</>}
                 </p>
@@ -628,7 +701,7 @@ function CampaignDetailDrawer({
                 <dt>Release</dt>
                 <dd>
                   {firmwareName(row)} ·{' '}
-                  {humanize(row.release_state)}
+                  {humanizeStatus(row.release_state)}
                 </dd>
               </div>
               <div>
@@ -680,6 +753,7 @@ function CampaignDetailDrawer({
               {row.deployments.map((deployment) => (
                 <details
                   key={deployment.deployment_id}
+                  open={startsOpen.current.has(deployment.deployment_id)}
                   className={`firmware-deployment pattern-${statusPattern(deployment.status)}`}
                 >
                   <summary>
@@ -701,7 +775,7 @@ function CampaignDetailDrawer({
                       <div>
                         <dt>Version</dt>
                         <dd>
-                          {deployment.previous_version || 'Unknown'} →{' '}
+                          {firmwareLabel(deployment.previous_version)} →{' '}
                           {deployment.target_version}
                         </dd>
                       </div>
@@ -771,11 +845,7 @@ function CampaignDetailDrawer({
                           <div>
                             <dt>Attempt telemetry</dt>
                             <dd>
-                              {
-                                deployment.transport_diagnostics.telemetry
-                                  .sample_count
-                              }{' '}
-                              samples
+                              {plural(deployment.transport_diagnostics.telemetry.sample_count, 'sample')}
                             </dd>
                           </div>
                           <div>
@@ -870,15 +940,15 @@ function CampaignDetailDrawer({
                 {row.status === 'ACTIVE' ? (
                   <button
                     className="button secondary"
-                    disabled={acting}
-                    onClick={() => void act(() => onControl(row, 'pause'))}
+                    disabled={Boolean(doing)}
+                    onClick={() => void act('pause', () => onControl(row, 'pause'))}
                   >
-                    <Icon name="pause" /> Pause rollout
+                    <Icon name="pause" /> {doing === 'pause' ? 'Pausing…' : 'Pause rollout'}
                   </button>
                 ) : (
                   <button
                     className="button primary"
-                    disabled={acting || row.release_state === 'REVOKED' || nothingLeft(row)}
+                    disabled={Boolean(doing) || row.release_state === 'REVOKED' || nothingLeft(row)}
                     title={
                       row.release_state === 'REVOKED'
                         ? 'A revoked release cannot resume.'
@@ -886,17 +956,17 @@ function CampaignDetailDrawer({
                           ? NOTHING_LEFT
                           : undefined
                     }
-                    onClick={() => void act(() => onControl(row, 'resume'))}
+                    onClick={() => void act('resume', () => onControl(row, 'resume'))}
                   >
-                    <Icon name="refresh" /> Resume rollout
+                    <Icon name="refresh" /> {doing === 'resume' ? 'Resuming…' : 'Resume rollout'}
                   </button>
                 )}
                 <button
                   className="button destructive"
-                  disabled={acting}
-                  onClick={() => void act(() => onControl(row, 'cancel'))}
+                  disabled={Boolean(doing)}
+                  onClick={() => void act('cancel', () => onControl(row, 'cancel'))}
                 >
-                  <Icon name="x" /> Cancel campaign
+                  <Icon name="x" /> {doing === 'cancel' ? 'Cancelling…' : 'Cancel campaign'}
                 </button>
               </footer>
             )}
@@ -904,10 +974,10 @@ function CampaignDetailDrawer({
               <footer className="firmware-drawer-actions">
                 <button
                   className="button secondary"
-                  disabled={acting}
-                  onClick={() => void act(() => onArchive(row))}
+                  disabled={Boolean(doing)}
+                  onClick={() => void act('archive', () => onArchive(row))}
                 >
-                  <Icon name="download" /> Archive campaign
+                  <Icon name="archive" /> {doing === 'archive' ? 'Archiving…' : 'Archive campaign'}
                 </button>
               </footer>
             )}
@@ -952,10 +1022,10 @@ export function FirmwareView({
     useState<FirmwareReleaseTotals>(emptyReleaseTotals)
   const [releaseFilteredTotal, setReleaseFilteredTotal] = useState(0)
   const [releaseCursor, setReleaseCursor] = useState<number | null>(null)
-  const [releaseQuery, setReleaseQuery] = useState('')
-  const [releaseState, setReleaseState] = useState('')
+  const [releaseQuery, setReleaseQuery] = useRemembered('firmware.releaseQuery', '')
+  const [releaseState, setReleaseState] = useRemembered('firmware.releaseState', '')
   // Off by default: only releases still in use or next in line are listed.
-  const [showOlderReleases, setShowOlderReleases] = useState(false)
+  const [showOlderReleases, setShowOlderReleases] = useRemembered('firmware.showOlderReleases', false)
   const [releaseLoading, setReleaseLoading] = useState(true)
   const [releaseLoadingMore, setReleaseLoadingMore] = useState(false)
   const [releaseError, setReleaseError] = useState('')
@@ -964,10 +1034,10 @@ export function FirmwareView({
     useState<FirmwareCampaignTotals>(emptyCampaignTotals)
   const [campaignFilteredTotal, setCampaignFilteredTotal] = useState(0)
   const [campaignCursor, setCampaignCursor] = useState<number | null>(null)
-  const [campaignQuery, setCampaignQuery] = useState('')
-  const [campaignStatus, setCampaignStatus] = useState('')
-  const [campaignZone, setCampaignZone] = useState('')
-  const [campaignRelease, setCampaignRelease] = useState('')
+  const [campaignQuery, setCampaignQuery] = useRemembered('firmware.campaignQuery', '')
+  const [campaignStatus, setCampaignStatus] = useRemembered('firmware.campaignStatus', '')
+  const [campaignZone, setCampaignZone] = useRemembered('firmware.campaignZone', '')
+  const [campaignRelease, setCampaignRelease] = useRemembered('firmware.campaignRelease', '')
   const [campaignLoading, setCampaignLoading] = useState(true)
   const [campaignLoadingMore, setCampaignLoadingMore] = useState(false)
   const [campaignError, setCampaignError] = useState('')
@@ -978,9 +1048,11 @@ export function FirmwareView({
   const [campaignDrawer, setCampaignDrawer] = useState<FirmwareCampaign | null>(
     null,
   )
-  const [showArchived, setShowArchived] = useState(false)
-  // The campaign (or 'history') a one-click action is running for.
-  const [acting, setActing] = useState<string | null>(null)
+  const [showArchived, setShowArchived] = useRemembered('firmware.showArchived', false)
+  // The one-click action running for a campaign, or for 'all' (the buttons above the list).
+  const [acting, setActing] = useState<Record<string, Acting | undefined>>({})
+  const mark = (key: string, action?: Acting) => setActing((current) => ({ ...current, [key]: action }))
+  const anyActing = Object.values(acting).some(Boolean)
   const [historyResult, setHistoryResult] = useState<FirmwareHistoryCleared | null>(null)
   const [revokeRelease, setRevokeRelease] = useState<FirmwareRelease | null>(
     null,
@@ -1049,7 +1121,7 @@ export function FirmwareView({
       if (!controller) return
       if (append) setReleaseLoadingMore(true)
       else if (!quiet || releaseGate.loadedKey !== key) setReleaseLoading(true)
-      setReleaseError('')
+      if (!quiet) setReleaseError('')
       // A refresh re-reads the loaded window in place, so rows added with
       // "Load more" stay.
       const loaded = releaseWindowRef.current
@@ -1081,6 +1153,7 @@ export function FirmwareView({
         // reads the window it produced.
         releaseWindowRef.current = { rows: nextRows, cursor: nextCursor }
         setReleaseRows(nextRows)
+        setReleaseError('')
         setReleaseTotals(response.totals || emptyReleaseTotals)
         setReleaseFilteredTotal(response.filtered_total)
         setReleaseCursor(nextCursor)
@@ -1118,7 +1191,8 @@ export function FirmwareView({
       if (!controller) return
       if (append) setCampaignLoadingMore(true)
       else if (!quiet || campaignGate.loadedKey !== key) setCampaignLoading(true)
-      setCampaignError('')
+      // A quiet refresh keeps the message until ADD answers: it must not blink every 15 seconds.
+      if (!quiet) setCampaignError('')
       const loaded = campaignWindowRef.current
       const inPlace = refresh && campaignGate.loadedKey === key && loaded.rows.length > 0
       const limit = inPlace ? windowLimit(loaded.rows.length, FIRMWARE_PAGE, FIRMWARE_LIMIT_CAP) : FIRMWARE_PAGE
@@ -1148,6 +1222,7 @@ export function FirmwareView({
         // reads the window it produced.
         campaignWindowRef.current = { rows: nextRows, cursor: nextCursor }
         setCampaignRows(nextRows)
+        setCampaignError('')
         setCampaignTotals(response.totals || emptyCampaignTotals)
         setCampaignFilteredTotal(response.filtered_total)
         setCampaignsLoaded(true)
@@ -1188,14 +1263,14 @@ export function FirmwareView({
   }, [loadCampaigns])
   // Revisions refresh in place. The debounced loads above are the mount's
   // first load, so a refresh never races them (or a quick 'Load more').
-  const listRevisionRef = useRef(revision)
+  // Each list keeps the last revision it has shown: a tab opened later catches up.
+  const shownRevision = useRef({ releases: revision, campaigns: revision })
   useEffect(() => {
-    if (listRevisionRef.current === revision) return
-    listRevisionRef.current = revision
-    if (section === 'releases') void loadReleases({ quiet: true, refresh: true })
-    if (section === 'campaigns' || section === 'overview')
-      void loadCampaigns({ quiet: true, refresh: true })
-  }, [revision]) // eslint-disable-line react-hooks/exhaustive-deps
+    const list = section === 'releases' ? 'releases' : 'campaigns'
+    if (shownRevision.current[list] === revision) return
+    shownRevision.current[list] = revision
+    void (list === 'releases' ? loadReleases : loadCampaigns)({ quiet: true, refresh: true })
+  }, [revision, section]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(
     () => () => {
       releaseGate.abort()
@@ -1240,8 +1315,8 @@ export function FirmwareView({
     // Only now: a window opened for the next release is not locked while the lists load.
     await Promise.all([
       loadCatalog(),
-      loadReleases({ quiet: true, refresh: true }),
-      loadCampaigns({ quiet: true, refresh: true }),
+      loadReleasesRef.current({ quiet: true, refresh: true }),
+      loadCampaignsRef.current({ quiet: true, refresh: true }),
     ])
   }
   // The one way to close the window: never while ADD is answering, and the
@@ -1253,14 +1328,23 @@ export function FirmwareView({
     setRevokePassword('')
     setRevokeError('')
   }
+  // The card follows the server's answer at once; the list is re-read after it.
+  const patchCampaign = (id: string, changes: Partial<FirmwareCampaign>) => {
+    const patch = (rows: FirmwareCampaign[]) => rows.map((row) => (row.campaign_id === id ? { ...row, ...changes } : row))
+    setCampaignRows(patch)
+    // The refresh that follows keeps the rows beyond its window from here.
+    campaignWindowRef.current = { ...campaignWindowRef.current, rows: patch(campaignWindowRef.current.rows) }
+  }
+  // The filter can change while ADD answers: after an action the list that is chosen now is read.
   // One click each: the server checks the campaign's state (409 otherwise).
   const controlCampaign = async (campaign: FirmwareCampaign, action: CampaignAction) => {
-    setActing(campaign.campaign_id)
+    mark(campaign.campaign_id, action)
     try {
-      await api(`/api/v1/firmware/campaigns/${campaign.campaign_id}/${action}`, {
+      const { status } = await api<{ status: string }>(`/api/v1/firmware/campaigns/${campaign.campaign_id}/${action}`, {
         method: 'POST',
         body: JSON.stringify({}),
       })
+      patchCampaign(campaign.campaign_id, { status, pause_reason: action === 'pause' ? 'Paused with one click' : null })
       // Cancel stops only devices that still wait or download; the others go on.
       const installing = action === 'cancel'
         ? sumStates(campaign.counts, ['VERIFYING', 'READY_TO_BOOT', 'BOOTED_PENDING', 'RECONCILING'])
@@ -1268,31 +1352,34 @@ export function FirmwareView({
       toast.notice(
         `${campaign.zone_name || campaign.zone_id}: campaign ${action === 'pause' ? 'paused' : action === 'resume' ? 'resumed' : 'cancelled'}.${installing ? ` ${plural(installing, 'device')} already installing will go on.` : ''}`,
       )
-      await loadCampaigns({ quiet: true, refresh: true })
+      void loadCampaignsRef.current({ quiet: true, refresh: true })
+      // "Pause" is now "Resume".
+      await doubleClickOver()
       return true
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : 'Campaign control failed.')
       return false
     } finally {
-      setActing(null)
+      mark(campaign.campaign_id)
     }
   }
   const archiveCampaign = async (campaign: FirmwareCampaign) => {
-    setActing(campaign.campaign_id)
+    mark(campaign.campaign_id, 'archive')
     try {
-      await api(`/api/v1/firmware/campaigns/${campaign.campaign_id}/archive`, { method: 'POST' })
+      const { archived_at } = await api<{ archived_at: string }>(`/api/v1/firmware/campaigns/${campaign.campaign_id}/archive`, { method: 'POST' })
+      patchCampaign(campaign.campaign_id, { archived_at })
       toast.notice(`${campaign.zone_name || campaign.zone_id}: campaign archived.`)
-      await loadCampaigns({ quiet: true, refresh: true })
+      void loadCampaignsRef.current({ quiet: true, refresh: true })
       return true
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : 'The campaign could not be archived.')
       return false
     } finally {
-      setActing(null)
+      mark(campaign.campaign_id)
     }
   }
   const archiveAllClosed = async () => {
-    setActing('history')
+    mark('all', 'archive')
     try {
       const result = await api<{ archived: number }>('/api/v1/firmware/campaigns/archive-cancelled', {
         method: 'POST',
@@ -1302,15 +1389,15 @@ export function FirmwareView({
           ? `${result.archived} cancelled or completed campaign${result.archived === 1 ? '' : 's'} archived.`
           : 'No cancelled or completed campaign to archive.',
       )
-      await loadCampaigns({ quiet: true, refresh: true })
+      await loadCampaignsRef.current({ quiet: true, refresh: true })
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : 'Campaigns could not be archived.')
     } finally {
-      setActing(null)
+      mark('all')
     }
   }
   const clearHistory = async () => {
-    setActing('history')
+    mark('all', 'history')
     try {
       const result = await api<FirmwareHistoryCleared>('/api/v1/firmware/campaigns/clear-history', {
         method: 'POST',
@@ -1319,11 +1406,11 @@ export function FirmwareView({
       toast.notice(
         `Firmware history cleared: ${result.cancelled} cancelled, ${result.deleted} removed, ${result.archived} archived.`,
       )
-      await Promise.all([loadCatalog(), loadCampaigns({ quiet: true, refresh: true })])
+      await Promise.all([loadCatalog(), loadCampaignsRef.current({ quiet: true, refresh: true })])
     } catch (reason) {
       toast.error(reason instanceof Error ? reason.message : 'Firmware history could not be cleared.')
     } finally {
-      setActing(null)
+      mark('all')
     }
   }
   // One refresh at a time: a second press would cancel the lists on their way and start again.
@@ -1386,6 +1473,12 @@ export function FirmwareView({
       ? enabled
       : release.state === 'HIL_ONLY' && hilEnabled,
   )
+  // After a failed filter the old cards stay: their number is not the new result,
+  // and older cards of the new filter must not be added below them.
+  const releasesOfOtherFilter =
+    releaseGate.loadedKey !== JSON.stringify([releaseQuery.trim(), releaseState, showOlderReleases])
+  const campaignsOfOtherFilter =
+    campaignGate.loadedKey !== JSON.stringify([campaignQuery.trim(), campaignStatus, campaignZone, campaignRelease, showArchived])
   const releaseFilterCount =
     Number(Boolean(releaseQuery.trim())) + Number(Boolean(releaseState))
   const hiddenReleases = releaseTotals.hidden ?? 0
@@ -1430,6 +1523,18 @@ export function FirmwareView({
   }, [campaignTotals, loadOpen])
   const activeCampaigns = openMissing && openRows.length ? openRows : listedOpen
   const shownCampaigns = activeCampaigns.slice(0, 4)
+  const followed = section === 'overview' ? activeCampaigns : section === 'campaigns' ? campaignRows : []
+  const followCampaigns = followed.some((campaign) => campaign.status === 'ACTIVE')
+  useEffect(() => {
+    if (!followCampaigns) return
+    let reading = false
+    const timer = window.setInterval(() => {
+      if (reading || document.visibilityState === 'hidden') return
+      reading = true
+      void loadCampaignsRef.current({ quiet: true, refresh: true }).finally(() => { reading = false })
+    }, CAMPAIGN_LIST_POLL_MS)
+    return () => window.clearInterval(timer)
+  }, [followCampaigns])
   const pending = (failed: string) => (failed ? 'Could not be loaded' : 'Loading…')
   const pendingState = catalogError ? 'UNKNOWN' : 'CHECKING'
   const attentionKnown = campaignsLoaded && devicesLoaded
@@ -1512,7 +1617,16 @@ export function FirmwareView({
                 </strong>
                 <p>{campaignError || catalogError}</p>
               </div>
-              <button className="button secondary" aria-disabled={refreshing || undefined} onClick={() => void refreshAll()}>
+              <button
+                className="button secondary"
+                aria-disabled={refreshing || undefined}
+                onClick={() => {
+                  if (refreshing) return
+                  setCatalogError('')
+                  setCampaignError('')
+                  void refreshAll()
+                }}
+              >
                 Retry
               </button>
             </div>
@@ -1604,7 +1718,7 @@ export function FirmwareView({
               </h3>
               <p>
                 {hilReleases.length
-                  ? `${perBrand(hilReleases, hilScopeLabel, '. ', ': ')}. Restricted to HIL devices.`
+                  ? `${perBrand(hilReleases, (row) => hilTargetText(row, devices), '. ', ': ')}. Restricted to HIL devices.`
                   : catalogLoaded
                     ? 'HIL publishing remains a protected external workflow.'
                     : '\u00a0'}
@@ -1614,7 +1728,7 @@ export function FirmwareView({
             <article className="firmware-channel-card">
               <p className="eyebrow">FLEET READINESS</p>
               <h3>
-                {devicesLoaded ? otaReady.toLocaleString() : '—'} devices can receive signed OTA
+                {devicesLoaded ? plural(otaReady, 'device') : '— devices'} can receive signed OTA
               </h3>
               <div className="firmware-readiness-bar">
                 <i
@@ -1631,12 +1745,14 @@ export function FirmwareView({
                 updating ·{' '}
                 {devicesLoaded ? otaBlocked : '—'}{' '}
                 blocked ·{' '}
-                {devicesLoaded
-                  ? fleetDevices.filter(
-                      (device) => device.ota_state === 'LEGACY_MANUAL_UPDATE',
-                    ).length
-                  : '—'}{' '}
-                manual-only
+                <span>
+                  {devicesLoaded
+                    ? fleetDevices.filter(
+                        (device) => device.ota_state === 'LEGACY_MANUAL_UPDATE',
+                      ).length
+                    : '—'}{' '}
+                  manual-only
+                </span>
               </p>
             </article>
             <section className="panel firmware-active-rollouts">
@@ -1675,7 +1791,9 @@ export function FirmwareView({
                     <small>
                       {campaign.status === 'ACTIVE' && campaign.waiting
                         ? waitingLabel(campaign.waiting.code).toLowerCase()
-                        : 'deployments in progress'}
+                        : sumStates(campaign.counts, activeDeploymentStates) === 1
+                          ? 'deployment in progress'
+                          : 'deployments in progress'}
                     </small>
                   </span>
                   <StatusBadge state={campaign.status} />
@@ -1726,7 +1844,7 @@ export function FirmwareView({
                 Show older releases
               </label>
               <span className="badge">
-                {matchingText(releaseFilteredTotal, releaseRows.length, releaseLoading, releaseError)}
+                {matchingText(releaseFilteredTotal, releasesOfOtherFilter ? 0 : releaseRows.length, releaseLoading, releaseError)}
               </span>
             </div>
           </div>
@@ -1735,7 +1853,9 @@ export function FirmwareView({
               <span className="sr-only">Search signed releases</span>
               <Icon name="search" />
               <input
+                type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                 value={releaseQuery}
+                maxLength={120}
                 onChange={(event) => setReleaseQuery(event.target.value)}
                 placeholder="Search version, release ID, Git SHA, signing key, or hash"
               />
@@ -1778,7 +1898,11 @@ export function FirmwareView({
               </div>
               <button
                 className="button secondary"
-                onClick={() => void Promise.all([loadCatalog(), loadReleases()])}
+                onClick={() => {
+                  setCatalogError('')
+                  // Cards added with "Load more" stay.
+                  void Promise.all([loadCatalog(), loadReleases({ refresh: true })])
+                }}
               >
                 Retry
               </button>
@@ -1813,7 +1937,7 @@ export function FirmwareView({
                     {typeof release.devices_running === 'number' && (
                       <span
                         className="badge"
-                        title="Active devices that report this firmware version"
+                        title="Devices that report this firmware version, spare boards included"
                       >
                         {plural(release.devices_running, 'device')}
                       </span>
@@ -1828,7 +1952,7 @@ export function FirmwareView({
                   </span>
                   <span>
                     <small>Signing key</small>
-                    <strong>{release.signing_key_id}</strong>
+                    <strong title={release.signing_key_id}>{release.signing_key_id}</strong>
                   </span>
                   <span>
                     <small>Image size</small>
@@ -1845,7 +1969,7 @@ export function FirmwareView({
                     <span>
                       <strong>Quarantined target</strong>
                       <small>
-                        {hilScopeLabel(release)}
+                        {hilTargetText(release, devices)}
                       </small>
                     </span>
                   </div>
@@ -1917,6 +2041,7 @@ export function FirmwareView({
                   <footer>
                     <button
                       className="button destructive-outline"
+                      aria-label={`Revoke release ${firmwareName(release)}`}
                       onClick={() => {
                         setRevokeRelease(release)
                         setRevokeError('')
@@ -1952,7 +2077,7 @@ export function FirmwareView({
             <div className="load-more">
               <button
                 className="button secondary"
-                disabled={releaseLoadingMore || releaseLoading}
+                disabled={releaseLoadingMore || releaseLoading || releasesOfOtherFilter}
                 onClick={() =>
                   void loadReleases({
                     cursor: releaseCursor,
@@ -1965,10 +2090,10 @@ export function FirmwareView({
                   ? 'Loading more releases…'
                   : 'Load more releases'}
               </button>
-              <small>
+              {!(releaseError && releasesOfOtherFilter) && <small>
                 {releaseRows.length.toLocaleString()} of{' '}
                 {releaseFilteredTotal.toLocaleString()} matching releases loaded
-              </small>
+              </small>}
             </div>
           )}
         </section>
@@ -1999,22 +2124,22 @@ export function FirmwareView({
               </label>
               <button
                 className="button secondary"
-                disabled={acting !== null}
+                disabled={anyActing}
                 title="Hides every cancelled and completed campaign. Tick Show archived to see them again."
-                onClick={() => void archiveAllClosed()}
+                onClick={(event) => { event.currentTarget.style.minWidth = `${event.currentTarget.offsetWidth}px`; void archiveAllClosed() }}
               >
-                <Icon name="download" /> Archive all cancelled
+                <Icon name="archive" /> {acting.all === 'archive' ? 'Archiving…' : 'Archive all cancelled'}
               </button>
               <button
                 className="button destructive-outline"
-                disabled={acting !== null}
+                disabled={anyActing}
                 title="Cancels every campaign that is not mid-install, then removes never-offered attempts and archives the rest. Evidence the OTA checks read is kept."
-                onClick={() => void clearHistory()}
+                onClick={(event) => { event.currentTarget.style.minWidth = `${event.currentTarget.offsetWidth}px`; void clearHistory() }}
               >
-                <Icon name="trash" /> {acting === 'history' ? 'Clearing…' : 'Clear firmware history'}
+                <Icon name="trash" /> {acting.all === 'history' ? 'Clearing…' : 'Clear firmware history'}
               </button>
               <span className="badge">
-                {matchingText(campaignFilteredTotal, campaignRows.length, campaignLoading, campaignError)}
+                {matchingText(campaignFilteredTotal, campaignsOfOtherFilter ? 0 : campaignRows.length, campaignLoading, campaignError)}
               </span>
             </div>
           </div>
@@ -2032,7 +2157,10 @@ export function FirmwareView({
                   <p>
                     Still installing, kept running:{' '}
                     {historyResult.kept_running
-                      .map((row) => `${row.zone_id} · ${row.connector || row.connector_id || 'device'} (${humanize(row.state).toLowerCase()})`)
+                      .map((row) => {
+                        const name = row.connector || row.connector_id || 'device'
+                        return `${[zoneBeside(name, row.zone_id), name].filter(Boolean).join(' · ')} (${humanize(row.state).toLowerCase()})`
+                      })
                       .join('; ')}
                   </p>
                 )}
@@ -2047,7 +2175,9 @@ export function FirmwareView({
               <span className="sr-only">Search firmware campaigns</span>
               <Icon name="search" />
               <input
+                type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                 value={campaignQuery}
+                maxLength={120}
                 onChange={(event) => setCampaignQuery(event.target.value)}
                 placeholder="Search campaign, zone, release, or operator"
               />
@@ -2119,7 +2249,7 @@ export function FirmwareView({
               </div>
               <button
                 className="button secondary"
-                onClick={() => void loadCampaigns()}
+                onClick={() => void loadCampaigns({ refresh: true })}
               >
                 Retry
               </button>
@@ -2149,6 +2279,13 @@ export function FirmwareView({
                     Math.round((succeeded / campaign.eligible) * 100),
                   )
                 : 0
+              const waiting = campaign.status === 'ACTIVE' && campaign.waiting
+              // One device per zone updates at a time: its step, else the waiting one's.
+              // The yellow box below already says why a device waits.
+              const step = waiting
+                ? undefined
+                : activeDeploymentStates.filter((state) => sumStates(campaign.counts, [state])).at(-1)
+              const busy = acting[campaign.campaign_id] || acting.all
               return (
                 <article
                   key={campaign.campaign_id}
@@ -2169,7 +2306,7 @@ export function FirmwareView({
                   </header>
                   <div className="firmware-campaign-progress">
                     <div>
-                      <strong>{progress}% complete</strong>
+                      <strong>{progress}% complete{step ? ` · ${humanize(step)}` : ''}</strong>
                       <span>
                         {succeeded} succeeded · {inProgress} active ·{' '}
                         {attention} attention
@@ -2203,23 +2340,23 @@ export function FirmwareView({
                       <dd>{relativeTime(campaign.updated_at)}</dd>
                     </div>
                   </dl>
-                  {campaign.status === 'ACTIVE' && campaign.waiting && (
+                  {waiting && (
                     <div className="firmware-campaign-waiting">
                       <Icon name="clock" />
                       <span>
-                        <strong>{waitingLabel(campaign.waiting.code)}</strong>
-                        {[campaign.waiting.display_name || campaign.waiting.connector_id, campaign.waiting.message]
+                        <strong>{waitingLabel(waiting.code)}</strong>
+                        {[waiting.display_name || waiting.connector_id, waiting.message]
                           .filter(Boolean)
                           .join(' · ')}
                       </span>
                     </div>
                   )}
                   {campaign.pause_reason && liveCampaignStates.includes(campaign.status) && (
-                    <div className="firmware-campaign-alert">
-                      <Icon name="alert" />
+                    <div className={pausedByHand(campaign) ? 'firmware-campaign-waiting' : 'firmware-campaign-alert'}>
+                      <Icon name={pausedByHand(campaign) ? 'pause' : 'alert'} />
                       <span>
                         <strong>Rollout paused</strong>
-                        {campaign.pause_reason}
+                        {pauseText(campaign, devices)}
                         {campaign.status === 'PAUSED' && nothingLeft(campaign) && <span>{NOTHING_LEFT}</span>}
                       </span>
                     </div>
@@ -2227,6 +2364,7 @@ export function FirmwareView({
                   <footer>
                     <button
                       className="button secondary"
+                      aria-label={`Inspect deployments for ${campaign.zone_name || campaign.zone_id}`}
                       onClick={() => setCampaignDrawer(campaign)}
                     >
                       <Icon name="search" /> Inspect deployments
@@ -2234,16 +2372,17 @@ export function FirmwareView({
                     {campaign.status === 'ACTIVE' && (
                       <button
                         className="button secondary"
-                        disabled={acting !== null}
+                        disabled={Boolean(busy)}
+                        aria-label={`${busy === 'pause' ? 'Pausing' : 'Pause'} campaign for ${campaign.zone_name || campaign.zone_id}`}
                         onClick={() => void controlCampaign(campaign, 'pause')}
                       >
-                        <Icon name="pause" /> Pause
+                        <Icon name="pause" /> {busy === 'pause' ? 'Pausing…' : 'Pause'}
                       </button>
                     )}
                     {campaign.status === 'PAUSED' && (
                       <button
                         className="button primary"
-                        disabled={acting !== null || campaign.release_state === 'REVOKED' || nothingLeft(campaign)}
+                        disabled={Boolean(busy) || campaign.release_state === 'REVOKED' || nothingLeft(campaign)}
                         title={
                           campaign.release_state === 'REVOKED'
                             ? 'A revoked release cannot resume.'
@@ -2251,29 +2390,30 @@ export function FirmwareView({
                               ? NOTHING_LEFT
                               : undefined
                         }
+                        aria-label={`${busy === 'resume' ? 'Resuming' : 'Resume'} campaign for ${campaign.zone_name || campaign.zone_id}`}
                         onClick={() => void controlCampaign(campaign, 'resume')}
                       >
-                        <Icon name="refresh" /> Resume
+                        <Icon name="refresh" /> {busy === 'resume' ? 'Resuming…' : 'Resume'}
                       </button>
                     )}
                     {liveCampaignStates.includes(campaign.status) && (
                       <button
                         className="button destructive-outline"
-                        disabled={acting !== null}
-                        aria-label={`Cancel campaign for ${campaign.zone_name || campaign.zone_id}`}
+                        disabled={Boolean(busy)}
+                        aria-label={`${busy === 'cancel' ? 'Cancelling' : 'Cancel'} campaign for ${campaign.zone_name || campaign.zone_id}`}
                         onClick={() => void controlCampaign(campaign, 'cancel')}
                       >
-                        <Icon name="x" /> Cancel
+                        <Icon name="x" /> {busy === 'cancel' ? 'Cancelling…' : 'Cancel'}
                       </button>
                     )}
                     {closedCampaignStates.includes(campaign.status) && !campaign.archived_at && (
                       <button
                         className="button secondary"
-                        disabled={acting !== null}
-                        aria-label={`Archive campaign for ${campaign.zone_name || campaign.zone_id}`}
+                        disabled={Boolean(busy)}
+                        aria-label={`${busy === 'archive' ? 'Archiving' : 'Archive'} campaign for ${campaign.zone_name || campaign.zone_id}`}
                         onClick={() => void archiveCampaign(campaign)}
                       >
-                        <Icon name="download" /> Archive
+                        <Icon name="archive" /> {busy === 'archive' ? 'Archiving…' : 'Archive'}
                       </button>
                     )}
                   </footer>
@@ -2302,7 +2442,7 @@ export function FirmwareView({
             <div className="load-more">
               <button
                 className="button secondary"
-                disabled={campaignLoadingMore || campaignLoading}
+                disabled={campaignLoadingMore || campaignLoading || campaignsOfOtherFilter}
                 onClick={() =>
                   void loadCampaigns({
                     cursor: campaignCursor,
@@ -2315,11 +2455,11 @@ export function FirmwareView({
                   ? 'Loading older campaigns…'
                   : 'Load older campaigns'}
               </button>
-              <small>
+              {!(campaignError && campaignsOfOtherFilter) && <small>
                 {campaignRows.length.toLocaleString()} of{' '}
                 {campaignFilteredTotal.toLocaleString()} matching campaigns
                 loaded
-              </small>
+              </small>}
             </div>
           )}
         </section>
@@ -2334,7 +2474,7 @@ export function FirmwareView({
           showOlder={showOlderReleases}
           onClose={() => setUpdateOpen(false)}
           onDone={async () => {
-            await Promise.all([loadCatalog(), loadCampaigns({ quiet: true, refresh: true })])
+            await Promise.all([loadCatalog(), loadCampaignsRef.current({ quiet: true, refresh: true })])
           }}
           toast={toast}
         />
@@ -2346,7 +2486,7 @@ export function FirmwareView({
           onClose={() => setCampaignDrawer(null)}
           onControl={controlCampaign}
           onArchive={archiveCampaign}
-          acting={acting !== null}
+          acting={acting[campaignDrawer.campaign_id] || acting.all}
           toast={toast}
         />
       )}
@@ -2357,7 +2497,13 @@ export function FirmwareView({
           description="Revocation blocks new offers and pauses active campaigns for these exact signed bytes."
           onClose={closeRevoke}
         >
-          <div className="dialog-body">
+          <form
+            className="dialog-body"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void revoke()
+            }}
+          >
             <div className="destructive-copy pattern-blocked">
               <Icon name="alert" />
               <div>
@@ -2393,6 +2539,7 @@ export function FirmwareView({
               </div>
             )}
             <div className="dialog-actions">
+              {!revokeBusy && <StillNeeded list={[reasonGap(revokeReason), !revokePassword && 'Type the administrator password.']} />}
               <button
                 className="button secondary"
                 type="button"
@@ -2403,17 +2550,17 @@ export function FirmwareView({
               </button>
               <button
                 className="button destructive"
+                type="submit"
                 disabled={
                   revokeBusy ||
                   revokeReason.trim().length < 10 ||
                   !revokePassword
                 }
-                onClick={() => void revoke()}
               >
                 {revokeBusy ? 'Revoking…' : 'Revoke signed release'}
               </button>
             </div>
-          </div>
+          </form>
         </Dialog>
       )}
     </div>

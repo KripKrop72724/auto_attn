@@ -52,11 +52,7 @@ WORDS: dict[str, tuple[str, str, str, str]] = {'ADD_MESSAGE_PROCESSING_FAILED': 
                                       'Link box is not keeping a backup copy of new check-ins',
                                       'Link box is not keeping a backup copy of new check-ins. Live check-ins '
                                       'still arrive.',
-                                      'Ask someone at the place to unplug the small link box next to the machine, '
-                                      'wait 10 seconds and plug it back in, at a quiet time (not at arrival or '
-                                      'leaving time). The Restart button on this page restarts the attendance '
-                                      'machine, not the link box. Do not do this if the card says "Do not switch '
-                                      'the link box off". If it continues, call IT.'),
+                                      'Call IT. Do not unplug the link box.'),
  'ADMIN_REVOKE_OVERDUE': ('people',
                           'Temporary admin access not removed',
                           "Someone was given admin rights on the machine, and they couldn't be removed "
@@ -111,11 +107,7 @@ WORDS: dict[str, tuple[str, str, str, str]] = {'ADD_MESSAGE_PROCESSING_FAILED': 
                                'Link box is stuck sending attendance',
                                'The part of the link box that sends check-ins has stopped. Check-ins are kept on '
                                'the box until it recovers.',
-                               'Wait 10 minutes. If it stays: Ask someone at the place to unplug the small link '
-                               'box next to the machine, wait 10 seconds and plug it back in, at a quiet time (not '
-                               'at arrival or leaving time). The Restart button on this page restarts the '
-                               'attendance machine, not the link box. Do not do this if the card says "Do not '
-                               'switch the link box off". If it still stays, call IT.'),
+                               'Call IT. Do not unplug the link box.'),
  'ESP_DURABILITY_FAULT': ('storage',
                           'Link box cannot save attendance safely',
                           'Its memory has a problem, so check-ins could be lost if the power or internet goes off.',
@@ -124,17 +116,11 @@ WORDS: dict[str, tuple[str, str, str, str]] = {'ADD_MESSAGE_PROCESSING_FAILED': 
  'ESP_FATAL': ('link_box',
                'Link box has a serious fault',
                'It reported a serious start-up fault and may not be sending any check-ins.',
-               'Ask someone at the place to unplug the small link box next to the machine, wait 10 seconds and '
-               'plug it back in, at a quiet time (not at arrival or leaving time). The Restart button on this page '
-               'restarts the attendance machine, not the link box. Do not do this if the card says "Do not switch '
-               'the link box off". If it stays, call IT; it may need replacing.'),
+               'Call IT. Do not unplug the link box.'),
  'ESP_LOCAL_FAILURE': ('link_box',
                        'Link box reported a problem',
                        'Its status light shows a memory fault. Check-ins may be delayed.',
-                       'Ask someone at the place to unplug the small link box next to the machine, wait 10 seconds '
-                       'and plug it back in, at a quiet time (not at arrival or leaving time). The Restart button '
-                       'on this page restarts the attendance machine, not the link box. Do not do this if the card '
-                       'says "Do not switch the link box off". If it comes back, call IT.'),
+                       'Call IT. Do not unplug the link box.'),
  'ESP_OFFLINE': ('link_box',
                  'No internet',
                  'The link box at this place has stopped reporting. It may be switched off, or the internet here '
@@ -159,10 +145,7 @@ WORDS: dict[str, tuple[str, str, str, str]] = {'ADD_MESSAGE_PROCESSING_FAILED': 
  'HEARTBEAT_STALE': ('link_box',
                      'Link box stopped reporting',
                      'It is connected but has stopped reporting.',
-                     'Wait a few minutes. If it continues: Ask someone at the place to unplug the small link box '
-                     'next to the machine, wait 10 seconds and plug it back in, at a quiet time (not at arrival or '
-                     'leaving time). The Restart button on this page restarts the attendance machine, not the link '
-                     'box. Do not do this if the card says "Do not switch the link box off".'),
+                     'Call IT. Do not unplug the link box.'),
  'HIK_CAPTURE_UNHEALTHY': ('machine',
                            'Machine not giving attendance properly',
                            "The machine isn't giving its attendance properly.",

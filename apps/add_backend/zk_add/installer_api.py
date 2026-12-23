@@ -1158,6 +1158,13 @@ def device_record(db: Session, connector: Connector) -> dict[str, Any]:
         when = _pakistan_time(since, now) if since else None
         if status == public_status.ONLINE:
             status_text = f"Online since {when}" if when else "Online"
+            if connector.firmware_family == "hikvision":
+                policy = db.get(HikvisionPolicy, connector.id)
+                if policy is None or not policy.enabled:
+                    # /status shows this machine as Offline for this reason. ``online``
+                    # stays true: the app takes false for a board without power or internet.
+                    heading, explanation = public_status.REASONS["attendance_off"]
+                    status_text = f"{heading}. {explanation}"
         else:
             status_text = f"Offline since {when}" if when else "Offline"
             heading, explanation = public_status.REASONS.get(

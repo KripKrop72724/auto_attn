@@ -184,6 +184,31 @@ describe('Acknowledge on the Alerts page', () => {
     expect(screen.queryByText('Alert 1')).toBeNull()
   })
 
+  it('does not bring the card back when Refresh was pressed before the answer', async () => {
+    const saving = gate()
+    saveGate = saving.wait
+    render(view(toast()))
+    await screen.findByText('Alert 1')
+    fireEvent.click(save(1))
+    const refreshing = gate()
+    listGate = refreshing.wait
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await settle()
+    saving.open()
+    await waitFor(() => expect(screen.queryByText('Alert 1')).toBeNull())
+    // The answer of Refresh still holds the old card; the reading after it takes longer.
+    const again = gate()
+    listGate = again.wait
+    const before = lists_().length
+    refreshing.open()
+    await waitFor(() => expect(lists_()).toHaveLength(before + 1))
+    await settle()
+    expect(order()).toEqual(['Alert 2', 'Alert 3'])
+    again.open()
+    await settle()
+    expect(order()).toEqual(['Alert 2', 'Alert 3'])
+  })
+
   it('loads the tab that is open now when the answer comes after a tab change', async () => {
     const saving = gate()
     saveGate = saving.wait

@@ -56,7 +56,7 @@ afterEach(() => {
 describe('Resume on a stopped update', () => {
   it('is grey, with the reason in the red box, when no device is left to update', async () => {
     show(campaign())
-    const resume = await screen.findByRole('button', { name: 'Resume' }) as HTMLButtonElement
+    const resume = await screen.findByRole('button', { name: 'Resume campaign for Mirpur 01' }) as HTMLButtonElement
     expect(resume.disabled).toBe(true)
     expect(resume.title).toBe(NOTHING_LEFT)
     const box = screen.getByText('Rollout paused').parentElement as HTMLElement
@@ -72,7 +72,7 @@ describe('Resume on a stopped update', () => {
     ['a test release still needs its checks', { counts: { FAILED: 1, SUCCEEDED: 1 }, release_state: 'HIL_ONLY' }],
   ])('stays usable while %s', async (_name, changes) => {
     show(campaign(changes as Partial<FirmwareCampaign>))
-    expect((await screen.findByRole('button', { name: 'Resume' }) as HTMLButtonElement).disabled).toBe(false)
+    expect((await screen.findByRole('button', { name: 'Resume campaign for Mirpur 01' }) as HTMLButtonElement).disabled).toBe(false)
     expect(screen.queryByText(NOTHING_LEFT)).toBeNull()
   })
 })

@@ -1,9 +1,11 @@
 import { useMemo, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError } from '../api'
-import { Dialog, StatusBadge, dateTime, idempotency, type useToast } from '../App'
+import { Dialog, StatusBadge, StillNeeded, dateTime, idempotency, reasonGap, type useToast } from '../App'
 import { Icon } from '../Icon'
+import { deviceNameMatches } from '../lib/deviceSearch'
 import { humanizeStatus, normalizedStatus } from '../status'
 import type { CleanupApply, CleanupConnectorEffect, CleanupPreview, CleanupPreviewRow, Device } from '../types'
+import { zoneBeside } from '../lib/zoneText'
 import { OperatorFailureMessage, explainOperatorError, type OperatorFailure } from './AlertResolveDialog'
 import './DeviceHealth.css'
 
@@ -20,7 +22,7 @@ const MAX_SCOPE = 50
 const MAX_ALERTS = 200
 const MAX_ERROR_FIXES = 50
 
-export const cleanupConfirmation = (alerts: number, devices: number) => `RESOLVE ${alerts} ALERTS ON ${devices} DEVICES`
+export const cleanupConfirmation = (alerts: number, devices: number) => `RESOLVE ${alerts} ALERT${alerts === 1 ? '' : 'S'} ON ${devices} DEVICE${devices === 1 ? '' : 'S'}`
 
 const classLabels: Record<string, string> = {
   STRANDED_DIAGNOSTICS: 'Stranded diagnostics',
@@ -67,6 +69,11 @@ function firmwareBoot(firmware?: string | null, boot?: string | null) {
 // Keys and machine tokens read as words; free text stays as written.
 const label = (key: string) => humanizeStatus(key.toUpperCase())
 const token = (value: string) => /^[A-Z0-9_]+$/.test(value) ? humanizeStatus(value).toLowerCase() : value
+const leftOutReasons: Record<string, string> = {
+  DEVICE_OFFLINE: 'the device is offline, so ADD cannot check it now',
+  HIL_OBSERVING: 'a firmware test is running on this device, so ADD leaves it alone',
+}
+const leftOutReason = (reason: string) => leftOutReasons[reason] || token(reason)
 
 function evidenceText(value: CleanupPreviewRow['evidence']) {
   if (!value) return ''
@@ -102,7 +109,7 @@ export function HealthCleanupDialog({
   onClose: () => void
   onApplied?: () => Promise<void> | void
 }) {
-  const [scope, setScope] = useState<Scope>('SUGGESTED')
+  const [scope, setScope] = useState<Scope | null>(null)
   const [suggested, setSuggested] = useState<string[]>(PESHAWAR_FIRST_SCOPE)
   const [chosen, setChosen] = useState<string[]>([])
   const [search, setSearch] = useState('')
@@ -123,8 +130,9 @@ export function HealthCleanupDialog({
     effect?.display_name || names.get(connectorId) || connectorId
 
   // Which choice of step 1 the list in step 2 belongs to.
-  const choice = scope === 'CHOSEN' ? `CHOSEN:${[...chosen].sort().join(',')}` : scope
+  const choice = scope === 'CHOSEN' ? `CHOSEN:${[...chosen].sort().join(',')}` : scope ?? ''
   const runPreview = async () => {
+    if (!scope) return
     const connectorIds = scope === 'ALL' ? null : scope === 'SUGGESTED' ? suggested : chosen
     setBusy('preview')
     setFailure(null)
@@ -223,7 +231,7 @@ export function HealthCleanupDialog({
     ...rows.map((row) => row.connector_id),
   ])) : []
   const needle = search.trim().toLowerCase()
-  const pickable = devices.filter((device) => !needle || `${device.display_name} ${device.zone_id} ${device.hardware_id}`.toLowerCase().includes(needle))
+  const pickable = devices.filter((device) => !needle || `${device.display_name} ${device.zone_id} ${device.hardware_id}`.toLowerCase().includes(needle) || deviceNameMatches(device, search))
   const suggestedNames = suggested.map((id) => names.get(id) || id).join(' · ')
 
   return (
@@ -244,7 +252,7 @@ export function HealthCleanupDialog({
             <label><input type="radio" name="health-cleanup-scope" checked={scope === 'ALL'} onChange={() => setScope('ALL')} /><span><strong>All devices</strong><small>Every active device except spares</small></span></label>
           </fieldset>
           {scope === 'CHOSEN' && <>
-            <label className="health-cleanup-search">Find devices<input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Name, zone or MAC" /></label>
+            <label className="health-cleanup-search">Find devices<input type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Name, zone or MAC" /></label>
             <div className="health-cleanup-picker" role="group" aria-label="Devices to preview">
               {pickable.map((device) => <label key={device.connector_id}>
                 <input
@@ -253,13 +261,13 @@ export function HealthCleanupDialog({
                   disabled={!chosen.includes(device.connector_id) && chosen.length >= MAX_SCOPE}
                   onChange={(event) => setChosen((current) => event.target.checked ? [...current, device.connector_id] : current.filter((id) => id !== device.connector_id))}
                 />
-                <span><strong>{device.display_name}</strong><small>{device.zone_id} · {device.hardware_id}</small></span>
+                <span><strong>{device.display_name}</strong><small>{zoneBeside(device.display_name, device.zone_id) && `${device.zone_id} · `}{device.hardware_id}</small></span>
               </label>)}
               {!pickable.length && <p className="device-alerts-empty">{devices.length ? 'No devices match this search.' : 'The device list is not loaded yet.'}</p>}
             </div>
           </>}
           <div className="health-cleanup-step-actions">
-            <button type="button" className="button primary" disabled={Boolean(busy) || (scope === 'CHOSEN' && (!chosen.length || chosen.length > MAX_SCOPE))} onClick={() => void runPreview()}>
+            <button type="button" className="button primary" disabled={Boolean(busy) || !scope || (scope === 'CHOSEN' && (!chosen.length || chosen.length > MAX_SCOPE))} onClick={() => void runPreview()}>
               <Icon name="search" /> {busy === 'preview' ? 'Preparing preview…' : preview ? 'Run the preview again' : 'Preview stranded alerts'}
             </button>
             <p>The preview is read-only. Nothing changes until you apply it.</p>
@@ -329,11 +337,11 @@ export function HealthCleanupDialog({
           </div>
           {preview.blocked.length > 0 && <>
             <h4>Blocked devices (read-only)</h4>
-            <ul className="health-cleanup-readonly">{preview.blocked.map((row) => <li key={row.connector_id}><strong>{deviceName(row.connector_id, effects.get(row.connector_id))}</strong> · {row.reason}</li>)}</ul>
+            <ul className="health-cleanup-readonly">{preview.blocked.map((row) => <li key={row.connector_id}><strong>{deviceName(row.connector_id, effects.get(row.connector_id))}</strong> · {leftOutReason(row.reason)}</li>)}</ul>
           </>}
           {preview.skipped.length > 0 && <>
             <h4>Skipped (read-only)</h4>
-            <ul className="health-cleanup-readonly">{preview.skipped.map((row) => <li key={`${row.connector_id}-${row.alert_id ?? row.code ?? row.reason}`}><strong>{deviceName(row.connector_id, effects.get(row.connector_id))}</strong>{row.code ? ` · ${humanizeStatus(row.code)}` : ''}{row.alert_id != null ? ` #${row.alert_id}` : ''} · {row.reason}</li>)}</ul>
+            <ul className="health-cleanup-readonly">{preview.skipped.map((row) => <li key={`${row.connector_id}-${row.alert_id ?? row.code ?? row.reason}`}><strong>{deviceName(row.connector_id, effects.get(row.connector_id))}</strong>{row.code ? ` · ${humanizeStatus(row.code)}` : ''}{row.alert_id != null ? ` #${row.alert_id}` : ''} · {leftOutReason(row.reason)}</li>)}</ul>
           </>}
         </section>}
 
@@ -342,10 +350,11 @@ export function HealthCleanupDialog({
           <p>Each selected alert is resolved as CLEANUP without moving its last-seen time, and every alert, device and the summary are written to the audit log. A condition that is still real is raised again from fresh evidence.</p>
           {(selectionProblem || groupNote) && <p role="status">{selectionProblem || groupNote}</p>}
           <label>Audited reason<textarea value={reason} maxLength={500} placeholder="At least 10 characters" onChange={(event) => setReason(event.target.value)} /></label>
-          <label>Type <strong>{expected}</strong><input value={typed} autoComplete="off" onChange={(event) => setTyped(event.target.value)} /></label>
+          <label>Type <strong>{expected}</strong><input value={typed} autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false} onChange={(event) => setTyped(event.target.value)} /></label>
           <label>Administrator password<input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
           {failure?.stage === 'apply' && <OperatorFailureMessage failure={failure} />}
           <div className="dialog-actions">
+            {!busy && !selectionProblem && <StillNeeded list={[reasonGap(reason), typed.trim() !== expected && 'Type the words exactly as shown, in capital letters.', !password && 'Type the administrator password.']} />}
             {failure?.stage === 'apply' && failure.code && rerunCodes.has(failure.code) && <button type="button" className="button secondary" disabled={Boolean(busy)} onClick={() => void runPreview()}><Icon name="refresh" /> Run the preview again</button>}
             <button type="button" className="button secondary" disabled={Boolean(busy)} onClick={onClose}>Close</button>
             <button type="submit" className="button destructive" disabled={!canApply}><Icon name="shield" /> {busy === 'apply' ? 'Applying…' : 'Apply cleanup'}</button>
@@ -361,6 +370,7 @@ export function HealthCleanupDialog({
             <p>The next heartbeat from each device re-derives its health from fresh evidence.</p>
           </div>
         </div>}
+        {result && <div className="dialog-actions"><button type="button" className="button secondary" onClick={onClose}>Close</button></div>}
       </div>
     </Dialog>
   )

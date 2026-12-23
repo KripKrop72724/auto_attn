@@ -38,7 +38,7 @@ class EventSourceStub {
   close() {}
 }
 
-const menu = (name: RegExp) => fireEvent.click(within(screen.getByRole('navigation', { name: 'Primary navigation' })).getByRole('button', { name }))
+const menu = (name: RegExp) => fireEvent.click(within(screen.getByRole('navigation', { name: 'Primary navigation' })).getByRole('link', { name }))
 const back = () => window.history.back()
 const usersSearch = () => screen.findByLabelText(/Search user name, user ID, or UID/) as Promise<HTMLInputElement>
 const historySearch = () => screen.findByLabelText('Search release history') as Promise<HTMLInputElement>
@@ -87,7 +87,8 @@ describe('Back brings the search back', () => {
     expect(asked).toContain('q=Dar')
     expect((await usersSearch()).value).toBe('Dar')
     expect((screen.getByLabelText('Identity completeness') as HTMLSelectElement).value).toBe('COMPLETE')
-    expect(window.localStorage.length + window.sessionStorage.length).toBe(0)
+    // Only the name that signed in is kept in the browser.
+    expect([...Object.keys(window.localStorage), ...Object.keys(window.sessionStorage)]).toEqual(['add:last-username'])
   })
 
   it('in Release history, after another tab and after another page; the menu opens it fresh', async () => {

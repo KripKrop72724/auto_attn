@@ -31,7 +31,7 @@ it('shows a dash in every box and says Loading until the real numbers are there'
   await waitFor(() => expect(fetch).toHaveBeenCalled())
   release(json(answer([], 14)))
   expect(await boxes().findByText('14')).toBeTruthy()
-  expect(boxes().getByText('IDLE')).toBeTruthy()
+  expect(boxes().getByText('Ready')).toBeTruthy()
   expect(boxes().getByText('5 waiting downstream')).toBeTruthy()
   expect(boxes().queryByText('—')).toBeNull()
   expect(screen.getByText('No old releases found.')).toBeTruthy()

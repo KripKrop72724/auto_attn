@@ -112,7 +112,7 @@ describe('Overview before and without an answer', () => {
     expect(tile('Production release').textContent).toMatch(/—\s*Could not be loaded/)
   })
 
-  it('shows that Retry is working while the catalog error is still on the page', async () => {
+  it('takes the catalog error away when Retry is pressed and shows that it is working', async () => {
     const wait = held()
     let hold = false
     server({ releases: async (url) => {
@@ -125,9 +125,11 @@ describe('Overview before and without an answer', () => {
     await screen.findByText(quiet)
     hold = true
     fireEvent.click(retry)
-    expect(retry.getAttribute('aria-disabled')).toBe('true')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Refreshing…' }).getAttribute('aria-disabled')).toBe('true')
     wait.open()
-    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(await screen.findByRole('button', { name: 'Refresh' })).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('does not let a late failure of an older catalog load replace a newer good answer', async () => {
@@ -192,8 +194,8 @@ describe('Overview works with every open campaign', () => {
     await waitFor(() => expect(update.disabled).toBe(false))
     fireEvent.click(update)
     const dialog = within(screen.getByRole('dialog'))
-    expect(await dialog.findByText('ZONE-a · Active campaign')).toBeTruthy()
-    expect(dialog.getByText('ZONE-b')).toBeTruthy()
+    expect(await dialog.findByText('ZONE-a · runs an unknown version · offline · Active campaign')).toBeTruthy()
+    expect(dialog.getByText('ZONE-b · runs an unknown version · offline')).toBeTruthy()
   })
 
   it('says how many open campaigns there are when only four are shown', async () => {

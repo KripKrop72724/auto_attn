@@ -227,6 +227,21 @@ describe('Live list: new punches wait while somebody uses it', () => {
     expect(pill()).toBeNull()
   })
 
+  it('puts "Show newest" below the filter labels and the send part, not over their buttons', async () => {
+    const add = ledger(many(3, 3, held))
+    window.history.replaceState(null, '', '/attendance?status=not_matched')
+    const view = await open()
+    fireEvent.pointerMove(list())
+    add.saved.push(held(4))
+    await view.live()
+    const button = document.querySelector('.attendance-new-events')!
+    expect(button.closest('.attendance-sticky')).toBeNull()
+    for (const above of [document.querySelector('.attendance-chips')!, screen.getByRole('region', { name: 'Send selected punches to Oracle' })]) {
+      expect(above.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+    expect(button.compareDocumentPosition(list()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
   it('lets waiting punches in by itself when the list is left alone, also when no further punch comes', async () => {
     vi.useRealTimers()
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -316,22 +331,43 @@ describe('Live list: new punches wait while somebody uses it', () => {
 })
 
 describe('Live list: Refresh, Retry and failures', () => {
-  it('says "Refreshing…" only after a press, not for the reads ADD makes by itself', async () => {
+  it('turns the arrow of Refresh only after a press, not for the reads ADD makes by itself', async () => {
     const add = ledger(many(12, 3))
     const page = await open()
     add.hang = true
     await page.live()
     expect(add.lists).toHaveLength(2)
-    expect(screen.getByRole('button', { name: 'Refresh' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Refresh' }).getAttribute('aria-busy')).toBeNull()
     cleanup()
 
     add.hang = false
     await open()
     add.hang = true
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
-    expect(screen.getByRole('button', { name: 'Refreshing…' })).toBeTruthy()
+    // The word stays, so the button keeps its size and "Pause" beside it does not move.
+    expect(screen.getByRole('button', { name: 'Refresh' }).getAttribute('aria-busy')).toBe('true')
     fireEvent.click(screen.getByRole('button', { name: 'Pause' }))
-    expect(screen.getByRole('button', { name: 'Refresh' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Refresh' }).getAttribute('aria-busy')).toBeNull()
+  })
+
+  it('turns the arrow until the last read is done when Refresh is pressed twice', async () => {
+    ledger(many(3, 3))
+    await open()
+    const answers: Array<() => void> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (new URL(String(input), 'https://add.test').pathname !== '/api/v1/attendance') return json({ count: 3, capped: false })
+      return new Promise<Response>((resolve) => { answers.push(() => resolve(json({ rows: many(3, 3), next_cursor: null }))) })
+    }))
+    const refresh = screen.getByRole('button', { name: 'Refresh' })
+    fireEvent.click(refresh)
+    fireEvent.click(refresh)
+    await waitFor(() => expect(answers).toHaveLength(1))
+    answers[0]()
+    await waitFor(() => expect(answers).toHaveLength(2))
+    await settle()
+    expect(refresh.getAttribute('aria-busy')).toBe('true')
+    answers[1]()
+    await waitFor(() => expect(refresh.getAttribute('aria-busy')).toBeNull())
   })
 
   it('keeps the punches when Retry fails too, and says "Trying…" meanwhile', async () => {

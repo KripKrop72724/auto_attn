@@ -8,12 +8,14 @@ button.notify-pill:focus-visible { outline: 2px solid var(--accent); outline-off
   flex-wrap: wrap;
   align-items: center;
   gap: 10px 16px;
-  margin: 0 0 12px;
+  margin: 6px 16px 6px 18px;
   padding: 10px 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface-subtle);
 }
+.notify-summary.is-waiting { min-height: 65px; }
+@media (max-width: 600px) { .notify-summary.is-waiting { min-height: 211px; } }
 .notify-summary-title { min-width: 0; display: flex; align-items: center; gap: 8px; }
 .notify-summary-title > svg { width: 16px; height: 16px; flex: 0 0 16px; color: var(--text-secondary); }
 .notify-summary-title > span:not(.status-badge) { min-width: 0; display: grid; gap: 1px; }
@@ -24,7 +26,7 @@ button.notify-pill:focus-visible { outline: 2px solid var(--accent); outline-off
 .notify-summary-counts small { color: var(--text-tertiary); font-size: 12px; }
 
 .notify-facts { display: grid; gap: 8px; margin: 0 0 12px; }
-.notify-facts > div { display: grid; grid-template-columns: minmax(110px, 30%) minmax(0, 1fr); gap: 12px; }
+.notify-facts > div { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 2px; padding: 0; border: 0; }
 .notify-facts dt { color: var(--text-tertiary); font-size: 13px; }
 .notify-facts dd { min-width: 0; margin: 0; color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
 .notify-copy { margin: 0 0 12px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
@@ -37,10 +39,13 @@ button.notify-pill:focus-visible { outline: 2px solid var(--accent); outline-off
 .notify-pilot-cnics { display: grid; gap: 6px; margin: 0 0 12px; }
 .notify-pilot-cnics > span { color: var(--text); font-size: 13px; font-weight: 500; }
 .notify-pilot-cnics > small { color: var(--text-tertiary); font-size: 12px; }
+.notify-pilot-cnics > label:not(:has(input[type="checkbox"])) { display: grid; gap: 6px; color: var(--text); font-size: 13px; font-weight: 500; }
 .notify-settings .notify-pilot-cnics > label:has(input[type="checkbox"]) { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 400; }
 
 @media (max-width: 600px) {
-  .notify-summary { align-items: stretch; flex-direction: column; }
+  .notify-summary { align-items: stretch; flex-direction: column; margin: 6px 12px; }
+  /* In a column the 320px of the wide layout would become a height. */
+  .notify-summary-counts { flex: 0 0 auto; }
   .notify-summary > .button { align-self: flex-start; }
   .notify-facts > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }

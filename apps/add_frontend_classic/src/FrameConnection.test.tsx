@@ -268,7 +268,7 @@ describe('how often the frame asks', () => {
     await waitFor(() => expect(calls('/api/v1/devices')).toBe(1))
     for (let second = 0; second < 13; second += 1) { act(() => stream().emit('heartbeat')); await pass(1_000) }
     expect(calls('/api/v1/devices')).toBe(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Fleet' }))
+    fireEvent.click(screen.getByRole('link', { name: 'Fleet' }))
     await pass(100)
     expect(calls('/api/v1/devices')).toBe(2)
     act(() => stream().emit('heartbeat'))

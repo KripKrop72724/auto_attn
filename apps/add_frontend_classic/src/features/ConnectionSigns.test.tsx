@@ -43,7 +43,7 @@ describe('Attendance: the light and the line of the list', () => {
     vi.stubGlobal('fetch', vi.fn(async () => fails ? badGateway() : json({ rows: [punch], next_cursor: null })))
     render(<AttendanceView {...props} realtimeState="live" />)
     await screen.findByRole('article', { name: /Ayesha Khan/i })
-    const line = () => screen.getByRole('heading', { name: 'Live attendance' }).parentElement?.querySelector('p')?.textContent
+    const line = () => screen.getByRole('heading', { name: 'Live attendance' }).closest('header')?.querySelector('p')?.textContent
     expect(line()).toContain('Latest received first')
     fails = true
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))

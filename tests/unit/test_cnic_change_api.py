@@ -866,7 +866,7 @@ def test_one_change_with_its_punches_that_need_a_look(api):
     for item in body["items"]:
         assert set(item) == {"event_time", "punch", "state", "code", "text"}
         assert (item["state"], item["code"]) == ("NEEDS_REVIEW", "OTHER_CNIC")
-        assert item["text"] == "Oracle holds a different CNIC for this punch." and item["event_time"]
+        assert item["text"] == "Oracle holds a different CNIC for this punch. Ask HR which CNIC is right." and item["event_time"]
     # Pages of the punches, oldest first.
     page = api.client.get(f"{ROOT}/{job.job_id}", params={"limit": 2}).json()
     assert len(page["items"]) == 2 and page["next_cursor"]

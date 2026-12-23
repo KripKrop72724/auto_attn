@@ -306,6 +306,14 @@ def materialize_comm_key_command(
     return command
 
 
+def phrase_confirmed(typed: str, *phrases: str) -> bool:
+    """The page shows the device name; the preview page and older open pages send the connector id."""
+    def plain(value: str) -> str:
+        return " ".join(value.split()).casefold()
+
+    return plain(typed) in {plain(phrase) for phrase in phrases}
+
+
 def create_comm_key_change(
     session: Session,
     *,
@@ -330,8 +338,11 @@ def create_comm_key_change(
     if duplicate:
         command = session.get(DeviceCommand, duplicate.command_id) if duplicate.command_id else None
         return duplicate, command
-    expected_confirmation = f"CHANGE {connector.connector_id} {expected_terminal_serial}"
-    if typed_confirmation.strip() != expected_confirmation:
+    expected_confirmation = f"CHANGE {connector.display_name} {expected_terminal_serial}"
+    if not phrase_confirmed(
+        typed_confirmation, expected_confirmation,
+        f"CHANGE {connector.connector_id} {expected_terminal_serial}",
+    ):
         raise ValueError(f"Type '{expected_confirmation}' to confirm this key operation.")
     zkt, requires_serial_attestation = _validate_expected_terminal(
         session, connector, expected_terminal_serial

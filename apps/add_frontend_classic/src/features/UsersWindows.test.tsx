@@ -243,11 +243,11 @@ describe('Deleting several people', () => {
     return <BulkDeletionDialog users={people} device={on} blockedReason={blockedReason} onRevalidate={async () => ({ users: people, changed: false })} onClose={() => {}} onCreated={() => {}} />
   }
 
-  it('counts one person as one user, and the phrase to type stays as it was', () => {
+  it('counts one person as one user, and the phrase to type names the machine', () => {
     render(<Bulk people={[user()]} on={offline} />)
     expect(screen.getByRole('heading', { name: 'Delete 1 terminal user' })).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Delete 1 user safely' })).toBeTruthy()
-    expect(document.body.textContent).toContain('DELETE 1 USERS FROM ')
+    expect(document.body.textContent).toContain('DELETE 1 USER FROM TEST-MACHINE-01')
     expect(screen.getByText('This machine is offline. ADD keeps trying for 24 hours, then it drops this change.')).toBeTruthy()
   })
 
@@ -281,7 +281,7 @@ describe('The HR window names the box that is wrong', () => {
     const onClose = vi.fn(), onComplete = vi.fn(() => new Promise<void>(() => {}))
     render(<Hr onClose={onClose} onComplete={onComplete} />)
     type(/CNIC/, '9000012345671')
-    type(/employee ID/i, '55')
+    type('HR employee ID', '55')
     type(/service number/i, 'A5')
     fireEvent.change(screen.getByLabelText('HR employee name'), { target: { value: 'Test Person' } })
     type(/reason/i, 'Checked with the HR record')
@@ -296,7 +296,7 @@ describe('The HR window names the box that is wrong', () => {
     stubSave(() => response({}))
     render(<Hr />)
     type(/CNIC/, '9000012345671')
-    type(/employee ID/i, '55')
+    type('HR employee ID', '55')
     type(/service number/i, '')
     fireEvent.submit(document.querySelector('form') as HTMLFormElement)
     expect((await screen.findByRole('alert')).textContent).toBe('HR service number is required.')

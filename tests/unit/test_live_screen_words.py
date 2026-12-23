@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from zk_add.activity_words_data import WORDS as ACTIVITY
 from zk_add.problem_words import HIK_REASONS, WORDS
 
 LIVE = Path(__file__).resolve().parents[2] / "apps" / "add_frontend_classic" / "src"
@@ -25,7 +26,10 @@ def _live(text: str) -> str:
     for name, live in _live_names():
         text = text.replace(name, live)
     text = re.sub(r"\blink boxes\b", "ESPs", text, flags=re.I)
-    return re.sub(r"\blink box\b", "ESP", text, flags=re.I)
+    text = re.sub(r"\blink box\b", "ESP", text, flags=re.I)
+    text = re.sub(r"\bthe dashboard\b", "ADD", text, flags=re.I)
+    text = re.sub(r"\bcheck-in", "punch", re.sub(r"\bcheck-ins\b", "punches", text))
+    return re.sub(r"\bCheck-in", "Punch", re.sub(r"\bCheck-ins\b", "Punches", text))
 
 
 def test_offline_words_match_the_status_page():
@@ -48,9 +52,24 @@ def test_no_preview_name_or_link_box_is_left_on_the_live_screens():
                              r"|\bin People|Refresh people|Problem filter|Activity|link box", shown), shown
 
 
+def test_the_live_screens_say_punch_and_add_and_use_curly_quotes():
+    for text in TEXTS:
+        shown = _live(text)
+        assert not re.search(r"check-in|dashboard|\"", shown, re.I), shown
+
+
 def test_nobody_is_told_to_unplug_the_esp():
     guarded = set(re.findall(r"'([A-Z_]{6,})'", re.search(r"CALL_IT_FIRST = \[(.*?)\]", NEXT_STEP, re.S).group(1)))
     assert guarded <= set(WORDS)
     for code, (_group, _title, _detail, step) in WORDS.items():
-        if code not in guarded:
-            assert not re.search(r"(?<!not )unplug|another socket", _live(step)), (code, step)
+        assert not re.search(r"(?<!not )unplug|another socket", _live(step)), (code, step)
+        if code in guarded:
+            assert _live(step) == "Call IT. Do not unplug the ESP."
+
+
+def test_no_line_of_the_activity_asks_people_to_unplug_or_restart_the_link_box():
+    for code, entry in ACTIVITY.items():
+        for step in (entry.get("action"), *entry.get("action_by_level", {}).values()):
+            assert not re.search(r"(?<!not )unplug|restart the (small )?link box", step or "", re.I), (code, step)
+    # The preview screens say the same in both of their lists.
+    assert ACTIVITY["ZKT_SECURE_KEY_FAILED"]["action"] == WORDS["ESP_FATAL"][3]

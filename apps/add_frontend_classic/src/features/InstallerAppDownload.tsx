@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { z } from 'zod'
 import { api, ApiError } from '../api'
 import { dateTime, type useToast } from '../App'
@@ -133,6 +133,7 @@ export default function InstallerAppDownload({
 }) {
   const [state, setState] = useState<LoadState>({ kind: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  const headingRef = useRef<HTMLHeadingElement>(null)
   const platform = useMemo(
     () => visitorPlatform(navigator.userAgent, navigator.maxTouchPoints || 0),
     [],
@@ -186,7 +187,7 @@ export default function InstallerAppDownload({
         <Icon name="download" />
         <div>
           <p className="eyebrow">APP FOR SITE STAFF</p>
-          <h2 id="installer-app-title">State Life Device Installer</h2>
+          <h2 id="installer-app-title" tabIndex={-1} ref={headingRef}>State Life Device Installer</h2>
           <p>
             Sets up a board for a ZKTeco or Hikvision attendance machine. Staff
             sign in with the dashboard's username and password.
@@ -213,7 +214,12 @@ export default function InstallerAppDownload({
           <button
             type="button"
             className="button secondary small"
-            onClick={() => setAttempt((value) => value + 1)}
+            onClick={() => {
+              // The button goes away while ADD answers: keep the keyboard on this card.
+              headingRef.current?.focus()
+              setState({ kind: 'loading' })
+              setAttempt((value) => value + 1)
+            }}
           >
             <Icon name="refresh" /> Try again
           </button>
@@ -242,6 +248,12 @@ export default function InstallerAppDownload({
               {fileSize(primary.size)} · published {dateTime(latest.published_at)}
             </span>
           </div>
+          {platform === null && (
+            <p className="installer-app-note">
+              This app runs only on a Windows or Mac computer. Open this page
+              there to install it.
+            </p>
+          )}
           {platform && primary.platform !== platform && (
             <p className="installer-app-note">
               There is no {platformNames[platform]} version of {latest.version}{' '}

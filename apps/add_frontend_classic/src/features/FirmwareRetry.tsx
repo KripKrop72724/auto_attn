@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api, queryString } from '../api'
 import { Dialog, dateTime, type useToast } from '../App'
 import { Icon } from '../Icon'
+import { firmwareLabel, plural } from '../status'
 import type {
   FirmwareCampaign,
   FirmwareDeployment,
@@ -69,13 +70,13 @@ export function RollbackEvidence({ diagnosis }: { diagnosis: FirmwareRollbackDia
           <div>
             <dt>Target-boot logs</dt>
             <dd>
-              {target.logs_received} logs · {target.telemetry_received} heartbeats ·{' '}
-              {target.failure_reports.length} failure reports
+              {plural(target.logs_received, 'log')} · {plural(target.telemetry_received, 'heartbeat')} ·{' '}
+              {plural(target.failure_reports.length, 'failure report')}
             </dd>
           </div>
           {resets && (
             <div>
-              <dt>Resets on {diagnosis.previous_version || 'the previous firmware'}</dt>
+              <dt>Resets on {diagnosis.previous_version ? firmwareLabel(diagnosis.previous_version) : 'the previous firmware'}</dt>
               <dd>
                 {resets.resets} in {resets.online_hours} online hours over {resets.days} days (
                 {resets.reset_rate_per_online_hour}/h)
@@ -128,7 +129,7 @@ function EspState({ state }: { state: FirmwareRetryEspState }) {
         <div>
           <dt>Connection</dt>
           <dd>
-            {state.connected ? 'Online' : 'Offline'} · {state.firmware_version || 'unknown firmware'}
+            {state.connected ? 'Online' : 'Offline'} · {state.firmware_version ? firmwareLabel(state.firmware_version) : 'unknown firmware'}
           </dd>
         </div>
         <div>
@@ -224,7 +225,7 @@ export function RetryTargetDialog({
     <Dialog
       titleId="firmware-retry-target-title"
       title="Retry same target"
-      description={`${deployment.display_name || deployment.connector_id} · ${deployment.previous_version || 'unknown'} → ${deployment.target_version}`}
+      description={`${deployment.display_name || deployment.connector_id} · ${deployment.previous_version ? firmwareLabel(deployment.previous_version) : 'unknown'} → ${deployment.target_version}`}
       onClose={() => { if (!busy) onClose() }}
     >
       <div className="dialog-body">
@@ -282,7 +283,7 @@ export function RetryTargetDialog({
             Keep paused
           </button>
           <button className="button primary" disabled={!valid} onClick={() => void retry()}>
-            {busy ? 'Verifying…' : 'Retry same target'}
+            {busy ? 'Starting…' : 'Retry same target'}
           </button>
         </div>
       </div>

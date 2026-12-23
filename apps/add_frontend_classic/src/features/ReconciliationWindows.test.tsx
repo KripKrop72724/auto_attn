@@ -261,7 +261,7 @@ describe('Job card', () => {
     ['a finished job', { status: 'COMPLETED', operator_state: 'COMPLETED', eta: noEta('COMPLETED') }, 'Updated 5 minutes ago · Finished'],
     ['a cancelled job', { status: 'CANCELLED', operator_state: 'CANCELLED', eta: noEta('CANCELLED') }, 'Updated 5 minutes ago · Stopped'],
     ['a paused job', { status: 'PAUSED', operator_state: 'PAUSED', eta: noEta('PAUSED') }, 'Updated 5 minutes ago · Paused'],
-    ['a recent tail', { scope: 'RECENT_TAIL', operator_state: 'FOLLOWING_TERMINAL_TAIL', eta: noEta('SCOPE_UNKNOWN') }, 'Updated 5 minutes ago · Runs until cancelled'],
+    ['a recent tail', { scope: 'RECENT_TAIL', operator_state: 'FOLLOWING_TERMINAL_TAIL', eta: noEta('SCOPE_UNKNOWN') }, 'Updated 5 minutes ago · Keeps reading new punches'],
     ['a running job without progress', { checkpoint: { last_progress_at: minutesAgo(120) } }, 'No progress for 2 h'],
   ])('says the time left in normal words: %s', async (_, overrides, text) => {
     serve({ jobs: () => [job(overrides)] })
@@ -324,7 +324,7 @@ describe('Inspect evidence', () => {
     fireEvent.click(within(await card()).getByRole('button', { name: 'Inspect evidence' }))
     const dialog = await screen.findByRole('dialog')
     fireEvent.click(await within(dialog).findByRole('button', { name: /Queued/ }))
-    expect(within(dialog).getByText(/first entry/)).toBeTruthy()
+    expect(within(dialog).getByText(/"note": "first entry"/)).toBeTruthy()
 
     now = job({
       status: 'PAUSED', operator_state: 'PAUSED', updated_at: minutesAgo(0),
@@ -332,7 +332,7 @@ describe('Inspect evidence', () => {
     })
     view.rerender(<Harness revision={1} />)
     expect(await within(dialog).findByRole('heading', { name: 'Paused' })).toBeTruthy()
-    expect(within(dialog).getByText(/first entry/)).toBeTruthy()
+    expect(within(dialog).getByText(/"note": "first entry"/)).toBeTruthy()
     expect(within(dialog).queryByLabelText('Loading reconciliation evidence')).toBeNull()
   })
 

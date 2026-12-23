@@ -6,6 +6,8 @@
 .safe-repair-header p { margin: 2px 0 0; color: var(--text-secondary); font-size: 13px; }
 .safe-repair-body { padding: 20px; }
 .safe-repair-body > p { color: var(--text-secondary); font-size: 13px; }
+.safe-repair-body > .operational-error { margin: 0 0 16px; }
+.safe-repair-body > .button + p, .safe-repair-body > .button + .message { margin-top: 12px; }
 .safe-repair-empty { margin: 0; color: var(--text-tertiary); font-size: 13px; }
 .safe-repair-items p { margin: 4px 0; color: var(--text-secondary); }
 .safe-repair-scope { justify-content: flex-start; }
@@ -44,6 +46,7 @@
 .safe-repair-devices span { color: var(--text-secondary); font-size: 13px; }
 .safe-repair-history { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 8px; }
 .safe-repair-history li .button { width: 100%; justify-content: flex-start; padding-block: 8px; font-weight: 400; text-align: left; white-space: normal; }
+.safe-repair-history + .button { margin-top: 12px; }
 .safe-repair small { color: var(--text-tertiary); }
 @media (max-width: 600px) {
   .safe-repair-header, .safe-repair-body { padding: 14px 16px; }

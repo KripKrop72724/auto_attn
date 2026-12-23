@@ -89,7 +89,8 @@ const requests = (suffix: string) => vi.mocked(fetch).mock.calls
 async function openPreview(notices = toast()) {
   render(<HealthCleanupDialog devices={devices} toast={notices} onClose={vi.fn()} onApplied={vi.fn()} />)
   const dialog = screen.getByRole('dialog', { name: 'Stranded alert review' })
-  expect((within(dialog).getByRole('radio', { name: /Peshawar 02 \+ 06/ }) as HTMLInputElement).checked).toBe(true)
+  expect(within(dialog).getByRole('button', { name: /Preview stranded alerts/ })).toHaveProperty('disabled', true)
+  fireEvent.click(within(dialog).getByRole('radio', { name: /Peshawar 02 \+ 06/ }))
   fireEvent.click(within(dialog).getByRole('button', { name: /Preview stranded alerts/ }))
   await within(dialog).findByRole('heading', { name: '2. Review the preview' })
   return { dialog, notices }

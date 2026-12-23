@@ -82,7 +82,7 @@ export const fleetLocationDefinitions: FleetLocationDefinition[] = [
   defineFleetLocation({ id: 'peshawar', city: 'Peshawar', region: 'Khyber Pakhtunkhwa', latitude: 34.0151, longitude: 71.5249, labelSide: 'left' }),
   defineFleetLocation({ id: 'islamabad', city: 'Islamabad', region: 'Islamabad Capital Territory', latitude: 33.6844, longitude: 73.0479, labelSide: 'left' }),
   defineFleetLocation({ id: 'faisalabad', city: 'Faisalabad', region: 'Punjab', latitude: 31.4504, longitude: 73.1350, labelSide: 'left' }),
-  defineFleetLocation({ id: 'lahore', city: 'Lahore', region: 'Punjab', latitude: 31.5204, longitude: 74.3587, labelSide: 'left' }),
+  defineFleetLocation({ id: 'lahore', city: 'Lahore', region: 'Punjab', latitude: 31.5204, longitude: 74.3587, labelSide: 'right' }),
   defineFleetLocation({ id: 'quetta', city: 'Quetta', region: 'Balochistan', latitude: 30.1798, longitude: 66.9750, labelSide: 'right' }),
   defineFleetLocation({ id: 'multan', city: 'Multan', region: 'Punjab', latitude: 30.1575, longitude: 71.5249, labelSide: 'right' }),
   defineFleetLocation({ id: 'karachi', city: 'Karachi', region: 'Sindh', latitude: 24.8607, longitude: 67.0011, labelSide: 'right' }),
@@ -169,14 +169,17 @@ export function groupFleetLocations(devices: Device[], allDevices: readonly Devi
     if (!rows?.length) return []
     // Backup (-DUP) boards ride along with their main device: they are listed,
     // but are not counted as devices of their own.
-    const counted = rows.filter((device) => !isBackup(device))
-    const pattern = fleetPattern(counted, allDevices)
+    const mains = rows.filter((device) => !isBackup(device))
+    // A search or state can leave only backups of a city. Then those are counted, never "0"; a backup that is down is no outage.
+    const counted = mains.length ? mains : rows
+    const worst = fleetPattern(counted, allDevices)
+    const pattern = worst === 'blocked' && !mains.length ? 'waiting' : worst
     return [{
       definition,
       devices: rows,
       pattern,
       total: counted.length,
-      backups: rows.length - counted.length,
+      backups: rows.length - mains.length,
       online: counted.filter((device) => isOnlineState(device.state)).length,
       warnings: counted.filter((device) => normalizedStatus(device.state).toUpperCase() === 'ONLINE_WITH_WARNINGS').length,
       // The headline's rule: online with warnings never counts as attention.

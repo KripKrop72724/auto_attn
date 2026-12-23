@@ -394,7 +394,7 @@ describe('Reviewed source-exception continuation', () => {
     render(<Harness />)
 
     const row = await screen.findByRole('listitem')
-    fireEvent.click(within(row).getByRole('button', { name: 'Inspect' }))
+    fireEvent.click(within(row).getByRole('button', { name: /^Inspect/ }))
     await screen.findByRole('heading', { name: 'Terminal source exception' })
     fireEvent.change(screen.getByLabelText('Audited reason'), {
       target: { value: 'Reviewed immutable source timestamp evidence.' },
@@ -439,7 +439,7 @@ describe('Reviewed source-exception continuation', () => {
     }))
     render(<Harness />)
     expect(await screen.findByText('Source interpretation pending')).toBeTruthy()
-    expect(screen.getByText(/raw source records preserved; attendance and Oracle completion remain unproven/)).toBeTruthy()
+    expect(screen.getByText(/1 raw source record preserved; attendance and Oracle completion remain unproven/)).toBeTruthy()
     expect(screen.queryByRole('button', { name: /^Retry$|^Review \d/ })).toBeNull()
     expect(screen.getByRole('progressbar', { name: 'Oracle assurance progress' }).getAttribute('aria-valuenow')).not.toBe('100')
     fireEvent.click(screen.getByRole('button', { name: 'Inspect evidence' }))
@@ -486,7 +486,7 @@ describe('Reviewed source-exception continuation', () => {
     expect(screen.queryByRole('button', { name: /^Retry$/ })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Inspect held source records' }))
     const row = await screen.findByRole('listitem')
-    fireEvent.click(within(row).getByRole('button', { name: 'Inspect' }))
+    fireEvent.click(within(row).getByRole('button', { name: /^Inspect/ }))
     expect(await screen.findByText('Held for verified historical identity')).toBeTruthy()
     fireEvent.change(screen.getByLabelText('Audited reason'), {
       target: { value: 'Investigated missing historical user reference.' },
@@ -527,7 +527,7 @@ describe('Reviewed source-exception continuation', () => {
 
     const row = await screen.findByRole('listitem')
     expect(within(row).getByText(/Newest record read before the terminal wrote it/)).toBeTruthy()
-    fireEvent.click(within(row).getByRole('button', { name: 'Inspect' }))
+    fireEvent.click(within(row).getByRole('button', { name: /^Inspect/ }))
     expect(
       await screen.findByRole('heading', { name: 'Terminal newest record not yet written' }),
     ).toBeTruthy()
@@ -564,7 +564,7 @@ describe('Reviewed source-exception continuation', () => {
     const row = await screen.findByRole('listitem')
     expect(within(row).getByText(/Corrected from an unwritten newest record; HR must verify/)).toBeTruthy()
     expect(within(row).queryByText(/Newest record read before the terminal wrote it/)).toBeNull()
-    fireEvent.click(within(row).getByRole('button', { name: 'Inspect' }))
+    fireEvent.click(within(row).getByRole('button', { name: /^Inspect/ }))
     expect(
       await screen.findByRole('heading', { name: 'Corrected from an unwritten newest record' }),
     ).toBeTruthy()
@@ -616,7 +616,7 @@ describe('Reviewed source-exception continuation', () => {
 
     const row = await screen.findByRole('listitem')
     expect(within(row).getByText(/Newest-record punch held until LIVE capture or a reconcile confirms it/)).toBeTruthy()
-    fireEvent.click(within(row).getByRole('button', { name: 'Inspect' }))
+    fireEvent.click(within(row).getByRole('button', { name: /^Inspect/ }))
     expect(
       await screen.findByRole('heading', { name: 'Held: newest-record punch not confirmed' }),
     ).toBeTruthy()
@@ -657,7 +657,7 @@ describe('Reviewed source-exception continuation', () => {
 
     const row = await screen.findByRole('listitem')
     expect(within(row).getByText(/Newest-record bytes out of time order; excluded for review/)).toBeTruthy()
-    fireEvent.click(within(row).getByRole('button', { name: 'Inspect' }))
+    fireEvent.click(within(row).getByRole('button', { name: /^Inspect/ }))
     expect(
       await screen.findByRole('heading', { name: 'Excluded: newest-record bytes out of time order' }),
     ).toBeTruthy()
@@ -782,7 +782,7 @@ describe('Hikvision reconciliation scope', () => {
     const start = await selectTerminal()
     fireEvent.change(screen.getByLabelText('History scope'), { target: { value: 'RECENT_TAIL' } })
     expect(await screen.findByText(eligible
-      ? /Resumes at terminal serial 597782.*break after serial 512000; only a full history read covers those/
+      ? /Resumes at terminal serial 597782.*until the ESP reads them by itself again or you cancel it\..*break after serial 512000; only a full history read covers those/
       : /holds no checkpointed live-poll record/)).toBeTruthy()
     expect(start.disabled).toBe(!eligible)
     if (!eligible) return
@@ -857,7 +857,9 @@ describe('One-click reconcile', () => {
     expect(Object.keys(requestBody(fetchMock, `/${running.job_id}/cancel`))).toEqual(['idempotency_key'])
     expect(screen.queryByRole('dialog')).toBeNull()
 
-    fireEvent.click(within(finishedCard).getByRole('button', { name: 'Archive' }))
+    const archiveButton = within(finishedCard).getByRole('button', { name: 'Archive' }) as HTMLButtonElement
+    await waitFor(() => expect(archiveButton.disabled).toBe(false), { timeout: 5000 })
+    fireEvent.click(archiveButton)
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'Finished terminal' })).toBeNull())
     expect(screen.getByRole('heading', { name: 'ZONE-MULTAN-01' })).toBeTruthy()
     expect(await screen.findByText('Reconciliation archived.')).toBeTruthy()
@@ -895,7 +897,7 @@ describe('One-click reconcile', () => {
     const fetchMock = fetchWith((path, init) => {
       if (path === '/api/v1/reconciliations/clear-history') {
         cleared = true
-        return json({ cancelled: 1, deleted: 3, archived: 2, kept_reasons: { SOURCE_COVERAGE: 2 } })
+        return json({ cancelled: 1, deleted: 3, archived: 2, busy: 1, kept_reasons: { SOURCE_COVERAGE: 2 } })
       }
       if (path === '/api/v1/reconciliations' && cleared && (!init?.method || init.method === 'GET'))
         return json({ enabled: true, scheduler, rows: [], next_cursor: null, filtered_total: 0,
@@ -908,6 +910,7 @@ describe('One-click reconcile', () => {
     fireEvent.click(screen.getByRole('button', { name: /Clear reconcile history/ }))
     expect(await screen.findByRole('status')).toBeTruthy()
     expect(screen.getByRole('status').textContent).toMatch(/1 cancelled, 3 deleted, 2 archived/)
+    expect(screen.getByRole('status').textContent).toMatch(/ 1 was busy with live device traffic; press Clear reconcile history again to finish it\./)
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'ZONE-MULTAN-01' })).toBeNull())
   })
 

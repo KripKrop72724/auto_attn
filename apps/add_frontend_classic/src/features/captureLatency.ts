@@ -18,7 +18,7 @@ export function captureLatencyLabel(value?: CaptureLatencyHistogram | null): str
   let total = 0
   for (let i = 0; i < bounds.length; i++) {
     total += value.buckets[i]
-    if (total >= rank) return `p99 ≤ ${Math.min(bounds[i], value.max_ms).toLocaleString()} ms · ${value.samples.toLocaleString()} complete samples`
+    if (total >= rank) return `p99 ≤ ${Math.min(bounds[i], value.max_ms).toLocaleString()} ms · ${value.samples.toLocaleString()} complete sample${value.samples === 1 ? '' : 's'}`
   }
   return 'Not reported'
 }

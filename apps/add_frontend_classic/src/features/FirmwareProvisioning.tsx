@@ -26,6 +26,7 @@ import { Icon } from '../Icon'
 import type { FirmwareSection } from '../types'
 import { withBase } from '../classic'
 import { useDevices } from '../deviceData'
+import { FirmwareTabs } from './FirmwareTabs'
 
 type Toast = ReturnType<typeof useToast>
 
@@ -251,6 +252,18 @@ const humanizeProvisioningState = (state: string) =>
     .toLowerCase()
     .replace(/^./, (letter) => letter.toUpperCase())
 const relativeProvisioningTime = relativeTime
+// An answer in an unexpected form, for example while ADD is being updated, must not print program text.
+const failure = (error: unknown, fallback: string) =>
+  error instanceof z.ZodError
+    ? 'ADD sent an answer this page does not understand. Reload the page. If it happens again, tell IT.'
+    : error instanceof Error
+      ? error.message
+      : fallback
+// The card of a failed first load says what ADD answered; a line that is down gives no answer.
+const loadProblem = (error: unknown) =>
+  error instanceof ApiError || error instanceof z.ZodError
+    ? (failure(error, '').trim() || 'ADD could not answer this.').replace(/([^.!?])$/, '$1.')
+    : 'ADD did not answer.'
 
 export function provisioningActiveStep(state?: string) {
   if (!state || state === 'WAITING_FOR_COMPANION') return 0
@@ -301,13 +314,19 @@ export default function FirmwareProvisioning({
   const [current, setCurrent] = useState<ProvisioningSession | null>(null)
   const [newSessionRequested, setNewSessionRequested] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [loadFailed, setLoadFailed] = useState(false)
+  // Why the last load failed, in one sentence; empty when it worked.
+  const [loadFailed, setLoadFailed] = useState('')
   const [releaseCheck, setReleaseCheck] = useState<'checking' | 'none' | 'failed'>('checking')
-  const [busy, setBusy] = useState(false)
+  // The button that was pressed last, until ADD has answered.
+  const [action, setAction] = useState('')
+  const busy = action !== ''
+  const [refreshing, setRefreshing] = useState(false)
   const [liveRefreshFailed, setLiveRefreshFailed] = useState(false)
   const [clock, setClock] = useState(() => Date.now())
   const [pairingCode, setPairingCode] = useState('')
   const [pairingPassword, setPairingPassword] = useState('')
+  // The answer to the last 'Pair companion' press; it stays under the boxes.
+  const [pairingResult, setPairingResult] = useState<{ ok: boolean; text: string } | null>(null)
   const [selectedCompanionId, setSelectedCompanionId] = useState('')
   const [companionQuery, setCompanionQuery] = useState('')
   const [revokeCompanionId, setRevokeCompanionId] = useState<string | null>(
@@ -357,7 +376,7 @@ export default function FirmwareProvisioning({
   )
 
   const load = useCallback(async (background = false) => {
-    setLoadFailed(false)
+    setLoadFailed('')
     try {
       const [rawCapabilities, rawCompanions, rawSessions] =
         await Promise.all([
@@ -405,19 +424,27 @@ export default function FirmwareProvisioning({
         (row) => row.operator === username && !terminalStates.has(row.state),
       )
       if (active && !newSessionRequested) {
-        const detail = sessionSchema.parse(
-          await api<unknown>(
-            `/api/v1/provisioning/sessions/${active.session_id}`,
-          ),
-        )
-        setCurrent(detail)
-        if (detail.companion_id) setSelectedCompanionId(detail.companion_id)
+        try {
+          const detail = sessionSchema.parse(
+            await api<unknown>(
+              `/api/v1/provisioning/sessions/${active.session_id}`,
+            ),
+          )
+          setCurrent(detail)
+          if (detail.companion_id) setSelectedCompanionId(detail.companion_id)
+        } catch (error) {
+          // The list already says that this set-up runs: never look as if nothing
+          // were running. The reading every 5 seconds brings the rest.
+          setCurrent((shown) => shown?.session_id === active.session_id ? shown : active)
+          setLiveRefreshFailed(true)
+          throw error
+        }
       }
     } catch (error) {
-      setLoadFailed(true)
+      setLoadFailed(loadProblem(error))
       // A reload that ADD started by itself uses the yellow note on this page.
       if (background) setLiveRefreshFailed(true)
-      else toast.error(error instanceof Error ? error.message : 'Provisioning status could not be loaded.')
+      else toast.error(failure(error, 'Provisioning status could not be loaded.'))
     } finally {
       setLoading(false)
     }
@@ -473,7 +500,7 @@ export default function FirmwareProvisioning({
   const bundleCurrent = capabilitiesFamily === firmwareFamily
   // Nothing is known yet: the page says "Checking", never "switched off".
   const unknown = capabilities === null
-  const firstLoadFailed = unknown && loadFailed
+  const firstLoadFailed = unknown && loadFailed !== ''
   const bundleCheckFailed =
     !bundleCurrent && (firstLoadFailed || capabilitiesFailedFamily === firmwareFamily)
   const checkingBundle = !bundleCurrent && !bundleCheckFailed
@@ -487,9 +514,13 @@ export default function FirmwareProvisioning({
   // Opening the page never moves it. Only a new step or an opened old set-up does.
   const stepKey = `${provisioningActiveStep(current?.state)}:${receiptOpened}`
   const shownStep = useRef<string | null>(null)
+  const triedAgain = useRef(false)
   useEffect(() => {
     if (loading || unknown) return
     if (shownStep.current !== null && shownStep.current !== stepKey) headingRef.current?.focus()
+    // After “Try again” the keyboard stood on the card that is gone now.
+    else if (triedAgain.current && document.activeElement === document.body) headingRef.current?.focus({ preventScroll: true })
+    triedAgain.current = false
     shownStep.current = stepKey
   }, [loading, unknown, stepKey])
   useEffect(() => {
@@ -547,15 +578,28 @@ export default function FirmwareProvisioning({
     if (!selectedCompanionId && readyCompanions.length === 1)
       setSelectedCompanionId(readyCompanions[0].companion_id)
   }, [current?.companion_id, readyCompanions, selectedCompanionId])
+  // Once a companion is ready the old answer must not come back later.
+  const companionReady = readyCompanions.length > 0
+  useEffect(() => {
+    if (companionReady) setPairingResult(null)
+  }, [companionReady, pairingResult])
   const tryAgain = () => {
-    // The button goes away while ADD answers: keep the keyboard on this card.
-    headingRef.current?.focus()
+    // The button goes away while ADD answers: keep the keyboard on the card, without moving the page.
+    headingRef.current?.focus({ preventScroll: true })
+    triedAgain.current = true
     setLoading(true)
     void load()
   }
+  // One refresh at a time. The button stays in reach of the keyboard meanwhile.
+  const refreshAll = () => {
+    if (refreshing) return
+    setAppRefresh((value) => value + 1)
+    setRefreshing(true)
+    void load().finally(() => setRefreshing(false))
+  }
   const start = async () => {
     if (!online) return
-    setBusy(true)
+    setAction('start')
     try {
       const result = sessionSchema.parse(
         await api<unknown>('/api/v1/provisioning/sessions', {
@@ -571,17 +615,16 @@ export default function FirmwareProvisioning({
       setCurrent(result)
       toast.notice('Companion is inspecting the connected ESP32-S3.')
     } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : 'Session could not start.',
-      )
+      toast.error(failure(error, 'Session could not start.'))
     } finally {
-      setBusy(false)
+      setAction('')
     }
   }
 
   const pair = async (event: FormEvent) => {
     event.preventDefault()
-    setBusy(true)
+    setAction('pair')
+    setPairingResult(null)
     try {
       await api('/api/v1/provisioning/pairings/approve', {
         method: 'POST',
@@ -589,13 +632,19 @@ export default function FirmwareProvisioning({
       })
       setPairingCode('')
       setPairingPassword('')
+      setPairingResult({
+        ok: true,
+        text: 'Companion paired. It connects by itself in a few seconds. If it does not, open the companion program on this computer.',
+      })
       toast.notice('Companion paired. It will connect automatically.')
       await load()
     } catch (error) {
       setPairingPassword('')
-      toast.error(error instanceof Error ? error.message : 'Pairing failed.')
+      const message = error instanceof Error ? error.message : 'Pairing failed.'
+      setPairingResult({ ok: false, text: message })
+      toast.error(message)
     } finally {
-      setBusy(false)
+      setAction('')
     }
   }
 
@@ -616,7 +665,7 @@ export default function FirmwareProvisioning({
       return
     }
     if (!current) return
-    setBusy(true)
+    setAction('review')
     setErrors({})
     try {
       const result = sessionSchema.parse(
@@ -651,16 +700,16 @@ export default function FirmwareProvisioning({
             ]),
           ),
         )
-      toast.error(error instanceof Error ? error.message : 'Preflight failed.')
+      toast.error(failure(error, 'Preflight failed.'))
     } finally {
-      setBusy(false)
+      setAction('')
     }
   }
 
   const authorize = async (event: FormEvent) => {
     event.preventDefault()
     if (!current) return
-    setBusy(true)
+    setAction('authorize')
     try {
       const result = sessionSchema.parse(
         await api<unknown>(
@@ -681,17 +730,15 @@ export default function FirmwareProvisioning({
       setLabelAcknowledged(false)
     } catch (error) {
       setAdminPassword('')
-      toast.error(
-        error instanceof Error ? error.message : 'Authorization failed.',
-      )
+      toast.error(failure(error, 'Authorization failed.'))
     } finally {
-      setBusy(false)
+      setAction('')
     }
   }
 
   const cancel = async () => {
     if (!current?.cancellable) return
-    setBusy(true)
+    setAction('cancel')
     try {
       setCurrent(
         sessionSchema.parse(
@@ -702,19 +749,15 @@ export default function FirmwareProvisioning({
         ),
       )
     } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : 'Session could not be cancelled.',
-      )
+      toast.error(failure(error, 'Session could not be cancelled.'))
     } finally {
-      setBusy(false)
+      setAction('')
     }
   }
 
   const revokeCompanion = async () => {
     if (!revokeCompanionId || !revokeCompanionPassword) return
-    setBusy(true)
+    setAction('revoke')
     try {
       await api(`/api/v1/provisioning/companions/${revokeCompanionId}/revoke`, {
         method: 'POST',
@@ -733,7 +776,7 @@ export default function FirmwareProvisioning({
           : 'Companion could not be revoked.',
       )
     } finally {
-      setBusy(false)
+      setAction('')
     }
   }
 
@@ -748,11 +791,7 @@ export default function FirmwareProvisioning({
       setNewSessionRequested(false)
       setReceiptOpened((value) => value + 1)
     } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : 'Provisioning receipt could not be loaded.',
-      )
+      toast.error(failure(error, 'Provisioning receipt could not be loaded.'))
     } finally {
       setHistoryLoading(false)
     }
@@ -781,11 +820,7 @@ export default function FirmwareProvisioning({
       setSessionCursor(response.next_cursor ?? null)
       setSessionTotal(response.filtered_total ?? sessionTotal)
     } catch (error) {
-      toast.error(
-        error instanceof Error
-          ? error.message
-          : 'Older provisioning history could not be loaded.',
-      )
+      toast.error(failure(error, 'Older provisioning history could not be loaded.'))
     } finally {
       setHistoryLoading(false)
     }
@@ -794,7 +829,7 @@ export default function FirmwareProvisioning({
   const confirmTerminal = async (event: FormEvent) => {
     event.preventDefault()
     if (!current?.terminal?.observed_serial) return
-    setBusy(true)
+    setAction('confirm')
     try {
       await api(
         `/api/v1/provisioning/sessions/${current.session_id}/terminal-binding/confirm`,
@@ -819,10 +854,14 @@ export default function FirmwareProvisioning({
           : 'Terminal serial could not be confirmed.',
       )
     } finally {
-      setBusy(false)
+      setAction('')
     }
   }
 
+  // A card at the top and its label always have the same colour.
+  const gatePattern = unknown ? 'notice' : capabilities.enabled ? 'confirmed' : 'blocked'
+  const bundlePattern = checkingBundle ? 'notice' : capabilities?.latest_bundle && !bundleCheckFailed ? 'confirmed' : 'blocked'
+  const companionPattern = unknown ? 'notice' : online ? 'confirmed' : readyCompanions.length ? 'waiting' : 'blocked'
   const step = provisioningActiveStep(current?.state)
   const irreversible =
     current?.hardware_classification === 'BLANK_NEW' ||
@@ -867,50 +906,22 @@ export default function FirmwareProvisioning({
   }
 
   return (
-    <div className="firmware-workspace firmware-provisioning-workspace">
+    <div className="firmware-workspace firmware-provisioning-workspace" data-platform={platform ?? undefined}>
       <PageHeader
         title="Firmware"
         description="Signed releases, device preparation, and audited rollouts to exact device scopes."
         action={
           <button
             className="button secondary"
-            onClick={() => {
-              setAppRefresh((value) => value + 1)
-              void load()
-            }}
+            aria-disabled={refreshing || undefined}
+            onClick={refreshAll}
           >
-            <Icon name="refresh" /> Refresh
+            <Icon name="refresh" /> {refreshing ? 'Refreshing…' : 'Refresh'}
           </button>
         }
       />
-      <nav
-        className="section-tabs firmware-workspace-tabs"
-        role="tablist"
-        aria-label="Firmware sections"
-      >
-        {(['overview', 'prepare', 'releases', 'campaigns'] as const).map(
-          (value) => (
-            <button
-              key={value}
-              type="button"
-              role="tab"
-              aria-selected={value === 'prepare'}
-              tabIndex={value === 'prepare' ? 0 : -1}
-              className={value === 'prepare' ? 'active' : ''}
-              onClick={() => onSection(value)}
-            >
-              {value === 'prepare'
-                ? 'Prepare device'
-                : value === 'overview'
-                  ? 'Overview'
-                  : value === 'releases'
-                    ? 'Signed releases'
-                    : 'Campaigns'}
-            </button>
-          ),
-        )}
-      </nav>
-      <Suspense fallback={null}>
+      <FirmwareTabs section="prepare" onChange={onSection} />
+      <Suspense fallback={<section className="provisioning-card installer-app-card" aria-busy="true" />}>
         <InstallerAppDownload toast={toast} refreshKey={appRefresh} />
       </Suspense>
       <p className="firmware-prepare-intro">
@@ -923,7 +934,7 @@ export default function FirmwareProvisioning({
         aria-label="Provisioning readiness"
       >
         <article
-          className={`pattern-${unknown ? 'notice' : capabilities.enabled ? 'confirmed' : 'blocked'}`}
+          className={`pattern-${gatePattern}`}
         >
           <Icon name="power" />
           <span>
@@ -936,7 +947,7 @@ export default function FirmwareProvisioning({
                   : 'Disabled by production policy'}
             </small>
           </span>
-          <StatusBadge state={unknown ? firstLoadFailed ? 'UNKNOWN' : 'CHECKING' : capabilities.enabled ? 'ENABLED' : 'DISABLED'} />
+          <StatusBadge state={unknown ? firstLoadFailed ? 'UNKNOWN' : 'CHECKING' : capabilities.enabled ? 'ENABLED' : 'DISABLED'} pattern={gatePattern} />
         </article>
         <article
           className={`pattern-${physicalUnsupported || onTablet ? 'waiting' : 'confirmed'}`}
@@ -957,7 +968,7 @@ export default function FirmwareProvisioning({
           />
         </article>
         <article
-          className={`pattern-${checkingBundle ? 'notice' : capabilities?.latest_bundle && !bundleCheckFailed ? 'confirmed' : 'blocked'}`}
+          className={`pattern-${bundlePattern}`}
         >
           <Icon name="shield" />
           <span>
@@ -976,18 +987,19 @@ export default function FirmwareProvisioning({
             <button
               type="button"
               className="button secondary"
-              onClick={() => unknown ? void load() : setCapabilitiesRetry((value) => value + 1)}
+              onClick={() => unknown ? tryAgain() : setCapabilitiesRetry((value) => value + 1)}
             >
               Retry
             </button>
           ) : (
             <StatusBadge
               state={checkingBundle ? 'CHECKING' : capabilities?.latest_bundle?.state || 'UNAVAILABLE'}
+              pattern={bundlePattern}
             />
           )}
         </article>
         <article
-          className={`pattern-${unknown ? 'notice' : online ? 'confirmed' : readyCompanions.length ? 'waiting' : 'blocked'}`}
+          className={`pattern-${companionPattern}`}
         >
           <Icon name="wifi" />
           <span>
@@ -1002,7 +1014,7 @@ export default function FirmwareProvisioning({
                     : 'No operator-owned companion is ready'}
             </small>
           </span>
-          <StatusBadge state={unknown ? firstLoadFailed ? 'UNKNOWN' : 'CHECKING' : online ? 'READY' : 'NOT READY'} />
+          <StatusBadge state={unknown ? firstLoadFailed ? 'UNKNOWN' : 'CHECKING' : online ? 'READY' : 'NOT READY'} pattern={companionPattern} />
         </article>
       </section>
       <p className="sr-only" aria-live="polite">
@@ -1035,19 +1047,15 @@ export default function FirmwareProvisioning({
                   {image.offset == null
                     ? 'No offset'
                     : `0x${image.offset.toString(16)}`}{' '}
-                  · {image.size ?? '—'} bytes
+                  · {image.size?.toLocaleString() ?? '—'} bytes
                 </span>
               </li>
             ))}
           </ul>
         </details>
       )}
-      <div className="provisioning-layout" aria-busy={loading || busy}>
-        <ol
-          className="provisioning-stepper"
-          aria-label="Provisioning progress"
-          tabIndex={0}
-        >
+      <div id="firmware-prepare-panel" className="provisioning-layout" aria-busy={loading || busy}>
+        <ol className="provisioning-stepper" aria-label="Provisioning progress">
           {steps.map((label, index) => (
             <li
               key={label}
@@ -1059,7 +1067,7 @@ export default function FirmwareProvisioning({
             </li>
           ))}
         </ol>
-        <main className="provisioning-main">
+        <div className="provisioning-main">
           {unknown && (
             <section
               className={`provisioning-state pattern-${firstLoadFailed ? 'blocked' : 'notice'}`}
@@ -1072,7 +1080,7 @@ export default function FirmwareProvisioning({
                 </h2>
                 <p>
                   {firstLoadFailed
-                    ? 'ADD did not answer. Nothing was changed.'
+                    ? `${loadFailed} Nothing was changed.`
                     : 'ADD is checking whether boards can be prepared here.'}
                 </p>
                 {firstLoadFailed && (
@@ -1127,7 +1135,7 @@ export default function FirmwareProvisioning({
                       {username} can start a session.
                     </p>
                   </div>
-                  <StatusBadge state={`${readyCompanions.length} READY`} />
+                  <StatusBadge state={`${readyCompanions.length} READY`} pattern={readyCompanions.length ? 'confirmed' : undefined} />
                 </div>
                 <label className="search-field">
                   <span className="sr-only">
@@ -1135,12 +1143,13 @@ export default function FirmwareProvisioning({
                   </span>
                   <Icon name="search" />
                   <input
+                    type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
                     value={companionQuery}
                     onChange={(event) => setCompanionQuery(event.target.value)}
                     placeholder="Search platform, version, ID, or operator"
                   />
                 </label>
-                <div role="listbox" aria-label="Provisioning companions">
+                <div role="group" aria-label="Provisioning companions">
                   {shownCompanions.map((companion) => {
                     const ready =
                       companion.paired &&
@@ -1155,8 +1164,7 @@ export default function FirmwareProvisioning({
                       >
                         <button
                           type="button"
-                          role="option"
-                          aria-selected={
+                          aria-pressed={
                             companion.companion_id === selectedCompanionId
                           }
                           disabled={!ready}
@@ -1175,7 +1183,9 @@ export default function FirmwareProvisioning({
                               {companion.paired_operator || 'unpaired'} ·{' '}
                               {companion.online
                                 ? 'online'
-                                : `last contact ${relativeProvisioningTime(companion.last_contact_at)}`}
+                                : companion.last_contact_at
+                                  ? `last contact ${relativeProvisioningTime(companion.last_contact_at)}`
+                                  : 'not connected yet'}
                             </small>
                           </span>
                           <StatusBadge
@@ -1188,6 +1198,7 @@ export default function FirmwareProvisioning({
                                     ? 'ONLINE'
                                     : 'OFFLINE'
                             }
+                            pattern={!companion.revoked && companion.update_required ? 'waiting' : undefined}
                           />
                         </button>
                         {companion.paired_operator === username &&
@@ -1248,7 +1259,7 @@ export default function FirmwareProvisioning({
                       className="button primary"
                       href={companionRelease.download_url}
                     >
-                      <Icon name="power" /> Download verified package
+                      <Icon name="download" /> Download verified package
                     </a>
                   ) : (
                     <button className="button primary" disabled>
@@ -1265,7 +1276,7 @@ export default function FirmwareProvisioning({
                   <p>
                     {platform === 'windows-x64'
                       ? 'In SmartScreen, choose More info, verify the publisher warning and SHA-256 shown by ADD, then choose Run anyway.'
-                      : 'Move the app to Applications. Control-click it, choose Open, compare the SHA-256 shown by ADD, then confirm Open.'}
+                      : 'Compare the SHA-256 of the downloaded file with the one shown by ADD. Open the file and move the app to Applications. Open the app. If the Mac says it was not opened, click Done. Go to System Settings > Privacy & Security, scroll down, click Open Anyway and confirm.'}
                   </p>
                 </details>
                 <form
@@ -1277,10 +1288,9 @@ export default function FirmwareProvisioning({
                     <input
                       inputMode="numeric"
                       pattern="[0-9]{6}"
-                      maxLength={6}
                       value={pairingCode}
                       onChange={(event) =>
-                        setPairingCode(event.target.value.replace(/\D/g, ''))
+                        setPairingCode(event.target.value.replace(/\D/g, '').slice(0, 6))
                       }
                     />
                   </label>
@@ -1301,8 +1311,16 @@ export default function FirmwareProvisioning({
                       pairingCode.length !== 6 || !pairingPassword || busy
                     }
                   >
-                    Pair companion
+                    {action === 'pair' ? 'Pairing…' : 'Pair companion'}
                   </button>
+                  {pairingResult && (
+                    <small
+                      className={pairingResult.ok ? undefined : 'field-error'}
+                      style={{ gridColumn: '1 / -1' }}
+                    >
+                      {pairingResult.text}
+                    </small>
+                  )}
                 </form>
               </section>
             )}
@@ -1343,10 +1361,12 @@ export default function FirmwareProvisioning({
                   disabled={!online || !capabilities.can_start || busy || !bundleCurrent}
                   onClick={() => void start()}
                 >
-                  <Icon name="power" />{' '}
-                  {online
-                    ? `Connect through ${online.platform}`
-                    : 'Select a companion first'}
+                  <Icon name="terminal" />{' '}
+                  {action === 'start'
+                    ? 'Connecting…'
+                    : online
+                      ? `Connect through ${online.platform}`
+                      : 'Select a companion first'}
                 </button>
               </section>
             )}
@@ -1359,7 +1379,7 @@ export default function FirmwareProvisioning({
               <section className="provisioning-card">
                 <p className="eyebrow">DEVICE INSPECTION</p>
                 <h2 tabIndex={-1} ref={headingRef}>
-                  {current.state === 'WAITING_FOR_COMPANION'
+                  {current.state === 'WAITING_FOR_COMPANION' || !online
                     ? 'Reconnect the paired companion'
                     : 'Looking for one ESP32-S3…'}
                 </h2>
@@ -1379,7 +1399,7 @@ export default function FirmwareProvisioning({
                     disabled={busy}
                     onClick={() => void cancel()}
                   >
-                    Cancel safely
+                    {action === 'cancel' ? 'Cancelling…' : 'Cancel safely'}
                   </button>
                 )}
               </section>
@@ -1674,10 +1694,10 @@ export default function FirmwareProvisioning({
                   disabled={busy}
                   onClick={() => void cancel()}
                 >
-                  Cancel
+                  {action === 'cancel' ? 'Cancelling…' : 'Cancel'}
                 </button>
                 <button className="button primary" disabled={busy}>
-                  Review secure preparation
+                  {action === 'review' ? 'Checking…' : 'Review secure preparation'}
                 </button>
               </div>
             </form>
@@ -1801,7 +1821,7 @@ export default function FirmwareProvisioning({
                   disabled={busy}
                   onClick={() => void cancel()}
                 >
-                  Cancel
+                  {action === 'cancel' ? 'Cancelling…' : 'Cancel'}
                 </button>
                 <button
                   className="button primary"
@@ -1815,9 +1835,11 @@ export default function FirmwareProvisioning({
                     )
                   }
                 >
-                  {irreversible
-                    ? 'Authorize security fuses and flash'
-                    : 'Flash and provision device'}
+                  {action === 'authorize'
+                    ? 'Authorizing…'
+                    : irreversible
+                      ? 'Authorize security fuses and flash'
+                      : 'Flash and provision device'}
                 </button>
               </div>
             </form>
@@ -1885,7 +1907,9 @@ export default function FirmwareProvisioning({
                     className="button primary"
                     disabled={!terminalPassword || busy}
                   >
-                    Confirm and pin serial {current.terminal.observed_serial}
+                    {action === 'confirm'
+                      ? 'Confirming…'
+                      : `Confirm and pin serial ${current.terminal.observed_serial}`}
                   </button>
                 </>
               )}
@@ -1923,11 +1947,11 @@ export default function FirmwareProvisioning({
                       {Math.round(
                         Number(latestTransfer.details.bytes_completed) / 1024,
                       ).toLocaleString()}{' '}
-                      KiB of{' '}
+                      KB of{' '}
                       {Math.round(
                         Number(latestTransfer.details.bytes_total) / 1024,
                       ).toLocaleString()}{' '}
-                      KiB flash work complete
+                      KB flash work complete
                     </>
                   )}
                 </p>
@@ -2029,7 +2053,7 @@ export default function FirmwareProvisioning({
               </div>
             </section>
           )}
-        </main>
+        </div>
         <aside className="provisioning-evidence">
           <p className="eyebrow">LIVE EVIDENCE</p>
           <h3>{current?.hardware_mac || 'No device selected'}</h3>
@@ -2038,6 +2062,7 @@ export default function FirmwareProvisioning({
               current?.hardware_classification ||
               (unknown ? firstLoadFailed ? 'UNKNOWN' : 'CHECKING' : online ? 'COMPANION READY' : 'COMPANION OFFLINE')
             }
+            pattern={!current?.hardware_classification && online ? 'confirmed' : undefined}
           />
           <dl>
             <div>
@@ -2113,7 +2138,7 @@ export default function FirmwareProvisioning({
                     : `Operator ${row.operator}`}
                 </small>
               </span>
-              <StatusBadge state={row.state} />
+              <StatusBadge state={row.state} pattern={row.state === 'RECOVERY_REQUIRED' ? 'blocked' : undefined} />
             </button>
           ))}
           {sessionCursor && (
@@ -2145,7 +2170,13 @@ export default function FirmwareProvisioning({
             setRevokeCompanionPassword('')
           }}
         >
-          <div className="dialog-body">
+          <form
+            className="dialog-body"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void revokeCompanion()
+            }}
+          >
             <div className="destructive-copy pattern-blocked">
               <Icon name="alert" />
               <div>
@@ -2170,19 +2201,20 @@ export default function FirmwareProvisioning({
             <div className="dialog-actions">
               <button
                 className="button secondary"
+                type="button"
                 onClick={() => setRevokeCompanionId(null)}
               >
                 Keep companion
               </button>
               <button
                 className="button destructive"
+                type="submit"
                 disabled={!revokeCompanionPassword || busy}
-                onClick={() => void revokeCompanion()}
               >
-                {busy ? 'Revoking…' : 'Revoke companion'}
+                {action === 'revoke' ? 'Revoking…' : 'Revoke companion'}
               </button>
             </div>
-          </div>
+          </form>
         </Dialog>
       )}
       {navigationBlocker.state === 'blocked' && (

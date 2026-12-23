@@ -279,6 +279,12 @@ def _resolve(event, users, identity_for, *, choice=None) -> Resolution:
     user, saved_cnic, current_cnic, error = _current_and_saved(event, users)
     if error:
         return Resolution(user=user, error=error)
+    if _person_left(user):
+        # HR's details are saved with the punch. Only an administrator who has
+        # looked at the name and the CNIC sends them, for exactly this punch.
+        if choice == CURRENT:
+            return Resolution(user, saved_cnic, "SAVED_PUNCH", current_cnic, choice=choice, choices=(CURRENT,))
+        return Resolution(user, None, None, current_cnic, "CNIC_CHOICE_REQUIRED", choices=(CURRENT,))
     if saved_cnic:
         return Resolution(user, saved_cnic, "SAVED_PUNCH", current_cnic)
     punch = identity_for(user, cnic_lookup(current_cnic))
@@ -317,8 +323,41 @@ def _resolve(event, users, identity_for, *, choice=None) -> Resolution:
     )
 
 
+# The two ways an administrator saves HR's details for punches of a person who
+# is no longer on the terminal (Users, Historical backlog).
+HR_DETAILS_SAVED = frozenset({"RESOLVED_DIRECTORY_EVENT_GROUP", "RESOLVED_DIRECTORY_EVIDENCE"})
+
+
+def _person_left(user: DeviceUser | None) -> bool:
+    """The user is a person HR named for the punch who is no longer on the terminal."""
+    return user is not None and not (user.present and user.lifecycle_state == "ACTIVE")
+
+
+def _may_have_left(event) -> bool:
+    return bool(
+        event.identity_resolution_status in HR_DETAILS_SAVED
+        and event.device_user_id and event.cnic_lookup_hash and _has_saved_cnic(event)
+    )
+
+
+def _is_hr_confirmed_leaver(event, person: DeviceUser | None) -> bool:
+    """The very person HR named for this punch, with the CNIC saved on it."""
+    return bool(
+        person is not None and not person.present
+        and person.lifecycle_state != "ACTIVE"
+        and person.zkt_device_id == event.zkt_device_id and person.user_id == event.user_id
+        and not person.identity_conflict_code
+        and person.cnic_lookup_hash == event.cnic_lookup_hash
+    )
+
+
 def _active_users(session, event):
-    return session.scalars(
+    """The active terminal users with this punch's user ID.
+
+    Only when nobody on the terminal has it: the person HR named for the
+    punch. Such a punch is sent by hand only, see ``_resolve``.
+    """
+    users = session.scalars(
         select(DeviceUser).where(
             DeviceUser.zkt_device_id == event.zkt_device_id,
             DeviceUser.user_id == event.user_id,
@@ -326,10 +365,14 @@ def _active_users(session, event):
             DeviceUser.lifecycle_state == "ACTIVE",
         ).limit(2)
     ).all()
+    if users or not _may_have_left(event):
+        return users
+    person = session.get(DeviceUser, event.device_user_id)
+    return [person] if _is_hr_confirmed_leaver(event, person) else []
 
 
 def _users_by_event(session, events) -> dict[int, list[DeviceUser]]:
-    """The current active terminal users for each punch, in bounded queries."""
+    """The users ``_active_users`` gives for each punch, in bounded queries."""
     found: dict = {}
     keys = sorted({(row.zkt_device_id, row.user_id) for row in events if row.zkt_device_id})
     for start in range(0, len(keys), 200):
@@ -341,7 +384,18 @@ def _users_by_event(session, events) -> dict[int, list[DeviceUser]]:
             ).order_by(DeviceUser.id)
         ).all():
             found.setdefault((user.zkt_device_id, user.user_id), []).append(user)
-    return {event.id: found.get((event.zkt_device_id, event.user_id), [])[:2] for event in events}
+    users = {event.id: found.get((event.zkt_device_id, event.user_id), [])[:2] for event in events}
+    left = [event for event in events if not users[event.id] and _may_have_left(event)]
+    ids = sorted({event.device_user_id for event in left})
+    people = {
+        person.id: person for start in range(0, len(ids), 200)
+        for person in session.scalars(select(DeviceUser).where(DeviceUser.id.in_(ids[start:start + 200]))).all()
+    }
+    for event in left:
+        person = people.get(event.device_user_id)
+        if _is_hr_confirmed_leaver(event, person):
+            users[event.id] = [person]
+    return users
 
 
 def _identity_finders(session, events, users_by_event):
@@ -390,6 +444,11 @@ def _revalidate(session, event, saved: dict, users=None) -> Resolution:
         # Another terminal user record, or today's CNIC changed under a send
         # that uses it: stop rather than deliver a different identity.
         return Resolution(user, None, None, current_cnic, "SOURCE_CHANGED")
+    if _person_left(user):
+        if saved.get("cnic_choice") != CURRENT:
+            # The approval was for a user on the terminal, who is gone since.
+            return Resolution(user=user, error="UNKNOWN_USER")
+        return Resolution(user, saved_cnic, "SAVED_PUNCH", current_cnic, choice=CURRENT, choices=(CURRENT,))
     if saved_cnic:
         return Resolution(user, saved_cnic, "SAVED_PUNCH", current_cnic)
     punch = single_event_identity(session, event, user, current_hash)
@@ -452,7 +511,9 @@ def identity_hints_for_page(session, events):
     hints = {}
     for event in events:
         if _confirmed(event):
-            user, saved_cnic, current_cnic, _error = _current_and_saved(event, users_by_event[event.id])
+            user, saved_cnic, current_cnic, _error = _current_and_saved(
+                event, [row for row in users_by_event[event.id] if not _person_left(row)],
+            )
             hints[event.id] = {
                 "eligible": False,
                 "cnic_source": "SAVED_PUNCH" if saved_cnic else "SYNCED_USER" if current_cnic else None,
@@ -475,9 +536,10 @@ def identity_hints_for_page(session, events):
             error = "INVALID_EVENT_UID"
         punch = resolution.punch_time
         hr_required = hr_offered and error is None
+        left = _person_left(resolution.user)
         hints[event.id] = {
             "eligible": error is None,
-            "cnic_source": resolution.source or (
+            "cnic_source": "SAVED_PUNCH" if left else resolution.source or (
                 "SYNCED_USER" if resolution.error == "CNIC_CHOICE_REQUIRED" or hr_required else None
             ),
             "exclusion": error,
@@ -486,6 +548,8 @@ def identity_hints_for_page(session, events):
             "current_cnic": format_cnic(resolution.current_cnic),
             "current_name": resolution.user.display_name if resolution.user else None,
             "hr_confirmation_required": hr_required,
+            # HR named the person, who is no longer on the terminal: sent by hand only.
+            **({"person_left": True} if left else {}),
         }
     return hints
 
@@ -710,6 +774,11 @@ def evidence_digest(event, resolution: Resolution, held_elsewhere: bool) -> str 
     no CNIC, and any new record, signal or holder changes it.
     """
     punch, user = resolution.punch_time, resolution.user
+    if _person_left(user):
+        return _digest([
+            "person-left-v1", event.id, user.user_key, user.row_version, user.display_name,
+            event.display_name, cnic_lookup(resolution.current_cnic), event.cnic_lookup_hash,
+        ])
     if punch is None or user is None:
         return None
     return _digest([
@@ -827,7 +896,7 @@ def assess_many(
             error = PUNCH_TIME_CNIC_HELD_BY_OTHER
         if error is None and resolution.source == PUNCH_TIME_SOURCE and not _employee_name(event, resolution):
             error = "PUNCH_TIME_NAME_MISSING"
-        if error is None or error == "CNIC_CHOICE_REQUIRED":
+        if (error is None or error == "CNIC_CHOICE_REQUIRED") and not _person_left(resolution.user):
             key = _auto_release_key(event, digest)
             cached = auto_release_cache.get(event.id)
             if cached is not None and cached[0] == key:
@@ -894,6 +963,9 @@ def _decision(row, punch, held_elsewhere: bool) -> tuple[str | None, str | None]
     if row["hr_confirmation_required"]:
         # HR answers for one punch at a time; nothing is confirmed for a group.
         return "CONFIRM_HR", per_row
+    if row["person_left"]:
+        # One tick for the punches of one person: the name and the CNIC HR gave.
+        return "CONFIRM_TODAY", _group_key("left", row, row["display_name"], cnic_lookup(row["current_cnic_masked"]))
     choices = row["cnic_choices"]
     signals = sorted(punch.signals)
     if punch.state == DIFFERS:
@@ -980,6 +1052,8 @@ def preview(session, event_ids) -> dict:
             "unknown_holder_names": unknown_holder_names(punch) if punch else [],
             "evidence_signals": signals,
             "current_cnic_masked": format_cnic(resolution.current_cnic),
+            # HR's saved details name the person, who is no longer on the terminal.
+            "person_left": _person_left(user),
             "uid_matches_current": bool(punch.uid_matches_current) if punch else bool(
                 user and (not event.uid or not user.uid or user.uid == event.uid)
             ),
@@ -1143,6 +1217,7 @@ def create(session, *, actor: str, request):
     excluded_by_code: dict[str, int] = {}
     replaced = 0
     hr_confirmed = 0
+    person_left = 0
     for check in checks:
         event, error = check.event, check.error
         payload = (
@@ -1153,6 +1228,7 @@ def create(session, *, actor: str, request):
             accepted += 1
             replaced += int(check.replaces_decision)
             hr_confirmed += int(check.resolution.choice == HR_CONFIRMED)
+            person_left += int(_person_left(check.resolution.user))
         else:
             excluded_by_code[error] = excluded_by_code.get(error, 0) + 1
         session.add(Item(
@@ -1199,6 +1275,8 @@ def create(session, *, actor: str, request):
             # Punches approved on the administrator's statement that HR
             # confirmed who punched, against ADD's own records.
             "hr_confirmed": hr_confirmed,
+            # Punches of a person HR named who is no longer on the terminal.
+            **({"person_left": person_left} if person_left else {}),
         },
     )
     return job
@@ -1296,6 +1374,8 @@ def approved_payload(session, event, connector, decision):
         return None
     users = _active_users(session, event)
     if _current_and_saved(event, users)[3]:
+        return None
+    if _person_left(users[0]) and decision.proof.get("cnic_choice") != CURRENT:
         return None
     try:
         payload = decrypt_json(decision.payload_encrypted)
@@ -1667,9 +1747,29 @@ def items_page(session, job, *, cursor: int = 0, limit: int = 50):
         select(Item).where(Item.job_id == job.id, Item.id > cursor)
         .order_by(Item.id).limit(limit + 1)
     ).all()
+    # Whose punch each line is: the name saved with the punch, else today's person
+    # on that machine, as in the punch list. Never today's person next to a punch
+    # that was sent with the CNIC of an earlier one.
+    events = {event.id: event for event in session.scalars(select(AttendanceEvent).where(
+        AttendanceEvent.id.in_([row.attendance_event_id for row in rows[:limit]])
+    )).all()}
+    today = _users_by_event(session, list(events.values()))
+
+    def punch(row):
+        event = events.get(row.attendance_event_id)
+        if event is None:
+            return {}
+        listed = [] if row.result.get("cnic_source") == PUNCH_TIME_SOURCE else today[event.id]
+        return {
+            "display_name": event.display_name or next((user.display_name for user in listed), None),
+            "user_id": event.user_id, "device_serial": event.device_serial,
+            "device_event_time": event.device_event_time,
+        }
+
     return {
         "rows": [
             {"item_id": row.item_id, "attendance_event_id": row.attendance_event_id,
+             **punch(row),
              "status": "NEEDS_ATTENTION" if row.status == "WAITING_ORACLE" and row.result.get("needs_attention") else row.status,
              "reason": row.result.get("reason"),
              "error_code": row.error_code}

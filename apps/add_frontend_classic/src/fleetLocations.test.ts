@@ -119,6 +119,17 @@ describe('fleet location aggregation', () => {
     expect(down).toMatchObject({ attention: 1, pattern: 'blocked' })
   })
 
+  it('counts the backups when a search or state leaves only them, and never calls that an outage', () => {
+    const main = device({ connector_id: 'main', zone_id: 'ZONE-QUETTA-01', zone_name: 'Quetta', display_name: 'Quetta 01',
+      redundancy: { role: 'PRIMARY', primary_connector_id: null, primary_display_name: null, backup_connector_ids: ['dup'], group_state: 'OK', dup_name: false } })
+    const dup = device({ connector_id: 'dup', zone_id: 'ZONE-QUETTA-01-DUP', zone_name: 'Quetta', display_name: 'Quetta 01-DUP', state: 'OFFLINE', connected: false,
+      redundancy: { role: 'BACKUP', primary_connector_id: 'main', primary_display_name: 'Quetta 01', backup_connector_ids: [], group_state: 'OK', dup_name: true } })
+    expect(groupFleetLocations([dup], [main, dup]).groups[0]).toMatchObject({ total: 1, backups: 1, online: 0, attention: 1, pattern: 'waiting' })
+    const online = { ...dup, state: 'ONLINE', connected: true }
+    expect(groupFleetLocations([online], [main, online]).groups[0]).toMatchObject({ total: 1, online: 1, attention: 0, pattern: 'confirmed' })
+    expect(groupFleetLocations([main, dup]).groups[0]).toMatchObject({ total: 1, backups: 1, online: 1, attention: 0, pattern: 'confirmed' })
+  })
+
   it('counts attention with the headline rule: an unknown state needs attention', () => {
     const result = groupFleetLocations([
       device({ connector_id: 'peshawar-two', zone_id: 'ZONE-PESHAWAR-02', zone_name: 'Peshawar', display_name: 'Peshawar 02', state: 'UNKNOWN' }),

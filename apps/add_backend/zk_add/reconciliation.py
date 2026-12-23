@@ -686,7 +686,7 @@ def control_reconciliation_job(
             )
         if source_assurance["state"] == "REVIEW_REQUIRED":
             raise ValueError(
-                f"Review the {source_assurance['open']} remaining source exception(s); "
+                f"Review the {source_assurance['open']} remaining source exception{'' if source_assurance['open'] == 1 else 's'}; "
                 "assurance continues automatically after the certified cohort is reviewed."
             )
         if source_assurance["state"] == "SCOPE_MISMATCH":
@@ -708,6 +708,12 @@ def control_reconciliation_job(
         raise ValueError(
             f"Reconciliation {open_job} sealed these terminal newest-record rows and is still open; "
             "finish or cancel it before retrying this job."
+        )
+    # Two people can press Resume on the same card. The second press must not
+    # take a job that already continues back to the waiting line.
+    if action == "resume" and job.status in {"QUEUED", "RUNNING"}:
+        raise ValueError(
+            "This reconciliation is already running or waiting for its turn. Nothing was changed."
         )
     before = job.status
     _release_assignment(job)
@@ -3822,9 +3828,10 @@ def refresh_reconciliation_assurance(
     elif source_assurance["state"] == "INTERPRETATION_REQUIRED":
         job.phase, job.status = "WAITING_FOR_PROTOCOL", "NEEDS_ATTENTION"
         job.wait_reason = job.error_code = SOURCE_INTERPRETATION_HOLD
+        unread = source_assurance["raw_interpretation_open"]
         job.error_message = (
-            f"{source_assurance['raw_interpretation_open']:,} source record(s) have committed raw custody "
-            "but still require qualified interpretation. No attendance or Oracle completion is inferred."
+            f"{unread:,} source record{' has' if unread == 1 else 's have'} committed raw custody "
+            f"but still {'requires' if unread == 1 else 'require'} qualified interpretation. No attendance or Oracle completion is inferred."
         )
         if coverage is not None:
             coverage.oracle_state = "ORACLE_SOURCE_INTERPRETATION_PENDING"
@@ -3833,9 +3840,10 @@ def refresh_reconciliation_assurance(
         job.status = "NEEDS_ATTENTION"
         job.wait_reason = SOURCE_IDENTITY_HOLD
         job.error_code = SOURCE_IDENTITY_HOLD
+        unnamed = source_assurance["identity_unresolved_open"]
         job.error_message = (
-            f"{source_assurance['identity_unresolved_open']:,} preserved source record(s) "
-            "lack an independently supported user reference. Historical attendance "
+            f"{unnamed:,} preserved source record{' lacks' if unnamed == 1 else 's lack'} "
+            "an independently supported user reference. Historical attendance "
             "UIDs cannot identify a current employee. Identity operations must supply "
             "verified correction evidence; review notes alone cannot certify delivery."
         )
@@ -3845,9 +3853,11 @@ def refresh_reconciliation_assurance(
         job.phase = "FINAL_ASSURANCE"
         job.status = "NEEDS_ATTENTION"
         job.wait_reason = job.error_code = newest_slot.PUNCH_PENDING_HOLD
+        waiting = source_assurance["newest_punch_unreceived"]
         job.error_message = (
-            f"{source_assurance['newest_punch_unreceived']:,} terminal newest-record slot(s) in this "
-            "job's range hold a punch ADD has not received. A review cannot exclude them. Assurance "
+            f"{waiting:,} terminal newest-record slot{'' if waiting == 1 else 's'} in this "
+            f"job's range hold{'s' if waiting == 1 else ''} a punch ADD has not received. "
+            f"A review cannot exclude {'it' if waiting == 1 else 'them'}. Assurance "
             "resumes automatically if LIVE capture delivers the same punch; otherwise cancel this "
             "job and, after the next punch on the terminal, run another complete source reconcile, "
             "which reads the slot while a later record exists."
@@ -3861,7 +3871,8 @@ def refresh_reconciliation_assurance(
         job.error_code = SOURCE_EXCEPTION_REVIEW_HOLD
         job.error_message = (
             f"{source_assurance['open']:,} of {source_assurance['total']:,} "
-            "preserved invalid or malformed source record(s) still require "
+            f"preserved invalid or malformed source record{'' if source_assurance['total'] == 1 else 's'} "
+            f"still require{'s' if source_assurance['open'] == 1 else ''} "
             "administrator review. The records remain excluded from attendance and "
             "Oracle; reviewing the complete certified cohort resumes assurance "
             "automatically from the existing checkpoint."
@@ -3903,7 +3914,7 @@ def refresh_reconciliation_assurance(
             job.wait_reason = "ORACLE_TERMINAL_OUTCOME_REQUIRES_REVIEW"
             job.error_code = "ORACLE_TERMINAL_OUTCOME_REQUIRES_REVIEW"
             job.error_message = (
-                f"{review:,} preserved attendance event(s) reached a terminal Oracle "
+                f"{review:,} preserved attendance event{'' if review == 1 else 's'} reached a terminal Oracle "
                 f"outcome requiring review ({state_summary}). No attendance or Oracle "
                 "rows were deleted; resolve the recorded outcome before retrying assurance."
             )

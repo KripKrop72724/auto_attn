@@ -207,6 +207,15 @@ describe('Remove and Restore windows', () => {
     expect(within(dialog).queryByText(/keeps working/)).toBeNull()
   })
 
+  it('never tells people to unplug the board, and speaks of one held punch as one', async () => {
+    preview = { ...pairPreview, identity_held_punches: 1 }
+    const dialog = await openRemove()
+    expect(within(dialog).getByText(/^It keeps running after you remove it/).textContent)
+      .toBe('It keeps running after you remove it, but it will stop sending attendance to ADD. Ask IT to take it away or to set it up again. Do not unplug it yourself.')
+    expect(within(dialog).getByText(/^1 punch is held/).textContent)
+      .toBe('1 punch is held for a missing identity. It stays held and can still be released in Attendance.')
+  })
+
   it.each([['online', backupDevice], ['degraded', { ...backupDevice, state: 'DEGRADED' }], ['reconnecting', { ...backupDevice, connected: false }]] as [string, Device][])(
     'keeps its words when the backup is %s', async (_name, backup) => {
       preview = pairPreview
@@ -290,6 +299,7 @@ describe('Refusals in the device window', () => {
     await waitFor(() => expect(change.disabled).toBe(false))
     const form = within(change.closest('.comm-key-controls') as HTMLElement)
     fireEvent.change(form.getByLabelText('New COMM Key'), { target: { value: '12345' } })
+    fireEvent.change(form.getByLabelText(/^Type /), { target: { value: 'typed-here' } })
     fireEvent.change(form.getByLabelText('Confirm administrator password'), { target: { value: 'test-step-up' } })
     fireEvent.click(change)
     await waitFor(() => expect(posts).toHaveBeenLastCalledWith(expect.stringMatching(/\/comm-key\/changes$/)))

@@ -89,6 +89,13 @@ const windows: Array<[string, (onClose: () => void) => ReactNode, () => void, st
     () => { type('Audit reason', 'Left the office'); type(/^Type/, screen.getByText(/^Type “/).textContent!.match(/“(.*)”/)![1]) }, 'Delete 1 user safely'],
 ]
 
+it('names the box as it is labelled when the CNIC is too short', () => {
+  render(<HistoricalIdentityResolutionDialog simple state={{ candidate }} device={device} onClose={vi.fn()} onComplete={async () => undefined} toast={toast} />)
+  type('Verified CNIC', '35202')
+  fireEvent.submit(screen.getByLabelText('Verified CNIC').closest('form')!)
+  expect(screen.getByRole('alert').textContent).toBe('Verified CNIC must contain exactly 13 digits.')
+})
+
 describe('a window while ADD is still sending', () => {
   it.each(windows)('%s stays open until the answer, shows the refusal and empties a wrong password', async (title, element, fill, button) => {
     const server = heldServer()
@@ -195,8 +202,9 @@ describe('other password boxes after a wrong password', () => {
   })
 
   it('empties the box beside Restart terminal in the device window', async () => {
-    const server = heldServer((path) => path.endsWith('/devices/connector-one') ? device : path.endsWith('/comm-key') ? { enabled: false, capabilities: {}, active_operation: null } : { rows: [] })
-    render(<DeviceDrawer seed={device} revision={0} onClose={vi.fn()} onManageUsers={vi.fn()} onInventoryChanged={vi.fn()} toast={toast} />)
+    const confirmed = { ...device, zkt: { serial: 'TEST0001', capabilities: { protocol_restart: true } } as unknown as Device['zkt'] }
+    const server = heldServer((path) => path.endsWith('/devices/connector-one') ? confirmed : path.endsWith('/comm-key') ? { enabled: false, capabilities: {}, active_operation: null } : { rows: [] })
+    render(<DeviceDrawer seed={confirmed} revision={0} onClose={vi.fn()} onManageUsers={vi.fn()} onInventoryChanged={vi.fn()} toast={toast} />)
     fireEvent.click(await screen.findByRole('tab', { name: 'Controls' }))
     const card = within(screen.getByRole('heading', { name: 'Restart ZKT terminal' }).closest('article') as HTMLElement)
     fireEvent.change(card.getByLabelText(PASSWORD), { target: { value: 'wrong-password' } })

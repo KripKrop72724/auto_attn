@@ -23,7 +23,10 @@ import { Icon } from './Icon'
 import { dashboardRoute, firmwareSection, routeDeviceId, routePath } from './routing'
 import { useRealtime, type RealtimeTopic } from './realtime'
 import { formatCnic } from './lib/cnic'
+import { closeOnPhoneBack } from './lib/phoneBack'
+import { deviceMatches } from './lib/deviceSearch'
 import { offlineReason, plainWords } from './lib/offlineReason'
+import { useShownTab } from './lib/shownTab'
 import { useThrottledRunner } from './lib/throttle'
 import {
   backupsOf, countDevicesAndBackups, devicesAndBackupsLabel, groupFor, isBackup, orderWithBackups, runningOnBackup, stateWord,
@@ -32,7 +35,7 @@ import { formatMetricsTime } from './lib/metricsTime'
 import { zoneBeside } from './lib/zoneText'
 import { steadyTime } from './lib/steadyOrder'
 import { nextStep } from './features/problemWords'
-import { PageMemory } from './pageMemory'
+import { PageMemory, useRemembered } from './pageMemory'
 import { autoReleaseHeadline, useUnknownAutoReleaseStatus } from './features/unknownAutoRelease'
 import {
   firmwareLabel, humanizeStatus, isOnlineState, nextStepAfter, normalizedStatus, statusPattern, terminalLinkLabel,
@@ -72,7 +75,7 @@ import type {
   UserDeletionJob,
   DashboardRoute,
 } from './types'
-import { CLASSIC_BASE, LOGO_SRC, withBase } from './classic'
+import { CLASSIC_BASE, LOGO_SRC, newTabOr, rememberUsername, withBase } from './classic'
 
 type View = DashboardRoute
 export type DrawerTab = 'overview' | 'logs' | 'alerts' | 'control'
@@ -97,6 +100,11 @@ export type ReconciliationDialogState =
 
 export const terminalCommandStates = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'CANCELED', 'EXPIRED'])
 export const drawerTabs: DrawerTab[] = ['overview', 'logs', 'alerts', 'control']
+/** The tab named in the address of an open device window; without one it opens on Overview. */
+const drawerTabOf = (search: string) => {
+  const named = new URLSearchParams(search).get('tab')
+  return drawerTabs.find((tab) => tab === named) || 'overview'
+}
 export { statusPattern } from './status'
 
 export const dateTime = (value?: string | null) =>
@@ -208,11 +216,13 @@ export function validateUserDraft(values: {
   return null
 }
 
-export const confirmationMatches = (value: string, user: DeviceUser) =>
-  value === user.display_name || value === user.user_id
+export const confirmationMatches = (value: string, user: DeviceUser) => {
+  const typed = value.trim()
+  return Boolean(typed) && (typed === user.display_name || typed === user.user_id)
+}
 
-export const bulkDeletionConfirmation = (count: number, deviceId: string) =>
-  `DELETE ${count} USERS FROM ${deviceId}`
+export const bulkDeletionConfirmation = (count: number, machineName: string) =>
+  `DELETE ${count} ${count === 1 ? 'USER' : 'USERS'} FROM ${machineName}`
 
 export const statusIcon = {
   confirmed: 'check',
@@ -224,15 +234,18 @@ export const statusIcon = {
 export function StatusBadge({
   state,
   live = false,
+  pattern: given,
 }: {
   state?: string | null
   live?: boolean
+  /** Colour of the box around the label, when that says more than the word alone. */
+  pattern?: StatusPattern
 }) {
   const status = normalizedStatus(state)
   const label = status.replaceAll('_', ' ')
-  const pattern = statusPattern(status)
+  const pattern = given ?? statusPattern(status)
   return (
-    <span className={`status-badge pattern-${pattern}`} data-pattern={pattern} aria-label={`Status: ${label}`} title={humanizeStatus(status)}>
+    <span className={`status-badge pattern-${pattern}`} data-pattern={pattern} data-state={status} aria-label={`Status: ${label}`} title={humanizeStatus(status)}>
       <Icon name={statusIcon[pattern]} />
       <span>{humanizeStatus(status)}</span>
       {live && status.toUpperCase() !== 'OFFLINE' && <i aria-hidden="true" />}
@@ -267,6 +280,9 @@ export function elapsedSince(value?: string | null, now = Date.now()) {
   return `${Math.floor(hours / 24)} d`
 }
 
+// A time at the end of a reason line never breaks between a number and its unit.
+const inOnePiece = (elapsed: string) => elapsed.replaceAll(' ', '\u00a0')
+
 export const healthTierPattern = (tier: unknown): StatusPattern => {
   const value = normalizedStatus(tier).toUpperCase()
   return value === 'DEGRADED' ? 'waiting' : value === 'WARNING' ? 'notice' : statusPattern(value)
@@ -293,26 +309,56 @@ export function healthReasonLine(
   const prefix = tierWords[tier] || (reason.tier ? humanizeStatus(reason.tier) : '')
   const elapsed = elapsedSince(reason.since, now)
   const message = plainWords(reason.plain_title) || reason.message || humanizeStatus(reason.code)
-  return `${prefix ? `${prefix}: ` : ''}${elapsed ? `${message.replace(/\.$/, '')} · ${elapsed}` : message}`
+  return `${prefix ? `${prefix}: ` : ''}${elapsed ? `${message.replace(/\.$/, '')} · ${inOnePiece(elapsed)}` : message}`
 }
 
 export function useToast() {
   const [toast, setToast] = useState<ToastState>(null)
-  useEffect(() => {
-    if (!toast) return
-    const timeout = window.setTimeout(() => setToast(null), Math.min(20_000, Math.max(toast.kind === 'error' ? 8000 : 5000, toast.text.length * 70)))
-    return () => window.clearTimeout(timeout)
-  }, [toast])
   const notice = useCallback((text: string) => setToast({ kind: 'notice', text }), [])
   const error = useCallback((text: string) => setToast({ kind: 'error', text }), [])
   const dismiss = useCallback(() => setToast(null), [])
   return useMemo(() => ({ toast, notice, error, dismiss }), [dismiss, error, notice, toast])
 }
 
+/** The message in the corner. The time of an error stands still while the mouse rests on it or the keyboard is on its X. */
+export function ToastMessage({ message, onDismiss }: { message: NonNullable<ToastState>; onDismiss: () => void }) {
+  const failed = message.kind === 'error'
+  const [held, setHeld] = useState(false)
+  // A press on a success message closes it a moment later, so that the second
+  // press of a double click does not reach a button that lies under it.
+  const [pressed, setPressed] = useState<ToastState>(null)
+  const leaving = pressed === message
+  useEffect(() => {
+    if (failed && held) return
+    // The longer the text, the longer it stays.
+    const time = leaving ? 300 : Math.min(20_000, Math.max(failed ? 8000 : 5000, message.text.length * 70))
+    const timeout = window.setTimeout(onDismiss, time)
+    return () => window.clearTimeout(timeout)
+  }, [failed, held, leaving, message, onDismiss])
+  return (
+    <div
+      className={`toast pattern-${failed ? 'blocked' : 'confirmed'}${leaving ? ' is-leaving' : ''}`}
+      role={failed ? 'alert' : 'status'}
+      aria-live={failed ? 'assertive' : 'polite'}
+      onPointerEnter={(event) => { if (event.pointerType === 'mouse') setHeld(true) }}
+      onPointerLeave={() => setHeld(false)}
+      onFocus={() => setHeld(true)}
+      onBlur={() => setHeld(false)}
+      onClick={failed ? undefined : () => setPressed(message)}
+    >
+      <Icon name={failed ? 'alert' : 'check'} />
+      <span>{message.text}</span>
+      <button type="button" className="icon-button" onClick={onDismiss} aria-label="Dismiss notification"><Icon name="x" /></button>
+    </div>
+  )
+}
+
 // The second press of a double click must not reach what lies under a window that has just opened or closed.
 const SECOND_PRESS_MS = 600
 let windowClosedAt = -SECOND_PRESS_MS
 const isSecondPress = (since: number) => performance.now() - since < SECOND_PRESS_MS
+/** Keeps a button grey until a double click is over: its second press must not reach what stands at the same place next. */
+export const doubleClickOver = () => new Promise<void>((resolve) => window.setTimeout(resolve, SECOND_PRESS_MS))
 // The menu and "Sign out" hold back only a press at the spot of the press before it: a press somewhere else is meant.
 const SAME_SPOT_PX = 40
 let lastPresses: Array<{ x: number; y: number }> = []
@@ -366,6 +412,11 @@ function lockApplicationForModal() {
 // an operator action inside the device drawer) owns Escape and the focus trap.
 const openDialogs: symbol[] = []
 
+// Tab leaves a row of round choices as a whole, so each of them counts as the end of the window.
+const sameChoice = (here: Element | null, last: HTMLElement) =>
+  here instanceof HTMLInputElement && last instanceof HTMLInputElement
+  && here.type === 'radio' && last.type === 'radio' && here.name === last.name
+
 export function Dialog({
   titleId,
   title,
@@ -403,7 +454,20 @@ export function Dialog({
           'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
         ) || [],
       )
-    const focusFrame = window.requestAnimationFrame(() => focusable()[0]?.focus())
+    const focusFrame = window.requestAnimationFrame(() => {
+      // On a computer the first empty text box in sight is ready for typing. Phones keep the X, so no keyboard jumps up.
+      // While a list above the boxes still loads (data-loading), the X keeps it too: the box would slide out of sight.
+      const box = window.matchMedia?.('(pointer: fine)').matches && !node?.querySelector('.dialog-body [data-loading]')
+        ? Array.from(node?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+            '.dialog-body input:not([type=checkbox]):not([type=radio]):not([type=file]), .dialog-body textarea',
+          ) || []).find((field) => {
+            if (field.disabled || field.readOnly || field.value) return false
+            const { left, top, width, height } = field.getBoundingClientRect()
+            return document.elementFromPoint(left + width / 2, top + height / 2) === field
+          })
+        : undefined
+      ;(box || focusable()[0])?.focus({ preventScroll: true })
+    })
     const handle = (event: KeyboardEvent) => {
       if (openDialogs[openDialogs.length - 1] !== token) return
       if (event.key === 'Escape') {
@@ -418,13 +482,16 @@ export function Dialog({
         if (event.shiftKey && document.activeElement === first) {
           event.preventDefault()
           last.focus()
-        } else if (!event.shiftKey && document.activeElement === last) {
+        } else if (!event.shiftKey && (document.activeElement === last || sameChoice(document.activeElement, last))) {
           event.preventDefault()
           first.focus()
         }
       }
     }
     document.addEventListener('keydown', handle)
+    const stopBack = closeOnPhoneBack(() => {
+      if (openDialogs[openDialogs.length - 1] === token) closeRef.current()
+    })
     // A refusal appears at the end of the window, often behind its button bar: bring it into view.
     const refusals = new MutationObserver((changes) => {
       for (const change of changes) {
@@ -439,6 +506,7 @@ export function Dialog({
     })
     if (node) refusals.observe(node, { childList: true, characterData: true, subtree: true })
     return () => {
+      stopBack()
       refusals.disconnect()
       const position = openDialogs.indexOf(token)
       if (position >= 0) openDialogs.splice(position, 1)
@@ -464,6 +532,11 @@ export function Dialog({
           const field = event.target as HTMLInputElement
           if (field.type !== 'password' && panel.current?.contains(field)) edited.current = true
         }}
+        onClickCapture={(event) => {
+          // While sending, the pressed button gets shorter words: keep its width, so Cancel beside it does not jump.
+          const button = event.target instanceof Element ? event.target.closest<HTMLElement>('.dialog-actions .button') : null
+          if (button && window.innerWidth > 520) button.style.minWidth = `${button.offsetWidth}px`
+        }}
         className={`dialog-panel ${className}`}
         role="dialog"
         aria-modal="true"
@@ -484,6 +557,18 @@ export function Dialog({
     </div>,
     document.getElementById('overlay-root') || document.body,
   )
+}
+
+/** One quiet line in a button bar: the first thing that is still missing. Empty when nothing is missing. */
+export function StillNeeded({ list }: { list: Array<string | false | null | undefined> }) {
+  const text = list.find(Boolean) || ''
+  // A line that counts letters or digits is not read aloud: it would be spoken again at every key.
+  return <p className="actions-hint" aria-live={/ \d+ (more letter|of 13 digits)/.test(text) ? 'off' : 'polite'}>{text}</p>
+}
+
+export const reasonGap = (text: string, min = 10) => {
+  const missing = min - text.trim().length
+  return missing > 0 && `The reason needs ${missing} more letter${missing === 1 ? '' : 's'}.`
 }
 
 const Login = lazy(() => import('./features/Login'))
@@ -535,14 +620,20 @@ export const availabilityTone = (percent: number, total: number): MetricTone =>
 // The owner's automatic release of held punches (CNIC on synced user), at a glance. It
 // polls its own small status (saved counts only) and hides for non-admins.
 function UnknownReleaseMetric({ onOpen }: { onOpen: () => void }) {
-  const { data } = useUnknownAutoReleaseStatus(true)
-  if (!data) return null
+  const { data, errorUpdateCount } = useUnknownAutoReleaseStatus(true)
+  if (data === null) return null
+  // The box keeps its place while its answer is on the way, so the others do not jump aside.
+  // After a failure the words stay until an answer comes, also while ADD asks again every few seconds.
+  if (!data) return <Metric label="Automatic release" value="—" detail={errorUpdateCount ? 'Not available right now' : 'Loading…'} icon="refresh" />
   const headline = autoReleaseHeadline(data)
   return <Metric label="Automatic release" value={headline.value} detail={headline.detail} icon="refresh" tone={headline.tone} onClick={onOpen} />
 }
 
 const nameOrder = new Intl.Collator(undefined, { numeric: true })
 const byName = (left: Device, right: Device) => nameOrder.compare(left.display_name, right.display_name)
+// Worst first. A state this screen does not know stands with the devices being set up.
+const STATE_ORDER = ['QUARANTINED_DUPLICATE_SERIAL', 'OFFLINE', 'DEGRADED', 'FLAPPING', 'ONBOARDING', 'ONLINE_WITH_WARNINGS', 'ONLINE']
+const stateRank = (state: string) => { const at = STATE_ORDER.indexOf(state); return at < 0 ? STATE_ORDER.indexOf('ONBOARDING') : at }
 
 export type FleetLoadError = { devices?: string; overview?: string }
 
@@ -574,11 +665,11 @@ function FleetView({
   onNavigateReconciliation: () => void
   onNavigateUnknownRelease: () => void
 }) {
-  const [query, setQuery] = useState('')
-  const [filter, setFilter] = useState('ALL')
-  const [sort, setSort] = useState<'name' | 'last-contact' | 'state'>('last-contact')
-  const [mode, setMode] = useState<'map' | 'list'>('map')
-  const [inventory, setInventory] = useState<'fleet' | 'spares' | 'removed'>('fleet')
+  const [query, setQuery] = useRemembered('fleet.query', '')
+  const [filter, setFilter] = useRemembered('fleet.filter', 'ALL')
+  const [sort, setSort] = useRemembered<'name' | 'last-contact' | 'state'>('fleet.sort', 'last-contact')
+  const [mode, setMode] = useRemembered<'map' | 'list'>('fleet.mode', 'map')
+  const [inventory, setInventory] = useRemembered<'fleet' | 'spares' | 'removed'>('fleet.inventory', 'fleet')
   const devicesPanel = useRef<HTMLElement>(null)
   const [retrying, setRetrying] = useState(false)
   const retry = async () => {
@@ -596,11 +687,9 @@ function FleetView({
   const matchesState = (device: Device) => inventory === 'spares' || filter === 'ALL'
     || (filter === 'ATTENTION' ? !isOnlineState(device.state) || terminalDown(device)
       : filter === 'TERMINAL_LINK_DOWN' ? terminalDown(device)
-        : device.state === filter)
-  const matchesSearch = (device: Device) =>
-    `${device.display_name} ${device.zone_name} ${device.zone_id} ${device.hardware_id} ${device.zkt?.serial || ''}`
-      .toLowerCase()
-      .includes(needle)
+        : filter === 'RUNNING_ON_BACKUP' ? runningOnBackup(device, devices)
+          : device.state === filter)
+  const matchesSearch = (device: Device) => deviceMatches(device, query)
   // Devices heard within the last two minutes keep their places, so no row slides under the mouse.
   const contact = steadyTime(inventoryDevices, (device) => device.last_seen_at, 120_000)
   const sorted = inventoryDevices.filter(
@@ -608,10 +697,13 @@ function FleetView({
   ).sort((left, right) => sort === 'name'
     ? byName(left, right)
     : sort === 'state'
-      ? left.state.localeCompare(right.state) || byName(left, right)
+      ? stateRank(left.state) - stateRank(right.state) || byName(left, right)
       : contact(right) - contact(left) || byName(left, right))
   // Each backup sits directly after its main device, whatever the sort.
   const shown = orderWithBackups(sorted)
+  // The device may have been moved to Spares: say so instead of only "no devices".
+  const spareMatches = inventory === 'fleet' && needle && !shown.length ? spareDevices.filter(matchesSearch).length : 0
+  const spareNote = !spareMatches ? '' : spareMatches === 1 ? '1 matching device is in Spares.' : `${spareMatches} matching devices are in Spares.`
   // Server counts: total, online and offline do not include backups.
   const total = overview?.total ?? 0
   const withWarnings = overview?.online_with_warnings || 0
@@ -646,7 +738,8 @@ function FleetView({
   const metricsAsOf = overview ? metricsTime(overview) : null
   const backupsTotal = overview?.backups_total ?? activeCounts.backups
   const backupsOnline = overview?.backups_online
-  const sitesOnBackup = overview?.sites_on_backup || 0
+  // Counted with the rule of the list, so the box and the list it opens always show the same sites.
+  const sitesOnBackup = overview ? activeDevices.filter((device) => runningOnBackup(device, devices)).length : 0
   // Until the first overview arrives (or while it fails) the tiles show a
   // dash instead of made-up zeros.
   const metricsPending = !overview
@@ -656,20 +749,23 @@ function FleetView({
   const devicesFailed = Boolean(error.devices) && !devices.length
   // Before the first answer, and after a failed first load, the number of devices is not known: never show 0.
   const countsUnknown = !devices.length && (loading || devicesFailed)
+  // Look again when the numbers arrive: they push the tabs to the right.
+  const inventoryStrip = useShownTab(`${inventory} ${countsUnknown}`)
   const filtered = inventory !== 'removed' && (Boolean(needle) || (inventory === 'fleet' && filter !== 'ALL'))
   const clearFilters = () => { setQuery(''); setFilter('ALL') }
   // The tile counts the whole fleet, so an old search must not hide devices. On a phone or a low
   // window the list opens below the visible part: bring it into view, as the Users page does.
-  const showAttention = () => {
+  const showState = (state: string) => {
     setInventory('fleet')
     setQuery('')
-    setFilter('ATTENTION')
+    setFilter(state)
     setMode('list')
     window.requestAnimationFrame(() => {
       const list = devicesPanel.current?.querySelector('.device-list')
       if (list && list.getBoundingClientRect().top > window.innerHeight - 170) devicesPanel.current?.scrollIntoView?.({ block: 'start' })
     })
   }
+  const showAttention = () => showState('ATTENTION')
   const spareHint = 'When a spare is in use at a zone, open it and press “Return to active fleet”. Until then ADD does not report its problems.'
   return (
     <>
@@ -679,20 +775,29 @@ function FleetView({
           ? 'Live health of every Zone Lite connector and its attendance terminal.'
           : inventory === 'spares'
             ? 'Reserve devices, kept apart from fleet health, outages, and the operations queue.'
-            : 'Boards taken out of ADD. Their history is kept and they can be restored.'}
+            : 'Boards taken out of ADD. Their attendance and history are kept, and they can be restored.'}
         action={inventory === 'fleet' && metricsAsOf
           ? <span className="fleet-toolbar-note" title="Time the server computed these fleet metrics"><Icon name="clock" /> Metrics as of {metricsAsOf}</span>
           : undefined}
       />
-      <div className="section-tabs fleet-inventory-tabs" role="tablist" aria-label="Device inventory">
-        <button role="tab" aria-selected={inventory === 'fleet'} className={inventory === 'fleet' ? 'active' : ''} onClick={() => setInventory('fleet')}><Icon name="grid" /> Active fleet <span className="tab-count">{countsUnknown ? '—' : devicesAndBackupsLabel(activeCounts.devices, activeCounts.backups)}</span></button>
-        <button role="tab" aria-selected={inventory === 'spares'} className={inventory === 'spares' ? 'active' : ''} onClick={() => setInventory('spares')}><Icon name="server" /> Spares <span className="tab-count">{countsUnknown ? '—' : spareDevices.length}</span></button>
-        <button role="tab" aria-selected={inventory === 'removed'} className={inventory === 'removed' ? 'active' : ''} onClick={() => setInventory('removed')}><Icon name="trash" /> Removed</button>
+      <div ref={inventoryStrip} className="section-tabs fleet-inventory-tabs" role="tablist" aria-label="Device inventory" onKeyDown={(event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return
+        const order = ['fleet', 'spares', 'removed'] as const
+        const at = order.indexOf(inventory)
+        const next = event.key === 'ArrowRight' ? (at + 1) % 3 : event.key === 'ArrowLeft' ? (at + 2) % 3 : event.key === 'Home' ? 0 : event.key === 'End' ? 2 : -1
+        if (next < 0) return
+        event.preventDefault()
+        setInventory(order[next])
+        event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus()
+      }}>
+        <button role="tab" aria-selected={inventory === 'fleet'} className={inventory === 'fleet' ? 'active' : ''} onClick={() => setInventory('fleet')}><Icon name="grid" /> <span className="tab-word" data-word="Active fleet">Active fleet</span> <span className="tab-count">{countsUnknown ? '—' : <><span className="tab-count-long">{devicesAndBackupsLabel(activeCounts.devices, activeCounts.backups)}</span><span className="tab-count-short" aria-hidden="true">{activeCounts.devices}{activeCounts.backups ? ` + ${activeCounts.backups}` : ''}</span></>}</span></button>
+        <button role="tab" aria-selected={inventory === 'spares'} className={inventory === 'spares' ? 'active' : ''} onClick={() => setInventory('spares')}><Icon name="server" /> <span className="tab-word" data-word="Spares">Spares</span> <span className="tab-count">{countsUnknown ? '—' : spareDevices.length}</span></button>
+        <button role="tab" aria-selected={inventory === 'removed'} className={inventory === 'removed' ? 'active' : ''} onClick={() => setInventory('removed')}><Icon name="trash" /> <span className="tab-word" data-word="Removed">Removed</span></button>
       </div>
       {inventory === 'removed' ? <Suspense fallback={<WorkspaceLoading label="Opening removed devices" />}><RemovedDevices toast={toast} onRestored={onRetry} fleetSize={devices.length} /></Suspense> : <>
-      {inventory === 'fleet' ? <section className="metric-grid" aria-label="Fleet key indicators">
+      {inventory === 'fleet' ? <section className="metric-grid level-metrics" aria-label="Fleet key indicators">
         <Metric label="Fleet availability" value={metricsPending ? '—' : `${availability}%`} detail={metricsPending ? pendingDetail : `${online} of ${total} online${withWarnings ? ` (${withWarnings} with warnings)` : ''}${publicKnown ? ` · ${publicOnline} on status page` : ''}${backupsTotal ? ` · ${backupsTotal} backup${backupsTotal === 1 ? '' : 's'}${backupsOnline != null ? `, ${backupsOnline} online` : ''}` : ''}`} icon="pulse" tone={metricsPending ? 'neutral' : availabilityTone(availability, total)} title="Fleet counts devices whose ESP works. The status page counts devices whose attendance reaches ADD." onClick={!metricsPending && (attention || terminalAttention || online < total) ? showAttention : undefined} />
-        {sitesOnBackup > 0 && <Metric label="Sites running on backup" value={sitesOnBackup} detail="Main device offline; its backup is still sending attendance" icon="server" tone="warning" onClick={showAttention} />}
+        {sitesOnBackup > 0 && <Metric label="Sites running on backup" value={sitesOnBackup} detail="Main device offline; its backup is still sending attendance" icon="server" tone="warning" onClick={() => showState('RUNNING_ON_BACKUP')} />}
         <Metric label="Operations queue" value={metricsPending ? '—' : needsAction} detail={metricsPending ? pendingDetail : `${needsAction === 1 ? 'alert' : 'alerts'} · ${attention} device${attention === 1 ? '' : 's'} degraded or offline${terminalOnly ? ` · ${terminalOnly} more link${terminalOnly === 1 ? '' : 's'} down` : ''}`} icon="alert" tone={needsAction ? 'warning' : 'neutral'} onClick={onNavigateAlerts} />
         <Metric
           label="ORDS delivery queue"
@@ -710,7 +815,7 @@ function FleetView({
           onClick={onNavigateReconciliation}
         />
         <UnknownReleaseMetric onOpen={onNavigateUnknownRelease} />
-        <Metric label="Enrollment leases" value={metricsPending ? '—' : overview.active_leases} detail="Temporary administrator access" icon="shield" />
+        <Metric label="Enrollment leases" value={metricsPending ? '—' : overview.active_leases} detail={overview?.active_lease_devices?.length ? `Temporary access on ${overview.active_lease_devices.slice(0, 2).join(', ')}${overview.active_lease_devices.length > 2 ? ' and more' : ''}` : 'Temporary administrator access'} icon="shield" />
       </section> : <section className="spare-inventory-banner" aria-label="Spare inventory monitoring policy">
         <span className="spare-inventory-icon"><Icon name="shield" /></span>
         <div><h2>Ready when the active fleet needs a replacement</h2><p>Spare devices keep their telemetry and management access, but their offline state and alerts do not affect fleet availability or the operations queue.</p></div>
@@ -740,7 +845,7 @@ function FleetView({
             <span className="sr-only">{inventory === 'fleet' ? 'Search active fleet' : 'Search spare devices'}</span>
             <Icon name="search" />
             <input
-              type="search"
+              type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
               placeholder={inventory === 'fleet' ? 'Search name, zone, MAC, or serial' : 'Search spare devices'}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -758,6 +863,7 @@ function FleetView({
               <option value="ONBOARDING">Onboarding</option>
               <option value="QUARANTINED_DUPLICATE_SERIAL">Quarantined</option>
               <option value="TERMINAL_LINK_DOWN">Terminal link down</option>
+              {(sitesOnBackup > 0 || filter === 'RUNNING_ON_BACKUP') && <option value="RUNNING_ON_BACKUP">Running on backup</option>}
             </select>
           </label>}
           <label><span className="sr-only">Sort fleet</span><select value={sort} onChange={(event) => setSort(event.target.value as typeof sort)}><option value="last-contact">Newest contact first</option><option value="name">Device name</option><option value="state">Operational state</option></select></label>
@@ -775,6 +881,7 @@ function FleetView({
               devices={shown}
               allDevices={activeDevices}
               filtered={filtered}
+              spareNote={spareNote}
               loading={loading && !devices.length}
               onInspect={onInspect}
               onManageUsers={onManageUsers}
@@ -793,7 +900,7 @@ function FleetView({
               const onBackup = !device.is_spare && runningOnBackup(device, devices)
               const cardPattern = device.is_spare ? 'notice' : onBackup ? 'waiting' : statusPattern(device.state)
               return <article className={`device-card ${device.is_spare ? 'spare-device-card' : ''} ${backup ? 'is-backup' : ''} pattern-${cardPattern}`} key={device.connector_id}>
-                <button className="device-card-main" onClick={() => onInspect(device)} aria-label={`Inspect ${device.display_name}`}>
+                <button className="device-card-main" {...newTabOr(routePath('fleet', device.connector_id), () => onInspect(device))} aria-label={`Inspect ${device.display_name}`} aria-describedby={`state-${device.connector_id}${reason || primary ? ` why-${device.connector_id}` : ''}`}>
                   <span className="device-identity">
                     <strong>{device.display_name}{backup && <span className="device-chip">Backup</span>}</strong>
                     <small>{zoneBeside(device.display_name, device.zone_id) && `${device.zone_id} · `}{device.hardware_id}</small>
@@ -802,15 +909,15 @@ function FleetView({
                   <span className="device-terminal" title={[device.zkt?.model, device.zkt?.ip_address, device.zkt?.serial].filter(Boolean).join(' · ') || undefined}><strong>{device.zkt?.model || (device.firmware_family === 'hikvision' ? 'Hikvision terminal' : 'Awaiting terminal')}</strong><small>{[device.zkt?.ip_address, device.zkt?.serial].filter(Boolean).join(' · ') || 'Identity pending'}</small></span>
                   <span className="device-activity" title={device.is_spare ? undefined : deviceActivity(device)}><strong>{device.is_spare ? ((device.connected || isOnlineState(device.state)) ? 'Online now' : 'Reserve inventory') : deviceActivity(device)}</strong><small>{relativeTime(device.last_seen_at)}</small></span>
                   <span className="device-firmware"><strong>{device.firmware_version ? firmwareLabel(device.firmware_version) : 'Firmware unknown'}</strong><small>{!device.ota_capable ? 'Manual updates' : ['OTA_BLOCKED', 'ROLLBACK_REQUIRED'].includes(device.ota_state || '') ? 'Last update failed' : normalizedStatus(device.state).toUpperCase() === 'OFFLINE' && (device.ota_state || 'OTA_READY') === 'OTA_READY' ? 'Last known version' : humanizeStatus(device.ota_state || 'OTA_READY')}</small></span>
-                  <span className="device-status-stack">
+                  <span className="device-status-stack" id={`state-${device.connector_id}`}>
                     <StatusBadge state={device.is_spare ? 'SPARE' : onBackup ? 'RUNNING_ON_BACKUP' : device.state} live={!device.is_spare && device.connected} />
                     {!device.is_spare && showsTerminalLinkBadge(device.terminal_link) && <TerminalLinkBadge link={device.terminal_link} />}
                   </span>
                   <Icon name="chevron" />
-                  {(reason || primary) && <span className={`device-health-line pattern-${reason ? 'blocked' : healthTierPattern(primary!.tier)}`} title={primary ? [reason && plainWords(primary.plain_title), plainWords(primary.plain_detail), nextStep(primary), `${primary.code}: ${primary.message}`].filter(Boolean).join('\n') : undefined}>{reason ? [`${reason.heading}. ${reason.sentence.replace(/\.$/, '')}`, elapsedSince(reason.since)].filter(Boolean).join(' · ') : healthReasonLine(primary!)}</span>}
+                  {(reason || primary) && <span id={`why-${device.connector_id}`} className={`device-health-line pattern-${reason ? 'blocked' : healthTierPattern(primary!.tier)}`} title={primary ? [reason && plainWords(primary.plain_title), plainWords(primary.plain_detail), nextStep(primary), `${primary.code}: ${primary.message}`].filter(Boolean).join('\n') : undefined}>{reason ? [`${reason.heading}. ${reason.sentence.replace(/\.$/, '')}`, inOnePiece(elapsedSince(reason.since))].filter(Boolean).join(' · ') : healthReasonLine(primary!)}</span>}
                 </button>
                 <div className="device-card-actions">
-                  {!backup && <button className="icon-button" onClick={() => onManageUsers(device)} aria-label={`Manage users on ${device.display_name}`} title="Manage users"><Icon name="users" /></button>}
+                  {!backup && <button className="icon-button" onClick={() => onManageUsers(device)} aria-label={`Manage users on ${device.display_name}`} title="Manage users"><Icon name="users" /><small>Users</small></button>}
                 </div>
               </article>
             })}
@@ -818,7 +925,7 @@ function FleetView({
               <div className="empty-state">
                 <Icon name={filtered ? 'search' : 'server'} />
                 <h3>{inventoryDevices.length ? 'No devices match these filters' : inventory === 'spares' ? 'No spare devices yet' : 'Waiting for the first device'}</h3>
-                <p>{inventoryDevices.length ? 'Try a different search or state.' : inventory === 'spares' ? 'Open any active device and move it to spare inventory when it is taken out of service.' : 'A securely flashed Zone Lite ESP appears here automatically after signed onboarding.'}</p>
+                <p>{inventoryDevices.length ? (inventory === 'spares' ? 'Try a different search.' : spareNote || 'Try a different search or state.') : inventory === 'spares' ? 'Open any active device and move it to spare inventory when it is taken out of service.' : 'A securely flashed Zone Lite ESP appears here automatically after signed onboarding.'}</p>
                 {filtered && inventoryDevices.length > 0 && <button type="button" className="button secondary small" onClick={clearFilters}>Clear filters</button>}
               </div>
             )}
@@ -933,7 +1040,7 @@ export function formatAlertDiagnostics(details: Record<string, unknown>, shown: 
   }
   const affectedUsers = details.affected_users
   if (typeof affectedUsers === 'number' && Number.isInteger(affectedUsers) && affectedUsers >= 0) {
-    facts.push(`${affectedUsers} affected users`)
+    facts.push(`${affectedUsers} affected user${affectedUsers === 1 ? '' : 's'}`)
   }
   const evidence = record(details.evidence)
   const summary = typeof evidence?.summary === 'string' ? evidence.summary.trim().slice(0, 300) : ''
@@ -979,6 +1086,10 @@ const resolutionLabels: Record<string, string> = {
   BOOT_ENDED: 'Resolved: its boot ended',
   OPERATOR: 'Resolved by an operator',
   CLEANUP: 'Resolved by stranded-alert cleanup',
+  EVIDENCE_HELD: 'Resolved: ADD already holds this record',
+  CURRENT_GENERATION_TAIL_COMMITTED: 'Resolved: the device sends its newest records again',
+  NEWEST_RECORD_SLOTS_ACCOUNTED: 'Resolved: every punch of this alert is accounted for',
+  NEWEST_RECORD_PUNCHES_NO_LONGER_HELD: 'Resolved: these punches are no longer held',
 }
 
 // Resolution kinds come from alert details.resolution.kind.
@@ -1035,6 +1146,13 @@ function DashboardApp() {
   const toast = useToast()
   const view = dashboardRoute(location.pathname)
   useEffect(() => { windowClosedAt = -SECOND_PRESS_MS }, [])
+  // Name of the browser tab and of its line in the Back list, for example "Karachi 02 · Users · State Life Attendance".
+  const openDeviceId = routeDeviceId(location.pathname, 'fleet') || routeDeviceId(location.pathname, 'users')
+  const openDeviceName = devices.find((device) => device.connector_id === openDeviceId)?.display_name
+  const tabName = authState === 'authenticated'
+    ? `${openDeviceName ? `${openDeviceName} · ` : ''}${view.charAt(0).toUpperCase()}${view.slice(1)} · State Life Attendance`
+    : 'State Life · Attendance Device Dashboard'
+  useEffect(() => { document.title = tabName }, [tabName])
   // Search and filters per Back step, beside the scroll place. Emptied at sign-out.
   const pageMemories = useRef(new Map<string, Map<string, unknown>>())
   const lastPage = useRef<{ view: View; memory: Map<string, unknown> } | null>(null)
@@ -1043,13 +1161,38 @@ function DashboardApp() {
     ?? new Map<string, unknown>((view === 'firmware' || view === 'attendance') && lastPage.current?.view === view ? lastPage.current.memory : [])
   pageMemories.current.set(location.key, pageMemory)
   lastPage.current = { view, memory: pageMemory }
+  // The step that is being left: a shorter new tab moves the page before the address changes, and that is not the person's place.
+  const leavingStep = useRef<string | null>(null)
   const rememberWorkspaceScroll = useCallback(() => {
     const workspace = workspaceRef.current
-    if (workspace) workspaceScrollPositions.current.set(location.key, workspace.scrollTop)
+    if (!workspace) return
+    workspaceScrollPositions.current.set(location.key, workspace.scrollTop)
+    leavingStep.current = location.key
   }, [location.key])
   const setView = useCallback((next: View) => {
+    const target = routePath(next)
+    const samePage = location.pathname === target
+    const open = new URLSearchParams(window.location.search)
+    // Already on the first tab of this page: only the keyboard goes to the page, and no extra Back step.
+    if (samePage && [null, 'all-events', 'overview'].includes(open.get('view') ?? open.get('tab'))) {
+      workspaceRef.current?.focus({ preventScroll: true })
+      return
+    }
     rememberWorkspaceScroll()
-    navigate(routePath(next))
+    navigate(target)
+    // These two pages hold their tab themselves and read the address again on this event. Never send it on
+    // Firmware: during a board write the router would answer it by loading the whole page again.
+    if (samePage && (next === 'attendance' || next === 'reconciliation')) window.dispatchEvent(new PopStateEvent('popstate'))
+    // The page stays, so the step that gives it the keyboard after a change of page does not run.
+    if (samePage) workspaceRef.current?.focus({ preventScroll: true })
+  }, [location.pathname, navigate, rememberWorkspaceScroll])
+  // Attendance and Reconciliation write their tab into the address through the router, so it can count the Back steps.
+  const writeSearch = useCallback((search: string) => {
+    const marks = window.history.state
+    rememberWorkspaceScroll()
+    navigate({ search })
+    // What a page noted in this Back entry goes along to the next one.
+    window.history.replaceState({ ...marks, ...window.history.state }, '')
   }, [navigate, rememberWorkspaceScroll])
   const scrollContext = useMemo(() => {
     if (view === 'fleet') return 'fleet'
@@ -1064,6 +1207,7 @@ function DashboardApp() {
   useLayoutEffect(() => {
     const workspace = workspaceRef.current
     if (!workspace) return
+    leavingStep.current = null
     const previous = previousScrollContext.current
     const sameFleetCanvas = previous?.context === 'fleet' && scrollContext === 'fleet'
     const contextChanged = previous !== null && previous.context !== scrollContext
@@ -1080,37 +1224,55 @@ function DashboardApp() {
     let restorationComplete = !shouldRestore
     let resizeObserver: ResizeObserver | null = null
     const delayed: number[] = []
-    const applyTarget = (finalAttempt = false) => {
+    const stopRestoring = () => {
+      restorationComplete = true
+      resizeObserver?.disconnect()
+    }
+    // A long list arrives after the page: hold the place until the person takes over.
+    const applyTarget = () => {
       if (restorationComplete) return
-      const maximum = Math.max(0, workspace.scrollHeight - workspace.clientHeight)
-      workspace.scrollTop = Math.min(target, maximum)
-      if (maximum >= target || finalAttempt) {
-        restorationComplete = true
-        resizeObserver?.disconnect()
-      }
+      workspace.scrollTop = Math.min(target, Math.max(0, workspace.scrollHeight - workspace.clientHeight))
+      if (target === 0) stopRestoring()
     }
     applyTarget()
     const frame = window.requestAnimationFrame(() => applyTarget())
     if (!restorationComplete) {
-      ;[80, 250, 600].forEach((delay, index) => {
-        delayed.push(window.setTimeout(() => applyTarget(index === 2), delay))
-      })
+      ;[80, 250, 600].forEach((delay) => { delayed.push(window.setTimeout(applyTarget, delay)) })
+      delayed.push(window.setTimeout(stopRestoring, 15_000))
     }
     const content = workspace.querySelector<HTMLElement>('.page-content')
     resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => applyTarget())
     if (!restorationComplete && content) resizeObserver?.observe(content)
     previousScrollContext.current = { key: location.key, context: scrollContext }
 
-    const remember = () => workspaceScrollPositions.current.set(location.key, workspace.scrollTop)
+    const remember = () => {
+      if (restorationComplete && leavingStep.current !== location.key) workspaceScrollPositions.current.set(location.key, workspace.scrollTop)
+    }
+    if (!shouldRestore) remember()
+    // A sideways wheel movement is only the tail of a swipe back.
+    const takeOver = (event: Event) => {
+      if (event instanceof WheelEvent && Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return
+      stopRestoring()
+    }
+    const inputs = ['wheel', 'touchstart', 'pointerdown', 'keydown']
+    inputs.forEach((name) => window.addEventListener(name, takeOver, { passive: true }))
     workspace.addEventListener('scroll', remember, { passive: true })
     return () => {
       window.cancelAnimationFrame(frame)
       delayed.forEach((timer) => window.clearTimeout(timer))
       resizeObserver?.disconnect()
-      remember()
+      inputs.forEach((name) => window.removeEventListener(name, takeOver))
       workspace.removeEventListener('scroll', remember)
     }
-  }, [location.key, navigationType, scrollContext])
+  }, [authState, location.key, navigationType, scrollContext])
+
+  // Keys scroll only what holds the keyboard. After opening ADD and after a press in the menu, hand it to the page;
+  // never take it from a field or a window.
+  useEffect(() => {
+    if (authState !== 'authenticated') return
+    const active = document.activeElement
+    if (!active || active === document.body || active.closest('.app-sidebar')) workspaceRef.current?.focus({ preventScroll: true })
+  }, [authState, view])
 
   useEffect(() => {
     const legacy = window.location.hash.replace(/^#/, '') as View
@@ -1119,10 +1281,14 @@ function DashboardApp() {
       window.history.replaceState(null, '', withBase(routePath(legacy)))
       return
     }
-    if (location.pathname === '/' || dashboardRoute(location.pathname) !== location.pathname.split('/').filter(Boolean)[0]) {
+    if (location.pathname === '/') {
       navigate('/fleet', { replace: true })
+    } else if (authState === 'authenticated' && dashboardRoute(location.pathname) !== location.pathname.split('/').filter(Boolean)[0]) {
+      // A message is drawn only after sign-in, so wait for it. Until then Fleet is already the page for an unknown address.
+      navigate('/fleet', { replace: true })
+      toast.error('ADD has no page at that address. Fleet is shown.')
     }
-  }, [location.pathname, navigate])
+  }, [authState, location.pathname, navigate, toast.error])
 
   useEffect(() => {
     const userDevice = routeDeviceId(location.pathname, 'users')
@@ -1133,8 +1299,15 @@ function DashboardApp() {
   const notifyNotice = toast.notice
   const notifyError = toast.error
   const missingHandled = useRef<string | null>(null)
+  // The device whose window was just closed. Its address goes a moment later, with the Back step.
+  const closedDevice = useRef<string | null>(null)
   useEffect(() => {
+    // The address has already changed and this page follows a moment later. Going by the old one
+    // would take the window away and draw it again, and ask ADD for everything twice.
+    if (window.location.pathname !== withBase(location.pathname)) return
     const fleetDevice = routeDeviceId(location.pathname, 'fleet')
+    if (fleetDevice && fleetDevice === closedDevice.current) return
+    closedDevice.current = null
     if (!fleetDevice) {
       missingHandled.current = null
       if (drawer) setDrawer(null)
@@ -1287,12 +1460,13 @@ function DashboardApp() {
   }, [devices])
   const realtime = useRealtime(authState === 'authenticated', handleRealtimeTopics, skipOtherMachine)
 
-  // Every good sign-in ends here: the first check and the sign-in page.
+  // Every good sign-in ends here: the first check, the sign-in page and a sign-in in another tab.
   const enterSession = useCallback((session: { username: string; csrf_token: string }) => {
     signedIn.current = true
     setSignInNote('')
     setCsrfToken(session.csrf_token)
     setUsername(session.username)
+    rememberUsername(session.username)
     setAuthState('authenticated')
   }, [])
 
@@ -1339,6 +1513,29 @@ function DashboardApp() {
     check()
     return () => { stopped = true; window.clearTimeout(slow); window.clearTimeout(retry) }
   }, [enterSession])
+
+  // Signed in again in another tab: the sign-in is shared, so open ADD here too when this tab is used again.
+  useEffect(() => {
+    if (authState !== 'anonymous') return
+    // Stopped by a sign-in on this page, so that a late answer cannot end that sign-in.
+    const stop = new AbortController()
+    let asking = false
+    const check = () => {
+      if (asking || document.visibilityState !== 'visible') return
+      asking = true
+      api<{ username: string; csrf_token: string }>('/api/v1/auth/session', { signal: stop.signal })
+        .then((session) => { if (!stop.signal.aborted) enterSession(session) })
+        .catch(() => undefined) // not signed in, or no connection: the sign-in page stays
+        .finally(() => { asking = false })
+    }
+    window.addEventListener('focus', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      stop.abort()
+      window.removeEventListener('focus', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [authState, enterSession])
 
   useEffect(() => {
     const handleSessionExpired = () => {
@@ -1409,17 +1606,20 @@ function DashboardApp() {
     // and then only the address knows that a device is already open.
     const address = window.location.pathname
     const again = address.startsWith(withBase('/fleet/'))
+    closedDevice.current = null
     setDrawer(device)
     // A second press, also one on another device, must not add a second Back step. The entry keeps
     // what it says about where it was opened from: a saved link has no Fleet to go back to.
     navigate(routePath('fleet', device.connector_id), { state: again && address === withBase(location.pathname) ? location.state : { fromFleet: true }, replace: again })
   }
 
-  // Opened from the fleet: step back to that entry, so the history holds one
-  // /fleet and Back after closing neither reopens the drawer nor stalls.
+  // Opened from the fleet or from an alert: step back to that entry, so the history
+  // holds one of it and Back after closing neither reopens the drawer nor stalls.
   // Opened from a deep link: replace, so Back does not reopen it either.
   const leaveDrawer = () => {
-    if ((location.state as { fromFleet?: boolean } | null)?.fromFleet) navigate(-1)
+    closedDevice.current = routeDeviceId(location.pathname, 'fleet')
+    const opened = location.state as { fromFleet?: boolean; from?: string } | null
+    if (opened?.fromFleet || opened?.from) navigate(-1)
     else navigate('/fleet', { replace: true })
   }
   const closeDevice = () => {
@@ -1431,7 +1631,15 @@ function DashboardApp() {
   const openDeviceById = (connectorId: string) => {
     const match = deviceSnapshots.get(connectorId)
     if (match) setDrawer(match)
-    navigate(routePath('fleet', connectorId), { replace: true, state: location.state })
+    navigate({ pathname: routePath('fleet', connectorId), search: location.search }, { replace: true, state: location.state })
+  }
+  // Reload, Back and the switch to the main device keep the open tab. Replace, so
+  // tabs do not fill the Back history; the state stays, so closing works as before.
+  const rememberDrawerTab = (tab: DrawerTab) => {
+    // The window stands a moment before this page has followed the new address. Writing the old one
+    // back would close the window with the next device list; then only the address does not note the tab.
+    if (window.location.pathname !== withBase(location.pathname)) return
+    navigate({ pathname: location.pathname, search: tab === 'overview' ? '' : `?tab=${tab}` }, { replace: true, state: location.state })
   }
 
   const deviceRemoved = async (device: Device, result: RemoveDeviceResult) => {
@@ -1444,23 +1652,18 @@ function DashboardApp() {
   }
 
   const selectUserDevice = (id: string) => {
-    setSelectedDeviceId(id)
+    // The address alone decides which machine is open. Setting it here too made Users start over
+    // twice, and the closed machine list opened again for a moment and took the keyboard with it.
     navigate(id ? routePath('users', id) : '/users')
   }
 
-  // A press on a success message closes it a moment later, so that the second
-  // press of a double click does not reach a button that lies under it.
-  const shownToast = useRef(toast.toast)
-  shownToast.current = toast.toast
-  const [leavingToast, setLeavingToast] = useState<ToastState>(null)
-  const closeNotice = () => {
-    const pressed = toast.toast
-    setLeavingToast(pressed)
-    window.setTimeout(() => { if (shownToast.current === pressed) toast.dismiss() }, 300)
-  }
+  // The sign-in page shows no messages: an old one must not come up after the next sign-in.
+  useEffect(() => {
+    if (authState === 'anonymous' && toast.toast) toast.dismiss()
+  }, [authState, toast])
 
-  if (authState === 'loading') return <main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><p role="status">{openingNote}</p></main>
-  if (authState === 'anonymous') return <Suspense fallback={<main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><p>Opening secure sign in…</p></main>}><Login onLogin={login} notice={signInNote} /></Suspense>
+  if (authState === 'loading') return <main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><p role="status">{openingNote}</p><p aria-hidden="true">&nbsp;</p></main>
+  if (authState === 'anonymous') return <Suspense fallback={<main className="boot-screen"><img src={LOGO_SRC} alt="State Life Insurance Corporation" /><p>Opening secure sign in…</p><p aria-hidden="true">&nbsp;</p></main>}><Login onLogin={login} notice={signInNote} /></Suspense>
 
   return (
     <>
@@ -1468,33 +1671,27 @@ function DashboardApp() {
       <AppShell workspaceRef={workspaceRef} username={username} route={view} openAlertCount={overview ? overview.open_unacknowledged_alerts ?? overview.open_alerts : 0} onNavigate={(next) => { if (!reachedBehindWindow()) setView(next) }} onLogout={async () => { if (!reachedBehindWindow()) await logout() }} realtimeState={fleetError.devices && realtime.state === 'live' ? 'stale' : realtime.state} lastSyncAt={realtime.lastSyncAt}>
         {view === 'fleet' && <FleetView devices={devices} overview={overview} loading={loading} error={fleetError} onRetry={refreshFleet} toast={toast} onInspect={inspectDevice} onManageUsers={manageUsers} onNavigateAlerts={() => navigate('/alerts')} onNavigateReconciliation={() => navigate('/reconciliation?tab=recovery')} onNavigateUnknownRelease={() => navigate('/attendance')} />}
         {view === 'users' && <Suspense fallback={<WorkspaceLoading label="Opening users" />}><UsersView devices={devices} selectedDeviceId={routeDeviceId(location.pathname, 'users') || selectedDeviceId} onSelectDevice={selectUserDevice} revision={revisions.users + revisions.identity + revisions.command} toast={toast} refreshFleet={refreshFleet} /></Suspense>}
-        {view === 'attendance' && <Suspense fallback={<WorkspaceLoading label="Opening attendance" />}><AttendanceView devices={devices} revision={revisions.attendance} realtimeState={realtime.state} realtimeLastSyncAt={realtime.lastSyncAt} toast={toast} /></Suspense>}
-        {view === 'reconciliation' && <Suspense fallback={<WorkspaceLoading label="Opening reconciliation" />}><ReconciliationView devices={devices} revision={revisions.reconciliation + revisions.attendance} toast={toast} /></Suspense>}
+        {view === 'attendance' && <Suspense fallback={<WorkspaceLoading label="Opening attendance" />}><AttendanceView devices={devices} revision={revisions.attendance} realtimeState={realtime.state} realtimeLastSyncAt={realtime.lastSyncAt} toast={toast} onAddress={writeSearch} /></Suspense>}
+        {view === 'reconciliation' && <Suspense fallback={<WorkspaceLoading label="Opening reconciliation" />}><ReconciliationView devices={devices} revision={revisions.reconciliation + revisions.attendance} toast={toast} onAddress={writeSearch} /></Suspense>}
         {view === 'firmware' && <Suspense fallback={<WorkspaceLoading label="Opening firmware" />}>{firmwareSection(location.search) === 'prepare' ? <FirmwareProvisioning revision={revisions.provisioning} toast={toast} username={username} onSection={(section) => navigate(`/firmware?tab=${section}`)} /> : <FirmwareView devices={devices} devicesLoaded={devicesLoaded} revision={revisions.firmware} toast={toast} section={firmwareSection(location.search)} onSection={(section) => navigate(`/firmware?tab=${section}`)} />}</Suspense>}
         {view === 'alerts' && <Suspense fallback={<WorkspaceLoading label="Opening alerts" />}><AlertsView devices={devices.filter((device) => !device.is_spare)} toast={toast} revision={revisions.alert} /></Suspense>}
       </AppShell>
       </PageMemory.Provider>
-      {drawer && <Suspense fallback={null}><DeviceDrawer key={drawer.connector_id} seed={drawer} revision={revisions.resync + revisions.command + revisions.alert} logRevision={revisions.log} custodyRevision={revisions.attendance + revisions.reconciliation} onClose={closeDevice} onManageUsers={manageUsers} onInventoryChanged={refreshFleet} onRemoved={deviceRemoved} onOpenDevice={openDeviceById} toast={toast} /></Suspense>}
-      {toast.toast && createPortal(
-        <div className={`toast pattern-${toast.toast.kind === 'error' ? 'blocked' : 'confirmed'}${leavingToast === toast.toast ? ' is-leaving' : ''}`} onClick={toast.toast.kind === 'notice' ? closeNotice : undefined} role={toast.toast.kind === 'error' ? 'alert' : 'status'} aria-live={toast.toast.kind === 'error' ? 'assertive' : 'polite'}>
-          <Icon name={toast.toast.kind === 'error' ? 'alert' : 'check'} />
-          <span>{toast.toast.text}</span>
-          <button type="button" className="icon-button" onClick={toast.dismiss} aria-label="Dismiss notification"><Icon name="x" /></button>
-        </div>,
-        document.getElementById('overlay-root') || document.body,
-      )}
+      {drawer && <Suspense fallback={<WorkspaceLoading floating label="Opening device" />}><DeviceDrawer key={drawer.connector_id} seed={drawer} revision={revisions.resync + revisions.command + revisions.alert} logRevision={revisions.log} custodyRevision={revisions.attendance + revisions.reconciliation} onClose={closeDevice} onManageUsers={manageUsers} onInventoryChanged={refreshFleet} onRemoved={deviceRemoved} onOpenDevice={openDeviceById} initialTab={drawerTabOf(location.search)} onTabChange={rememberDrawerTab} toast={toast} /></Suspense>}
+      {toast.toast && createPortal(<ToastMessage message={toast.toast} onDismiss={toast.dismiss} />, document.getElementById('overlay-root') || document.body)}
     </>
   )
 }
 
 // Waits briefly so a fast lazy chunk never flashes a loading state.
-function WorkspaceLoading({ label }: { label: string }) {
+export function WorkspaceLoading({ label, floating = false }: { label: string; floating?: boolean }) {
   const [visible, setVisible] = useState(false)
   useEffect(() => {
     const timer = window.setTimeout(() => setVisible(true), 180)
     return () => window.clearTimeout(timer)
   }, [])
   if (!visible) return null
+  if (floating) return createPortal(<div className="toast is-loading" role="status"><Icon name="refresh" /><span>{label}…</span></div>, document.getElementById('overlay-root') || document.body)
   return <div className="panel empty-state is-loading" role="status"><Icon name="refresh" /><h3>{label}…</h3></div>
 }
 
@@ -1510,19 +1707,28 @@ function RouteErrorBoundary() {
     const entry = (window.history.state ?? {}) as Record<string, unknown>
     if (!fileMissing || entry.addReloadedOnce) return
     let here = true
+    let timer: number | undefined
     // Ask ADD first: without an answer a reload would only show the browser's own error page.
-    fetch(window.location.href, { cache: 'no-store' }).then((page) => {
-      if (!page.ok || !here) return
-      window.history.replaceState({ ...entry, addReloadedOnce: true }, '')
-      window.location.reload()
-    }).catch(() => undefined)
-    return () => { here = false }
+    // While ADD is away, ask again until it is back.
+    const ask = () => {
+      fetch(window.location.href, { cache: 'no-store' }).then((page) => page.ok, () => false).then((back) => {
+        if (!here) return
+        if (!back) {
+          timer = window.setTimeout(ask, 5000)
+          return
+        }
+        window.history.replaceState({ ...entry, addReloadedOnce: true }, '')
+        window.location.reload()
+      })
+    }
+    ask()
+    return () => { here = false; window.clearTimeout(timer) }
   }, [fileMissing])
   return (
-    <main className="boot-screen route-error" role="alert">
+    <main className="boot-screen route-error">
       <img src={LOGO_SRC} alt="State Life Insurance Corporation" />
       <h1>{fileMissing ? 'This page could not be loaded' : 'This workspace could not be opened'}</h1>
-      <p>{fileMissing ? 'ADD may have been updated. Press “Return to Fleet” to go on.' : message || 'The requested route is unavailable.'}</p>
+      <p role="alert">{fileMissing ? 'ADD may have been updated. Press “Return to Fleet” to go on.' : message || 'The requested route is unavailable.'}</p>
       <a className="button primary" href={withBase('/fleet')}>Return to Fleet</a>
     </main>
   )

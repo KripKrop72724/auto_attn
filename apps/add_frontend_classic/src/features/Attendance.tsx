@@ -2,6 +2,7 @@ import { ManualForceRelease } from './ManualForceRelease'
 import { SafeAttendanceRepair } from './SafeAttendanceRepair'
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -20,7 +21,7 @@ import { windowLimit } from '../lib/pagedWindow'
 import { OFFLINE_REASONS, notInUseYet } from '../lib/offlineReason'
 import { groupFor } from '../lib/redundancy'
 import { useThrottledRunner } from '../lib/throttle'
-import { useRemembered } from '../pageMemory'
+import { PageMemory, useRemembered } from '../pageMemory'
 import type { RealtimeState } from '../realtime'
 import type { AttendanceEvent, CheckinNotificationOverview, CheckinNotificationStatus, Device } from '../types'
 import { AttendanceList, VIRTUAL_FROM } from './attendance/AttendanceList'
@@ -143,6 +144,9 @@ function scrolledAbove(element: HTMLElement) {
   return element.getBoundingClientRect().top < edge - 1
 }
 
+/** The list as the person left it, for Back: its filters, how many punches, the newest of them. */
+type ListBefore = { query: string; rows: number; newest: number }
+
 type SelectAll = { status: 'idle' | 'loading' | 'done' | 'failed'; total: number; truncated: boolean; message: string }
 const selectAllIdle: SelectAll = { status: 'idle', total: 0, truncated: false, message: '' }
 
@@ -154,6 +158,8 @@ function AllAttendanceEvents({
   onReviewMachine,
   toast,
   memory,
+  listBefore,
+  paused,
 }: {
   devices: Device[]
   revision: number
@@ -163,6 +169,10 @@ function AllAttendanceEvents({
   toast: Toast
   /** The filters as they were when this tab was last open, the CNIC included (it is never in the address). */
   memory: RefObject<AttendanceFilters | null>
+  /** The list as it stood when this page was left. Used once, by the first list after Back. */
+  listBefore: RefObject<ListBefore | undefined>
+  /** Whether the list was paused when this tab was last open. */
+  paused: RefObject<boolean>
 }) {
   const [rows, setRows] = useState<AttendanceEvent[]>([])
   const [notifySummary, setNotifySummary] = useState<CheckinNotificationOverview | null>(null)
@@ -181,6 +191,11 @@ function AllAttendanceEvents({
     const fromAddress = filtersFromSearch(window.location.search)
     return memory.current && sameAddress(memory.current, fromAddress) ? memory.current : fromAddress
   })
+  // The CNIC is never in the address, so a reload drops it. The history entry of this tab
+  // remembers only that there was one (never the number), so the page can say it once.
+  // Filters from this visit's memory are complete: there the person took the CNIC away, and nothing is lost.
+  const [cnicDropped] = useState(() => (!filters.cnic && filters !== memory.current && window.history.state?.cnicSearched ? filters : null))
+  const pageMemory = useContext(PageMemory)
   const [resetKey, setResetKey] = useState(0)
   const [pageSize, setPageSize] = useRemembered('attendance.rows', 100)
   const pageSizeRef = useRef(pageSize)
@@ -195,8 +210,11 @@ function AllAttendanceEvents({
   const [loadingMore, setLoadingMore] = useState(false)
   // The last read for older punches found none and the server had not finished looking.
   const [searchPaused, setSearchPaused] = useState(false)
+  // The last press on "Load older events" failed: said at the button, where the person is.
+  const [olderFailed, setOlderFailed] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const [live, setLive] = useState(true)
+  const lastPress = useRef(0)
+  const [live, setLive] = useState(() => !paused.current)
   const liveRef = useRef(live)
   liveRef.current = live
   const [topVisible, setTopVisible] = useState(true)
@@ -228,6 +246,8 @@ function AllAttendanceEvents({
   // A send or release in progress: the rows on screen are brought up to date, but new punches wait as they do for a live event.
   const followNext = useRef(false)
   const summaryNext = useRef(false)
+  // Only the Refresh button says that it worked.
+  const sayNext = useRef(false)
   const handsOnAt = useRef(0)
   const failedRefreshes = useRef(0)
   const topSentinel = useRef<HTMLDivElement>(null)
@@ -268,6 +288,7 @@ function AllAttendanceEvents({
     pageRequest.current = null
     setLoadingMore(false)
     setSearchPaused(false)
+    setOlderFailed(false)
   }
   const commitNextCursor = (next: number | null) => {
     if (next !== nextCursorRef.current) cancelOlder()
@@ -300,6 +321,7 @@ function AllAttendanceEvents({
 
   const chips = useMemo(() => filterChips(filters, {
     deviceName: (id) => devices.find((device) => device.connector_id === id)?.display_name,
+    devicesLoaded: devices.length > 0,
     replacedBoards: (id) => Math.max(0, attendanceConnectorIds(devices, id).length - 1),
     notifyLabel: (status: CheckinNotificationStatus) => notifyStatusLabels[status],
   }), [devices, filters])
@@ -366,6 +388,7 @@ function AllAttendanceEvents({
     setLoading(true)
     setLoadingMore(false)
     setSearchPaused(false)
+    setOlderFailed(false)
     // Its answer was dropped with the old query: the button must not stay "Finding…".
     setSelectAll((current) => (current.status === 'loading' ? selectAllIdle : current))
     return generation.current
@@ -377,21 +400,27 @@ function AllAttendanceEvents({
     firstPageRequest.current = controller
     setError('')
     let keepLooking = false
+    const before = listBefore.current?.query === queryKey ? listBefore.current : undefined
+    // After Back: as many punches as were open, and some room for the ones that came meanwhile.
+    const limit = before && Math.min(LIST_READ_CAP, Math.max(pageSizeRef.current, before.rows + 100))
     try {
       // The rows of the previous query stay on screen until this answer arrives.
-      const response = await api<AttendanceResponse>(requestPath(), { signal: controller.signal })
+      const response = await api<AttendanceResponse>(requestPath(undefined, true, limit), { signal: controller.signal })
       if (owner !== generation.current) return
       lastSummaryAt.current = Date.now()
       lastFullPageAt.current = lastSummaryAt.current
-      commitRows(response.rows)
+      listBefore.current = undefined
+      // The punches the person was reading; newer ones wait behind "Show newest", as if the page had stayed open.
+      const same = before ? response.rows.filter((row) => row.id <= before.newest) : []
+      commitRows(same.length ? same : response.rows)
       commitNextCursor(response.next_cursor ?? null)
-      commitPending([], null)
+      commitPending(same.length ? response.rows.filter((row) => row.id > (before?.newest ?? 0)) : [], null)
       if (response.status_options) keepStatusOptions(response.status_options)
       if (response.checkin_notifications) setNotifySummary(response.checkin_notifications)
       setLastUpdatedAt(new Date())
       setAnnouncement(`${response.rows.length} attendance events loaded.`)
       // The rows of another query are gone: show the top of this one, not the middle.
-      setLandedQuery((value) => value + 1)
+      if (!same.length) setLandedQuery((value) => value + 1)
       // No row yet and the server had not finished looking: that is not "nothing matches".
       keepLooking = response.rows.length === 0 && response.next_cursor != null
       if (refreshAfterFirstPage.current) {
@@ -434,9 +463,11 @@ function AllAttendanceEvents({
     const reveal = revealNext.current
     const follow = followNext.current
     const wantSummary = summaryNext.current
+    const say = sayNext.current
     revealNext.current = false
     followNext.current = false
     summaryNext.current = false
+    sayNext.current = false
     // Paused: only an explicit refresh or a send in progress reads. A first page in flight is not
     // cancelled; the refresh waits and runs once that page has landed.
     if (!liveRef.current && !reveal && !follow) return
@@ -488,6 +519,7 @@ function AllAttendanceEvents({
       const showNow = reveal || (liveRef.current && topVisibleRef.current && !handsOnList())
       const added = mergeRefresh(response, showNow, full && (showNow || follow), reveal)
       setLastUpdatedAt(new Date())
+      if (say) toast.notice('The punch list is up to date.')
       // The Refresh button always counts again. So does the refresh a send or a
       // release asks for: it changed how many match. New punches count again now and then.
       if (wantSummary) loadCount(owner, false)
@@ -607,16 +639,19 @@ function AllAttendanceEvents({
 
   const refreshRunner = useThrottledRunner(refreshTask, LIVE_REFRESH_MS)
   /** An explicit refresh: runs now (or right after the one in flight). */
-  const refreshNow = useCallback((options: { reveal?: boolean; follow?: boolean; summary?: boolean } = {}) => {
+  const refreshNow = useCallback((options: { reveal?: boolean; follow?: boolean; summary?: boolean; say?: boolean } = {}) => {
     if (options.reveal) revealNext.current = true
     if (options.follow) followNext.current = true
     if (options.summary) summaryNext.current = true
+    if (options.say) sayNext.current = true
     return refreshRunner.runNow()
   }, [refreshRunner])
-  /** The Refresh button. Only a press changes its word: the live reads every few seconds stay silent. */
+  /** The Refresh button. Only a press turns its arrow and brings a message: the live reads every few seconds stay silent. */
   const pressRefresh = () => {
+    const press = ++lastPress.current
     setRefreshing(true)
-    void refreshNow({ reveal: true, summary: true }).finally(() => setRefreshing(false))
+    // A second press reads once more: the arrow turns until the last of them is done.
+    void refreshNow({ reveal: true, summary: true, say: true }).finally(() => { if (press === lastPress.current) setRefreshing(false) })
   }
   /** "Retry" in the red box. With punches on screen it reads again like Refresh, so a second failure leaves them there. */
   const retryList = () => {
@@ -637,6 +672,7 @@ function AllAttendanceEvents({
     pageRequest.current = controller
     setLoadingMore(true)
     setSearchPaused(false)
+    setOlderFailed(false)
     setError('')
     try {
       for (let round = 0; ; round += 1) {
@@ -667,7 +703,8 @@ function AllAttendanceEvents({
       }
     } catch (reason) {
       if (owner !== generation.current || (reason instanceof DOMException && reason.name === 'AbortError')) return
-      setError(reason instanceof Error ? reason.message : 'Older attendance could not be loaded.')
+      if (rowsRef.current.length) setOlderFailed(true)
+      else setError(reason instanceof Error ? reason.message : 'Older attendance could not be loaded.')
     } finally {
       if (pageRequest.current === controller) setLoadingMore(false)
     }
@@ -699,6 +736,10 @@ function AllAttendanceEvents({
     // beginQuery and loadFirstPage read refs; the query key is the only trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [queryKey])
+  useEffect(() => {
+    if (loading) return
+    pageMemory?.set('attendance.list', topVisible || !rows.length ? undefined : { query: queryKey, rows: rows.length, newest: rows[0].id } satisfies ListBefore)
+  }, [loading, pageMemory, queryKey, rows, topVisible])
 
   useEffect(() => () => {
     generation.current += 1
@@ -715,12 +756,16 @@ function AllAttendanceEvents({
   // page's own parameters (view, direct_run and the rest) are left as they are.
   useEffect(() => {
     memory.current = filters
+    pageMemory?.set('attendance.filters', filters)
     const search = writeFiltersToSearch(filters, window.location.search).toString()
     const next = `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`
     if (next !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
       window.history.replaceState(window.history.state, '', next)
     }
-  }, [filters, memory])
+    if (Boolean(window.history.state?.cnicSearched) !== Boolean(filters.cnic)) {
+      window.history.replaceState({ ...window.history.state, cnicSearched: Boolean(filters.cnic) }, '')
+    }
+  }, [filters, memory, pageMemory])
   useEffect(() => {
     const restore = () => setFilters((current) => {
       const fromAddress = filtersFromSearch(window.location.search)
@@ -804,6 +849,18 @@ function AllAttendanceEvents({
       window.removeEventListener('resize', measure)
     }
   }, [])
+  // The same for the row with the Send button, which follows the scroll while punches are ticked.
+  const anyTicked = selected.size > 0
+  useLayoutEffect(() => {
+    const root = rootRef.current
+    const row = root?.querySelector<HTMLElement>('.attendance-direct-send.has-selection > .attendance-direct-toolbar')
+    if (!anyTicked || !root || !row) return
+    const measure = () => root.style.setProperty('--attendance-send-height', `${Math.ceil(row.getBoundingClientRect().height)}px`)
+    measure()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    observer?.observe(row)
+    return () => observer?.disconnect()
+  }, [anyTicked])
   /**
    * A browser brings a control into view when the keyboard reaches it, but it
    * does not know about the bar: a control under the bar counts as in view.
@@ -815,13 +872,17 @@ function AllAttendanceEvents({
     const target = event.target
     // A popover or a dialog is portalled out of the page, but its focus events
     // still reach here through React: it is not under the bar and must not move the page.
-    if (!event.currentTarget.contains(target)) return
+    if (!event.currentTarget.contains(target) || target.closest('.attendance-new-events')) return
     if (!bar || !(bar.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING) || bar.contains(target)) return
     if (getComputedStyle(bar).position !== 'sticky') return
     let keyboard = true
     try { keyboard = target.matches(':focus-visible') } catch { /* an engine without the selector: take it for the keyboard */ }
     if (!keyboard) return
-    const edge = bar.getBoundingClientRect().bottom + 12
+    // While punches are ticked, the row with the Send button follows the scroll under the bar and covers the list too.
+    const sendRow = rootRef.current?.querySelector<HTMLElement>('.attendance-direct-send.has-selection > .attendance-direct-toolbar')
+    if (sendRow?.contains(target)) return
+    const sendRowEnd = sendRow && getComputedStyle(sendRow).position === 'sticky' ? sendRow.getBoundingClientRect().bottom : 0
+    const edge = Math.max(bar.getBoundingClientRect().bottom, sendRowEnd) + 12
     const box = target.getBoundingClientRect()
     if (box.top < edge && box.bottom > bar.getBoundingClientRect().top) {
       target.closest<HTMLElement>('.app-workspace')?.scrollBy?.({ top: box.top - edge, behavior: 'instant' })
@@ -845,7 +906,20 @@ function AllAttendanceEvents({
     setResetKey((value) => value + 1)
   }, [])
   const removeChip = useCallback((chip: FilterChip) => setFilters((current) => chip.remove(current)), [])
-  const focusSearch = useCallback(() => rootRef.current?.querySelector<HTMLInputElement>('.attendance-search-field input')?.focus(), [])
+  // On a touch screen the keyboard would open over the list: there the Filters button takes the focus, not a text box (as in popover.ts).
+  const focusSearch = useCallback(() => {
+    const touch = Boolean(window.matchMedia?.('(pointer: coarse)').matches)
+    rootRef.current?.querySelector<HTMLElement>(touch ? '.attendance-filters-trigger' : '.attendance-search-field input')?.focus()
+  }, [])
+  // A long list keeps only the rows near the screen in the page (VIRTUAL_FROM): the browser's own search cannot find the others.
+  useEffect(() => {
+    const onKey = (event: WindowEventMap['keydown']) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key?.toLowerCase() !== 'f') return
+      if (rowsRef.current.length >= VIRTUAL_FROM) toast.notice('The browser search sees only the rows on the screen. To find a person in all punches, use the search box above the list.')
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [toast])
   // A "Remove" button of the empty state goes away with its filter: the keyboard moves to the chips that are left.
   const removeFromEmptyState = (chip: FilterChip | null) => {
     if (chip) removeChip(chip)
@@ -889,9 +963,11 @@ function AllAttendanceEvents({
   }
 
   const toggleLive = () => {
+    paused.current = live
     if (live) {
       // Pause stops live merges only; filter and page-size changes still load.
       liveRef.current = false
+      sayNext.current = false
       refreshRunner.cancel()
       refreshRequest.current?.abort()
       setRefreshing(false)
@@ -918,7 +994,7 @@ function AllAttendanceEvents({
     return bySerial
   }, [devices])
   const machines = useMemo(
-    () => pickerDevices(devices).map(({ connector_id, display_name, zone_name }) => ({ connector_id, display_name, zone_name })),
+    () => pickerDevices(devices).map(({ connector_id, display_name, zone_name, friendly_name }) => ({ connector_id, display_name, zone_name, friendly_name })),
     [devices],
   )
   // The text search never looks at machine names: the empty list says so when the typed text is one.
@@ -1088,27 +1164,29 @@ function AllAttendanceEvents({
     <div ref={rootRef} className="attendance-all-events">
       <section className="panel attendance-feed-panel" onFocus={revealFocused}>
         <header className="panel-header attendance-feed-header">
-          <div><h2>Live attendance</h2><p>{error
+          <div><div className="attendance-feed-title"><h2>Live attendance</h2><button className="text-button attendance-go-to-list" type="button" onClick={scrollToList}>Go to the punches</button></div><p>{error
             ? <span className="attention-copy">ADD could not read the punches just now{rows.length > 0 && lastUpdatedAt ? ` · last updated ${pktClock(lastUpdatedAt)} PKT` : ''}.</span>
             : <>{live ? lastUpdatedAt ? `Latest received first · updated ${pktClock(lastUpdatedAt)} PKT` : 'Latest received first · connecting' : 'Paused · new punches wait until you resume'}. Punch facts never change.</>}</p></div>
           <div className="attendance-live-actions">
             <span className={`attendance-live-state ${!live ? 'is-paused' : realtimeState === 'live' ? 'is-live' : 'is-waiting'}`} title={realtimeLastSyncAt ? `Realtime last synchronized ${realtimeLastSyncAt.toLocaleString('en-PK', { timeZone: 'Asia/Karachi' })} PKT` : connectionLabel}><i /> {live ? connectionLabel : 'Updates paused'}</span>
             <button className="button secondary" type="button" onClick={toggleLive}><Icon name={live ? 'pause' : 'pulse'} /> {live ? 'Pause' : 'Resume'}</button>
-            <button className="button secondary" type="button" onClick={pressRefresh}><Icon name="refresh" /> {refreshing ? 'Refreshing…' : 'Refresh'}</button>
+            <button className="button secondary" type="button" aria-busy={refreshing || undefined} onClick={pressRefresh}><Icon name="refresh" /> Refresh</button>
           </div>
         </header>
 
         {/* What ADD is doing by itself comes first; then the filters, the chips, the selection and the
             list follow each other with nothing in between, and the bar stays in reach while the list scrolls. */}
-        {notifySummary && <CheckinNotifySummary summary={notifySummary} toast={toast} onChanged={refreshNotifications} />}
-        <UnknownSyncedRelease active={heldSynced} onToggle={toggleHeldSynced} selectedIds={selectedIds} clearSelection={clearSelection} refresh={refreshDirectProgress} toast={toast} onShowPunches={showPunches} />
+        {notifySummary
+          ? <CheckinNotifySummary summary={notifySummary} toast={toast} onChanged={refreshNotifications} />
+          : !lastUpdatedAt && !error && <section className="notify-summary is-waiting"><div className="notify-summary-title"><Icon name="pulse" /><span><strong>Phone notifications</strong><small>Loading…</small></span></div></section>}
+        <UnknownSyncedRelease active={heldSynced} onlyThese={filters.identity.length === 1} onToggle={toggleHeldSynced} selectedIds={selectedIds} clearSelection={clearSelection} refresh={refreshDirectProgress} toast={toast} onShowPunches={showPunches} />
         {/* A sticky bar has no fixed place to scroll to; this marks where it starts. */}
         <div ref={filterTop} className="attendance-filter-top" aria-hidden="true" />
         <div ref={stickyRef} className="attendance-sticky">
           <FilterBar filters={filters} noneFound={noneFound} devices={devices} machines={machines} statusOptions={statusOptions} resetKey={resetKey} onChange={updateFilters} onClear={clearFilters} />
-          {pendingRows.length > 0 && <button className="attendance-new-events" type="button" onClick={revealPending}><Icon name="pulse" /> {pendingCursor != null ? `More than ${pendingRows.length.toLocaleString()} new events` : `${pendingRows.length.toLocaleString()} new event${pendingRows.length === 1 ? '' : 's'}`} · Show newest</button>}
         </div>
         <FilterChips chips={chips} notes={notes} match={match} focusRequest={chipFocusRequest} onRemove={removeChip} onClear={clearFilters} onEmptied={focusSearch} />
+        {cnicDropped === filters && <div className="attendance-chips"><p className="attendance-filter-note" role="status"><Icon name="info" /><span>The CNIC search is gone, because this page was opened again. Type the CNIC again to see only that person.</span></p></div>}
 
         {error && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" type="button" disabled={refreshing} onClick={retryList}>{refreshing ? 'Trying…' : 'Retry'}</button></div>}
         <DirectOrdsSend selected={selectedRows} selectedIds={selectedIds} single={singleSend} clearSelection={clearSelection} refresh={refreshDirectProgress} openRequest={singleSendRequest} selectControl={selectControl} emptyHint={cannotSend} toast={toast} />
@@ -1130,6 +1208,10 @@ function AllAttendanceEvents({
           </p>
         )}
         <div className="sr-only" aria-live="polite">{announcement}</div>
+        {/* Below the filter labels and the send part, so the pill never lies over their buttons; it follows the scroll like the bar. */}
+        <div className="attendance-new-events-place">
+          {pendingRows.length > 0 && <button className="attendance-new-events" type="button" onClick={revealPending}><Icon name="pulse" /> {pendingCursor != null ? `More than ${pendingRows.length.toLocaleString()} new events` : `${pendingRows.length.toLocaleString()} new event${pendingRows.length === 1 ? '' : 's'}`} · Show newest</button>}
+        </div>
         <div ref={topSentinel} className="attendance-top-sentinel" aria-hidden="true" />
 
         <section className="attendance-loaded" aria-label="Loaded attendance results">
@@ -1137,7 +1219,7 @@ function AllAttendanceEvents({
           <span><strong>{shown(loaded.confirmed)}</strong> confirmed by Oracle</span>
           <span><strong>{shown(loaded.waiting)}</strong> on the way</span>
           <span><strong>{shown(loaded.held)}</strong> held or set aside</span>
-          <span className={loaded.attention ? 'attention-copy' : undefined}><strong>{shown(loaded.attention)}</strong> need a look <small>(no name, no CNIC on the punch, or a wrong clock)</small></span>
+          <span className={loaded.attention ? 'attention-copy' : undefined}><strong>{shown(loaded.attention)}</strong> {!countsUnknown && loaded.attention === 1 ? 'needs' : 'need'} a look <small>(no name, no CNIC on the punch, or a wrong clock)</small></span>
         </section>
         <div className={`attendance-event-list ${loading && rows.length ? 'is-loading' : ''}`} aria-busy={loading || refreshing} aria-label="Live attendance events" onPointerMove={handsOn} onPointerDown={handsOn} onWheel={handsOn} onKeyDown={handsOn}>
           <div className="attendance-event-head" aria-hidden="true"><span /><span>Employee</span><span>Event</span><span>Machine</span><span>Capture</span><span>Oracle delivery</span><span /></div>
@@ -1163,14 +1245,14 @@ function AllAttendanceEvents({
                   {typedMachineName && <p>This is a machine name. Choose the machine in “All machines” to see its punches.</p>}
                   {offlineNotes.map((note) => <p key={note}>{note}</p>)}
                   <p>{notes[0] || 'Remove a filter to see more punches.'}</p>
-                  <ul aria-label="Filters in force">{chips.map((chip) => <li key={chip.key}><button className="button secondary small" type="button" onClick={() => removeFromEmptyState(chip)}><Icon name="x" /> Remove “{chip.label}”</button></li>)}</ul>
+                  <ul aria-label="Filters in force">{chips.map((chip) => <li key={chip.key}><button className="button secondary small" type="button" onClick={() => removeFromEmptyState(chip)}><Icon name="x" /> Remove “{chip.label.replace(/[“”]/g, '')}”</button></li>)}</ul>
                   <button className="button secondary" type="button" onClick={() => removeFromEmptyState(null)}>Clear all filters</button>
                 </>
                 : <p>Live events will appear here without changing terminal history.</p>}
             </div>
           )}
         </div>
-        <div className="load-more attendance-pagination"><label>Rows per load<select value={pageSize} onChange={(event) => changePageSize(Number(event.target.value))}><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="250">250</option><option value="500">500</option></select></label>{nextCursor != null && !loading && rows.length > 0 && <button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadOlder()}>{loadingMore ? 'Loading older events…' : searchPaused ? 'Keep looking for older events' : 'Load older events'}</button>}<small>{rows.length.toLocaleString()} events loaded in this browser</small>{searchPaused && rows.length > 0 && <p className="attendance-search-paused" role="status">No older matching punch found yet. ADD has not finished looking: there are older punches it has not checked.</p>}</div>
+        <div className="load-more attendance-pagination"><label>Rows per load<select value={pageSize} onChange={(event) => changePageSize(Number(event.target.value))}><option value="25">25</option><option value="50">50</option><option value="100">100</option><option value="250">250</option><option value="500">500</option></select></label>{nextCursor != null && !loading && rows.length > 0 && <button className="button secondary" type="button" disabled={loadingMore} onClick={() => void loadOlder()}>{loadingMore ? 'Loading older events…' : searchPaused ? 'Keep looking for older events' : 'Load older events'}</button>}<small>{rows.length.toLocaleString()} {rows.length === 1 ? 'event' : 'events'} loaded in this browser</small>{searchPaused && rows.length > 0 && <p className="attendance-search-paused" role="status">No older matching punch found yet. ADD has not finished looking: there are older punches it has not checked.</p>}{olderFailed && rows.length > 0 && <p className="attendance-search-paused attendance-older-failed attention-copy" role="alert">Older punches could not be loaded. Press “Load older events” to try again.</p>}</div>
       </section>
     </div>
   )
@@ -1182,12 +1264,15 @@ export function AttendanceView({
   realtimeState,
   realtimeLastSyncAt,
   toast,
+  onAddress,
 }: {
   devices: Device[]
   revision: number
   realtimeState: RealtimeState
   realtimeLastSyncAt: Date | null
   toast?: { notice: (message: string) => void; error: (message: string) => void }
+  /** Writes the tab into the address through the app's router, so Back steps stay countable. */
+  onAddress?: (search: string) => void
 }) {
   const initial = useMemo(() => new URLSearchParams(window.location.search), [])
   const initialMode = initial.get('view')
@@ -1202,9 +1287,12 @@ export function AttendanceView({
     () => toast || { notice: () => undefined, error: () => undefined },
     [toast],
   )
-  // The All events filters, kept while this page stays open: a visit to
-  // another tab and back finds them as they were.
-  const filterMemory = useRef<AttendanceFilters | null>(null)
+  const pageMemory = useContext(PageMemory)
+  // The All events filters, kept while this page stays open and for Back: a visit
+  // to another tab or another page and back finds them as they were.
+  const filterMemory = useRef((pageMemory?.get('attendance.filters') as AttendanceFilters | undefined) ?? null)
+  const listBefore = useRef(mode === 'all-events' ? pageMemory?.get('attendance.list') as ListBefore | undefined : undefined)
+  const pausedMemory = useRef(false)
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
   const tabs = [
     { id: 'all-events', label: 'All events', icon: 'pulse' },
@@ -1227,11 +1315,12 @@ export function AttendanceView({
     if (next !== 'needs-review') params.delete('force_run')
     if (values?.connectorId) params.set('device_id', values.connectorId)
     if (values?.jobId) params.set('release_job', values.jobId)
-    window.history.pushState(window.history.state, '', `${window.location.pathname}?${params}`)
+    if (onAddress) onAddress(`?${params}`)
+    else window.history.pushState(window.history.state, '', `${window.location.pathname}?${params}`)
     setReviewConnectorId(values?.connectorId || null)
     setReleaseJobId(values?.jobId || null)
     setMode(next)
-  }, [])
+  }, [onAddress])
 
   useEffect(() => {
     const synchronizeFromLocation = () => {
@@ -1294,7 +1383,7 @@ export function AttendanceView({
             onKeyDown={(event) => moveTab(event, index)}
             onClick={() => navigateMode(tab.id)}
           >
-            <Icon name={tab.icon} /> {tab.label}
+            <Icon name={tab.icon} /> <span className="tab-word" data-word={tab.label}>{tab.label}</span>
           </button>
         ))}
       </nav>
@@ -1303,7 +1392,7 @@ export function AttendanceView({
         role="tabpanel"
         aria-labelledby={`attendance-${mode}-tab`}
       >
-        {mode === 'all-events' && <AllAttendanceEvents devices={devices} revision={revision} realtimeState={realtimeState} realtimeLastSyncAt={realtimeLastSyncAt} onReviewMachine={reviewMachine} toast={safeToast} memory={filterMemory} />}
+        {mode === 'all-events' && <AllAttendanceEvents devices={devices} revision={revision} realtimeState={realtimeState} realtimeLastSyncAt={realtimeLastSyncAt} onReviewMachine={reviewMachine} toast={safeToast} memory={filterMemory} listBefore={listBefore} paused={pausedMemory} />}
         {mode === 'needs-review' && <ManualForceRelease devices={devices} toast={safeToast} initialConnectorId={reviewConnectorId} />}
         {mode === 'needs-review' && <IdentityBacklogRelease devices={devices} toast={safeToast} />}
         {mode === 'release-history' && <AttendanceReleaseHistory devices={devices} revision={revision} toast={safeToast} initialJobId={releaseJobId} />}

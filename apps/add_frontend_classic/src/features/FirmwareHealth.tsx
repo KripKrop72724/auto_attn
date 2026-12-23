@@ -1,9 +1,10 @@
 import type { FirmwareDiagnostics } from '../types'
 import { useEffect, useState } from 'react'
 import { dateTime, relativeTime } from '../App'
+import { humanizeStatus, plural } from '../status'
 import { captureLatencyLabel } from './captureLatency'
 
-const bytes = (value?: number | null) => value == null ? 'Not reported' : `${(value / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} KiB`
+const bytes = (value?: number | null) => value == null ? 'Not reported' : `${(value / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} KB`
 const labels: Record<string, string> = {
   add_delivery: 'ADD delivery', ords_delivery: 'Oracle delivery',
   live: 'Live attendance', bulk: 'Historical attendance', receipts: 'Delivery receipts',
@@ -15,6 +16,10 @@ const labels: Record<string, string> = {
   ords_pending: 'Retained Oracle pending', identity_blocked: 'Retained identity exceptions',
   ords_quarantine: 'Oracle preserved evidence', add_quarantine: 'ADD preserved evidence',
   add_quarantine_backup: 'ADD preserved evidence backup',
+  segmented_live: 'Stored live attendance', segmented_bulk: 'Stored historical attendance',
+  segmented_ords: 'Stored Oracle deliveries', segmented_blocked: 'Stored identity exceptions',
+  segmented_receipts: 'Stored delivery receipts', segmented_evidence: 'Stored evidence',
+  hikvision_source: 'Stored terminal records',
 }
 const legacyOperations: Record<string, string> = {
   legacy_read: 'reading preserved records', legacy_append: 'preserving a record',
@@ -133,32 +138,32 @@ export function FirmwareHealth({ diagnostics, observedAt, bootId, imageDigest, c
         <div><dt>Reported running image</dt><dd>{ota?.running_version || 'Not reported'}{ota?.running_partition ? ` · ${ota.running_partition}` : ''}</dd></div>
         <div><dt>Reported running application digest</dt><dd style={{ overflowWrap: 'anywhere' }}>{ota?.image_sha256 || 'Not reported'}</dd></div>
         <div><dt>Last OTA capability digest</dt><dd style={{ overflowWrap: 'anywhere' }}>{imageDigest || 'Not reported'}</dd></div>
-        <div><dt>Reported OTA state</dt><dd>{ota?.state?.replaceAll('_', ' ') || 'Not reported'}</dd></div>
+        <div><dt>Reported OTA state</dt><dd>{ota?.state ? humanizeStatus(ota.state) : 'Not reported'}</dd></div>
         {!!ota?.last_error && <div><dt>Reported OTA error</dt><dd>{ota.last_error === 'BOOT_ROLLBACK_PREDECESSOR_UNQUALIFIED'
           ? 'Previous image is not qualified to read the preserved data; connector rollback is held.'
-          : ota.last_error.replaceAll('_', ' ')}</dd></div>}
+          : humanizeStatus(ota.last_error)}</dd></div>}
         {exception?.state && <div><dt>Storage exception</dt><dd>{code(exception.state)}{exception.reason
           ? ` · ${exceptionReasons[exception.reason] || code(exception.reason)}` : ''}{exception.detail
           ? ` · ${exceptionDetails[exception.detail] || code(exception.detail)}` : ''}{exception.detail_file
           ? ` (${exception.detail_file})` : ''}</dd></div>}
         {!!exception?.failing_terms?.length && <div><dt>Storage exception failing terms</dt><dd>{exception.failing_terms.join(', ')}</dd></div>}
         <div><dt>Local boot checks</dt><dd>{ota?.boot_health_checks
-          ? `${ota.boot_health_checks} · ${ota.boot_health_last_ready ? 'Last check ready' : 'Last check not ready'}` : 'No checks reported'}</dd></div>
+          ? `${ota.boot_health_checks.toLocaleString()} · ${ota.boot_health_last_ready ? 'Last check ready' : 'Last check not ready'}` : 'No checks reported'}</dd></div>
         <div><dt>Oracle delivery owner</dt><dd>{fresh && diagnostics.delivery_authority === 'ADD' ? 'ADD'
           : fresh && diagnostics.delivery_authority === 'LEGACY_DUAL' ? 'Legacy delivery paths' : 'Current ownership unverified'}</dd></div>
         <div><dt>Storage used / total</dt><dd>{bytes(storage?.used_bytes)} / {bytes(storage?.total_bytes)}</dd></div>
         <div><dt>Reserved admission space</dt><dd>{bytes(storage?.admission_reserve_bytes)}</dd></div>
-        <div><dt>Write failures</dt><dd>{storage?.write_failures ?? 'Not reported'}</dd></div>
-        <div><dt>Read failures</dt><dd>{storage?.read_failures ?? 'Not reported'}</dd></div>
-        <div><dt>Active legacy read faults</dt><dd>{storage?.legacy_read_faults ?? 'Not reported'}</dd></div>
-        <div><dt>Legacy writes awaiting recovery proof</dt><dd>{storage?.legacy_append_faults ?? 'Not reported'}</dd></div>
-        <div><dt>Legacy retirement faults awaiting recovery proof</dt><dd>{storage?.legacy_retire_faults ?? 'Not reported'}</dd></div>
-        <div><dt>Legacy read faults recovered since boot</dt><dd>{storage?.legacy_read_recoveries ?? 'Not reported'}</dd></div>
+        <div><dt>Write failures</dt><dd>{storage?.write_failures?.toLocaleString() ?? 'Not reported'}</dd></div>
+        <div><dt>Read failures</dt><dd>{storage?.read_failures?.toLocaleString() ?? 'Not reported'}</dd></div>
+        <div><dt>Active legacy read faults</dt><dd>{storage?.legacy_read_faults?.toLocaleString() ?? 'Not reported'}</dd></div>
+        <div><dt>Legacy writes awaiting recovery proof</dt><dd>{storage?.legacy_append_faults?.toLocaleString() ?? 'Not reported'}</dd></div>
+        <div><dt>Legacy retirement faults awaiting recovery proof</dt><dd>{storage?.legacy_retire_faults?.toLocaleString() ?? 'Not reported'}</dd></div>
+        <div><dt>Legacy read faults recovered since boot</dt><dd>{storage?.legacy_read_recoveries?.toLocaleString() ?? 'Not reported'}</dd></div>
         {!!storage?.legacy_error_code && <div><dt>Active legacy storage error</dt><dd>{labels[storage.legacy_error_queue || ''] || 'Queue not reported'} · {legacyOperations[storage.legacy_error_operation || ''] || 'Operation not reported'} · {storage.legacy_error_code}</dd></div>}
-        <div><dt>Persistence probe failures</dt><dd>{storage?.persistence_probe_failures ?? 'Not reported'}</dd></div>
-        <div><dt>Probe failures since boot</dt><dd>{storage?.persistence_probe_total_failures ?? 'Not reported'}</dd></div>
+        <div><dt>Persistence probe failures</dt><dd>{storage?.persistence_probe_failures?.toLocaleString() ?? 'Not reported'}</dd></div>
+        <div><dt>Probe failures since boot</dt><dd>{storage?.persistence_probe_total_failures?.toLocaleString() ?? 'Not reported'}</dd></div>
         {!!storage?.persistence_probe_error && <div><dt>Active persistence probe error</dt><dd>{storage.persistence_probe_operation || 'Operation not reported'} · {storage.persistence_probe_error}</dd></div>}
-        <div><dt>Active reconciliation mode</dt><dd>{diagnostics.reconciliation_mode?.replaceAll('_', ' ') || 'Not reported'}</dd></div>
+        <div><dt>Active reconciliation mode</dt><dd>{diagnostics.reconciliation_mode ? humanizeStatus(diagnostics.reconciliation_mode) : 'Not reported'}</dd></div>
         <div><dt>Committed source cursor</dt><dd>{diagnostics.committed_source_cursor ?? 'Not reported'}</dd></div>
         {capture && <>
           <div><dt>Complete packet preservation time</dt><dd>{captureFresh ? captureLatencyLabel(capture.packet_commit_latency_ms) : 'Current capture timing unverified'}</dd></div>
@@ -188,12 +193,12 @@ export function FirmwareHealth({ diagnostics, observedAt, bootId, imageDigest, c
       {diagnostics.workers.map(worker => <p key={worker.name}>
         {labels[worker.name] || worker.name}: {worker.state === 'UNKNOWN' ? 'Not reported' : worker.state.replaceAll('_', ' ').toLowerCase()}
         {worker.operation ? ` · ${worker.operation}` : ''}
-        {worker.restart_count != null ? ` · ${worker.restart_count} successful restarts` : ''}
-        {worker.restart_attempts != null ? ` · ${worker.restart_attempts} restart attempts` : ''}
-        {worker.pending_requests != null ? ` · ${worker.pending_requests} pending requests` : ''}
-        {worker.failures != null ? ` · ${worker.failures} failures since boot` : ''}
-        {worker.timeouts != null ? ` · ${worker.timeouts} timeouts since boot` : ''}
-        {worker.refusals != null ? ` · ${worker.refusals} admission refusals since boot` : ''}
+        {worker.restart_count != null ? ` · ${plural(worker.restart_count, 'successful restart')}` : ''}
+        {worker.restart_attempts != null ? ` · ${plural(worker.restart_attempts, 'restart attempt')}` : ''}
+        {worker.pending_requests != null ? ` · ${plural(worker.pending_requests, 'pending request')}` : ''}
+        {worker.failures != null ? ` · ${plural(worker.failures, 'failure')} since boot` : ''}
+        {worker.timeouts != null ? ` · ${plural(worker.timeouts, 'timeout')} since boot` : ''}
+        {worker.refusals != null ? ` · ${plural(worker.refusals, 'admission refusal')} since boot` : ''}
       </p>)}
       {!diagnostics.workers.length && <p>Delivery workers: Not reported</p>}
       {diagnostics.queues.map(queue => <p key={queue.name}>

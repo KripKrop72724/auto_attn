@@ -1,5 +1,7 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { PageMemory } from '../../pageMemory'
+import { usePrinting } from '../../lib/printing'
 import type { AttendanceEvent } from '../../types'
 
 /** From this many loaded punches only the rows near the screen are kept in the page. */
@@ -54,17 +56,21 @@ export function AttendanceList({ rows, renderRow }: {
   const [scroller, setScroller] = useState<HTMLElement | null>(null)
   // How far the first row is from the top of the scrolled content.
   const [margin, setMargin] = useState(0)
-  const virtual = rows.length >= VIRTUAL_FROM && scroller !== null
+  const printing = usePrinting()
+  const virtual = rows.length >= VIRTUAL_FROM && scroller !== null && !printing
   // What the page held at the last commit: whether the list was virtual, and the rows rendered whole.
   const committed = useRef<{ virtual: boolean; whole: readonly AttendanceEvent[] }>({ virtual: false, whole: [] })
   const known = useRef<KnownHeights>(nothingKnown)
+  // The heights of the rows that were on screen before Back: every row stands again where it stood.
+  const pageMemory = useContext(PageMemory)
+  const [heights] = useState(() => (pageMemory?.get('attendance.heights') as Map<string, number> | undefined) ?? new Map<string, number>())
   // The list is turning virtual in this render. The page still holds the whole
   // rows of the last commit: their real heights are read before they go.
   if (virtual && !committed.current.virtual) known.current = measureWhole(hostRef.current, scroller, committed.current.whole)
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scroller,
-    estimateSize: (index) => known.current.byPunch.get(rows[index]?.event_uid) ?? ROW_HEIGHT,
+    estimateSize: (index) => known.current.byPunch.get(rows[index]?.event_uid) ?? heights.get(rows[index]?.event_uid) ?? ROW_HEIGHT,
     overscan: 12,
     scrollMargin: margin,
     enabled: virtual,
@@ -81,6 +87,15 @@ export function AttendanceList({ rows, renderRow }: {
   useLayoutEffect(() => {
     committed.current = { virtual, whole: virtual ? [] : rows }
   }, [rows, virtual])
+  useLayoutEffect(() => {
+    const host = hostRef.current
+    return () => {
+      known.current.byPunch.forEach((height, punch) => heights.set(punch, height))
+      measureWhole(host, scroller, committed.current.whole).byPunch.forEach((height, punch) => heights.set(punch, height))
+      virtualizer.takeSnapshot().forEach((item) => heights.set(String(item.key), item.size))
+      pageMemory?.set('attendance.heights', heights)
+    }
+  }, [heights, pageMemory, scroller, virtualizer])
 
   // Filters, chips and the release panel above the list grow and shrink; the
   // list's distance from the top of the scrolled content moves with them. It

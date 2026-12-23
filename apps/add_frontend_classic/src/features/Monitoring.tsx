@@ -1,8 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { api, passwordRejected, queryString } from '../api'
 import {
-  Dialog, PageHeader, StatusBadge, dateTime, idempotency,
-  relativeTime, useToast,
+  Dialog, PageHeader, StatusBadge, StillNeeded, WorkspaceLoading, dateTime, idempotency,
+  reasonGap, relativeTime, useToast,
 } from '../App'
 import { Icon } from '../Icon'
 import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
@@ -11,8 +11,10 @@ import type {
   AttendanceQuarantineResponse, AttendanceQuarantineReveal, Device, HealthOperatorPolicy,
 } from '../types'
 import { AlertCard, AppLink, alertNeedsAction, useJustMoved } from './AlertCard'
+import { zoneBeside } from '../lib/zoneText'
 import { keepPlaces, mergeWindow, windowLimit } from '../lib/pagedWindow'
 import { useThrottledRunner } from '../lib/throttle'
+import { useRemembered } from '../pageMemory'
 import { AlertResolveDialog, explainOperatorError } from './AlertResolveDialog'
 
 // Opened on demand; keeps the review tooling out of the Alerts route chunk.
@@ -26,6 +28,28 @@ const queueTabs: Array<{ id: AlertQueueView; label: string; total: keyof AlertQu
   { id: 'ALL', label: 'All', total: 'all' },
 ]
 type QueueRow = AlertQueueResponse['rows'][number]
+
+// Plain words for a refused punch. The code itself stays on the screen behind them.
+const quarantineFields: Record<string, string> = {
+  user_id: 'user ID', uid: 'UID', raw_name: 'name', event_uid: 'record number', terminal_serial: 'terminal serial number',
+  device_event_time: 'punch time', captured_at: 'reading time', punch: 'punch type', status: 'punch type', source: 'kind of record',
+}
+const wholeBatchRefused = (code: string | null) => (code || '').startsWith('ATTENDANCE_BATCH_')
+const quarantineWords = (row: Pick<AttendanceQuarantineItem, 'error_code' | 'error_path'>) => {
+  const code = row.error_code || ''
+  if (wholeBatchRefused(code)) return 'The whole batch of records was refused'
+  const field = (row.error_path || '').split('.')[0]
+  const name = field ? quarantineFields[field] : 'record'
+  const what = code.endsWith('_TOO_LONG') ? 'is too long'
+    : code.endsWith('_TOO_SHORT') ? 'is too short'
+      : code.endsWith('_MISSING') ? 'is missing'
+        : /(PATTERN_MISMATCH|VALUE_ERROR|LITERAL_ERROR)$/.test(code) ? 'is not allowed' : 'could not be read'
+  return `${name ? `The ${name}` : 'A value'} ${what}`
+}
+// The server counts the punches of a batch from 0 and sends -1 when it has no single punches.
+// The words above already say when the whole batch was refused.
+const batchItem = (row: Pick<AttendanceQuarantineItem, 'error_code' | 'item_index'>) =>
+  row.item_index >= 0 ? `Batch item ${row.item_index + 1}` : wholeBatchRefused(row.error_code) ? '' : 'Whole batch'
 
 function AttendanceQuarantineDialog({
   row,
@@ -98,7 +122,7 @@ function AttendanceQuarantineDialog({
     <Dialog
       titleId="attendance-quarantine-review-title"
       title="Review quarantined attendance"
-      description={`${row.display_name} · batch item ${row.item_index}`}
+      description={[row.display_name, batchItem(row).toLowerCase(), quarantineWords(row)].filter(Boolean).join(' · ')}
       onClose={() => { if (!busy) onClose() }}
       className="device-drawer attendance-quarantine-drawer"
     >
@@ -137,6 +161,7 @@ function AttendanceQuarantineDialog({
           </article>
         )}
         <div className="dialog-actions">
+          {busy === null && <StillNeeded list={[reasonGap(reason), !password && 'Type the administrator password.']} />}
           <button className="button secondary" disabled={busy !== null} onClick={onClose}>Close</button>
           <button className="button secondary" disabled={!canAct || !row.evidence_available} onClick={() => void act('reveal')}><Icon name="search" /> {busy === 'reveal' ? 'Verifying…' : 'Reveal evidence'}</button>
           <button className="button primary" disabled={!canAct} onClick={() => void act('review')}><Icon name="check" /> {busy === 'review' ? 'Recording…' : 'Mark reviewed'}</button>
@@ -162,9 +187,9 @@ type QueueRowWithPolicy = QueueRow & { operator?: HealthOperatorPolicy | null }
 
 export function AlertsView({ devices, toast, revision }: { devices: Device[]; toast: ReturnType<typeof useToast>; revision: number }) {
   const [rows, setRows] = useState<AlertQueueResponse['rows']>([])
-  const [queue, setQueue] = useState<AlertQueueView>('NEEDS_ACTION')
-  const [severity, setSeverity] = useState('ALL')
-  const [deviceId, setDeviceId] = useState('ALL')
+  const [queue, setQueue] = useRemembered<AlertQueueView>('alerts.queue', 'NEEDS_ACTION')
+  const [severity, setSeverity] = useRemembered('alerts.severity', 'ALL')
+  const [deviceId, setDeviceId] = useRemembered('alerts.device', 'ALL')
   const [totals, setTotals] = useState<AlertQueueTotals | null>(null)
   const [resolving, setResolving] = useState<QueueRow | null>(null)
   const [cleanupOpen, setCleanupOpen] = useState(false)
@@ -172,6 +197,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
   const { justMoved, markMoved } = useJustMoved()
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   // Which queue and filters the rows on screen belong to. After a tab or
   // filter switch the old rows are hidden until the new ones arrive.
@@ -191,6 +217,8 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
   // settles, so the change it announced is never dropped.
   const deferredRefreshRef = useRef(false)
   const runDeferredRefreshRef = useRef<() => void>(() => {})
+  // Answers of actions: a list that was asked for before one of them may still hold the old card.
+  const savedRef = useRef<Alert[]>([])
   // A ref: `load` must not change when a message opens or closes, or page 1 is read again.
   const toastErrorRef = useRef(toast.error)
   toastErrorRef.current = toast.error
@@ -199,6 +227,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
   const lastReadRef = useRef<string | null>(null)
   const fetchQueue = useCallback((cursor: string | undefined, limit: number, signal: AbortSignal) => api<AlertQueueResponse>(`/api/v1/alerts${queryString({
     queue,
+    order: queue === 'RESOLVED' ? 'fixed_newest' : undefined,
     severity: severity === 'ALL' ? undefined : severity,
     connector_id: deviceId === 'ALL' ? undefined : deviceId,
     cursor,
@@ -233,6 +262,12 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
     const key = viewKey
     const current = windowRef.current.key === key ? windowRef.current : { key, rows: [], cursor: null }
     const inPlace = (keepWindow || background) && current.rows.length > 0
+    const savedBefore = savedRef.current.length
+    const read = async (from: string | undefined, limit: number) => {
+      const response = await fetchQueue(from, limit, controller.signal)
+      const late = new Map(savedRef.current.slice(savedBefore).map((saved) => [saved.id, saved]))
+      return late.size ? { ...response, rows: response.rows.map((row) => ({ ...row, ...late.get(row.id) })) } : response
+    }
     if (!background) {
       foregroundRef.current = true
       setLoading(true)
@@ -241,7 +276,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
     }
     try {
       if (append) {
-        const response = await fetchQueue(cursor, ALERT_PAGE, controller.signal)
+        const response = await read(cursor, ALERT_PAGE)
         if (generation !== generationRef.current) return
         const next = [...new Map([...windowRef.current.rows, ...response.rows].map((row) => [row.id, row])).values()]
         // The window ref moves now, so a refresh that waited for this page
@@ -252,14 +287,14 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         setNextCursor(response.next_cursor)
       } else {
         const limit = inPlace ? windowLimit(current.rows.length, ALERT_PAGE, ALERT_LIMIT_CAP) : ALERT_PAGE
-        const response = await fetchQueue(undefined, limit, controller.signal)
+        const response = await read(undefined, limit)
         if (generation !== generationRef.current) return
         const merged = inPlace
           ? mergeWindow(current.rows, response.rows, response.next_cursor != null, (row) => row.id)
           : { rows: response.rows, keptTail: false }
         const cursorAfter = merged.keptTail ? current.cursor : response.next_cursor
         windowRef.current = { key, rows: merged.rows, cursor: cursorAfter }
-        setRows((shown) => inPlace && !resort ? keepPlaces(shown, merged.rows, (row) => row.id, (row) => row.severity) : merged.rows)
+        setRows((shown) => inPlace && !resort ? keepPlaces(shown, merged.rows, (row) => row.id, (row) => queue === 'RESOLVED' ? '' : row.severity) : merged.rows)
         applyTotals(response)
         setNextCursor(cursorAfter)
         setLoadedKey(key)
@@ -267,6 +302,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         lastReadRef.current = new Date().toISOString()
       }
       if (background) setError('')
+      return true
     } catch (reason) {
       if (reason instanceof DOMException && reason.name === 'AbortError') return
       if (generation !== generationRef.current) return
@@ -284,7 +320,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         }
       }
     }
-  }, [fetchQueue, viewKey])
+  }, [fetchQueue, queue, viewKey])
   const loadQuarantine = useCallback(async () => {
     quarantineRequestRef.current?.abort()
     const controller = new AbortController()
@@ -340,6 +376,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
   const refreshAfterAction = async (saved?: Alert) => {
     if (saved) {
       const { id } = saved
+      savedRef.current.push(saved)
       const apply = (list: AlertQueueResponse['rows']) => list.map((row) => row.id === id ? { ...row, ...saved } : row)
       windowRef.current = { ...windowRef.current, rows: apply(windowRef.current.rows) }
       setRows(apply)
@@ -352,6 +389,18 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
     }
     announceAlertsChanged()
     await backgroundRefresh.runNow()
+  }
+  // Only the Refresh button says that it worked. A failed load shows the red box.
+  const refreshNow = async () => {
+    if (refreshing) return
+    setRefreshing(true)
+    try {
+      const [done] = await Promise.all([load({ keepWindow: true, resort: true }), loadQuarantine()])
+      // After a change of the tab or a filter another list is on its way: the message would be about the old one.
+      if (done && latest.current.load === load) toast.notice('The alert list is up to date.')
+    } finally {
+      setRefreshing(false)
+    }
   }
   // The window is closed already: the reviewed row leaves the list at once, not after the next answer.
   const quarantineReviewed = (id: number) => {
@@ -377,6 +426,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
   const showingView = loadedKey === viewKey
   const shownRows: QueueRowWithPolicy[] = showingView ? (queue === 'NEEDS_ACTION' ? rows.filter(alertNeedsAction) : rows) : []
   const switching = !showingView && !error
+  const queueTotal = totals?.[queueTabs.find((item) => item.id === queue)!.total]
   const unfiltered = severity === 'ALL' && deviceId === 'ALL'
   return (
     <>
@@ -385,17 +435,17 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         description="Alerts that need action first. Acknowledged alerts stay active until their condition clears."
         action={<div className="page-actions">
           <button className="button secondary" onClick={() => setCleanupOpen(true)}><Icon name="shield" /> Stranded alert review</button>
-          <button className="button secondary" onClick={() => void Promise.all([load({ keepWindow: true, resort: true }), loadQuarantine()])}><Icon name="refresh" /> Refresh</button>
+          <button className="button secondary" aria-busy={refreshing || undefined} onClick={() => void refreshNow()}><Icon name="refresh" /> Refresh</button>
         </div>}
       />
       <section className="queue-toolbar" aria-label="Alert filters">
         <div className="segmented-control" role="group" aria-label="Alert queue">
           {queueTabs.map((item) => <button key={item.id} type="button" className={queue === item.id ? 'active' : ''} aria-pressed={queue === item.id} onClick={() => setQueue(item.id)}>{item.label} <span style={{ minWidth: item.total === 'resolved' || item.total === 'all' ? '5ch' : '3ch' }}>{totals ? totals[item.total].toLocaleString() : '—'}</span></button>)}
         </div>
-        <div className="queue-selects"><label><span>Severity</span><select value={severity} onChange={(event) => setSeverity(event.target.value)}><option value="ALL">All severities</option><option value="CRITICAL">Critical</option><option value="HIGH">High</option><option value="WARNING">Warning</option></select></label><label><span>Device</span><select value={deviceId} onChange={(event) => setDeviceId(event.target.value)}><option value="ALL">All devices</option>{pickerDevices(devices, { keepId: deviceId }).map((device) => <option key={device.connector_id} value={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select></label></div>
+        <div className="queue-selects"><label><span>Severity</span><select value={severity} onChange={(event) => setSeverity(event.target.value)}><option value="ALL">All severities</option><option value="CRITICAL">Critical</option><option value="HIGH">High</option><option value="WARNING">Warning</option><option value="MEDIUM">Medium</option><option value="INFO">Info</option></select></label><label><span>Device</span><select value={deviceId} onChange={(event) => setDeviceId(event.target.value)}><option value="ALL">All devices</option>{pickerDevices(devices, { keepId: deviceId }).map((device) => <option key={device.connector_id} value={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select></label></div>
       </section>
       <section className="alert-list" aria-busy={loading || switching}>
-        {error && <div className="panel message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" onClick={() => void load({ keepWindow: true })}>Retry queue</button></div>}
+        {error && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{error}</span><button className="button secondary" onClick={() => void load({ keepWindow: true })}>Retry queue</button></div>}
         {(loading || switching) && !shownRows.length && !error && <div className="panel empty-state is-loading" role="status"><Icon name="refresh" /><h2>Loading alerts…</h2></div>}
         {shownRows.map((row) => {
           const inspectorPath = typeof row.details.inspector_path === 'string' && /^\/reconciliation\?tab=source-exceptions&device_id=[A-Za-z0-9-]{1,100}$/.test(row.details.inspector_path) ? row.details.inspector_path : null
@@ -404,7 +454,7 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
           </AlertCard>
         })}
         {!loading && !switching && !error && !shownRows.length && <div className="panel empty-state"><Icon name={queue === 'NEEDS_ACTION' && unfiltered ? 'check' : 'search'} /><h2>{queue === 'NEEDS_ACTION' && unfiltered ? 'No alerts need action' : 'No alerts in this view'}</h2><p>{queue === 'NEEDS_ACTION' && unfiltered ? 'New device conditions appear here as telemetry arrives. Acknowledged alerts stay in the Acknowledged queue until their condition clears.' : 'Change the queue or filters to see other alerts.'}</p></div>}
-        {showingView && nextCursor && <div className="load-more"><button className="button secondary" disabled={loading} onClick={() => void load({ cursor: nextCursor, append: true })}>{loading ? 'Loading…' : 'Load more alerts'}</button><small>{rows.length.toLocaleString()} alerts loaded</small></div>}
+        {showingView && nextCursor && <div className="load-more"><button className="button secondary" disabled={loading} onClick={() => void load({ cursor: nextCursor, append: true })}>{loading ? 'Loading…' : 'Load more alerts'}</button><small>{rows.length.toLocaleString()}{queueTotal != null && queueTotal >= rows.length ? ` of ${queueTotal.toLocaleString()}` : ''} alerts loaded</small></div>}
       </section>
       <section className="panel attendance-quarantine-panel" aria-labelledby="attendance-quarantine-title">
         <div className="panel-header">
@@ -413,12 +463,12 @@ export function AlertsView({ devices, toast, revision }: { devices: Device[]; to
         </div>
         {quarantineError && <div className="message pattern-blocked operational-error" role="alert"><Icon name="alert" /><span>{quarantineError}</span></div>}
         {quarantine && <div className="quarantine-summary"><strong>{quarantine.totals.open.toLocaleString()} open</strong><span>{quarantine.totals.all.toLocaleString()} retained in total{quarantine.rows.length < quarantine.totals.open ? ` · showing the newest ${quarantine.rows.length.toLocaleString()} of ${quarantine.totals.open.toLocaleString()} open` : ''}</span></div>}
-        {quarantine?.rows.map((row) => <article className="quarantine-row" key={row.id}><div><strong>{row.display_name} · {row.zone_id}</strong><p>{row.error_code || 'VALIDATION_ERROR'}{row.error_path ? ` · ${row.error_path}` : ''} · Batch item {row.item_index}</p></div><div className="quarantine-row-actions"><StatusBadge state="QUARANTINED" /><small>{relativeTime(row.observed_at)} · Receipt {row.receipt_id.slice(0, 8)}</small><button className="button secondary" onClick={() => setSelectedQuarantine(row)}><Icon name="search" /> Review</button></div></article>)}
+        {quarantine?.rows.map((row) => <article className="quarantine-row" key={row.id}><div><strong>{row.display_name}{zoneBeside(row.display_name, row.zone_id) && ` · ${row.zone_id}`}</strong><p>{quarantineWords(row)} · {row.error_code || 'VALIDATION_ERROR'}{row.error_path ? ` · ${row.error_path}` : ''}{batchItem(row) && ` · ${batchItem(row)}`}</p></div><div className="quarantine-row-actions"><StatusBadge state="QUARANTINED" /><small>{relativeTime(row.observed_at)} · Receipt {row.receipt_id.slice(0, 8)}</small><button className="button secondary" onClick={() => setSelectedQuarantine(row)}><Icon name="search" /> Review</button></div></article>)}
         {quarantine && !quarantine.rows.length && !quarantineError && <p className="quarantine-clear">No attendance rows are waiting for review in this scope.</p>}
       </section>
       {selectedQuarantine && <AttendanceQuarantineDialog row={selectedQuarantine} toast={toast} onClose={() => setSelectedQuarantine(null)} onChanged={() => quarantineReviewed(selectedQuarantine.id)} />}
       {resolving && <AlertResolveDialog alert={resolving} deviceName={resolving.device.display_name} toast={toast} onClose={() => setResolving(null)} onResolved={(response) => refreshAfterAction(response.alert)} />}
-      {cleanupOpen && <Suspense fallback={null}><HealthCleanupDialog devices={devices} toast={toast} onClose={() => setCleanupOpen(false)} onApplied={() => refreshAfterAction()} /></Suspense>}
+      {cleanupOpen && <Suspense fallback={<WorkspaceLoading floating label="Opening alert review" />}><HealthCleanupDialog devices={devices} toast={toast} onClose={() => setCleanupOpen(false)} onApplied={() => refreshAfterAction()} /></Suspense>}
     </>
   )
 }

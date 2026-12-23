@@ -42,8 +42,17 @@ describe('plain words of the server', () => {
     expect(plainWords('Link box cannot save attendance safely')).toBe('ESP cannot save attendance safely')
     expect(plainWords('Two link boxes claim the same machine')).toBe('Two ESPs claim the same machine')
     expect(plainWords('Run Recover attendance for this machine; tell IT if it happens again.'))
-      .toBe('Open Reconciliation, choose this device and press "Reconcile now"; tell IT if it happens again.')
+      .toBe('Open Reconciliation, choose this device and press “Reconcile now”; tell IT if it happens again.')
     expect(plainWords("Check the link box's power adapter and socket; try another socket.")).toBe("Check the ESP's power adapter and socket.")
     expect(plainWords(null)).toBe('')
+  })
+
+  it('says punch and ADD like every other page', () => {
+    expect(plainWords("Machine records no longer match the dashboard's copy")).toBe("Machine records no longer match ADD's copy")
+    expect(plainWords('The dashboard reported something this page has no words for yet.')).toBe('ADD reported something this page has no words for yet.')
+    expect(plainWords('Check-ins set aside for checking')).toBe('Punches set aside for checking')
+    expect(plainWords('A check-in may belong to someone else')).toBe('A punch may belong to someone else')
+    expect(plainWords('3 recent check-ins may be missing')).toBe('3 recent punches may be missing')
+    expect(plainWords('Check-in phone messages paused')).toBe('Phone notifications paused')
   })
 })

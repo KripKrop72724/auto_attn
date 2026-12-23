@@ -567,6 +567,202 @@
       "location": "Something Else",
       "unit": null,
       "number": null
+    },
+    {
+      "code": "LF-ZONE-BWP-02",
+      "zone": "life",
+      "location": "Bahawalpur",
+      "unit": "Device 2",
+      "number": 2
+    },
+    {
+      "code": "LF-ZONE-DGK-01",
+      "zone": "life",
+      "location": "Dera Ghazi Khan",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-FSDEAST-01",
+      "zone": "life",
+      "location": "Faisalabad East",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-FSDMAIN-02",
+      "zone": "life",
+      "location": "Faisalabad Main",
+      "unit": "Device 2",
+      "number": 2
+    },
+    {
+      "code": "LF-ZONE-ISBWEST-01",
+      "zone": "life",
+      "location": "Islamabad West",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-KHIEAST-01",
+      "zone": "life",
+      "location": "Karachi East",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-LHR-ACADEMY-01",
+      "zone": "life",
+      "location": "Lahore Academy",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-LHRCENTRAL-03",
+      "zone": "life",
+      "location": "Lahore Central",
+      "unit": "Device 3",
+      "number": 3
+    },
+    {
+      "code": "LF-ZONE-MLT-ADM-001",
+      "zone": "life",
+      "location": "Multan Admin",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-MLT-HR-001",
+      "zone": "life",
+      "location": "Multan HR",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-NANKANASAHIB-01",
+      "zone": "life",
+      "location": "Nankana Sahib",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-REGION-SOUTH-01",
+      "zone": "life",
+      "location": "South Region",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-RWP-01",
+      "zone": "life",
+      "location": "Rawalpindi",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-RYK-01",
+      "zone": "life",
+      "location": "Rahim Yar Khan",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-RYK-4THFLR-01",
+      "zone": "life",
+      "location": "Rahim Yar Khan · 4th Floor",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-RYK-GRFLR-01",
+      "zone": "life",
+      "location": "Rahim Yar Khan · Ground Floor",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-LHRDAVIS-01",
+      "zone": "life",
+      "location": "Lhrdavis",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-GANDPPESHAWAR",
+      "zone": "life",
+      "location": "Gandppeshawar",
+      "unit": null,
+      "number": null
+    },
+    {
+      "code": "LF-GPKARACHIZONE1",
+      "zone": "life",
+      "location": "Gpkarachizone1",
+      "unit": null,
+      "number": null
+    },
+    {
+      "code": "LF-KARACHISOUTHZONE1",
+      "zone": "life",
+      "location": "Karachisouthzone1",
+      "unit": null,
+      "number": null
+    },
+    {
+      "code": "LF-PESHAWARREG-01",
+      "zone": "life",
+      "location": "Peshawarreg",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-LHR-WEST-03",
+      "zone": "life",
+      "location": "Lhr West",
+      "unit": "Device 3",
+      "number": 3
+    },
+    {
+      "code": "LF-ZONE-LHRWEST-001",
+      "zone": "life",
+      "location": "Lhrwest",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZINE-SAWAT-001",
+      "zone": "life",
+      "location": "Zine Sawat",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-MLT-GF-001",
+      "zone": "life",
+      "location": "Mlt Gf",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-MLT-RC-001",
+      "zone": "life",
+      "location": "Mlt Rc",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "LF-ZONE-KARACHIFA-01",
+      "zone": "life",
+      "location": "Karachifa",
+      "unit": "Device 1",
+      "number": 1
+    },
+    {
+      "code": "ZONE-TOWER3RDFLOOR-001",
+      "zone": "health",
+      "location": "Tower3rdfloor",
+      "unit": "Device 1",
+      "number": 1
     }
   ],
   "live": {

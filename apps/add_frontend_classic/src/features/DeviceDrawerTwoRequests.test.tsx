@@ -23,7 +23,7 @@ const base: Device = {
   last_seen_at: '2026-12-03T05:00:00Z',
   current_activity: 'Live capture',
   last_error_code: null,
-  zkt: { serial: 'TEST0001', connection_state: 'ONLINE', user_count: 40, attendance_count: 900, capabilities: {} } as unknown as Device['zkt'],
+  zkt: { serial: 'TEST0001', connection_state: 'ONLINE', user_count: 40, attendance_count: 900, capabilities: { protocol_restart: true } } as unknown as Device['zkt'],
 }
 
 const key: CommKeyState = {

@@ -35,7 +35,9 @@
   overflow: visible;
   transition: none;
 }
-.fleet-map-marker:hover, .fleet-map-marker:focus-visible, .fleet-map-marker.selected { z-index: 9; }
+.fleet-map-marker.selected { z-index: 9; }
+/* Above the city details (20): a name tag never disappears behind them. */
+.fleet-map-marker:hover, .fleet-map-marker:focus-visible { z-index: 21; }
 .fleet-map-marker:focus-visible { outline: none; }
 .fleet-map-marker:focus-visible .fleet-map-marker-core { box-shadow: 0 0 0 3px #fff, 0 0 0 5px var(--brand); }
 
@@ -55,9 +57,12 @@
 .fleet-map-marker:hover .fleet-map-marker-core { transform: scale(1.08); }
 .fleet-map-marker-core i { position: absolute; right: -3px; top: -3px; width: 10px; height: 10px; border: 2px solid #fff; border-radius: 50%; background: var(--tone-solid, var(--neutral-solid)); }
 .fleet-map-marker-core strong { color: var(--text); font-size: 12px; line-height: 1; font-variant-numeric: tabular-nums; }
+/* Critical is a full circle, so nobody needs to tell red from green. */
+.fleet-map-marker.pattern-blocked .fleet-map-marker-core { border-color: var(--tone-fg); background: var(--tone-fg); }
+.fleet-map-marker.pattern-blocked .fleet-map-marker-core strong { color: #fff; }
 .fleet-map-marker.selected .fleet-map-marker-core { border-color: var(--accent); box-shadow: 0 6px 16px rgba(16, 24, 40, .18), 0 0 0 5px #fff, 0 0 0 7px var(--accent-border); }
 
-.fleet-map-marker-ripple { position: absolute; z-index: 1; width: 38px; height: 38px; border: 1px solid rgba(23, 178, 106, .45); border-radius: 50%; animation: fleet-marker-breathe 3.4s ease-out infinite; }
+.fleet-map-marker-ripple { position: absolute; z-index: 1; width: 38px; height: 38px; border: 1px solid rgba(23, 178, 106, .45); border-radius: 50%; animation: fleet-marker-breathe 3.4s ease-out 1 forwards; }
 .fleet-map-marker:not(.pattern-confirmed) .fleet-map-marker-ripple, .fleet-map-marker.selected .fleet-map-marker-ripple { display: none; }
 @keyframes fleet-marker-breathe { 0% { opacity: .7; transform: scale(.8); } 68%, 100% { opacity: 0; transform: scale(1.5); } }
 
@@ -128,7 +133,8 @@
 
 .fleet-map-legend { position: absolute; left: 20px; bottom: 16px; z-index: 6; display: flex; align-items: center; gap: 14px; padding: 6px 12px; border: 1px solid var(--border); border-radius: var(--radius-full); color: var(--text-secondary); background: rgba(255, 255, 255, .92); font-size: 12px; }
 .fleet-map-legend > span { display: inline-flex; align-items: center; gap: 6px; }
-.fleet-map-legend i { width: 8px; height: 8px; border-radius: 50%; background: var(--tone-solid, var(--neutral-solid)); }
+.fleet-map-legend i { width: 8px; height: 8px; border: 2px solid var(--tone-solid, var(--neutral-solid)); border-radius: 50%; background: #fff; }
+.fleet-map-legend .pattern-blocked i { border-color: var(--tone-fg); background: var(--tone-fg); }
 
 .fleet-location-sheet {
   position: absolute;
@@ -163,11 +169,14 @@
 .fleet-location-device-copy { min-width: 0; display: grid; gap: 1px; }
 .fleet-location-device-copy strong, .fleet-location-device-copy small, .fleet-location-device-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fleet-location-device-copy strong { font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
-.fleet-location-device-copy small { color: var(--text-secondary); font-size: 12px; }
+/* The reason of a problem ("Machine not responding") goes on to a second line. A very long one ends after four lines; the device window shows it in full. */
+.fleet-location-device-copy small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; color: var(--text-secondary); font-size: 12px; white-space: normal; overflow-wrap: anywhere; }
 .fleet-location-device-copy > span { color: var(--text-tertiary); font-size: 12px; }
 .fleet-location-device-actions { min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 12px; border-top: 1px solid var(--border); background: var(--surface-subtle); }
 .fleet-location-device-actions .text-button { min-height: 36px; padding: 0; font-size: 13px; }
 .fleet-location-device-actions .text-button svg { width: 14px; height: 14px; }
+/* "Backup · Degraded" keeps its room; the serial number beside it gives way and stands under the mouse. */
+.fleet-location-device-actions > span:first-child { flex: none; }
 .fleet-location-device-actions > span { overflow: hidden; color: var(--text-tertiary); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 
 .fleet-map-location-index { position: relative; z-index: 11; border-top: 1px solid var(--border); background: var(--surface); }
@@ -193,11 +202,11 @@
 .fleet-map-location-summary.selected { border-color: var(--accent-border); background: var(--accent-subtle); }
 .fleet-map-location-summary.selected > span { color: var(--accent); background: var(--accent-muted); }
 
-.fleet-unmapped { margin: 12px 16px 16px; overflow: hidden; border: 1px solid var(--warning-border); border-radius: var(--radius-md); background: var(--surface); }
-.fleet-unmapped > header { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; color: var(--warning); background: var(--warning-subtle); }
+.fleet-unmapped { margin: 12px 16px 16px; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
+.fleet-unmapped > header { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: var(--surface-subtle); }
 .fleet-unmapped > header svg { width: 16px; height: 16px; margin-top: 2px; }
 .fleet-unmapped > header strong, .fleet-unmapped > header span { display: block; }
-.fleet-unmapped > header strong { color: var(--warning); font-size: 13px; }
+.fleet-unmapped > header strong { color: var(--text); font-size: 13px; }
 .fleet-unmapped > header span { color: var(--text-secondary); font-size: 12px; }
 .fleet-unmapped .fleet-location-devices { padding: 10px; }
 
@@ -208,6 +217,11 @@
 
 @media (max-width: 1180px) {
   .fleet-map-stage { width: min(64%, 530px); margin-right: 10%; }
+}
+
+@media (min-width: 921px) and (max-width: 1180px) {
+  /* The same for small laptops: the map makes room while the details are open. */
+  .fleet-map-canvas:has(.fleet-location-sheet) .fleet-map-stage { width: min(54%, 530px); margin-right: 40%; }
 }
 
 @media (max-width: 920px) {
@@ -223,27 +237,26 @@
   .fleet-map-location-list { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-inline: contain; padding: 12px; scrollbar-width: none; }
   .fleet-map-location-list::-webkit-scrollbar { display: none; }
   .fleet-location-sheet { margin: 8px 8px 0; }
-  /* A phone has no mouse-over: the reason and the last contact of a card go on to a second line. */
-  .fleet-location-device-copy small, .fleet-location-device-copy > span { white-space: normal; }
-  /* A very long reason ends after four lines; the device window shows it in full. */
-  .fleet-location-device-copy small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow-wrap: anywhere; }
+  /* A phone has no mouse-over: the last contact of a card goes on to a second line. */
+  .fleet-location-device-copy > span { white-space: normal; }
 }
 
 @media (max-width: 480px) {
   .fleet-map-canvas { padding-top: 12px; }
-  .fleet-map-overview h3 { font-size: 14px; }
+  .fleet-map-overview h3 { font-size: 14px; white-space: nowrap; }
+  .fleet-map-overview .fleet-map-status { width: auto; height: auto; padding-block: 4px; border-radius: 12px; line-height: 1.3; white-space: normal; }
   .fleet-map-stage { width: min(calc(100% - 8px), 390px); }
   /* Northern city centres are geographically close. The location chips below
      remain the large touch targets while these exact map anchors stay distinct. */
   .fleet-map-marker { width: 30px; height: 30px; }
-  .fleet-map-marker-core { width: 18px; height: 18px; border-width: 1.5px; box-shadow: 0 3px 8px rgba(16, 24, 40, .16); }
+  .fleet-map-marker-core { width: 20px; height: 20px; border-width: 1.5px; box-shadow: 0 3px 8px rgba(16, 24, 40, .16); }
   .fleet-map-marker-core i { width: 7px; height: 7px; border-width: 1.5px; }
-  .fleet-map-marker-core strong { font-size: 9px; }
+  .fleet-map-marker-core strong { font-size: 11px; }
   .fleet-map-marker.selected .fleet-map-marker-core { box-shadow: 0 4px 12px rgba(16, 24, 40, .2), 0 0 0 3px #fff, 0 0 0 5px var(--accent-border); }
   .fleet-map-marker-ripple, .fleet-map-marker-label { display: none; }
   .fleet-map-loading { width: calc(100% - 32px); white-space: normal; }
   .fleet-location-metrics > span { padding: 8px 12px; }
-  .fleet-location-device-actions > span { display: none; }
+  .fleet-location-device-actions > span:last-child { display: none; }
   /* A long status word ("Terminal disconnected") takes two lines, so that the name keeps its room. */
   .fleet-location-device-main > .fleet-map-status { max-width: 112px; height: auto; min-height: 24px; padding-block: 3px; border-radius: 12px; line-height: 16px; white-space: normal; }
 }

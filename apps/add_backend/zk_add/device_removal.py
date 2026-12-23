@@ -536,7 +536,7 @@ def preview(session: Session, connector: Connector, *, now: datetime | None = No
     if connector.removed_at is None and _holds_unsent_attendance(connector):
         warnings.append({"code": "UNSENT_ON_BOARD", "message": (
             "At its last contact this board still held records that had not reached ADD. "
-            "Check-ins can be among them. ADD cannot receive them after you remove the board. "
+            "Punches can be among them. ADD cannot receive them after you remove the board. "
             "Wait until it has sent them, or read the full history again from the terminal "
             "with the new board (Reconciliation).")})
     if undelivered:

@@ -2,6 +2,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -11,10 +12,13 @@ import {
   Dialog,
   Metric,
   StatusBadge,
+  StillNeeded,
   dateTime,
   idempotency,
+  reasonGap,
   relativeTime,
 } from '../App'
+import { operatorInitials } from '../AppShell'
 import { Icon } from '../Icon'
 import { cnicTooLong, formatCnic, typedCnicDigits } from '../lib/cnic'
 import { deviceOptionLabel, pickerDevices } from '../lib/devicePickers'
@@ -485,7 +489,7 @@ export function AttendanceReleaseReview({
           <div className="release-queue-list" aria-busy={loading && !group}>
             {queueRows.map((row) => (
               <article className={`release-queue-row ${row.eligible ? '' : 'is-locked'} ${group?.user_key === row.user_key && group.connector_id === row.connector_id ? 'is-selected' : ''}`} key={`${row.connector_id}:${row.user_key || `${row.user_id}:${row.uid}`}`}>
-                <div className="release-queue-person"><span className="avatar">{(row.display_name || '?').slice(0, 2).toUpperCase()}</span><span><strong>{row.display_name}</strong><small>User {row.user_id} · UID {row.uid || '—'} · {formatCnic(row.cnic_masked) || 'CNIC missing'}</small></span></div>
+                <div className="release-queue-person"><span className="avatar">{operatorInitials(row.display_name || '')}</span><span><strong>{row.display_name}</strong><small>User {row.user_id} · UID {row.uid || '—'} · {formatCnic(row.cnic_masked) || 'CNIC missing'}</small></span></div>
                 <div className="release-queue-terminal"><strong>{row.device_name}</strong><small>{row.device_id || 'Connector unavailable'}</small></div>
                 <div className="release-queue-counts"><span><strong>{row.counts.ordinary_blocked}</strong><small>ordinary</small></span><span><strong>{row.counts.identity_reuse}</strong><small>reuse</small></span><span><strong>{row.counts.eligible}</strong><small>eligible</small></span></div>
                 <div className="release-queue-window"><small>{dateTime(row.first_event_at)}</small><span aria-hidden="true">→</span><small>{dateTime(row.last_event_at)}</small></div>
@@ -603,6 +607,8 @@ const controlCopy: Record<ControlAction, string> = {
   retry: 'Retry safe work',
 }
 
+const workerWords: Record<string, string> = { IDLE: 'Ready', RUNNING: 'Working', ERROR: 'Has an error' }
+
 export const RELEASE_HISTORY_REFRESH_MS = 3000
 
 export function AttendanceReleaseHistory({
@@ -626,16 +632,24 @@ export function AttendanceReleaseHistory({
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState('')
+  // The list is read again every few seconds: it has its own message and never clears the other one.
+  const [listError, setListError] = useState('')
+  // The release that was clicked and has not arrived yet.
+  const [opening, setOpening] = useState('')
   const [control, setControl] = useState<ControlAction | null>(null)
   // The release the window was opened for: a slow answer may show another one behind it.
   const [controlJob, setControlJob] = useState<AttendanceRepairJob | null>(null)
   const [controlReason, setControlReason] = useState('')
   const [controlPassword, setControlPassword] = useState('')
+  const [controlSaving, setControlSaving] = useState(false)
+  const [controlError, setControlError] = useState('')
   const deepLinkOpened = useRef(false)
   const jobsRequest = useRef<AbortController | null>(null)
   const jobsRequestId = useRef(0)
   // The release that was clicked last. An answer for any other one comes too late and is ignored.
   const wantedJob = useRef('')
+  const detailHeading = useRef<HTMLElement>(null)
+  const clickedRow = useRef<HTMLElement | null>(null)
   // The live refresh runs every few seconds: only rows of another filter are marked as old.
   const filterKey = JSON.stringify([deviceId, query.trim(), status])
   const showsOldFilter = loading && jobs.length > 0 && jobsFilter !== filterKey
@@ -648,7 +662,7 @@ export function AttendanceReleaseHistory({
     jobsRequest.current = controller
     const requestId = ++jobsRequestId.current
     setLoading(true)
-    setError('')
+    setListError('')
     try {
       const result = await api<AttendanceRepairListResponse>(
         `/api/v2/attendance-releases${queryString({
@@ -665,7 +679,7 @@ export function AttendanceReleaseHistory({
       setJobsFilter(JSON.stringify([deviceId, query.trim(), status]))
     } catch (reasonValue) {
       if (requestId !== jobsRequestId.current || (reasonValue instanceof DOMException && reasonValue.name === 'AbortError')) return
-      setError(reasonValue instanceof Error ? reasonValue.message : 'Release history could not be loaded.')
+      setListError(reasonValue instanceof Error ? reasonValue.message : 'Release history could not be loaded.')
     } finally {
       if (requestId === jobsRequestId.current) setLoading(false)
     }
@@ -676,6 +690,7 @@ export function AttendanceReleaseHistory({
 
   const openJob = useCallback(async (jobId: string) => {
     wantedJob.current = jobId
+    setOpening(jobId)
     setLoading(true)
     setError('')
     try {
@@ -684,6 +699,7 @@ export function AttendanceReleaseHistory({
     } catch (reasonValue) {
       if (wantedJob.current === jobId) setError(reasonValue instanceof Error ? reasonValue.message : 'Release details could not be loaded.')
     } finally {
+      setOpening((current) => (current === jobId ? '' : current))
       setLoading(false)
     }
   }, [])
@@ -725,9 +741,22 @@ export function AttendanceReleaseHistory({
     return () => window.clearInterval(timer)
   }, [job, loadJobs])
 
+  // An opened release starts at its heading; closing it goes back to the row that was clicked.
+  // "nearest" moves nothing when the heading or the row is already in view.
+  const openedJobId = job?.job_id
+  useLayoutEffect(() => {
+    if (openedJobId) {
+      detailHeading.current?.scrollIntoView?.({ block: 'nearest' })
+      return
+    }
+    clickedRow.current?.scrollIntoView?.({ block: 'nearest' })
+    clickedRow.current = null
+  }, [openedJobId])
+
   const loadMoreItems = async () => {
     if (!job?.items_next_cursor) return
     setLoadingMore(true)
+    setError('')
     try {
       const page = await api<AttendanceRepairJob>(
         `/api/v2/attendance-releases/${job.job_id}${queryString({ item_cursor: job.items_next_cursor, item_limit: 500 })}`,
@@ -740,11 +769,20 @@ export function AttendanceReleaseHistory({
     }
   }
 
+  // A reason and a password belong to one action on one release: they never stay for the next one.
+  const closeControl = () => {
+    if (controlSaving) return
+    setControl(null)
+    setControlReason('')
+    setControlPassword('')
+    setControlError('')
+  }
+
   const submitControl = async (event: FormEvent) => {
     event.preventDefault()
-    if (!controlJob || !control) return
-    setLoading(true)
-    setError('')
+    if (!controlJob || !control || controlSaving) return
+    setControlSaving(true)
+    setControlError('')
     try {
       const current = await api<AttendanceRepairJob>(
         `/api/v2/attendance-releases/${controlJob.job_id}/${control}`,
@@ -765,9 +803,9 @@ export function AttendanceReleaseHistory({
       void loadJobs()
     } catch (reasonValue) {
       if (passwordRejected(reasonValue)) setControlPassword('')
-      setError(reasonValue instanceof Error ? reasonValue.message : 'The release control could not be saved.')
+      setControlError(reasonValue instanceof Error ? reasonValue.message : 'The release control could not be saved.')
     } finally {
-      setLoading(false)
+      setControlSaving(false)
     }
   }
 
@@ -782,49 +820,51 @@ export function AttendanceReleaseHistory({
         <Metric label="All releases" value={list ? (list.totals?.all || 0).toLocaleString() : '—'} detail="Immutable job history" icon="list" />
         <Metric label="Active" value={list ? (list.totals?.active || 0).toLocaleString() : '—'} detail="Preparing, queued or verifying" icon="refresh" tone={list?.totals?.active ? 'warning' : 'positive'} />
         <Metric label="Needs attention" value={list ? (list.totals?.attention || 0).toLocaleString() : '—'} detail="Safe retry or operator review" icon="alert" tone={list?.totals?.attention ? 'critical' : 'positive'} />
-        <Metric label="Worker" value={list ? list.worker?.heartbeat?.state || 'Unknown' : '—'} detail={list ? `${list.worker?.waiting_downstream_items || 0} waiting downstream` : error ? 'Could not be loaded' : 'Loading…'} icon="server" />
+        <Metric label="Worker" value={list ? workerWords[list.worker?.heartbeat?.state || ''] || 'Unknown' : '—'} detail={list ? `${(list.worker?.waiting_downstream_items || 0).toLocaleString()} waiting downstream` : listError ? 'Could not be loaded' : 'Loading…'} icon="server" />
       </section>
+      {listError && <div className="message pattern-blocked" role="alert"><Icon name="alert" /><span>{listError}</span></div>}
       {error && <div className="message pattern-blocked" role="alert"><Icon name="alert" /><span>{error}</span></div>}
       <div className={`release-history-layout ${job ? 'has-detail' : ''}`}>
         <section className="panel release-history-list-panel">
           <header className="panel-header"><div><h2>Release history</h2><p>Search old releases by employee, terminal, user ID or job ID.</p></div></header>
           <div className="release-history-filters">
-            <label className="search-field"><span className="sr-only">Search release history</span><Icon name="search" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search releases" /></label>
+            <label className="search-field"><span className="sr-only">Search release history</span><Icon name="search" /><input type="search" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search releases" /></label>
             <select aria-label="Filter release history by terminal" value={deviceId} onChange={(event) => setDeviceId(event.target.value)}><option value="">All terminals</option>{pickerDevices(devices, { includeSpares: true }).map((device) => <option value={device.connector_id} key={device.connector_id}>{deviceOptionLabel(device)}</option>)}</select>
-            <select aria-label="Filter release history by status" value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All states</option><option value="PREPARING_SOURCE">Preparing</option><option value="AWAITING_APPROVAL">Awaiting approval</option><option value="QUEUED">Queued</option><option value="RUNNING">Processing</option><option value="PAUSED">Paused</option><option value="COMPLETED">Released</option><option value="COMPLETED_WITH_ATTENTION">Completed with attention</option><option value="CANCELLED">Cancelled</option></select>
+            <select aria-label="Filter release history by status" value={status} onChange={(event) => setStatus(event.target.value)}><option value="">All states</option><option value="PREPARING_SOURCE">Preparing</option><option value="AWAITING_APPROVAL">Awaiting approval</option><option value="QUEUED">Queued</option><option value="RUNNING">Processing</option><option value="PAUSED">Paused</option><option value="COMPLETED">Released</option><option value="COMPLETED_WITH_ATTENTION">Completed with attention</option><option value="CANCELLED">Cancelled</option><option value="WAITING_ORACLE">Waiting for Oracle</option><option value="WAITING_DOWNSTREAM">Waiting downstream</option><option value="NEEDS_ATTENTION">Needs attention</option></select>
           </div>
           <div className={`release-history-list ${showsOldFilter ? 'is-loading' : ''}`} aria-busy={loading && !job}>
             {jobs.map((row) => (
-              <button className={`release-history-row ${job?.job_id === row.job_id ? 'is-selected' : ''}`} type="button" key={row.job_id} onClick={() => void openJob(row.job_id)}>
+              <button className={`release-history-row ${(opening || job?.job_id) === row.job_id ? 'is-selected' : ''}`} type="button" key={row.job_id} onClick={(event) => { clickedRow.current = event.currentTarget; void openJob(row.job_id) }}>
                 <span><strong>{row.targets[0]?.display_name || `User ${row.release_target_user_id || '—'}`}</strong><small>{devices.find((device) => device.connector_id === row.connector_id)?.display_name || `Terminal ${row.device_id}`} · {row.totals.events.toLocaleString()} selected · {row.totals.excluded.toLocaleString()} excluded</small></span>
                 <StatusBadge state={row.release_state || row.status} />
-                <span><strong>{row.actor}</strong><small>{relativeTime(row.created_at)}</small></span>
+                <span><strong>{row.actor}</strong><small>{opening === row.job_id ? 'Opening…' : relativeTime(row.created_at)}</small></span>
                 <Icon name="chevron" />
               </button>
             ))}
-            {!list && !error && <div className="empty-state is-loading" role="status"><Icon name="refresh" /><h3>Loading releases…</h3></div>}
-            {list && !error && !jobs.length && <div className="empty-state"><Icon name="shield" /><h3>No old releases found.</h3><p>New sends and releases are not added here.</p></div>}
+            {!list && !listError && <div className="empty-state is-loading" role="status"><Icon name="refresh" /><h3>Loading releases…</h3></div>}
+            {list && !listError && !jobs.length && <div className="empty-state"><Icon name="shield" /><h3>No old releases found.</h3><p>New sends and releases are not added here.</p></div>}
+            {list?.next_cursor != null && <div className="load-more"><small>Only the newest {jobs.length} are shown. Search, or choose a terminal or a state above, to find older ones.</small></div>}
           </div>
         </section>
 
         {job && (
           <section className="panel release-history-detail">
-            <header className="panel-header">
+            <header className="panel-header" ref={detailHeading}>
               <div><p className="eyebrow">RELEASE {job.job_id}</p><h2>{job.targets[0]?.display_name || `User ${job.release_target_user_id || '—'}`}</h2><p>{devices.find((device) => device.connector_id === job.connector_id)?.display_name || `Terminal ${job.device_id}`} · created {dateTime(job.created_at)} by {job.actor}</p></div>
-              <button className="icon-button" type="button" aria-label="Close release details" onClick={() => { wantedJob.current = ''; setJob(null) }}><Icon name="x" /></button>
+              <button className="icon-button" type="button" aria-label="Close release details" onClick={() => { wantedJob.current = ''; setOpening(''); setJob(null) }}><Icon name="x" /></button>
             </header>
-            <div className="release-detail-state"><StatusBadge state={job.release_state || job.status} /><span><strong>{humanize(job.phase)}</strong><small>{job.wait_reason ? explainLock(job.wait_reason) : 'Durable processing state is current.'}</small></span></div>
+            <div className="release-detail-state"><StatusBadge state={job.release_state || job.status} /><span><strong>{humanize(job.phase)}</strong><small>{job.wait_reason ? explainLock(job.wait_reason) : job.status === 'AWAITING_APPROVAL' ? 'From the old review. It can no longer be approved, only cancelled.' : job.totals.attention_events > 0 ? 'Some punches were not released. The list below says why.' : 'Nothing to do here.'}</small></span></div>
             <div className="release-preview-counts">
-              <span><strong>{job.totals.selected ?? job.totals.events}</strong><small>selected</small></span>
-              <span><strong>{job.totals.safe ?? Math.max(0, job.totals.events - job.totals.excluded)}</strong><small>safe</small></span>
-              <span><strong>{job.totals.excluded}</strong><small>excluded</small></span>
-              <span><strong>{job.totals.completed_events}</strong><small>released</small></span>
-              <span><strong>{job.totals.attention_events}</strong><small>attention</small></span>
+              <span><strong>{(job.totals.selected ?? job.totals.events).toLocaleString()}</strong><small>selected</small></span>
+              <span><strong>{(job.totals.safe ?? Math.max(0, job.totals.events - job.totals.excluded)).toLocaleString()}</strong><small>safe</small></span>
+              <span><strong>{job.totals.excluded.toLocaleString()}</strong><small>excluded</small></span>
+              <span><strong>{job.totals.completed_events.toLocaleString()}</strong><small>released</small></span>
+              <span><strong>{job.totals.attention_events.toLocaleString()}</strong><small>attention</small></span>
               <span><strong>{job.preparation_attempt_count}</strong><small>prepare retries</small></span>
             </div>
             <dl className="release-detail-metadata">
               <div><dt>Reason</dt><dd>{job.reason || 'Not approved yet'}</dd></div>
-              <div><dt>Selection</dt><dd>{humanize(job.selection_mode)} · {job.totals.operator_excluded || 0} omitted by operator · digest <code>{job.selection_manifest_digest?.slice(0, 16) || '—'}…</code></dd></div>
+              <div><dt>Selection</dt><dd>{humanize(job.selection_mode)} · {(job.totals.operator_excluded || 0).toLocaleString()} omitted by operator · digest <code>{job.selection_manifest_digest?.slice(0, 16) || '—'}…</code></dd></div>
               {Boolean(job.totals.operator_excluded) && <div><dt>Omitted membership</dt><dd><code>{job.selection_exclusion_manifest_digest?.slice(0, 16) || '—'}…</code></dd></div>}
               <div><dt>Candidate membership</dt><dd><code>{job.candidate_membership_digest?.slice(0, 16) || '—'}…</code></dd></div>
               <div><dt>Preview</dt><dd><code>{job.preview_digest?.slice(0, 16) || '—'}…</code></dd></div>
@@ -832,23 +872,23 @@ export function AttendanceReleaseHistory({
               <div><dt>Started</dt><dd>{dateTime(job.started_at)}</dd></div>
               <div><dt>Completed</dt><dd>{dateTime(job.completed_at)}</dd></div>
             </dl>
-            {job.reuse_attestation && <div className="info-copy pattern-confirmed"><Icon name="shield" /><span><strong>Identity-reuse attestation verified</strong><small>{job.reuse_attestation.event_count} exact safe reuse punches · {job.reuse_attestation.attestation_id}</small></span></div>}
+            {job.reuse_attestation && <div className="info-copy pattern-confirmed"><Icon name="shield" /><div><h3>Identity-reuse attestation verified</h3><p>{job.reuse_attestation.event_count.toLocaleString()} exact safe reuse {job.reuse_attestation.event_count === 1 ? 'punch' : 'punches'} · {job.reuse_attestation.attestation_id}</p></div></div>}
             <div className="release-detail-actions">
               {canPause && <button className="button secondary" type="button" onClick={() => { setControlJob(job); setControl('pause') }}><Icon name="pause" /> Pause</button>}
               {canResume && <button className="button secondary" type="button" onClick={() => { setControlJob(job); setControl('resume') }}><Icon name="refresh" /> Resume</button>}
               {canRetry && <button className="button secondary" type="button" onClick={() => { setControlJob(job); setControl('retry') }}><Icon name="refresh" /> Retry</button>}
               {canCancel && <button className="button destructive" type="button" onClick={() => { setControlJob(job); setControl('cancel') }}><Icon name="x" /> Cancel uncommitted</button>}
-              <a className="button secondary" href={`/api/v2/attendance-releases/${job.job_id}/evidence`}><Icon name="shield" /> Download evidence JSON</a>
+              <a className="button secondary" href={`/api/v2/attendance-releases/${job.job_id}/evidence`}><Icon name="download" /> Download evidence JSON</a>
             </div>
             <div className="release-outcome-list">
               <div className="release-outcome-head"><span>Punch</span><span>Classification</span><span>Outcome</span><span>Oracle / downstream proof</span><span>Retries</span></div>
               {(job.items || []).map((item) => (
                 <article className="release-outcome-row" key={item.event_uid}>
-                  <span><strong>{punchCopy(item.punch)}</strong><small>{dateTime(item.event_time)} · {humanize(item.capture_source)}</small><code>{item.event_uid.slice(0, 12)}…</code></span>
-                  <span><StatusBadge state={item.oracle_classification} /><small>{humanize(item.risk_class)}</small></span>
-                  <span><StatusBadge state={item.outcome || item.state} /><small>{outcomeDetail(item)}</small></span>
-                  <span><strong>{item.oracle_receipt_id || 'No receipt yet'}</strong><small>{item.downstream_status ? `${humanize(item.downstream_status)} ${item.downstream_verified_at ? relativeTime(item.downstream_verified_at) : ''}` : 'Downstream proof pending'}</small></span>
-                  <span><strong>{item.attempt_count}</strong><small>Oracle {item.oracle_attempt_count} · downstream {item.downstream_attempt_count}</small></span>
+                  <span data-label="Punch"><strong>{punchCopy(item.punch)}</strong><small>{dateTime(item.event_time)} · {humanize(item.capture_source)}</small><code>{item.event_uid.slice(0, 12)}…</code></span>
+                  <span data-label="Classification"><StatusBadge state={item.oracle_classification} /><small>{humanize(item.risk_class)}</small></span>
+                  <span data-label="Outcome"><StatusBadge state={item.outcome || item.state} /><small>{outcomeDetail(item)}</small></span>
+                  <span data-label="Oracle / downstream proof"><strong>{item.oracle_receipt_id || 'No receipt'}</strong><small>{item.downstream_status ? `${humanize(item.downstream_status)} ${item.downstream_verified_at ? relativeTime(item.downstream_verified_at) : ''}` : 'No downstream proof'}</small></span>
+                  <span data-label="Retries"><strong>{Math.max(0, item.oracle_attempt_count - 1) + Math.max(0, item.downstream_attempt_count - 1)}</strong><small>Oracle {Math.max(0, item.oracle_attempt_count - 1)} · downstream {Math.max(0, item.downstream_attempt_count - 1)}</small></span>
                 </article>
               ))}
             </div>
@@ -858,12 +898,13 @@ export function AttendanceReleaseHistory({
       </div>
 
       {control && controlJob && (
-        <Dialog titleId="release-control-title" title={controlCopy[control]} description={`${controlJob.targets[0]?.display_name || `User ${controlJob.release_target_user_id || '—'}`} · ${devices.find((device) => device.connector_id === controlJob.connector_id)?.display_name || `Terminal ${controlJob.device_id}`}. This control is recorded in the hash-chained release evidence.`} onClose={() => setControl(null)}>
+        <Dialog titleId="release-control-title" title={controlCopy[control]} description={`${controlJob.targets[0]?.display_name || `User ${controlJob.release_target_user_id || '—'}`} · ${devices.find((device) => device.connector_id === controlJob.connector_id)?.display_name || `Terminal ${controlJob.device_id}`}. This control is recorded in the hash-chained release evidence.`} onClose={closeControl}>
           <form className="dialog-body" onSubmit={submitControl}>
-            {control === 'cancel' && <div className="info-copy pattern-blocked"><Icon name="alert" /><span><strong>Oracle-confirmed punches are never reversed</strong><small>Cancellation stops only work that has not committed.</small></span></div>}
+            {control === 'cancel' && <div className="info-copy pattern-blocked"><Icon name="alert" /><div><h3>Oracle-confirmed punches are never reversed</h3><p>Cancellation stops only work that has not committed.</p></div></div>}
             <label>Reason<textarea minLength={10} maxLength={500} value={controlReason} onChange={(event) => setControlReason(event.target.value)} /></label>
             <label>Current administrator password<input type="password" autoComplete="current-password" value={controlPassword} onChange={(event) => setControlPassword(event.target.value)} /></label>
-            <footer className="dialog-actions"><button className="button secondary" type="button" onClick={() => setControl(null)}>Keep current state</button><button className={`button ${control === 'cancel' ? 'destructive' : 'primary'}`} type="submit" disabled={loading || controlReason.trim().length < 10 || !controlPassword}>{loading ? 'Saving…' : controlCopy[control]}</button></footer>
+            {controlError && <p className="message pattern-blocked" role="alert">{controlError}</p>}
+            <footer className="dialog-actions">{!controlSaving && <StillNeeded list={[reasonGap(controlReason), !controlPassword && 'Type the administrator password.']} />}<button className="button secondary" type="button" disabled={controlSaving} onClick={closeControl}>Keep current state</button><button className={`button ${control === 'cancel' ? 'destructive' : 'primary'}`} type="submit" disabled={controlSaving || controlReason.trim().length < 10 || !controlPassword}>{controlSaving ? 'Saving…' : controlCopy[control]}</button></footer>
           </form>
         </Dialog>
       )}

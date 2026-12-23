@@ -456,7 +456,7 @@ function JobProgress({
             </div>
             <span className={`employee-repair-friendly-state is-${target.attention_event_count ? 'attention' : target.completed_event_count === target.event_count && target.event_count ? 'complete' : 'working'}`}>
               {target.attention_event_count
-                ? `${target.attention_event_count} need review`
+                ? `${target.attention_event_count} ${target.attention_event_count === 1 ? 'needs' : 'need'} review`
                 : targetStatusCopy[target.status] || humanize(target.status)}
             </span>
           </article>

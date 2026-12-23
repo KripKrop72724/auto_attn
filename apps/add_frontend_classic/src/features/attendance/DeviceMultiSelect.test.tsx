@@ -232,6 +232,6 @@ describe('Attendance machine picker', () => {
     expect(machineSummary(fleet, { device_ids: ['lhr-1'], division: '' })).toBe('ZONE-LAHORE-01')
     expect(machineSummary(fleet, { device_ids: ['lhr-1', 'khi-1', 'lhr-2'], division: '' })).toBe('3 machines')
     expect(machineSummary(fleet, { device_ids: [], division: 'life' })).toBe('Life machines')
-    expect(machineSummary(fleet, { device_ids: ['gone'], division: '' })).toBe('gone')
+    expect(machineSummary(fleet, { device_ids: ['gone'], division: '' })).toBe('1 machine')
   })
 })

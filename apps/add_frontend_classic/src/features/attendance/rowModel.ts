@@ -163,6 +163,14 @@ export function rowHold(row: AttendanceEvent): RowHold | null {
     return { code: row.ords_status, words: fallback, why: fallback.why, todo: fallback.todo }
   }
   const words = holdWords(code, options)
+  // HR gave the details of a person who has left: only a person sends these punches.
+  if (hint?.person_left && hint.eligible) {
+    return {
+      code: 'CNIC_CHOICE_REQUIRED', words: holdWords('CNIC_CHOICE_REQUIRED'),
+      why: 'This person is no longer on the machine. The name and the CNIC were saved from the HR details.',
+      todo: 'Check the name and the CNIC, then press “Send to Oracle” and tick the person.',
+    }
+  }
   if (words.group === 'DONE') return null
   // The general words say ADD has no record for the day of the punch. When it
   // has one and the CNIC changed, say that instead.

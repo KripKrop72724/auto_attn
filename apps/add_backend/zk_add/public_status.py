@@ -297,7 +297,8 @@ def build_snapshot(rows, now: datetime, *, memo: dict | None = None) -> dict:
     failover from the main device to its backup does not move "since".
     """
     sites = fold_sites(rows, now, {} if memo is None else memo)
-    named = [(device_name(site["name_code"]), site) for site in sites]
+    names = device_names.tell_apart((device_name(site["name_code"]), site["order"]) for site in sites)
+    named = list(zip(names, sites))
     numbered = device_names.numbered_places(name for name, _site in named)
     zone_rank = {key: rank for rank, (key, _title) in enumerate(ZONES)}
     devices = []
@@ -384,6 +385,7 @@ def fold_sites(rows, now: datetime, memo: dict) -> list[dict]:
             backup = {"status": backup_status, "since": iso_utc(backup_since)}
         sites.append({"code": _site_code(lead[0]),
                       "name_code": _base(lead[0].display_name or lead[0].zone_id) or "",
+                      "order": device_names.set_up_order(lead[0]),
                       "status": status, "since": since, "reason": reason, "backup": backup})
     memo.clear()
     memo.update(used)

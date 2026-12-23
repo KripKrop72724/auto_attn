@@ -255,7 +255,7 @@ describe('temporary administrator access', () => {
     expect(banner.textContent).toContain('Ayesha (User 1007) · Not started yet. Waiting for the terminal to confirm.')
     fireEvent.click(within(banner).getByRole('button', { name: 'Revoke access' }))
     const dialog = screen.getByRole('dialog', { name: 'Revoke enrollment access' })
-    expect(dialog.textContent).toContain('Ayesha (User 1007) · Lease state GRANTING · Not started yet.')
+    expect(dialog.textContent).toContain('Ayesha (User 1007) · Access granting · Not started yet.')
     expect(dialog.textContent).not.toContain('Never seen')
   })
 

@@ -268,8 +268,9 @@ review"; its safeguards are unchanged.
 2. Review each row, and the before and after lifecycle, device error and hold
    effect of each device. Keep a P02 durability row unless the recovery
    receipts prove preservation.
-3. Enter a reason, the typed confirmation `RESOLVE n ALERTS ON m DEVICES` and
-   the password, then **Close problems**. Apply locks the devices and their alerts,
+3. Enter a reason, the typed confirmation `RESOLVE n ALERTS ON m DEVICES`
+   (`ALERT` and `DEVICE` when the number is 1) and the password, then
+   **Close problems**. Apply locks the devices and their alerts,
    recomputes the plan, and refuses with `SCOPE_CHANGED` if anything moved.
 4. Verify:
    - the next heartbeat shows no stranded reason;

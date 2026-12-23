@@ -131,7 +131,7 @@ function StepUpReasonDialog({
             onChange={(event) => setReason(event.target.value)}
           />
         </label>
-        <p id={`${titleId}-reason-count`} className="operator-reason-count" aria-live="polite">
+        <p id={`${titleId}-reason-count`} className="operator-reason-count">
           {trimmed.length} / 500 characters{trimmed.length < 10 ? ` · ${10 - trimmed.length} more needed` : ''}
         </p>
         <label>
@@ -167,7 +167,7 @@ export function AlertResolveDialog({
       body: JSON.stringify(body),
     })
     const parts = ['Alert resolved with an audit entry.']
-    if (response.device_state) parts.push(`Device is now ${humanizeStatus(response.device_state).toLowerCase()}.`)
+    if (response.device_state) parts.push(`Device state: ${humanizeStatus(response.device_state).toLowerCase()}.`)
     if (response.residual_alert_id) {
       parts.push(`Preservation unverified (alert #${response.residual_alert_id}) stays open until storage is verified.`)
     }

@@ -51,7 +51,7 @@ opens the person sheet.
 Every change to a machine is followed in **Changes on this machine** (Waiting → Sent to machine → Confirmed, or
 Failed with Try again); several can run at once. Safeguards are unchanged: the password on every add, edit,
 temporary admin access and machine confirmation; the typed Employee ID or name to remove one person; a reason of 10+
-letters, the server's exact phrase `DELETE {n} USERS FROM {device_id}` and the password to remove several (the
+letters, the server's exact phrase `DELETE {n} USERS FROM {device_id}` (the classic screens show the machine name instead of the number; the server accepts both) and the password to remove several (the
 selection is re-checked before the dialog opens and again before sending); typed `ELEVATE {user_id} ON {device_id}`
 for a permanent machine admin; typed `SAME EMPLOYEE` / `REVOKE RESOLUTION` for Same CNIC; the typed HR-details phrase;
 typed `REVOKE ACCESS` to end temporary admin access; the password to stop a removal. Machine admins, people with a

@@ -60,7 +60,7 @@ describe('Recovery tab words', () => {
     expect(screen.queryByText('MANUAL APPROVAL REQUIRED')).toBeNull()
     expect(screen.getByText('HELD PUNCHES')).toBeTruthy()
     expect(screen.getByText(/ADD sends the punches it is sure about by itself while the automatic release is on/)).toBeTruthy()
-    expect(await screen.findByText('4,070 identity-held event(s) remain saved for review.')).toBeTruthy()
+    expect(await screen.findByText('4,070 identity-held events remain saved for review.')).toBeTruthy()
     expect(screen.getByRole('link', { name: 'Open force release' })).toBeTruthy()
   })
 

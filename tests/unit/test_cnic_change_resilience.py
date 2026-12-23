@@ -172,7 +172,7 @@ def test_a_punch_counted_as_delivered_that_oracle_does_not_have_is_shown_not_rew
         detail = cc.job_detail(db, db.get(Job, job.id))
         assert detail["items"][0]["text"] == (
             "The dashboard has this punch as delivered, but Oracle does not have it. "
-            "It was left alone."
+            "It was left alone. Ask IT to look at it."
         )
         assert detail["job"]["can"]["retry"] is True
         assert db.get(AttendanceEvent, missing.id).ords_status == status

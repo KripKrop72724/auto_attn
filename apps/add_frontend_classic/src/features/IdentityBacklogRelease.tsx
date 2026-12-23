@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, passwordRejected, queryString } from '../api'
-import { dateTime, Dialog, idempotency, Metric } from '../App'
+import { dateTime, Dialog, idempotency, Metric, reasonGap, StillNeeded } from '../App'
 import { Icon } from '../Icon'
 import type { Device } from '../types'
 import './SafeAttendanceRepair.css'
@@ -59,11 +59,13 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
   const [zone, setZone] = useState('')
   const [checking, setChecking] = useState(false)
   const [progress, setProgress] = useState({ scanned: 0, total: 0 })
+  const [waiting, setWaiting] = useState(false)
   const [result, setResult] = useState<Check | null>(null)
   const [chosen, setChosen] = useState<Set<string>>(new Set())
   // Groups of the check on the page that were released since: their numbers are used up.
   const [usedGroups, setUsedGroups] = useState<Set<string>>(new Set())
   const [run, setRun] = useState<BacklogRun | null>(null)
+  const [disconnected, setDisconnected] = useState(false)
   const [dialog, setDialog] = useState<'START' | 'STOP' | null>(null)
   const [reason, setReason] = useState('')
   const [typed, setTyped] = useState('')
@@ -79,7 +81,7 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
     return response.rows[0] || null
   }, [])
   useEffect(() => {
-    setResult(null); setRun(null); setError(''); setChosen(new Set()); setUsedGroups(new Set())
+    setResult(null); setRun(null); setError(''); setChosen(new Set()); setUsedGroups(new Set()); setDisconnected(false)
     // A slow answer for the zone chosen before must not show, or stop, that zone's release here.
     let stale = false
     if (zone) void loadRun(zone).then((value) => { if (!stale) setRun(value) }).catch((failure) => { if (!stale) setError(message(failure)) })
@@ -90,7 +92,8 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
     let stopped = false
     const timer = setInterval(() => {
       void api<BacklogRun>(`${root}/releases/${encodeURIComponent(run.job_id)}`)
-        .then((value) => { if (!stopped) setRun(value) }).catch(() => undefined)
+        .then((value) => { if (!stopped) { setRun(value); setDisconnected(false) } })
+        .catch(() => { if (!stopped) setDisconnected(true) })
     }, 3000)
     return () => { stopped = true; clearInterval(timer) }
   }, [run?.job_id, run?.status])
@@ -99,10 +102,14 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
     // One zone check page runs at a time across ADD; wait for another to finish.
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await api<PreviewPage>(`${root}/preview${queryString({ zone_id: zone, limit: pageSize, ...params })}`)
+        const value = await api<PreviewPage>(`${root}/preview${queryString({ zone_id: zone, limit: pageSize, ...params })}`)
+        setWaiting(false)
+        return value
       } catch (failure) {
-        if (!(failure instanceof ApiError && failure.code === 'PREVIEW_BUSY') || attempt >= busyRetries) throw failure
+        if (!(failure instanceof ApiError && failure.code === 'PREVIEW_BUSY') || attempt >= busyRetries || stopChecking.current) throw failure
+        setWaiting(true)
         await pause(1500)
+        if (stopChecking.current) throw failure
       }
     }
   }
@@ -110,6 +117,7 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
   const check = async () => {
     if (!zone || checking) return
     setChecking(true); setError(''); setResult(null); setChosen(new Set()); setUsedGroups(new Set()); stopChecking.current = false
+    setProgress({ scanned: 0, total: 0 }); setWaiting(false)
     const totals = new Map<string, Group>()
     let after = 0; let scanned = 0; let total = 0
     try {
@@ -140,7 +148,10 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
         })
         setChosen(new Set(groups.filter((group) => group.provable > 0).map(groupKey)))
       }
-    } catch (failure) { setError(message(failure)) } finally { setChecking(false) }
+    } catch (failure) { if (!stopChecking.current) setError(message(failure)) } finally {
+      setChecking(false); setWaiting(false)
+      if (stopChecking.current) toast.notice('Check stopped. Nothing was released.')
+    }
   }
 
   const held = result?.groups.reduce((sum, group) => sum + group.held, 0) ?? 0
@@ -195,12 +206,12 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
     <div className="safe-repair-body">
       <p>This release uses one proof only: the punch’s terminal user ID, UID and fingerprint match one saved CNIC history for that employee at punch time, and that CNIC is still the employee’s current CNIC. Punches another proof can release are left to the next user list. Every other punch stays held.</p>
       <div className="identity-backlog-controls">
-        <label>Zone<select value={zone} onChange={(event) => setZone(event.target.value)}>
+        <label>Zone<select value={zone} disabled={checking} onChange={(event) => setZone(event.target.value)}>
           <option value="">Select a zone</option>
           {zones.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>
         <button className="button primary" type="button" disabled={!zone || checking} onClick={() => void check()}>
-          {checking ? `Checking ${progress.scanned.toLocaleString()} of ${progress.total.toLocaleString()}` : 'Check zone'}
+          {!checking ? 'Check zone' : waiting ? 'Another check is running, waiting…' : progress.total ? `Checking ${progress.scanned.toLocaleString()} of ${progress.total.toLocaleString()}` : 'Counting…'}
         </button>
         {checking && <button className="button secondary" type="button" onClick={() => { stopChecking.current = true }}>Stop checking</button>}
       </div>
@@ -212,7 +223,7 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
           {nextSnapshot > 0 && <Metric label="Next user list" value={nextSnapshot} icon="list" detail="Another proof releases these" />}
           <Metric label="Stay held" value={held - provable - nextSnapshot} icon="alert" detail="Need other evidence or review" tone={held - provable - nextSnapshot ? 'warning' : 'neutral'} />
         </div>
-        {result.reheld > 0 && <p>{punches(result.reheld)} released earlier and held again are not part of this check. This release never takes them in.</p>}
+        {result.reheld > 0 && <p>{punches(result.reheld)} released earlier and held again {result.reheld === 1 ? 'is' : 'are'} not part of this check. This release never takes {result.reheld === 1 ? 'it' : 'them'} in.</p>}
         {!result.releaseEnabled && <p className="message pattern-blocked" role="alert">The release proof is turned off on this server. Nothing can be released.</p>}
         {result.groups.length > 0 ? <table className="identity-backlog-table">
           <caption>Choose the groups to release. Counts are frozen at the check.</caption>
@@ -236,8 +247,9 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
       </>}
       {run && <div className="safe-repair-run" role="status" aria-live="polite">
         <div className="safe-repair-heading"><h3>{run.paused ? 'Paused: release proof turned off' : runLabel[run.status] || run.status}</h3><span>{runZone} · Approved by {run.actor} · {dateTime(run.created_at)}</span></div>
-        <p>{run.delivered.toLocaleString()} confirmed by Oracle · {run.waiting_oracle.toLocaleString()} waiting for Oracle · {run.released.toLocaleString()} of {run.approved.toLocaleString()} approved released · {run.kept_held.toLocaleString()} kept held{run.left_to_snapshot ? ` · ${run.left_to_snapshot.toLocaleString()} left to the next user list` : ''}{run.no_longer_held ? ` · ${run.no_longer_held.toLocaleString()} no longer held when reached` : ''}{run.needs_review ? ` · ${run.needs_review.toLocaleString()} need review` : ''}</p>
+        <p>{run.delivered.toLocaleString()} confirmed by Oracle · {run.waiting_oracle.toLocaleString()} waiting for Oracle · {run.released.toLocaleString()} of {run.approved.toLocaleString()} approved released · {run.kept_held.toLocaleString()} kept held{run.left_to_snapshot ? ` · ${run.left_to_snapshot.toLocaleString()} left to the next user list` : ''}{run.no_longer_held ? ` · ${run.no_longer_held.toLocaleString()} no longer held when reached` : ''}{run.needs_review ? ` · ${run.needs_review.toLocaleString()} ${run.needs_review === 1 ? 'needs' : 'need'} review` : ''}</p>
         {run.waiting_reason && <p>{waitingLabel[run.waiting_reason] || run.waiting_reason}</p>}
+        {running && disconnected && <p className="message pattern-waiting">Connection lost. Your run is saved and continues on ADD. Reconnecting…</p>}
         <p>{run.reason}</p>
         {releasing && <div className="safe-repair-actions"><button className="button secondary" type="button" onClick={() => { setDialog('STOP'); setError('') }}>Stop</button><span>You can close this page. The release continues on ADD.</span></div>}
       </div>}
@@ -252,11 +264,12 @@ export function IdentityBacklogRelease({ devices, toast }: { devices: Device[]; 
     ><form className="dialog-body" onSubmit={submit}>
       {dialog === 'START' && <>
         <label>Reason for release<textarea required minLength={3} maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
-        <label>Type {confirmation} to confirm<input required value={typed} onChange={(event) => setTyped(event.target.value)} autoComplete="off" /></label>
+        <label>Type {confirmation} to confirm<input required value={typed} onChange={(event) => setTyped(event.target.value)} autoComplete="off" autoCapitalize="characters" autoCorrect="off" spellCheck={false} /></label>
       </>}
       <label>Administrator password<input type="password" required autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
       {error && <p className="message pattern-blocked" role="alert">{error}</p>}
       <footer className="dialog-actions">
+        {!busy && <StillNeeded list={[dialog === 'START' && reasonGap(reason, 3), dialog === 'START' && typed.trim() !== confirmation && `Type ${confirmation} exactly as shown.`, !password && 'Type the administrator password.']} />}
         <button className="button secondary" type="button" disabled={busy} onClick={closeDialog}>Cancel</button>
         <button className="button primary" disabled={busy || !password || (dialog === 'START' && (reason.trim().length < 3 || typed.trim() !== confirmation))}>
           {busy ? 'Saving…' : dialog === 'START' ? `Approve ${punches(selectedProvable)}` : 'Stop release'}

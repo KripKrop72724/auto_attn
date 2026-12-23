@@ -35,7 +35,9 @@ Notes:
   (`Connector.last_seen_at`). Onboarding alone does not count.
 - **`public_name` and `group`:** what `/status` calls the board, and Life or Health.
 - **`online` and `status_text`:** the `/status` meaning (attendance reaches ADD). The reason is in
-  plain words, and times are in Pakistan time.
+  plain words, and times are in Pakistan time. One difference: a connected Hikvision machine whose
+  attendance is not switched on yet is Offline on `/status`; here `online` stays true, because the
+  board itself is reached, and `status_text` gives the reason of `/status`.
 - **`hik_source_epoch`:** ADD's Hikvision policy epoch, or else the epoch of the latest record.
 - **`settings_change_allowed` and `settings_change_reason`:** whether ADD will build a
   `change_settings` package for the board, by the rule in "Boards with a locked key" below. The

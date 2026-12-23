@@ -908,7 +908,7 @@ def test_every_oracle_answer_settles_its_punch(store):
     assert [row["code"] for row in detail["items"]] == ["OTHER_CNIC", "SOURCE_MISMATCH", "NOT_BIOMETRIC"]
     assert detail["items"][0] == {
         "event_time": detail["items"][0]["event_time"], "punch": "0", "state": "NEEDS_REVIEW",
-        "code": "OTHER_CNIC", "text": "Oracle holds a different CNIC for this punch.",
+        "code": "OTHER_CNIC", "text": "Oracle holds a different CNIC for this punch. Ask HR which CNIC is right.",
     }
     assert detail["job"]["detail_text"] == "2 of 7 punches corrected in Oracle. 3 punches need a look."
     assert audits(store, "CNIC_CHANGE_COMPLETED")[0].outcome == "COMPLETED_WITH_ATTENTION"
@@ -1547,7 +1547,7 @@ def test_pause_resume_and_try_again(store):
     with store() as db:
         shown = cc.serialize(db.get(Job, job.id), db)
         assert shown["can"] == {"decide": False, "pause": False, "resume": True, "retry": False}
-        assert shown["detail_text"] == "Paused before it started."
+        assert shown["detail_text"] == "It had not started yet."
         resumed = cc.resume(db, db.get(Job, job.id), ADMIN)
         assert resumed.status == "QUEUED" and cc.resume(db, resumed, ADMIN).status == "QUEUED"
         db.commit()
@@ -1561,7 +1561,7 @@ def test_pause_resume_and_try_again(store):
         assert cc.resume(db, paused, ADMIN).status == "RUNNING"  # Its punches are already chosen.
         cc.pause(db, paused, ADMIN)
         db.commit()
-        assert cc.serialize(paused, db)["detail_text"] == "Paused. 0 of 2 punches corrected in Oracle."
+        assert cc.serialize(paused, db)["detail_text"] == "0 of 2 punches corrected in Oracle."
         cc.resume(db, paused, ADMIN)
         db.commit()
     oracle.script.append(httpx.ConnectError("down"))

@@ -35,6 +35,8 @@ signed-in administrator.
 - Terminal serial, connector and hardware identity are frozen and rechecked.
   Unverified bindings, identity reuse, unknown/deleted users, conflicting capture
   evidence, damaged IDs/data/timestamps and unresolved conflicts remain blocked.
+  Punches of a person who has left, whose HR details are saved in Users, are sent
+  by hand with **Send to Oracle** instead (docs/attendance-direct-ords-send.md).
 - Historical conflicts use the exact terminal serial as well as the connector.
   Evidence explicitly belonging to a replaced terminal cannot block a valid
   punch from the current terminal. Conflicts with unknown terminal provenance

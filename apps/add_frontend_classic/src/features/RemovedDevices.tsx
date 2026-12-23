@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiError } from '../api'
-import { Dialog, dateTime, idempotency, relativeTime, type useToast } from '../App'
+import { Dialog, dateTime, idempotency, lastContact, relativeTime, type useToast } from '../App'
 import { Icon } from '../Icon'
 import {
   explainLifecycleError, listRemovedDevices, restoreDevice, type LifecycleFailure,
@@ -26,7 +26,7 @@ export function RestoreDeviceDialog({
   const [failure, setFailure] = useState<LifecycleFailure | null>(null)
   const key = useRef(idempotency('device-restore'))
   const trimmed = reason.trim()
-  const canSubmit = trimmed.length >= REMOVAL_REASON_MIN && !busy
+  const canSubmit = trimmed.length >= REMOVAL_REASON_MIN && !busy && failure?.code !== 'MAC_REUSED'
   const titleId = `restore-device-${device.connector_id}`
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -60,7 +60,7 @@ export function RestoreDeviceDialog({
           Why are you restoring it?
           <textarea value={reason} maxLength={500} placeholder="For example: removed by mistake" aria-describedby={`${titleId}-reason-count`} onChange={(event) => setReason(event.target.value)} />
         </label>
-        <p id={`${titleId}-reason-count`} className="operator-reason-count" aria-live="polite">
+        <p id={`${titleId}-reason-count`} className="operator-reason-count">
           {trimmed.length >= REMOVAL_REASON_MIN ? `${trimmed.length} characters` : `At least ${REMOVAL_REASON_MIN} characters · ${REMOVAL_REASON_MIN - trimmed.length} more needed`}
         </p>
         {failure && <OperatorFailureMessage failure={failure} />}
@@ -78,15 +78,19 @@ export function RemovedDevices({ toast, onRestored, fleetSize }: { toast: Toast;
   const [rows, setRows] = useState<RemovedDevice[] | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [target, setTarget] = useState<RemovedDevice | null>(null)
+  const [loading, setLoading] = useState(false)
   const request = useRef(0)
   const load = useCallback(async () => {
     const current = ++request.current
     setFailure(null)
+    setLoading(true)
     try {
       const value = await listRemovedDevices()
       if (current === request.current) setRows(value)
     } catch (error) {
       if (current === request.current) setFailure(explainLifecycleError(error, 'Removed devices could not be loaded.').summary)
+    } finally {
+      if (current === request.current) setLoading(false)
     }
   }, [])
   // A device that leaves or joins the fleet changes this list too, also when a colleague did it.
@@ -108,9 +112,9 @@ export function RemovedDevices({ toast, onRestored, fleetSize }: { toast: Toast;
       <header className="panel-header">
         <div>
           <h2 id="removed-devices-title">Removed devices</h2>
-          <p>Boards taken out of ADD. Their attendance and history are kept. Restore one to let ADD accept it again.</p>
+          <p>Restore one to let ADD accept it again.</p>
         </div>
-        <button type="button" className="button secondary small" onClick={() => void load()}><Icon name="refresh" /> Refresh</button>
+        <button type="button" className="button secondary small" aria-disabled={loading || undefined} aria-busy={loading || undefined} onClick={() => { if (!loading) void load() }}><Icon name="refresh" /> {loading ? 'Refreshing…' : 'Refresh'}</button>
       </header>
       {failure && !rows && <div className="empty-state" role="alert">
         <Icon name="alert" />
@@ -130,7 +134,7 @@ export function RemovedDevices({ toast, onRestored, fleetSize }: { toast: Toast;
           <div className="removed-device-meta">
             <span>Removed {row.removed_at ? <time dateTime={row.removed_at} title={dateTime(row.removed_at)}>{relativeTime(row.removed_at)}</time> : 'at an unknown time'}{row.removed_by ? ` by ${row.removed_by}` : ''}</span>
             {row.removed_reason && <small>Why: {row.removed_reason}</small>}
-            <small>Last contact {relativeTime(row.last_seen_at)}</small>
+            <small>Last contact {lastContact(row.last_seen_at)}</small>
           </div>
           <button type="button" className="button secondary small" onClick={() => setTarget(row)} aria-label={`Restore ${row.display_name}`}>Restore</button>
         </li>)}

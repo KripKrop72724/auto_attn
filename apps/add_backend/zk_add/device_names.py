@@ -9,6 +9,8 @@ signed-in dashboard rows all name a device from its code here.
   "SLIC Tower · 13th Floor". A device number is shown only where a place has
   several numbered devices among the listed (active, non-spare) devices, so a
   place with one device reads just "Swat".
+* No two devices in use read alike. Where one code is on two boards, or two
+  codes name one place, the later board takes the next free number (tell_apart).
 * A spare adds " · Spare", which also tells apart a spare that shares its code
   with a device in use.
 * A -DUP backup ESP reads its terminal for the same place, so it is named after
@@ -24,13 +26,37 @@ from __future__ import annotations
 
 import re
 import threading
+from collections import Counter
 from dataclasses import dataclass, replace
+from itertools import count
 from typing import Iterable, Literal, Mapping
 
 from zk_add.redundancy import ROLE_BACKUP, ROLE_PRIMARY, parse_dup
 
 ZONES = (("life", "Life"), ("health", "Health"))
-LOCATIONS = {"SLICTOWER": "SLIC Tower"}
+# How a place is written when its code does not say it. Keys are the code in
+# capitals without LF, ZONE, the device number, dashes and spaces. A new place
+# that reads badly on /status needs one line here and in deviceNames.ts. Only
+# confirmed names stand here: a wrong guess would name the wrong office.
+LOCATIONS = {
+    "SLICTOWER": "SLIC Tower",
+    "BWP": "Bahawalpur",
+    "DGK": "Dera Ghazi Khan",
+    "FSDEAST": "Faisalabad East",
+    "FSDMAIN": "Faisalabad Main",
+    "ISBWEST": "Islamabad West",
+    "KHIEAST": "Karachi East",
+    "LHRACADEMY": "Lahore Academy",
+    "LHRCENTRAL": "Lahore Central",
+    "MLTADM": "Multan Admin",
+    "MLTHR": "Multan HR",
+    "NANKANASAHIB": "Nankana Sahib",
+    "REGIONSOUTH": "South Region",
+    "RWP": "Rawalpindi",
+    "RYK": "Rahim Yar Khan",
+    "RYK4THFLR": "Rahim Yar Khan · 4th Floor",
+    "RYKGRFLR": "Rahim Yar Khan · Ground Floor",
+}
 # The city of a place that is not itself a city. Every other place is named
 # after its city ("Lahore", "Swat").
 CITY_BY_PLACE = {"SLIC Tower": "Islamabad"}
@@ -145,6 +171,48 @@ def division(code: str) -> Division:
     return device_name(code).zone  # type: ignore[return-value]
 
 
+def set_up_order(connector) -> tuple[int, int]:
+    """The device number typed at set-up (ADD refuses the same one twice in a zone), then age."""
+    typed = str(getattr(connector, "device_id", None) or "")
+    return int(typed) if typed.isdecimal() else 0, getattr(connector, "id", None) or 0
+
+
+def tell_apart(devices: Iterable[tuple[DeviceName, tuple[int, int]]]) -> list[DeviceName]:
+    """The names of the listed main devices, no two alike; ``devices`` are (name, set_up_order).
+
+    One code can be on two boards (device numbers 1 and 2 of one zone) and two
+    codes can name one place. The board that comes first keeps its number; each
+    later one takes the next number nobody else has there. Codes never change.
+    """
+    rows = list(devices)
+    names = [name for name, _order in rows]
+
+    def place(name: DeviceName) -> tuple[str, str]:
+        # A floor is its own place. Compared as it is printed, so two codes
+        # that spell the same floor differently are one place.
+        floor = f" · {name.unit}" if name.number is None and name.unit else ""
+        return name.zone, f"{name.location}{floor}"
+
+    sharing = Counter(map(place, names))
+    claimed = {(place(name), name.number) for name in names}
+    used: set[tuple[tuple[str, str], int]] = set()
+    # Numbered boards first: a board without a number takes what they leave free.
+    for index in sorted(range(len(rows)), key=lambda at: (names[at].number is None, rows[at][1])):
+        name = names[index]
+        key, number = place(name), name.number
+        if number is None:
+            if sharing[key] == 1:
+                continue
+            number = 1
+        if (key, number) in used:
+            number = next(n for n in count(2) if (key, n) not in used and (key, n) not in claimed)
+        used.add((key, number))
+        if number != name.number:
+            floor = f"{name.unit} · " if name.number is None and name.unit else ""
+            names[index] = replace(name, unit=f"{floor}Device {number}", number=None if floor else number)
+    return names
+
+
 def numbered_places(codes: Iterable[str]) -> dict[tuple[str, str], int]:
     """How many numbered devices each (division, place) has among these codes."""
     numbered: dict[tuple[str, str], int] = {}
@@ -193,8 +261,8 @@ def city(name: DeviceName) -> str:
 
 # The listed fleet (active, non-spare connectors, the /status set), kept in
 # memory: (numbered places, listed connector primary keys, names of listed
-# main devices). None until first seen.
-_fleet: tuple[dict[tuple[str, str], int], frozenset[int], frozenset[str]] | None = None
+# main devices, the names tell_apart() changed). None until first seen.
+_fleet: tuple[dict[tuple[str, str], int], frozenset[int], frozenset[str], dict[int, DeviceName]] | None = None
 _fleet_lock = threading.Lock()
 
 
@@ -216,8 +284,10 @@ def remember_fleet(connectors: Iterable) -> None:
             and not any(parse_dup(getattr(row, field, None)) for field in _NAME_FIELDS))
     ))
     listed = [row for row in candidates if backup_number(row, mains) is None]
-    numbered = numbered_places(_connector_name(row, mains) for row in listed)
-    value = (numbered, frozenset(row.id for row in listed), mains)
+    plain = [_connector_name(row, mains) for row in listed]
+    names = tell_apart(zip(plain, map(set_up_order, listed)))
+    value = (numbered_places(names), frozenset(row.id for row in listed), mains,
+             {row.id: name for row, before, name in zip(listed, plain, names) if name != before})
     with _fleet_lock:
         _fleet = value
 
@@ -229,15 +299,23 @@ def forget_fleet() -> None:
         _fleet = None
 
 
+def listed_name(connector) -> DeviceName:
+    """connector_name() with the number tell_apart() gave it; a backup follows its main device."""
+    name = connector_name(connector)
+    changed = _fleet[3] if _fleet is not None else {}
+    lead = changed.get(connector.id if name.backup is None else getattr(connector, "primary_connector_id", None))
+    return name if lead is None else replace(lead, backup=name.backup)
+
+
 def naming_for(connector) -> dict:
     """The plain naming fields of one device row. Never queries."""
     fleet = _fleet
-    name = connector_name(connector)
+    name = listed_name(connector)
     spare = bool(connector.is_spare)
     if fleet is None:
         numbered, listed = None, True
     else:
-        numbered, members, _mains = fleet
+        numbered, members, _mains, _changed = fleet
         listed = connector.id in members
     return {
         "division": name.zone,

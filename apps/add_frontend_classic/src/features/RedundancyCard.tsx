@@ -6,6 +6,7 @@ import {
   backupsOf, groupProblem, isBackup, isDeviceConnected, isDeviceOnline, isPrimary, offlineLongerThan, primaryIdOf, primaryOf,
   runningOnBackup, stateWord,
 } from '../lib/redundancy'
+import { zoneBeside } from '../lib/zoneText'
 import type { Device, DeviceRef, RedundancyAction } from '../types'
 import { OperatorFailureMessage } from './AlertResolveDialog'
 
@@ -74,7 +75,7 @@ function RedundancyActionDialog({
               <select value={primaryId} onChange={(event) => setPrimaryId(event.target.value)}>
                 <option value="">Choose the main device…</option>
                 {candidates.map((row) => <option key={row.connector_id} value={row.connector_id}>
-                  {[row.display_name, (row.zone_name || row.zone_id) !== row.display_name && (row.zone_name || row.zone_id), stateWord(row), sameTerminal.includes(row) && 'same terminal'].filter(Boolean).join(' · ')}
+                  {[row.display_name, zoneBeside(row.display_name, row.zone_name || row.zone_id), stateWord(row), sameTerminal.includes(row) && 'same terminal'].filter(Boolean).join(' · ')}
                 </option>)}
               </select>
             </label>
@@ -116,6 +117,8 @@ export function RedundancyCard({
   const [pending, setPending] = useState<Pending>(null)
   const backups = useMemo(() => backupsOf(device, devices), [device, devices])
   const main = useMemo(() => primaryOf(device, devices), [device, devices])
+  // Right after a swap the list still has the old role of the other board for a few seconds.
+  const pairLoading = !backups.length && devices.some((row) => device.redundancy?.backup_connector_ids?.includes(row.connector_id))
   const groupState = device.redundancy?.group_state
   const problem = groupProblem(groupState)
   if (!isBackup(device) && !isPrimary(device) && !problem) return null
@@ -138,7 +141,7 @@ export function RedundancyCard({
             <span>Backup ESP: <strong>{backup.display_name}</strong> — {stateWord(backup)}{groupState === 'SERIAL_DIFFERS' ? '' : isDeviceConnected(backup) ? ', reading the same terminal' : ', set up for the same terminal'}{isDeviceOnline(backup) ? '' : ` · last contact ${lastContact(backup.last_seen_at)}`}.</span>
             <button type="button" className="text-button" onClick={() => onOpenDevice(backup.connector_id)}>Open {backup.display_name}</button>
           </li>)}
-        </ul> : <p>Its backup is not in the device list right now.</p>}
+        </ul> : <p>{pairLoading ? 'Loading its backup…' : 'Its backup is not in the device list right now.'}</p>}
         {runningOnBackup(device, devices) && <p className="message pattern-waiting" role="note"><Icon name="alert" /> Running on backup: this device is offline, but its backup is still sending attendance.</p>}
       </>}
       {isBackup(device) && !unlinked && <>

@@ -34,7 +34,7 @@ it('requires explicit scope, then one reason and password, while offline devices
   expect(screen.queryByRole('checkbox', { name: /Example/ })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'Force release 10 punches' }))
   const dialog = screen.getByRole('dialog')
-  expect(within(dialog).getByText(/1 ready devices/)).toBeTruthy()
+  expect(within(dialog).getByText(/1 ready device\. 2 punches cannot be released; 1 device is unavailable\./)).toBeTruthy()
   fireEvent.change(within(dialog).getByLabelText('Reason for release'), { target: { value: 'Current employee verified' } })
   fireEvent.change(within(dialog).getByLabelText('Administrator password'), { target: { value: 'secret' } })
   fireEvent.click(within(dialog).getByRole('button', { name: 'Approve 10 punches' }))

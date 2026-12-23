@@ -216,21 +216,31 @@ ITEM_TEXT = {
     "LOCAL_UPDATED": "Not sent to Oracle yet. It will be sent with the new CNIC.",
 }
 REVIEW_TEXT = {
-    "OTHER_CNIC": "Oracle holds a different CNIC for this punch.",
-    "SOURCE_MISMATCH": "Oracle has this punch under a different machine or user ID.",
-    "NOT_BIOMETRIC": "Oracle has this punch as a phone app punch, so it was left alone.",
-    "LOCAL_CNIC_CHANGED": "This punch was given a different CNIC in the dashboard, so it was left alone.",
+    "OTHER_CNIC": "Oracle holds a different CNIC for this punch. Ask HR which CNIC is right.",
+    "SOURCE_MISMATCH": (
+        "Oracle has this punch under a different machine or user ID. Ask IT to look at it."
+    ),
+    "NOT_BIOMETRIC": (
+        "Oracle has this punch as a phone app punch, so it was left alone. "
+        "Ask HR only if the CNIC on it is wrong."
+    ),
+    "LOCAL_CNIC_CHANGED": (
+        "This punch was given a different CNIC in the dashboard, so it was left alone. "
+        "Nothing to do if that CNIC is right."
+    ),
     "STILL_BEING_SENT": "This punch is still being sent to Oracle with the old CNIC. Try again later.",
     "LOCAL_UPDATE_FAILED": (
         "Oracle was corrected, but the dashboard could not save the new CNIC on this punch. "
         "Try again."
     ),
-    "CNIC_UNREADABLE": "The dashboard could not read the old CNIC saved on this punch.",
-    "PUNCH_MISSING": "The dashboard no longer has this punch.",
+    "CNIC_UNREADABLE": (
+        "The dashboard could not read the old CNIC saved on this punch. Ask IT to look at it."
+    ),
+    "PUNCH_MISSING": "The dashboard no longer has this punch. Ask IT to look at it.",
     "ORACLE_FAILED": "Oracle could not correct this punch. Try again later.",
     "NOT_FOUND_IN_ORACLE": (
         "The dashboard has this punch as delivered, but Oracle does not have it. "
-        "It was left alone."
+        "It was left alone. Ask IT to look at it."
     ),
 }
 REVIEW_TEXT_DEFAULT = "This punch needs a look."
@@ -3218,7 +3228,16 @@ def _different_person(job: Job, session: Session) -> tuple[bool, bool]:
         moved_from = {job.old_cnic_lookup_hash, *_coverage(job)} - {holder}
         if any(people.apart(value, holder) for value in moved_from):
             return True, later
-    back = job.decision == "UPDATE" and holder == job.new_cnic_lookup_hash
+    back = job.decision == "UPDATE" and holder == job.new_cnic_lookup_hash and not any(
+        # Answered on the other board of this machine, whose list has the next
+        # person already: this board's list is only older, nothing went back.
+        change.id > job.id
+        and change.status == "KEPT"
+        and change.device_user_id != job.device_user_id
+        and change.new_cnic_lookup_hash != holder
+        and _cnic_now(session, change) == change.new_cnic_lookup_hash
+        for change in changes
+    )
     return later and not back, later
 
 
@@ -3513,7 +3532,7 @@ def _detail_text(
             return f"{progress} Press Try again now when the problem is fixed."
         return f"{progress} The dashboard will try again by itself."
     if status == "PAUSED":
-        return f"Paused. {progress}" if job.frozen_at else "Paused before it started."
+        return progress if job.frozen_at else "It had not started yet."
     if status == "COMPLETED":
         if not total:
             return "No past punches needed correcting."
@@ -3910,14 +3929,17 @@ def unfinished_job(session: Session, user: DeviceUser) -> Job | None:
     if connector is None:
         return own
     # The same person's change, recorded from the main or backup board of this machine.
-    # Not one that has not started and is about the punches under the CNIC this
-    # board's list still has: a new CNIC saved here is about those very punches.
+    # Not one that has not started, or was paused, and is about the punches under
+    # the CNIC this board's list still has: a new CNIC saved here is about those very punches.
     partners = _partner_jobs(session, connector, zkt, user, lock=False)
     return next(
         (
             job for job in partners
             if job.status in UNFINISHED
-            and (job.frozen_at is not None or set(_coverage(job)) != {user.cnic_lookup_hash})
+            and (
+                (job.frozen_at is not None and job.status != "PAUSED")
+                or set(_coverage(job)) != {user.cnic_lookup_hash}
+            )
         ),
         None,
     )

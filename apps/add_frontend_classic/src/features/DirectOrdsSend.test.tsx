@@ -613,7 +613,7 @@ describe('the send dialog', () => {
     // One card with the parts together, and each part can be opened on its own.
     expect(screen.queryByRole('dialog')).toBeNull()
     const card = screen.getByText('Preparing delivery').closest('[role="status"]') as HTMLElement
-    expect(card.textContent).toMatch(/1201 preparing/)
+    expect(card.textContent).toMatch(/1,201 preparing/)
     expect(within(card).getAllByRole('button', { name: /^Part \d · / }).map((item) => item.textContent)).toEqual([
       'Part 1 · 500 punches · 0 confirmed · 0 skipped', 'Part 2 · 500 punches · 0 confirmed · 0 skipped', 'Part 3 · 201 punches · 0 confirmed · 0 skipped',
     ])
@@ -858,6 +858,18 @@ describe('the send dialog', () => {
     expect((sent[3].body.cnic_choices as Array<{ event_id: number; choice: string }>).map((item) => [item.event_id, item.choice]))
       .toEqual([[501, 'HR_CONFIRMED_CURRENT'], [502, 'CURRENT']])
     expect(page.clearSelection).toHaveBeenCalledTimes(1)
+  })
+
+  it('speaks of one saved punch as one', async () => {
+    stubAdd({ approve: (body) => ((body.event_ids as number[])[0] === 1
+      ? response({ detail: { code: 'SOURCE_MISSING', message: 'One of the selected punches is no longer saved.' } }, 409) : null) })
+    render(<DirectOrdsSend {...props()} selected={[]} selectedIds={Array.from({ length: 501 }, (_, index) => index + 1)} />)
+    openSend('Send 501 punches')
+    await waitFor(() => expect(outcome().textContent).toMatch(/501 punches will be sent/))
+    fillApproval()
+    fireEvent.click(approveButton())
+    const alert = await within(dialog()).findByRole('alert')
+    expect(alert.textContent).toMatch(/1 punch in the other part is saved and keeps going to Oracle\./)
   })
 
   it('does not claim a part was not saved when ADD did not answer, and never shows the browser\'s own words', async () => {

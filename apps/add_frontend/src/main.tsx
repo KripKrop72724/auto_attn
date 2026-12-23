@@ -32,7 +32,7 @@ class StatusBoundary extends Component<{ children: ReactNode }, { failed: boolea
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     {isPublicStatusPath(window.location.pathname)
-      ? <StatusBoundary><Suspense fallback={null}><PublicStatus /></Suspense></StatusBoundary>
+      ? <StatusBoundary><Suspense fallback={<main className="boot-screen"><p role="status">Loading…</p></main>}><PublicStatus /></Suspense></StatusBoundary>
       : <QueryClientProvider client={queryClient}><App /></QueryClientProvider>}
   </React.StrictMode>,
 )

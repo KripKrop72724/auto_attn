@@ -118,7 +118,7 @@ function Summary({ snapshot }: { snapshot: PublicStatusSnapshot }) {
         <span className="ps-tile-label">Devices</span>
         <span className="ps-tile-value">{snapshot.total}</span>
       </div>
-      <div className="ps-tile is-online">
+      <div className={`ps-tile ${snapshot.online ? 'is-online' : ''}`}>
         <span className="ps-tile-label">Online</span>
         <span className="ps-tile-value">{snapshot.online}</span>
       </div>
@@ -127,6 +127,18 @@ function Summary({ snapshot }: { snapshot: PublicStatusSnapshot }) {
         <span className="ps-tile-value">{snapshot.offline}</span>
       </div>
     </section>
+  )
+}
+
+// Phones and small tablets show the two lists one under the other, so the
+// second list needs a way in from the top. Hidden from 900 px (PublicStatus.css).
+function ZoneLinks({ zones }: { zones: PublicZone[] }) {
+  return (
+    <nav className="ps-jump" aria-label="Go to a list">
+      {zones.map((zone) => (
+        <a key={zone.zone} href={`#ps-zone-${zone.zone}`}>{zone.name} {zone.online} of {zone.total} online</a>
+      ))}
+    </nav>
   )
 }
 
@@ -141,9 +153,9 @@ function DeviceRow({ device, now, asOf }: { device: PublicDevice; now: Date; asO
           Since {formatSince(device.since, now)} ·{' '}
           <span className="ps-device-duration">{formatDuration(device.since, asOf)}</span>
         </span>
-        {!online && device.reason && (
+        {!online && (
           <span className="ps-device-reason">
-            <strong>{device.reason}.</strong> {device.reason_detail}
+            {device.reason ? <><strong>{device.reason}.</strong> {device.reason_detail}</> : 'Coming back online.'}
           </span>
         )}
       </span>
@@ -155,6 +167,10 @@ function DeviceRow({ device, now, asOf }: { device: PublicDevice; now: Date; asO
 function ZoneCard({ zone, devices, now, asOf }: { zone: PublicZone; devices: PublicDevice[]; now: Date; asOf: Date }) {
   const percent = zone.total ? Math.round((zone.online / zone.total) * 100) : 0
   const headingId = `ps-zone-${zone.zone}`
+  const [onlyOffline, setOnlyOffline] = useState(false)
+  // Everything is back: the full list returns, and the next outage hides nothing.
+  if (onlyOffline && !zone.offline) setOnlyOffline(false)
+  const shown = onlyOffline ? devices.filter((device) => device.status === 'offline') : devices
   return (
     <section className="ps-zone" aria-labelledby={headingId}>
       <header className="ps-zone-head">
@@ -162,17 +178,19 @@ function ZoneCard({ zone, devices, now, asOf }: { zone: PublicZone; devices: Pub
           <h2 id={headingId}>{zone.name}</h2>
           <p className="ps-zone-count">{zone.online} of {zone.total} online</p>
         </div>
-        {zone.total > 0 && (
-          <span className={`ps-zone-flag ${zone.offline ? 'is-offline' : 'is-online'}`}>
-            {zone.offline ? `${zone.offline} offline` : 'All online'}
-          </span>
-        )}
+        {zone.total > 0 && (zone.offline ? (
+          <button type="button" className="ps-zone-flag is-offline" onClick={() => setOnlyOffline(!onlyOffline)}>
+            <span>{zone.offline} offline</span> · {onlyOffline ? 'show all' : 'show only these'}
+          </button>
+        ) : (
+          <span className="ps-zone-flag is-online">All online</span>
+        ))}
       </header>
       <div className="ps-meter" role="presentation">
         <span className="ps-meter-fill" style={{ width: `${percent}%` }} />
       </div>
-      {devices.length
-        ? <ul className="ps-list">{devices.map((device, index) => <DeviceRow key={`${device.code}:${index}`} device={device} now={now} asOf={asOf} />)}</ul>
+      {shown.length
+        ? <ul className="ps-list">{shown.map((device, index) => <DeviceRow key={`${device.code}:${index}`} device={device} now={now} asOf={asOf} />)}</ul>
         : <p className="ps-empty">No devices in this zone.</p>}
     </section>
   )
@@ -212,6 +230,7 @@ export default function PublicStatus() {
             )}
             <p className="sr-only" aria-live="polite">{snapshot.offline} of {snapshot.total} devices are offline.</p>
             <Summary snapshot={snapshot} />
+            <ZoneLinks zones={snapshot.zones} />
             <div className="ps-zones">
               {snapshot.zones.map((zone) => (
                 <ZoneCard key={zone.zone} zone={zone} devices={devicesInZone(snapshot, zone.zone)} now={now} asOf={stale ? updatedAt : now} />

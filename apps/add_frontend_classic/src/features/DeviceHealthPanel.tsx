@@ -67,9 +67,9 @@ const currencyIcon = (reason: Pick<HealthReason, 'currency' | 'latch'>) => {
 
 const tierLabels: Record<string, string> = { DEGRADED: 'Degraded', WARNING: 'Warning' }
 
-function Pill({ pattern, icon, children }: { pattern: StatusPattern; icon?: Parameters<typeof Icon>[0]['name']; children: ReactNode }) {
+function Pill({ pattern, state, icon, children }: { pattern: StatusPattern; state?: string; icon?: Parameters<typeof Icon>[0]['name']; children: ReactNode }) {
   return (
-    <span className={`status-badge device-health-pill pattern-${pattern}`} data-pattern={pattern}>
+    <span className={`status-badge device-health-pill pattern-${pattern}`} data-pattern={pattern} data-state={state}>
       <Icon name={icon || statusIcon[pattern]} />
       <span>{children}</span>
     </span>
@@ -117,7 +117,7 @@ function ReasonRow({
           <p>{plainTitle ? plainWords(reason.plain_detail) : withPktTimes(reason.message)}</p>
         </div>
         <div className="device-health-pills">
-          <Pill pattern={pattern}>{tierLabels[tier] || humanizeStatus(reason.tier || reason.severity)}</Pill>
+          <Pill pattern={pattern} state={normalizedStatus(reason.tier || reason.severity)}>{tierLabels[tier] || humanizeStatus(reason.tier || reason.severity)}</Pill>
           <Pill pattern="notice" icon={currencyIcon(reason)}>{currencyLabel(reason, offline)}</Pill>
         </div>
       </div>
@@ -149,6 +149,7 @@ function ReasonRow({
 export function DeviceHealthPanel({
   device,
   health,
+  loading = false,
   busy = false,
   onAcknowledge,
   onResolve,
@@ -157,6 +158,8 @@ export function DeviceHealthPanel({
   device: Device
   // The full object from GET /api/v1/devices/{id}; a list summary renders its primary reason.
   health?: DeviceHealth | null
+  /** The full object is still on its way. */
+  loading?: boolean
   busy?: boolean
   onAcknowledge?: (alertId: number) => void
   onResolve?: (target: HealthAlertTarget) => void
@@ -214,6 +217,7 @@ export function DeviceHealthPanel({
           </ul>
           : emptyText
       ) : primary ? <p>{healthReasonLine(primary)}{health.degraded_count + health.warning_count > 1 ? ` · ${health.degraded_count + health.warning_count} reasons in total` : ''}</p> : emptyText}
+      {loading && !reasons && <p role="status">Loading the details…</p>}
       {deviceError?.code && <section className="device-health-section" aria-labelledby="device-health-error-title">
         <h4 id="device-health-error-title">Stored device error: {humanizeStatus(deviceError.code)}</h4>
         {deviceError.message && !reasons?.some((reason) => reason.message === deviceError.message) && <p>{deviceError.message}</p>}

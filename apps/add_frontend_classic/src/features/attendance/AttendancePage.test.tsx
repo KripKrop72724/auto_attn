@@ -146,7 +146,7 @@ describe('Attendance page: filters that combine', () => {
     // The rows are there, named as saved with the punch, with today's CNIC from the machine user.
     const rows = screen.getAllByRole('article', { name: /Hamza Qadir-352021234567, Check in/ })
     expect(rows).toHaveLength(2)
-    expect(within(rows[0]).getByText('User 259 · CNIC 35202-1234567-1 on synced user')).toBeTruthy()
+    expect(rows[0].textContent).toContain('User 259 · CNIC 35202-1234567-1 on synced user')
     // The list and the count were asked for the same punches: both filters, together.
     for (const sent of [api.lists().at(-1)!, api.counts().at(-1)!]) {
       expect(sent.searchParams.get('q')).toBe('hamza')
@@ -325,7 +325,7 @@ describe('Attendance page: the list while filters change', () => {
     type('nobody')
     const empty = (await screen.findByText('No punches match these filters')).closest('.empty-state') as HTMLElement
     const offered = within(within(empty).getByRole('list', { name: 'Filters in force' })).getAllByRole('button').map((button) => button.textContent?.trim())
-    expect(offered).toEqual(['Remove “Search: “nobody””', 'Remove “Status: Sent to Oracle”'])
+    expect(offered).toEqual(['Remove “Search: nobody”', 'Remove “Status: Sent to Oracle”'])
     expect(within(chipBar()).getByText('0 punches')).toBeTruthy()
 
     fireEvent.click(within(empty).getByRole('button', { name: /Remove “Search/ }))

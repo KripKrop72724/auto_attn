@@ -20,7 +20,7 @@ const sleep = (ms = 0) => new Promise((done) => setTimeout(done, ms))
 
 type State = {
   down?: boolean; listDown?: boolean; enabled?: boolean; empty?: boolean; listDelay?: number; olderDelay?: number; itemsDelay?: number
-  refuse?: boolean; runs?: ForceRun[]
+  refuse?: boolean; runs?: ForceRun[]; slowRun?: string; checkDelay?: number
 }
 function server(state: State) {
   const calls: string[] = []
@@ -31,7 +31,7 @@ function server(state: State) {
     if (state.down) throw new TypeError('Failed to fetch')
     if (init?.method === 'POST') {
       if (state.refuse) return json({ detail: 'Password confirmation failed.' }, 403)
-      if (parts.length === 3) return json(force('new-check', 'CHECKING', 50))
+      if (parts.length === 3) { await sleep(state.checkDelay); return json(force('new-check', 'CHECKING', 50)) }
       return json({ ...(runs.find((row) => row.job_id === parts[3]) as ForceRun), status: 'RUNNING' })
     }
     if (parts[4] === 'items') {
@@ -44,6 +44,7 @@ function server(state: State) {
       if (state.listDown) throw new TypeError('Failed to fetch')
       return json({ enabled: state.enabled ?? true, rows: state.empty ? [] : runs, next_cursor: state.empty ? null : 7 })
     }
+    if (parts[3] === state.slowRun) await sleep(3000)
     return json(runs.find((row) => row.job_id === parts[3]) ?? { detail: 'This saved run does not exist.' }, runs.some((row) => row.job_id === parts[3]) ? 200 : 404)
   }))
   return calls
@@ -69,6 +70,23 @@ it('says that Stop is final and that a paused run can go on', async () => {
   expect(within(dialog).getByText(/You can resume this run later\./)).toBeTruthy()
   expect(within(dialog).queryByText(/for good/)).toBeNull()
   expect(within(dialog).getByRole('button', { name: 'Confirm' }).className).toBe('button primary')
+})
+
+it('greys the buttons of the open run while a new check is being saved, so none of them can reach the new one', async () => {
+  const button = (name: string | RegExp) => screen.getByRole('button', { name }) as HTMLButtonElement
+  for (const [id, names] of [['waiting', ['Pause', 'Stop']], ['checked', [/^Force release 10/]]] as const) {
+    address(id); const calls = server({ checkDelay: 2000, runs: [checkedRun(), force('waiting', 'WAITING_ORACLE', 20)] }); show(); await tick(600)
+    fireEvent.click(screen.getByLabelText('All Pakistan'))
+    names.forEach((name) => expect(button(name).disabled).toBe(false))
+    fireEvent.click(button('Sync and check')); await tick(300)
+    expect(button('Saving check…').disabled).toBe(true)
+    names.forEach((name) => { expect(button(name).disabled).toBe(true); fireEvent.click(button(name)) })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await tick(2500)
+    expect(window.location.search).toContain('force_run=new-check')
+    expect(calls.filter((call) => call.startsWith('POST'))).toHaveLength(1)
+    cleanup()
+  }
 })
 
 it('empties the password box after a wrong password', async () => {
@@ -190,6 +208,15 @@ it('goes once to a run named in the address, or to the message that it does not 
   address(); show(); await tick(600)
   fireEvent.click(screen.getByText(/· Stopped ·/)); await tick(600)
   expect(scroll).not.toHaveBeenCalled()
+})
+
+it.each(['waiting', 'gone'])('keeps the run a person opened while the run of the address (%s) was still on its way', async (named) => {
+  address(named); server({ slowRun: named }); show(); await tick(600)
+  fireEvent.click(screen.getByText(/· Stopped ·/)); await tick(600)
+  expect(screen.getByRole('heading', { name: 'Stopped' })).toBeTruthy()
+  await tick(5000)
+  expect(screen.getByRole('heading', { name: 'Stopped' })).toBeTruthy()
+  expect(screen.queryByText('This saved run does not exist.')).toBeNull()
 })
 
 it('keeps the place on the page when Back shows a run again that this page has already shown', async () => {

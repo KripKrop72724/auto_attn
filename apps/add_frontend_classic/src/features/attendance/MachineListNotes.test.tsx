@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Device } from '../../types'
 import { DeviceMultiSelect } from './DeviceMultiSelect'
 
@@ -36,6 +36,14 @@ describe('“All machines”: replaced boards', () => {
   it('does not call a machine too many a replaced board', () => {
     // The search box can add one more machine to a full list.
     expect(open(fleet, ids(51)).getByRole('status').textContent).toBe('50 machines is the most one list can combine.')
+  })
+
+  it('takes away only the machine that is unticked, also when two are too many', () => {
+    const onChange = vi.fn()
+    render(<DeviceMultiSelect devices={fleet} value={{ device_ids: ids(52), division: '' }} onChange={onChange} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Machines:/ }))
+    fireEvent.click(screen.getByLabelText('ZONE-T0'))
+    expect(onChange).toHaveBeenLastCalledWith({ device_ids: ids(52).slice(1), division: '' })
   })
 })
 
