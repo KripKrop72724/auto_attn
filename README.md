@@ -129,6 +129,7 @@ Use these runbooks before operating production:
 - [Zone Lite secure automatic onboarding](docs/zone-lite-secure-auto-onboarding.md)
 - [Security model](docs/security-model.md)
 - [Production deployment and rollback](docs/production-runbook.md)
+- [Server guard: alerts, Docker repair, nightly backup and restore](deploy/server-guard/README.md)
 - [ESP/ZKT hardware acceptance](docs/hardware-acceptance.md)
 - [Zone Lite build and provisioning](firmware/zone_lite/README.md)
 - [ADD-owned reconciliation](docs/add-owned-reconciliation.md)

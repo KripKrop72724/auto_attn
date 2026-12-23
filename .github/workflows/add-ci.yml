@@ -889,6 +889,18 @@ jobs:
           python-version: "3.12"
       - name: Install environment generator dependencies
         run: python -m pip install --disable-pip-version-check argon2-cffi cryptography
+      - name: Make room for the ESP-IDF image
+        # GitHub's runner image of December 2026 leaves too little free space for the images
+        # built below ("no space left on device"), and ADD deploys only after this job. These
+        # preinstalled tools are not used here, and the runner is thrown away after the job.
+        run: |
+          df -h /
+          for unused in /usr/local/lib/android /usr/share/dotnet /usr/lib/dotnet /usr/local/.ghcup \
+            /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift; do
+            sudo rm -rf "$unused" &
+          done
+          wait
+          df -h /
       - name: Create disposable Compose environment
         run: python scripts/generate_ci_env.py .env.add
       - name: Validate Compose model and public bindings

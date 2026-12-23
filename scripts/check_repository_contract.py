@@ -158,6 +158,7 @@ def main() -> int:
         ".github/workflows/factory-firmware-promote.yml",
         ".github/workflows/factory-provenance-audit.yml",
         ".github/workflows/provisioning-companion-release.yml",
+        ".github/workflows/server-guard.yml",
         ".github/workflows/zone-lite-device-provisioning.yml",
     }
     if workflow_files != expected_workflows:
