@@ -597,8 +597,10 @@ jobs:
     # The firmware parts run in parallel on separate runners. Each original
     # build and its repeat stay on one runner, so every reproducibility proof
     # still compares two independent builds of the same checkout and image.
+    # This job took 11 to 18 minutes until 11 December 2026 and takes 25 to 30
+    # since GitHub's runners got slower, mostly in the SPIFFS repair test.
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
