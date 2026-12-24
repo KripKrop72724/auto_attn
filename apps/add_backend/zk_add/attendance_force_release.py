@@ -54,6 +54,7 @@ from zk_add.ords_states import ORDS_ACKNOWLEDGED_STATUSES
 from zk_add.redundancy import ROLE_BACKUP, provenance_hardware_id
 from zk_add.service import attendance_device_time_is_plausible, create_command, oracle_payload
 from zk_add.settings import settings
+from zk_add.terminal_change import not_closed_elsewhere
 from zk_add.time_utils import ensure_utc, utc_now
 
 ACTION = "MANUAL_FORCE_RELEASE"
@@ -604,7 +605,10 @@ def identity_proof(session, event, connector, task=None, *, scan_cache=None):
         identifiers.append(DeviceUser.uid == user.uid)
     if _scan_cached(scan_cache, ("duplicate", user.id), lambda: session.scalar(
         select(DeviceUser.id)
-        .where(DeviceUser.zkt_device_id == terminal.id, DeviceUser.id != user.id, or_(*identifiers))
+        .where(
+            DeviceUser.zkt_device_id == terminal.id, DeviceUser.id != user.id, or_(*identifiers),
+            not_closed_elsewhere(terminal),
+        )
         .limit(1)
     )):
         return None, "IDENTITY_CONFLICT"

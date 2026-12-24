@@ -14,7 +14,10 @@ ADD retained about that user ID, not only from the current roster:
 * deleted identities (tombstones) for the same user ID or UID removed at or
   after the punch time,
 * the terminal user the punch was linked to at ingest,
-* the name saved with the punch, and
+* the name saved with the punch,
+* the machine the punch was made on: on another machine than the one today's
+  people were read from, the same user ID is somebody else, and only that
+  machine's own records can name the person, and
 * when nothing covers the punch, the retained interval that ended just before
   it and the one that started just after it (and whether the punch precedes
   ADD's first record of the user ID).
@@ -54,8 +57,10 @@ from zk_add.models import (
     Connector,
     DeviceUser,
     IdentityTombstone,
+    ZKTDevice,
 )
 from zk_add.settings import settings
+from zk_add.terminal_change import of_other_terminal
 from zk_add.time_utils import ensure_utc, utc_now
 
 log = logging.getLogger(__name__)
@@ -99,6 +104,9 @@ NAME_DIFFERS = "NAME_DIFFERS"
 # The terminal user holding the record before the punch was deleted between
 # that record's end and the punch: that record says nothing about the punch.
 RECORD_HOLDER_DELETED_BEFORE_PUNCH = "RECORD_HOLDER_DELETED_BEFORE_PUNCH"
+# The punch was made on another machine than the one today's people were read
+# from (zk_add.terminal_change).
+OTHER_TERMINAL = "OTHER_TERMINAL"
 # Signals that stop "matches today's CNIC" without naming another CNIC.
 SOFT_SIGNALS = frozenset({
     REVOKED_RECORD, OTHER_UID_RECORD, PREVIOUS_HOLDER_DELETED, PUNCH_LINKED_TO_OTHER_USER,
@@ -194,6 +202,7 @@ class PunchEvidence:
     prior_user: DeviceUser | SimpleNamespace | None = None
     truncated: bool = False
     conflict_resolved: bool = False
+    other_terminal: bool = False
 
 
 @dataclass(frozen=True)
@@ -725,11 +734,19 @@ def load_punch_evidence(session: Session, events, users: dict) -> dict[int, Punc
         ).all()
     }
 
+    zkt_ids = {event.zkt_device_id for event in events if event.zkt_device_id}
+    terminals = {
+        row.id: row for row in session.scalars(select(ZKTDevice).where(ZKTDevice.id.in_(zkt_ids))).all()
+    } if zkt_ids else {}
+
     resolved: dict = {}
     tolerance = _tolerance()
     for event in events:
         item = evidence[event.id]
         user = users.get(event.id)
+        item.other_terminal = of_other_terminal(
+            terminals.get(event.zkt_device_id), event.device_serial, event.captured_at
+        )
         key = _event_key(event)
         if key is not None:
             when = ensure_utc(event.device_event_time)
@@ -843,6 +860,8 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
         signals.add(IDENTITY_CONFLICT_UNRESOLVED)
     if evidence.truncated:
         signals.add(RECORDS_TRUNCATED)
+    if evidence.other_terminal:
+        signals.add(OTHER_TERMINAL)
 
     def uid_ok(row) -> bool:
         return not event.uid or row.uid == event.uid
@@ -948,6 +967,7 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
             chosen = max(good, key=lambda row: row.id)
             continuity = bool(
                 user is not None and uid_matches and prior is None and not evidence.tombstones
+                and not evidence.other_terminal
                 and all(row.device_user_id == user.id and row.uid == user.uid for row in good)
             )
             return PunchTimeIdentity(
@@ -955,6 +975,11 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
                 signals=frozenset(signals), continuity=continuity,
                 basis=BRIDGED_GAP if bridged else COVERING_RECORD, **common,
             )
+        return PunchTimeIdentity(CONFLICT, signals=frozenset(signals), **common)
+    proven = bool(good) or captured == current_hash
+    if evidence.other_terminal and not (proven and hashes <= {current_hash} and not unknown_holder):
+        # That machine's own records do not name one person, and the user ID
+        # says nothing about today's person of this machine.
         return PunchTimeIdentity(CONFLICT, signals=frozenset(signals), **common)
     if unknown_holder or hashes - {current_hash}:
         # The old CNIC's record ended before the punch and today's started
@@ -975,7 +1000,6 @@ def classify(event, user, current_hash: str | None, evidence: PunchEvidence) -> 
                 current_nearby=current_nearby, **common,
             )
         return PunchTimeIdentity(CONFLICT, signals=frozenset(signals), **common)
-    proven = bool(good) or captured == current_hash
     if proven and not signals & SOFT_SIGNALS:
         return PunchTimeIdentity(MATCHES_CURRENT, signals=frozenset(signals), **common)
     if covering or signals & SOFT_SIGNALS:

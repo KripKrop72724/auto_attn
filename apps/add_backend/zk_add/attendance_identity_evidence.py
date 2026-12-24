@@ -20,6 +20,7 @@ from zk_add.models import (
     DeviceUserSnapshot,
 )
 from zk_add.settings import settings
+from zk_add.terminal_change import not_closed_elsewhere
 from zk_add.time_utils import ensure_utc
 from zk_add.zkt_decode import TEXT_SOURCE_SIZES
 
@@ -489,6 +490,7 @@ def identity_evidence(
         .where(
             DeviceUser.zkt_device_id == zkt.id,
             DeviceUser.user_id == event.user_id,
+            not_closed_elsewhere(zkt),
         )
         .limit(2)
     ).all()

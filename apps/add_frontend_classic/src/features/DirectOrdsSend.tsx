@@ -101,6 +101,7 @@ const SIGNAL_TEXT: Record<string, string> = {
   GAP_BRIDGED_SAME_CNIC: 'no record covers the punch, but the records just before and after it are the same person with the same CNIC',
   NAME_DIFFERS: "the name saved with the punch is not today's name",
   RECORD_HOLDER_DELETED_BEFORE_PUNCH: 'the person on the record before the punch was deleted before it',
+  OTHER_TERMINAL: 'the punch was made on another machine than the one connected now, where this user ID can be someone else',
 }
 const signalNotes = (row: DirectOrdsPreviewRow) =>
   (row.evidence_signals || []).filter((signal) => SIGNAL_TEXT[signal]).map((signal) => SIGNAL_TEXT[signal])

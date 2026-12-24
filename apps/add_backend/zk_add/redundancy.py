@@ -826,6 +826,8 @@ def roster_partner_zkt(session: Session, connector: Connector) -> ZKTDevice | No
     mine, theirs = connector.zkt_device, primary.zkt_device
     if mine is None or theirs is None or not mine.serial or mine.serial != theirs.serial:
         return None
+    if theirs.identity_snapshot_serial not in {None, mine.serial}:
+        return None  # The main device's people were read from another terminal.
     return theirs
 
 

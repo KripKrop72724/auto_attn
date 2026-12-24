@@ -13,6 +13,7 @@ from zk_add.crypto import encrypt_cnic, cnic_lookup, normalize_cnic, decrypt_tex
 from zk_add.db import Base
 from zk_add.identity import parse_machine_name
 from zk_add.models import AttendanceEvent, Connector, OrdsOutbox, DeviceUser
+from zk_add.terminal_change import of_other_terminal
 from zk_add.time_utils import utc_now
 
 
@@ -31,7 +32,7 @@ class HikvisionPolicy(Base):
     recheck_counts: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
-def profile_identity(session, connector, employee_no):
+def profile_identity(session, connector, employee_no, terminal_serial):
     """Use the exact terminal employee number, never a name similarity match.
 
     An observed identifier reuse or conflicting profile requires review. Snapshot
@@ -40,6 +41,8 @@ def profile_identity(session, connector, employee_no):
     """
     terminal = connector.zkt_device
     if not terminal or not terminal.snapshot_complete or not terminal.identity_snapshot_stable:
+        return None, None
+    if of_other_terminal(terminal, terminal_serial, None):
         return None, None
     rows = session.scalars(select(DeviceUser).where(
         DeviceUser.zkt_device_id == terminal.id, DeviceUser.user_id == employee_no,
@@ -129,7 +132,9 @@ def deliver_observation(
     user = None
     identity_source = "TERMINAL_NAME_CNIC" if cnic else "MISSING_NAME_CNIC"
     if not cnic:
-        user, mapped = profile_identity(session, connector, observation.employee_no)
+        user, mapped = profile_identity(
+            session, connector, observation.employee_no, evidence.terminal_serial
+        )
         if mapped:
             parsed = mapped
             cnic = normalize_cnic(parsed.cnic)

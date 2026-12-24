@@ -35,6 +35,7 @@ from zk_add.models import (
     TerminalRecordManifest,
     TerminalSourceEpoch,
     AuditEvent,
+    ZKTDevice,
 )
 from zk_add.hikvision_evidence import HikvisionEvidence
 from zk_add.ords_outbox_coverage import (
@@ -58,6 +59,7 @@ from zk_add.service import (
 from zk_add.identity_provenance import historical_identity_is_supported
 from zk_add.settings import settings
 from zk_add.source_newest_slot import UNSETTLED_CONDITION, is_unsettled_newest
+from zk_add.terminal_change import not_closed_elsewhere
 from zk_add.time_utils import ensure_utc, utc_now
 from zk_add.zkt_decode import SOURCE_SIZES
 
@@ -259,6 +261,7 @@ def _verified_device_user(
         DeviceUser.zkt_device_id == zkt.id,
         DeviceUser.user_id == event.user_id,
         DeviceUser.id != user.id,
+        not_closed_elsewhere(zkt),
     ).limit(1)):
         return None
     try:
@@ -974,7 +977,8 @@ def _exact_device_user(session: Session, manifest: TerminalRecordManifest) -> De
         return None
     user = rows[0]
     reused = session.scalar(select(DeviceUser.id).where(DeviceUser.zkt_device_id == manifest.zkt_device_id,
-                            DeviceUser.user_id == manifest.observed_user_id, DeviceUser.id != user.id).limit(1))
+                            DeviceUser.user_id == manifest.observed_user_id, DeviceUser.id != user.id,
+                            not_closed_elsewhere(session.get(ZKTDevice, manifest.zkt_device_id))).limit(1))
     return user if not reused and user.cnic_encrypted else None
 
 

@@ -56,9 +56,11 @@ def looks_damaged(user: DeviceUser, *, hikvision: bool) -> bool:
 
 
 def first_list_read_at(db: Session, zkt: ZKTDevice) -> datetime | None:
-    value = db.scalar(
-        select(func.min(DeviceUserSnapshot.received_at)).where(DeviceUserSnapshot.zkt_device_id == zkt.id)
-    )
+    """When the machine the board is on now was first read."""
+    lists = select(func.min(DeviceUserSnapshot.received_at)).where(DeviceUserSnapshot.zkt_device_id == zkt.id)
+    if zkt.terminal_changed_at is not None:
+        lists = lists.where(DeviceUserSnapshot.received_at >= zkt.terminal_changed_at)
+    value = db.scalar(lists)
     return ensure_utc(value) if value is not None else None
 
 
