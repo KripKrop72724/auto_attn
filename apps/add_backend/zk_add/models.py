@@ -200,6 +200,11 @@ class ZKTDevice(Base):
     identity_snapshot_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     identity_snapshot_stable: Mapped[bool] = mapped_column(Boolean, default=False)
     last_identity_change_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # zk_add.terminal_change: the machine today's people were read from, when
+    # the board came to it from another machine, and since when ADD wants a list.
+    identity_snapshot_serial: Mapped[str | None] = mapped_column(String(120))
+    terminal_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    list_wanted_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     writes_disabled_reason: Mapped[str | None] = mapped_column(String(160), index=True)
     online: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     connection_state: Mapped[str] = mapped_column(String(40), default="UNKNOWN", index=True)

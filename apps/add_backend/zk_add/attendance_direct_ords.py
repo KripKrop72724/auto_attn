@@ -55,6 +55,7 @@ from zk_add.attendance_release_safety import (
     NAME_DIFFERS,
     NAME_SHORTER,
     NONE,
+    OTHER_TERMINAL,
     PUNCH_TIME_CNIC_HELD_BY_OTHER,
     RECORDS_TRUNCATED,
     PunchTimeIdentity,
@@ -494,8 +495,9 @@ def identity_hints_for_page(session, events):
 
     ``current_cnic`` is today's CNIC of the one active synced terminal user,
     in full, so a row with no CNIC saved on the punch ("CNIC on synced user")
-    can still show which CNIC that is. None when there is no such single user
-    or the user has no readable CNIC. ``current_name`` is that user's name.
+    can still show which CNIC that is. None when there is no such single user,
+    the user has no readable CNIC or the punch was made on another machine than
+    today's people belong to. ``current_name`` is that user's name.
 
     A punch only an HR confirmation can release (``hr_confirmation_required``)
     is eligible like one that needs a CNIC choice: the row can be ticked and
@@ -535,6 +537,8 @@ def identity_hints_for_page(session, events):
         if not error and not (event_uid_is_valid(event.event_uid) or potentially_recoverable(event.event_uid)):
             error = "INVALID_EVENT_UID"
         punch = resolution.punch_time
+        # Today's person is somebody else than the one with this number on another machine.
+        elsewhere = punch is not None and OTHER_TERMINAL in punch.signals
         hr_required = hr_offered and error is None
         left = _person_left(resolution.user)
         hints[event.id] = {
@@ -545,8 +549,8 @@ def identity_hints_for_page(session, events):
             "exclusion": error,
             "punch_time_cnic": punch.state if punch else None,
             "cnic_choice_required": resolution.error == "CNIC_CHOICE_REQUIRED" or hr_required,
-            "current_cnic": format_cnic(resolution.current_cnic),
-            "current_name": resolution.user.display_name if resolution.user else None,
+            "current_cnic": None if elsewhere else format_cnic(resolution.current_cnic),
+            "current_name": resolution.user.display_name if resolution.user and not elsewhere else None,
             "hr_confirmation_required": hr_required,
             # HR named the person, who is no longer on the terminal: sent by hand only.
             **({"person_left": True} if left else {}),

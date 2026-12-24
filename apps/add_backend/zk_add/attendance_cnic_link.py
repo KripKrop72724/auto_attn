@@ -3,6 +3,7 @@
 from sqlalchemy import and_, func, literal, or_, select, union_all
 
 from zk_add.models import AttendanceEvent, DeviceUser
+from zk_add.terminal_change import of_board_awaiting_its_list
 
 
 # Identity holds a one-click release may lift. QUARANTINED_IDENTITY_REUSE is
@@ -76,6 +77,10 @@ def held_synced_cnic_expression():
     same way as unnamed ones. Whether that CNIC may be sent is still decided
     per punch by the direct send checks, which compare the saved name with
     today's user.
+
+    Without the punches of a board whose newer list ADD does not have yet:
+    the synced user of the number may be the former one there. They must not
+    be picked at all, or a batch full of them would hold up all other boards.
     """
     saved_cnic_missing, user_count, synced_cnic = _linkage()
     return and_(
@@ -84,6 +89,7 @@ def held_synced_cnic_expression():
         saved_cnic_missing,
         user_count == 1,
         synced_cnic,
+        ~of_board_awaiting_its_list(),
     )
 
 

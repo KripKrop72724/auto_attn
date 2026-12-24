@@ -43,6 +43,7 @@ const SIGNAL_TEXT: Record<string, string> = {
   GAP_BRIDGED_SAME_CNIC: 'no record covers the check-in; the records just before and after it are the same person with the same CNIC',
   NAME_DIFFERS: "the name saved with the check-in isn't today's person's name",
   RECORD_HOLDER_DELETED_BEFORE_PUNCH: 'the person on the record before the check-in was deleted before it',
+  OTHER_TERMINAL: 'the check-in was made on another machine than the one connected now, where this Employee ID can be someone else',
 }
 /** Plain-language evidence for one punch, with any other CNIC on record in full. */
 export function evidenceText(row: DirectOrdsPreviewRow) {

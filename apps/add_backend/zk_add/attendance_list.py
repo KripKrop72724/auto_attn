@@ -53,9 +53,11 @@ from zk_add.models import (
     Connector,
     DeviceUser,
     UnknownIdentityAutoRelease as State,
+    ZKTDevice,
 )
 from zk_add.redundancy import ROLE_BACKUP
 from zk_add.settings import settings
+from zk_add.terminal_change import of_other_terminal
 from zk_add.time_utils import ensure_utc, parse_datetime, utc_now
 
 
@@ -856,18 +858,30 @@ def event_ids(db: Session, plan: Plan) -> tuple[list[int], bool]:
 
 
 def _machine_user_names(db: Session, rows) -> dict:
-    """Today's name of the active machine user per (machine, user ID), in bounded queries."""
-    names: dict = {}
+    """Per punch: today's name of the active machine user with its user ID, in bounded queries.
+
+    Not for a punch of another machine than the one the people were read from:
+    there the user ID is somebody else.
+    """
+    people: dict = {}
     keys = sorted({(row.zkt_device_id, row.user_id) for row in rows if row.zkt_device_id})
     for start in range(0, len(keys), 200):
-        for zkt_device_id, user_id, name in db.execute(
-            select(DeviceUser.zkt_device_id, DeviceUser.user_id, DeviceUser.display_name).where(
+        for person in db.execute(
+            select(
+                DeviceUser.zkt_device_id, DeviceUser.user_id, DeviceUser.display_name,
+                ZKTDevice.identity_snapshot_serial, ZKTDevice.terminal_changed_at,
+            ).join(ZKTDevice, ZKTDevice.id == DeviceUser.zkt_device_id).where(
                 tuple_(DeviceUser.zkt_device_id, DeviceUser.user_id).in_(keys[start:start + 200]),
                 DeviceUser.present.is_(True),
                 DeviceUser.lifecycle_state == "ACTIVE",
             ).order_by(DeviceUser.id)
         ).all():
-            names.setdefault((zkt_device_id, user_id), name)
+            people.setdefault((person.zkt_device_id, person.user_id), person)
+    names: dict = {}
+    for row in rows:
+        person = people.get((row.zkt_device_id, row.user_id))
+        if person is not None and not of_other_terminal(person, row.device_serial, row.captured_at):
+            names[row.id] = person.display_name
     return names
 
 
@@ -916,7 +930,7 @@ def page_additions(db: Session, page: Page, force_metadata: dict, *, now: dateti
         elif approved.get(row.id):
             name, source = approved[row.id], "APPROVAL"
         else:
-            name = listed.get((row.zkt_device_id, row.user_id)) or None
+            name = listed.get(row.id) or None
             source = "MACHINE_USER" if name else None
         automatic = None
         status, code, at = attempts.get(row.id, (None, None, None))

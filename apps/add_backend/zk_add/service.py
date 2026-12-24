@@ -145,10 +145,10 @@ def trusted_capture_terminal_serial(
     """Return a terminal serial only when its provenance is independently bound.
 
     An explicit serial remains authoritative for the normal namespace check;
-    this helper only fills the legacy missing-serial case.  The timestamp gate
-    prevents a current connector assignment from being projected onto an old
+    this helper only fills the legacy missing-serial case.  The timestamp gates
+    prevent a current connector assignment from being projected onto an old
     punch captured before the terminal was confirmed (for example after a
-    hardware replacement).
+    hardware replacement) or while the board was on another terminal.
     """
     if supplied_serial:
         return supplied_serial, "PAYLOAD"
@@ -161,6 +161,10 @@ def trusted_capture_terminal_serial(
         and zkt.confirmed_serial == serial
         and zkt.serial_confirmed_at is not None
         and ensure_utc(captured_at) >= ensure_utc(zkt.serial_confirmed_at)
+        and (
+            zkt.terminal_changed_at is None
+            or ensure_utc(captured_at) >= ensure_utc(zkt.terminal_changed_at)
+        )
     ):
         return None, None
     return serial, "VERIFIED_CONNECTOR_BINDING"
@@ -1315,11 +1319,18 @@ def update_heartbeat(
             "drift_seconds", zkt.device_time_drift_seconds
         )
         zkt.updated_at = now
+        seen_before = zkt.last_online_at is not None
         if reported_state in {"ONLINE", "RECOVERING", "SESSION_REFRESH"}:
             zkt.last_online_at = now
             zkt.offline_since = None
         elif zkt.offline_since is None:
             zkt.offline_since = now
+        from zk_add.terminal_change import note_terminal
+
+        note_terminal(
+            session, connector=connector, zkt=zkt, reported=zkt_payload.get("serial"),
+            seen_before=seen_before, now=now,
+        )
         # Null explicitly clears current-state timestamps. Omitted fields are
         # left alone so older firmware cannot erase newer backend state.
         for field_name in ("backoff_until", "stability_since", "next_restart_at"):
@@ -1670,8 +1681,10 @@ def replace_user_snapshot(
 
 
 def _replace_user_snapshot(
-    session: Session, *, connector: Connector, snapshot: UserSnapshotRequest
+    session: Session, *, connector: Connector, snapshot: UserSnapshotRequest,
+    terminal_serial: str | None = None,
 ) -> int:
+    """Store a list of people. ``terminal_serial``: the machine that a Hikvision list names."""
     zkt = connector.zkt_device
     if zkt is None:
         raise ValueError("Connector has no assigned ZKT device.")
@@ -1679,6 +1692,46 @@ def _replace_user_snapshot(
     computed_state_hash = user_snapshot_state_hash(snapshot)
     if snapshot.state_hash and snapshot.state_hash != computed_state_hash:
         raise ValueError("User snapshot state hash does not match its terminal rows.")
+    # First whatever refuses the list: punches must not wait for one that never gets in.
+    incoming_by_uid = {}
+    incoming_user_ids: set[str] = set()
+    for incoming in snapshot.users:
+        if incoming.uid in incoming_by_uid:
+            raise ValueError(f"Duplicate UID {incoming.uid} in user snapshot.")
+        if incoming.user_id in incoming_user_ids:
+            raise ValueError(f"Duplicate device user ID {incoming.user_id} in user snapshot.")
+        incoming_by_uid[incoming.uid] = incoming
+        incoming_user_ids.add(incoming.user_id)
+
+    existing_rows = list(
+        session.scalars(
+            select(DeviceUser).where(
+                DeviceUser.zkt_device_id == zkt.id,
+                DeviceUser.lifecycle_state == "ACTIVE",
+            )
+        ).all()
+    )
+    rows_by_uid = {row.uid: row for row in existing_rows}
+    uid_claiming_user_id = {incoming.user_id: incoming.uid for incoming in snapshot.users}
+    if not snapshot.complete:
+        # A partial snapshot is evidence about rows that were observed, never
+        # evidence that an unobserved identity disappeared.  Refuse ambiguous
+        # UID/user-ID replacement until a complete table can resolve it.
+        for row in existing_rows:
+            claiming_uid = uid_claiming_user_id.get(row.user_id)
+            if claiming_uid not in {None, row.uid} and row.uid not in incoming_by_uid:
+                raise ValueError(
+                    "A partial user snapshot cannot replace an unobserved identity."
+                )
+    from zk_add.terminal_change import (
+        gone_meanwhile, list_must_wait, name_waiting_punches, note_list_terminal, opened_again,
+    )
+
+    if list_must_wait(connector=connector, zkt=zkt, state_hash=computed_state_hash):
+        return len(snapshot.users)
+    awaited, zkt.list_wanted_since = zkt.list_wanted_since is not None, None
+    removed_from = zkt.identity_snapshot_serial or zkt.serial
+    other_terminal = note_list_terminal(zkt, terminal_serial)
     stable_complete = snapshot.complete and snapshot.stable
     previous_list_at = zkt.identity_snapshot_received_at
     latest_recorded_revision = session.scalar(
@@ -1703,25 +1756,6 @@ def _replace_user_snapshot(
     session.add(snapshot_record)
     session.flush()
 
-    incoming_by_uid = {}
-    incoming_user_ids: set[str] = set()
-    for incoming in snapshot.users:
-        if incoming.uid in incoming_by_uid:
-            raise ValueError(f"Duplicate UID {incoming.uid} in user snapshot.")
-        if incoming.user_id in incoming_user_ids:
-            raise ValueError(f"Duplicate device user ID {incoming.user_id} in user snapshot.")
-        incoming_by_uid[incoming.uid] = incoming
-        incoming_user_ids.add(incoming.user_id)
-
-    existing_rows = list(
-        session.scalars(
-            select(DeviceUser).where(
-                DeviceUser.zkt_device_id == zkt.id,
-                DeviceUser.lifecycle_state == "ACTIVE",
-            )
-        ).all()
-    )
-    rows_by_uid = {row.uid: row for row in existing_rows}
     # A policy write changes the V1 fingerprint because V1 includes card. The
     # only continuity exception is a complete, adjacent, promptly acknowledged
     # pre-write snapshot followed by the same roster with cards cleared. When
@@ -1794,17 +1828,6 @@ def _replace_user_snapshot(
                 break
         if transition_valid:
             card_transition_user_ids = changed
-    uid_claiming_user_id = {incoming.user_id: incoming.uid for incoming in snapshot.users}
-    if not snapshot.complete:
-        # A partial snapshot is evidence about rows that were observed, never
-        # evidence that an unobserved identity disappeared.  Refuse ambiguous
-        # UID/user-ID replacement until a complete table can resolve it.
-        for row in existing_rows:
-            claiming_uid = uid_claiming_user_id.get(row.user_id)
-            if claiming_uid not in {None, row.uid} and row.uid not in incoming_by_uid:
-                raise ValueError(
-                    "A partial user snapshot cannot replace an unobserved identity."
-                )
     for row in existing_rows:
         incoming = incoming_by_uid.get(row.uid)
         changes_user_id = incoming is not None and incoming.user_id != row.user_id
@@ -1826,6 +1849,9 @@ def _replace_user_snapshot(
             )
         ).all()
     }
+    reopened = opened_again(
+        session, zkt, [incoming for incoming in snapshot.users if incoming.uid not in rows_by_uid]
+    )
     seen: set[str] = set()
     identity_changed: list[DeviceUser] = []
     # Users whose valid CNIC became a different valid CNIC (docs/cnic-change.md).
@@ -1837,10 +1863,11 @@ def _replace_user_snapshot(
         parsed = parse_machine_name(incoming.name)
         row = rows_by_uid.get(incoming.uid)
         previous_cnic_hash = row.cnic_lookup_hash if row is not None else None
-        # Only for the same terminal user ID: a UID given to another ID is another person.
+        # Only for the same terminal user ID: a UID given to another ID is another person,
+        # and so is every number on another terminal.
         previous_cnic = (
             (row.cnic_encrypted, row.cnic_last4)
-            if row is not None and row.user_id == incoming.user_id
+            if row is not None and row.user_id == incoming.user_id and not other_terminal
             else None
         )
         previous_state_fingerprint = row.terminal_state_fingerprint if row is not None else None
@@ -1867,7 +1894,9 @@ def _replace_user_snapshot(
                 )
             )
             if conflicting is not None:
-                persist_identity_tombstone(session, zkt=zkt, user=conflicting)
+                persist_identity_tombstone(
+                    session, zkt=zkt, user=conflicting, removed_from=removed_from
+                )
                 conflicting.present = False
                 conflicting.lifecycle_state = "DELETED"
                 conflicting.deleted_at = updated_at
@@ -1878,6 +1907,8 @@ def _replace_user_snapshot(
             if row is not None:
                 row.uid = incoming.uid
                 row.created_at = updated_at  # on the machine from now on, not since the old try
+            elif (row := reopened.get(incoming.uid)) is not None:
+                row.row_version = (row.row_version or 0) + 1
             else:
                 row = DeviceUser(
                     zkt_device_id=zkt.id,
@@ -1951,15 +1982,17 @@ def _replace_user_snapshot(
         row.observed_at = observed_at
         row.updated_at = updated_at
     if stable_complete:
-        for row in existing_rows:
-            if row.uid not in seen:
-                persist_identity_tombstone(session, zkt=zkt, user=row)
-                row.present = False
-                row.lifecycle_state = "DELETED"
-                row.deleted_at = updated_at
-                row.deleted_by = "device:complete-snapshot"
-                row.row_version += 1
-                row.updated_at = updated_at
+        gone = [row for row in existing_rows if row.uid not in seen]
+        for row in gone + gone_meanwhile(session, zkt, snapshot.users, previous_list_at):
+            persist_identity_tombstone(
+                session, zkt=zkt, user=row, removed_from=removed_from
+            )
+            row.present = False
+            row.lifecycle_state = "DELETED"
+            row.deleted_at = updated_at
+            row.deleted_by = "device:complete-snapshot"
+            row.row_version += 1
+            row.updated_at = updated_at
         zkt.user_count = len(snapshot.users)
         zkt.snapshot_complete = True
         zkt.identity_snapshot_revision = next_revision
@@ -1993,6 +2026,11 @@ def _replace_user_snapshot(
         if continuity_boundary_revision is not None:
             continuity_filters.append(
                 DeviceUserSnapshot.revision > continuity_boundary_revision
+            )
+        if zkt.terminal_changed_at is not None:
+            # An identical list read from the former machine proves nothing here.
+            continuity_filters.append(
+                DeviceUserSnapshot.received_at >= zkt.terminal_changed_at
             )
         continuity_started_at = session.scalar(
             select(func.min(DeviceUserSnapshot.observed_at)).where(*continuity_filters)
@@ -2059,6 +2097,10 @@ def _replace_user_snapshot(
             )
     from zk_add.attendance_identity_evidence import record_identity_observation
     session.flush()
+    if awaited and previous_snapshot is not None:
+        name_waiting_punches(
+            session, zkt, [rows_by_uid[uid] for uid in seen], since=previous_snapshot.received_at
+        )
     # After the flush so a user this snapshot removed or fixed is not counted.
     refresh_cnic_format_alert_safely(session, connector, zkt)
     record_identity_observation(
@@ -2273,7 +2315,7 @@ def refresh_cnic_format_alert_safely(session: Session, connector: Connector, zkt
 
 
 def persist_identity_tombstone(
-    session: Session, *, zkt: ZKTDevice, user: DeviceUser
+    session: Session, *, zkt: ZKTDevice, user: DeviceUser, removed_from: str | None = None
 ) -> IdentityTombstone:
     existing = session.scalar(
         select(IdentityTombstone).where(
@@ -2292,7 +2334,8 @@ def persist_identity_tombstone(
     row = IdentityTombstone(
         zkt_device_id=zkt.id,
         device_user_id=user.id,
-        device_serial=zkt.serial,
+        # The machine the person was read from, not one a later heartbeat named.
+        device_serial=removed_from or zkt.identity_snapshot_serial or zkt.serial,
         uid=user.uid,
         user_id=user.user_id,
         display_name_encrypted=encrypt_text(user.display_name) or "",
@@ -2546,14 +2589,19 @@ def create_historical_directory_identity(
         "FAILED_RETRYABLE",
         "RETRYING",
     }
-    blocked_rows = session.scalars(
-        select(AttendanceEvent).where(
-            AttendanceEvent.zkt_device_id == zkt.id,
-            AttendanceEvent.user_id == source_user.user_id,
-            AttendanceEvent.ords_status.in_(eligible_statuses),
-            AttendanceEvent.cnic_lookup_hash == None,  # noqa: E711
-        )
-    ).all()
+    from zk_add.terminal_change import can_be_of, closed_on
+
+    blocked_rows = [
+        row for row in session.scalars(
+            select(AttendanceEvent).where(
+                AttendanceEvent.zkt_device_id == zkt.id,
+                AttendanceEvent.user_id == source_user.user_id,
+                AttendanceEvent.ords_status.in_(eligible_statuses),
+                AttendanceEvent.cnic_lookup_hash == None,  # noqa: E711
+            )
+        ).all()
+        if can_be_of(source_user, row, existing.device_serial if existing is not None else None)
+    ]
     if not blocked_rows:
         raise ValueError("No unresolved attendance exists for that historical user ID.")
 
@@ -2563,7 +2611,7 @@ def create_historical_directory_identity(
         existing = IdentityTombstone(
             zkt_device_id=zkt.id,
             device_user_id=source_user.id,
-            device_serial=zkt.serial,
+            device_serial=closed_on(source_user) or zkt.serial,
             uid=source_user.uid,
             user_id=source_user.user_id,
             display_name_encrypted=encrypted_name,
@@ -3287,7 +3335,13 @@ def build_historical_identity_report(
         ).all()
     )
 
+    from zk_add.terminal_change import can_be_of
+
     users_by_id = {row.id: row for row in deleted_users if row.id is not None}
+    removed_from = dict(session.execute(
+        select(IdentityTombstone.device_user_id, IdentityTombstone.device_serial)
+        .where(IdentityTombstone.zkt_device_id == zkt.id).order_by(IdentityTombstone.id)
+    ).tuples().all())
     users_by_user_id: dict[str, list[DeviceUser]] = {}
     for row in deleted_users:
         users_by_user_id.setdefault(row.user_id, []).append(row)
@@ -3300,7 +3354,8 @@ def build_historical_identity_report(
             candidates = [
                 candidate
                 for candidate in users_by_user_id.get(event.user_id, [])
-                if not event.uid or not candidate.uid or event.uid == candidate.uid
+                if (not event.uid or not candidate.uid or event.uid == candidate.uid)
+                and can_be_of(candidate, event, removed_from.get(candidate.id))
             ]
             if len(candidates) == 1:
                 source = candidates[0]
@@ -3547,9 +3602,12 @@ def enrich_undelivered_attendance(
         "FAILED_RETRYABLE",
         "RETRYING",  # Compatibility with rows written before the durable outbox rename.
     }
+    from zk_add.terminal_change import made_here
+
     rows = session.scalars(
         select(AttendanceEvent).where(
             AttendanceEvent.zkt_device_id == zkt.id,
+            made_here(zkt),
             AttendanceEvent.user_id == user.user_id,
             AttendanceEvent.ords_status.in_(eligible_statuses),
             or_(
@@ -4582,10 +4640,13 @@ def block_undelivered_attendance(
     user: DeviceUser,
     snapshot: DeviceUserSnapshot | None = None,
 ) -> int:
+    from zk_add.terminal_change import made_here
+
     eligible_statuses = {"BLOCKED_IDENTITY", "PENDING", "FAILED_RETRYABLE", "RETRYING"}
     rows = session.scalars(
         select(AttendanceEvent).where(
             AttendanceEvent.zkt_device_id == zkt.id,
+            made_here(zkt),
             AttendanceEvent.user_id == user.user_id,
             AttendanceEvent.ords_status.in_(eligible_statuses),
             or_(
@@ -4654,6 +4715,11 @@ def repair_missing_terminal_provenance(
             ZKTDevice.terminal_binding_state == "CONFIRMED",
             ZKTDevice.serial_confirmed_at.is_not(None),
             AttendanceEvent.captured_at >= ZKTDevice.serial_confirmed_at,
+            # Left out here, not only below: rows that never get one must not fill every pass.
+            or_(
+                ZKTDevice.terminal_changed_at.is_(None),
+                AttendanceEvent.captured_at >= ZKTDevice.terminal_changed_at,
+            ),
             ~select(AttendanceRepairItem.id)
             .where(AttendanceRepairItem.attendance_event_id == AttendanceEvent.id)
             .exists(),
@@ -4770,12 +4836,15 @@ def ingest_attendance(
             users_by_id[row.user_id] = row
             roster_zkt_by_user[row.user_id] = partner_zkt
     receipt_partners = partner_ids(session, connector)
+    from zk_add.terminal_change import list_awaited, of_other_terminal, removed_here
+
     tombstones_by_id: dict[str, list[IdentityTombstone]] = {}
     if user_ids:
         for row in session.scalars(
             select(IdentityTombstone)
             .where(
                 IdentityTombstone.zkt_device_id == zkt.id,
+                removed_here(zkt),
                 IdentityTombstone.user_id.in_(user_ids),
             )
             .order_by(IdentityTombstone.id.desc())
@@ -4929,14 +4998,17 @@ def ingest_attendance(
             supplied_serial=incoming.terminal_serial,
             captured_at=incoming.captured_at,
         )
-        namespace_mismatch = bool(
+        other_terminal = of_other_terminal(zkt, effective_terminal_serial, incoming.captured_at)
+        namespace_mismatch = other_terminal or bool(
             effective_terminal_serial and effective_terminal_serial != zkt.serial
         )
         captured_cnic_conflict = bool(
             parsed.cnic and active_user and active_user.cnic_lookup_hash
             and cnic_lookup(parsed.cnic) != active_user.cnic_lookup_hash
         )
-        provenance_blocked = namespace_mismatch or captured_cnic_conflict or (
+        # A newer list is on its way: by its number alone the punch may be somebody else's.
+        list_outdated = bool((user or tombstone) and not parsed.cnic and list_awaited(roster_zkt))
+        provenance_blocked = namespace_mismatch or captured_cnic_conflict or list_outdated or (
             historical
             and not historical_identity_is_supported(
                 serial=effective_terminal_serial,
@@ -5048,7 +5120,9 @@ def ingest_attendance(
             manual_release_required=bool(provenance_blocked or not cnic),
             captured_cnic_lookup_hash=cnic_lookup(parsed.cnic),
             identity_resolved_at=utc_now() if cnic else None,
-            device_serial=effective_terminal_serial or (None if historical else zkt.serial),
+            device_serial=effective_terminal_serial or (
+                None if historical or other_terminal else zkt.serial
+            ),
             uid=incoming.uid,
             user_id=incoming.user_id,
             display_name=display_name,
@@ -7373,12 +7447,26 @@ def _requeue_punches_of_confirmed_terminal(
         ).all()
     }
     unchanged_since = zkt.last_identity_change_at and ensure_utc(zkt.last_identity_change_at)
+    named_since = unchanged_since
+    if unchanged_since is not None and zkt.terminal_changed_at is not None:
+        # The first list of another machine is no change of its people. As long as it stays the same, a
+        # punch that carries the CNIC itself counts from the board's arrival there. Not from earlier: until
+        # then the board can fill in names of the former machine by itself.
+        first_list_at = session.scalar(
+            select(func.min(DeviceUserSnapshot.observed_at)).where(
+                DeviceUserSnapshot.zkt_device_id == zkt.id,
+                DeviceUserSnapshot.received_at >= zkt.terminal_changed_at,
+            )
+        )
+        if first_list_at is not None and ensure_utc(first_list_at) >= unchanged_since:
+            named_since = min(unchanged_since, ensure_utc(zkt.terminal_changed_at))
     requeued = 0
     for event, outbox in rows:
         # Before the last change of the list the number may have been somebody else's, for example a
         # test finger while the machine was set up. The arrival counts too: a machine's clock can be wrong.
         made_at = min(ensure_utc(event.device_event_time), ensure_utc(event.received_at))
-        if unchanged_since is None or made_at < unchanged_since:
+        since = named_since if event.captured_cnic_lookup_hash else unchanged_since
+        if since is None or made_at < since:
             continue
         user = people.get(event.user_id)
         # A punch without a CNIC may go on: the sender holds it for its identity.
@@ -7556,6 +7644,11 @@ def apply_user_command_terminal_state(
         return
     user.current_command_id = None
     user.updated_at = utc_now()
+    zkt = session.get(ZKTDevice, user.zkt_device_id)
+    if command.command_type == "CREATE_USER" and zkt is not None:
+        added_to = decrypt_json(command.expected_state_encrypted).get("serial")
+        if added_to not in {None, zkt.serial, zkt.identity_snapshot_serial}:
+            status = "FAILED"  # Added to the machine the board was on before, not to this one.
     if status != "SUCCEEDED":
         if command.command_type == "CREATE_USER" and user.lifecycle_state == "PENDING":
             user.lifecycle_state = "CREATE_FAILED"
@@ -7573,7 +7666,6 @@ def apply_user_command_terminal_state(
         # the finished command lets go of the row. (Also for CREATE_USER: the
         # user list makes an added person ACTIVE before the result arrives.)
         return
-    zkt = session.get(ZKTDevice, user.zkt_device_id)
     if command.command_type == "CREATE_USER":
         user.present = True
         user.lifecycle_state = "ACTIVE"

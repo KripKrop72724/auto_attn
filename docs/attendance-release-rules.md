@@ -156,6 +156,9 @@ then sends today's CNIC with today's name.
   A person whose CNIC ADD never had (a deleted holder with no CNIC) is saved
   by terminal user record (`UNKNOWN_HOLDER:<id>`), so a second such person
   found later stops the approval like any other new evidence.
+* A punch made on another machine than the one today's people were read from
+  (signal `OTHER_TERMINAL`, section 5) is refused the same way, unless that
+  machine's own records name one person.
 * Recorded: the item result and the decision proof carry
   `cnic_choice: "HR_CONFIRMED_CURRENT"`; the audit row
   `ATTENDANCE_DIRECT_ORDS_APPROVED` counts them in `hr_confirmed`.
@@ -263,3 +266,79 @@ already builds on it.
 Tests: `tests/unit/test_unknown_identity_auto_release.py`,
 `tests/unit/test_unknown_identity_auto_release_retry.py`,
 `tests/unit/test_auto_release_old_counts.py`.
+
+## 5. When an ESP is put on another attendance machine
+
+Code: `zk_add/terminal_change.py` (its first lines explain the reasons).
+
+User IDs and UIDs are small numbers that every machine gives out again, so the
+same number on another machine is somebody else. ADD notes which machine
+today's people were read from (`add_zkt_devices.identity_snapshot_serial`) and
+does this when a heartbeat names another one (ZKT machines):
+
+* The people of the former machine are closed at once (`deleted_by` =
+  `device:terminal-change:<its serial number>`, audit action
+  `TERMINAL_CHANGED_PEOPLE_CLOSED`), and the new machine's list is ordered
+  (`REFRESH_USERS`, at most one in five minutes, for one hour).
+* Punches of the new machine wait until its list is there. One that names its
+  person with a CNIC does not wait for the list. If it was set aside because
+  nobody had confirmed the machine yet, it is sent after the confirmation when
+  the machine's list names the same person and has not changed since the board
+  came.
+* The ESP is told again which people were removed, now those of its new
+  machine only, before it gets any order.
+* A changed list that comes while ADD cannot tell which machine the board is
+  on is not stored but ordered again with the next heartbeat. After two
+  minutes without one ADD takes it in any case. The two minutes start anew when
+  the board was set up again or out of sight for longer than that in between,
+  because it may be on another machine by then; and after an exchange with every
+  break, until the new machine's list is there.
+* Until the next list is stored, a punch that names nobody waits too; with the
+  list it gets the name that its number has there, as other punches do when
+  they arrive. A list that ADD refuses (a number twice, for example) starts no
+  wait. A board that has stored its machine's serial number since it was last
+  set up turns every other machine away by itself, so its lists are always
+  taken at once.
+* Held punches of the former machine are never matched with today's people by
+  number: they wait for HR's word (section 2), or go out under the CNIC that
+  the former machine's own records name.
+* Back on its former machine, or on one that lists the same person with the
+  same CNIC, UID, user ID and name, the board gets the same entries again.
+  Whoever is no longer on the former machine's first complete list counts as
+  removed, like anybody else whom a list leaves out.
+* The page of past people counts, and its HR form changes, only punches of the
+  machine that the person left.
+
+A restart, a lost network, an unreadable serial number or a newly set up ESP
+on the same machine change nothing. Every page of a Hikvision list names its
+machine and another machine's list is refused, so Hikvision people are not
+closed; the machine is noted with the list, for the held punches.
+
+Boards that were moved before this rule existed: the update (migration 0067)
+notes when the first list of today's machine came, and gives the people
+removed by that list the serial number of their own machine. It can do so only
+where ADD's history knows the former machine: its serial number was confirmed
+and its people had CNICs. Everywhere else both stay as they were.
+
+What to know:
+
+* An approval that is sent only between the move and the new machine's list is
+  stopped and has to be given again. The same can happen in the seconds in which
+  ADD waits for a newer list of the board's own machine, also to one that was
+  given shortly before and is not sent yet. The automatic release repeats its own
+  after 24 hours.
+* A punch that waited for a list and then goes out by itself does so with the
+  next round of the automatic release, about 15 minutes after the list at the
+  latest.
+* A punch that waited gets the name its number has on the new list. When the
+  number changed hands in between, that can be the new holder's name: go by the
+  warnings in the dialog.
+* When the board comes back to its machine and people were renamed there in
+  the meantime, their older held punches need HR's word.
+* Firmware 2.5.2 and older sends punches without a serial number. Such a punch
+  in the seconds before the first heartbeat on the new machine is still
+  matched with the former machine's people. A late one that carries its own
+  CNIC is held. Never choose "HR confirmed" for it when the dialog says that
+  the punch's own CNIC is another one: that sends it for today's person.
+
+Tests: `tests/unit/test_terminal_change.py`.

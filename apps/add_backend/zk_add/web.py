@@ -313,11 +313,17 @@ def get_db():
 
 
 def identity_catalog_payload(db: Session, connector: Connector) -> dict:
+    """People removed from the machine the board is on. The ESP writes them on their late punches."""
+    from zk_add.terminal_change import in_doubt, removed_here
+
     rows = []
-    if connector.zkt_device:
+    if connector.zkt_device and not in_doubt(connector):
         for item in db.scalars(
             select(IdentityTombstone)
-            .where(IdentityTombstone.zkt_device_id == connector.zkt_device.id)
+            .where(
+                IdentityTombstone.zkt_device_id == connector.zkt_device.id,
+                removed_here(connector.zkt_device),
+            )
             .order_by(IdentityTombstone.id.asc())
         ).all():
             rows.append(
@@ -4404,6 +4410,10 @@ IDENTITY_RELEASE_HINTS = {
     "NAME_DIFFERS": (
         "The name saved with the punch is not today's user's name. Confirm with HR who punched."
     ),
+    "OTHER_TERMINAL": (
+        "The punch was made on another machine than the one connected now. The same user ID "
+        "can be somebody else there. Confirm with HR who punched."
+    ),
     "PUNCH_TIME_CNIC_AMBIGUOUS": (
         "The records at punch time are revoked, belong to another terminal UID or terminal "
         "user, or the punch was linked to another user. They do not prove today's CNIC."
@@ -4429,6 +4439,7 @@ def _identity_release_safety(
         IDENTITY_CONFLICT_UNRESOLVED,
         NAME_DIFFERS,
         NONE,
+        OTHER_TERMINAL,
         PUNCH_BEFORE_FIRST_OBSERVATION,
         RECORD_HOLDER_DELETED_BEFORE_PUNCH,
         auto_release_preview,
@@ -4480,6 +4491,7 @@ def _identity_release_safety(
         (RECORD_HOLDER_DELETED_BEFORE_PUNCH, "RECORD_HOLDER_DELETED_BEFORE_PUNCH"),
         (PUNCH_BEFORE_FIRST_OBSERVATION, "PUNCH_BEFORE_FIRST_OBSERVATION"),
         (NAME_DIFFERS, "NAME_DIFFERS"),
+        (OTHER_TERMINAL, "OTHER_TERMINAL"),
     ):
         if signal in punch.signals:
             codes.append(code)
@@ -5794,22 +5806,6 @@ def persist_command_result(
 @app.get("/device/v2/config")
 def device_config(auth: tuple[Session, Connector] = Depends(require_connector)):
     db, connector = auth
-    tombstones = []
-    if connector.zkt_device:
-        for row in db.scalars(
-            select(IdentityTombstone)
-            .where(IdentityTombstone.zkt_device_id == connector.zkt_device.id)
-            .order_by(IdentityTombstone.id.asc())
-        ).all():
-            tombstones.append(
-                {
-                    "uid": row.uid,
-                    "user_id": row.user_id,
-                    "display_name": decrypt_text(row.display_name_encrypted),
-                    "cnic": decrypt_cnic(row.cnic_encrypted),
-                    "shift_worker": row.shift_worker,
-                }
-            )
     return {
         "config_version": connector.config_version,
         "heartbeat_seconds": settings.heartbeat_interval_seconds,
@@ -5820,7 +5816,7 @@ def device_config(auth: tuple[Session, Connector] = Depends(require_connector)):
         "restart_window_minutes": 30,
         "restart_jitter_minutes": 10,
         "led_fault_latch_seconds": 120,
-        "identity_tombstones": tombstones,
+        "identity_tombstones": identity_catalog_payload(db, connector)["rows"],
     }
 
 
@@ -6098,9 +6094,13 @@ def set_stream_connected(connector_pk: int, connected: bool) -> str | None:
             return None
         connector.connected = connected
         if connected:
+            from zk_add.terminal_change import note_return
+
             if not settings.device_health_derived_enabled:
                 connector.lifecycle_state = "ONLINE"
-            connector.last_seen_at = utc_now()
+            now = utc_now()
+            note_return(connector, now)
+            connector.last_seen_at = now
         else:
             connector.last_disconnect_at = utc_now()
         return connector.lifecycle_state
@@ -6207,6 +6207,8 @@ class EnvelopeOutcome:
     # tail or manifest ACK, sent only to a stream session that still owes one.
     coverage_before_ack: dict | None = None
     ack_coverage: dict | None = None
+    # The board is on another machine: the people removed from that one, sent before any command.
+    identity_catalog: dict | None = None
 
 
 def persist_envelope(connector_pk: int, envelope: Envelope) -> EnvelopeOutcome | None:
@@ -6218,6 +6220,7 @@ def persist_envelope(connector_pk: int, envelope: Envelope) -> EnvelopeOutcome |
     authoritative_coverage_payload = None
     coverage_before_ack_payload = None
     ack_coverage_payload = None
+    identity_catalog = None
     send_commands_after_ack = False
     connector_id_to_flush = None
     stale_generation_tail = False
@@ -6259,7 +6262,10 @@ def persist_envelope(connector_pk: int, envelope: Envelope) -> EnvelopeOutcome |
         connector.last_seen_at = utc_now()
         connector.connected = True
         if envelope.type == "heartbeat":
+            from zk_add.terminal_change import catalog_terminal
+
             payload = HeartbeatPayload.model_validate(envelope.payload)
+            told_of = catalog_terminal(connector)
             event_payload = update_heartbeat(
                 db,
                 connector=connector,
@@ -6268,6 +6274,8 @@ def persist_envelope(connector_pk: int, envelope: Envelope) -> EnvelopeOutcome |
                 payload=payload,
                 device_sent_at=envelope.sent_at,
             )
+            if catalog_terminal(connector) != told_of:
+                identity_catalog = identity_catalog_payload(db, connector)
             # A firmware capability heartbeat can materialize a previously staged
             # recovery command. The initial WebSocket backlog was sent before this
             # heartbeat, so flush the active queue again after its ACK.
@@ -6628,6 +6636,7 @@ def persist_envelope(connector_pk: int, envelope: Envelope) -> EnvelopeOutcome |
         provisioning=provisioning_payload,
         coverage_before_ack=coverage_before_ack_payload,
         ack_coverage=ack_coverage_payload,
+        identity_catalog=identity_catalog,
     )
 
 
@@ -6714,6 +6723,8 @@ async def send_envelope_follow_ups(
     only_to: WebSocket | None = None,
 ) -> None:
     """Work after a committed message's ACK. Its failure never un-accepts the message."""
+    if outcome.identity_catalog is not None:
+        await send_identity_catalog(envelope.connector_id, outcome.identity_catalog, only_to=only_to)
     if outcome.commands_for:
         await send_pending_commands(outcome.commands_for, only_to=only_to)
     if outcome.coverage is not None:

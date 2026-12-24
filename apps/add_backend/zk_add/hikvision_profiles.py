@@ -161,7 +161,7 @@ def accept_profile_page(session: Session, connector: Connector, payload: dict) -
             _replace_user_snapshot(session, connector=connector, snapshot=UserSnapshotRequest(
                 snapshot_id=page.snapshot_id, complete=True, stable=True,
                 reason="HIKVISION_MATCHING_PROFILE_SCANS", observed_at=utc_now(), users=users,
-            ))
+            ), terminal_serial=page.terminal_serial)
             scan.phase = 3
             data = {"first": {}, "second": {}}
             published = True
