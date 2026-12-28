@@ -346,20 +346,26 @@ Tests: `tests/unit/test_terminal_change.py`.
 ## 6. A corrected CNIC is not sent again
 
 Code: `zk_add/cnic_change_facts.py`, used by `attendance_direct_ords`; the
-contract is rule 5 of `docs/cnic-change-leftovers.md`. ADD's records can name
-an old CNIC for the punch time that an operator corrected since ("same person"
-on a change of this very terminal user from that CNIC to today's). One click,
-the automatic release and "Release all now" then send today's CNIC where it is
-an offered choice and the name saved with the punch is not somebody else's
-(`NAME_DIFFERS`); otherwise the punch stays held for a person. The send dialog
-has the same CNIC chosen beforehand, and a person can still choose the other
-one. The newest answer that names the old CNIC counts: "a different person"
-lifts the rule, a question nobody answered changes nothing, and a correction
-with a start date does not cover the punches before it. Preview field:
-`punch_time_cnic_corrected`. An answer given after an approval, before the
-punch is queued, stops that approval (`CNIC_CHOICE_STALE`), so it is chosen
-again. The database guards do not know these answers and need not: the one for
-approved punches only asks for a saved approval, the one for punches ADD's own
-proof releases only ever lets today's CNIC through.
+contract, with every case, is rule 5 of `docs/cnic-change-leftovers.md`. ADD's
+records can name an old CNIC for the punch time that an operator corrected
+since ("same person"), in one step or in several that lead to today's CNIC, on
+either board of the machine. One click, the automatic release and "Release all
+now" then send today's CNIC where it is an offered choice and the name saved
+with the punch is not somebody else's (`NAME_DIFFERS`); the name kept with the
+old CNIC's own record is not somebody else's, because the answer was about that
+record. Otherwise the punch stays held for a person. It also stays held while
+the correction is paused, and when the answers do not surely lead to today's
+CNIC: the old number is known to be wrong then, but not whose punch it is.
+
+The send dialog has the same CNIC chosen beforehand (none for a held punch),
+and a person can still choose the other one. The newest answer that names the
+old CNIC counts: "a different person" lifts the rule, a question nobody
+answered changes nothing, and a correction with a start date does not cover the
+punches before it. Preview field: `punch_time_cnic_corrected`. An answer, a
+pause or a resume after an approval, before the punch is queued, stops that
+approval (`CNIC_CHOICE_STALE`), so it is chosen again. The database guards do
+not know these answers and need not: the one for approved punches only asks for
+a saved approval, the one for punches ADD's own proof releases only ever lets
+today's CNIC through.
 
 Tests: `tests/unit/test_attendance_direct_ords_corrected_cnic.py`.

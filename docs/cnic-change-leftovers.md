@@ -130,15 +130,46 @@ CNICs…" would open for that person.
 
 ## Rule 5: a corrected CNIC is not sent again
 
-A held punch without a CNIC whose punch-time CNIC (`DIFFERS` or
-`CHANGED_NEAR_PUNCH`) is one that a decided "same person" change of this very
-terminal user (same row, same user ID) moved away from, to the CNIC the person
-has now, is released with today's CNIC when that choice is offered, and stays
-held when it is not. A later "a different person" answer for the same CNIC
-lifts the rule. The same goes for the default choice of the send dialog.
+This is about a held punch without a CNIC for which ADD's records name another
+CNIC than today's (`DIFFERS` or `CHANGED_NEAR_PUNCH`). It asks the operators'
+answers for this terminal user: those saved for the same row, and those for
+the same user ID on the same machine (the other board). A question nobody
+answered is no answer, and a correction of another machine's punches
+(`punch_sources`) is none about this machine's.
+
+The newest answer that names the CNIC decides. "Same person" leads to the CNIC
+it was corrected to, and the newest answer that names that one decides in the
+same way, until the CNIC the person has now is reached (A to B, later B to C).
+
+| the answers | the punch |
+|---|---|
+| lead to today's CNIC | released with today's CNIC when that choice is offered, else held |
+| the newest one is "a different person", or its start date is after the punch | as without this rule: released under the CNIC of the punch time |
+| none | as without this rule |
+| lead to another CNIC than today's (the next change was not answered, or is "a different person") | held |
+| a correction on the way is paused, or was replaced by a change that did not go on with it | held |
+| a CNIC corrected more than once: a later correction has a start date after the punch, or any answer "a different person" is about two of the CNICs on the way | held |
+| "a different person", but the CNIC was corrected to a third one as well | held |
+
+Held means that ADD sends neither CNIC by itself; a person can choose one that
+is offered. A paused correction that goes on again counts again.
+
+Today's CNIC is not sent by itself either when the name saved with the punch is
+not today's name (`NAME_DIFFERS`), with one exception: it is the same name
+(`name_check` answers `SAME`) as the one kept with the old CNIC's own record at
+the punch time. The answer "same person" was about that record. Any other name,
+also that one written shorter, leaves the punch to a person.
+
+One click, the automatic release and "Release all now" follow this, and so does
+the default choice of the send dialog. An answer, a pause or a resume between
+the approval and the queueing stops the approval (`CNIC_CHOICE_STALE`), and the
+punch is chosen again. After the queueing they no longer stop it.
+
 Nothing else in the release rules changes; no punch that was held before is
 released because of this rule unless today's CNIC was already an offered choice.
-New preview field: `punch_time_cnic_corrected`.
+New preview field: `punch_time_cnic_corrected`, true only when the answers lead
+to today's CNIC. For a punch held by the rows above it is false and
+`default_cnic_choice` is null.
 
 ## API
 
