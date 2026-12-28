@@ -2266,20 +2266,23 @@ class AttendanceForceReleaseUser(Base):
 # does not keep that CNIC. The index is only used for exactly this expression
 # (migration 20261228_0068 has the same text); approvals saved before
 # sent_cnic_hash existed sent today's CNIC when their source was the synced user.
-# Laid out as PostgreSQL gives it back, line breaks too: "alembic check"
-# compares the two as text and would report a changed index otherwise.
-SENT_CNIC_HASH_SQL = (
+# The index is written as PostgreSQL gives it back, line breaks too: "alembic
+# check" compares the two as text and would report a changed index otherwise.
+# Queries use the same expression on one line (a line break ends up in the name
+# of a bound value, and SQLAlchemy then cannot fill in a list).
+_SENT_CNIC_HASH_INDEX = (
     "COALESCE(proof ->> 'sent_cnic_hash',\nCASE\n"
     "    WHEN (proof ->> 'cnic_source') = 'SYNCED_USER' THEN proof ->> 'current_cnic_hash'\n"
     "    ELSE NULL\nEND)"
 )
+SENT_CNIC_HASH_SQL = " ".join(_SENT_CNIC_HASH_INDEX.split())
 
 
 class AttendanceForceReleaseDecision(Base):
     """Append-only approval and protected frozen payload; no source fact is rewritten."""
 
     __tablename__ = "add_attendance_force_release_decisions"
-    __table_args__ = (Index("ix_add_force_decision_sent_cnic", text(f"({SENT_CNIC_HASH_SQL})")),)
+    __table_args__ = (Index("ix_add_force_decision_sent_cnic", text(f"({_SENT_CNIC_HASH_INDEX})")),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     item_id: Mapped[int] = mapped_column(
         ForeignKey("add_attendance_recovery_items.id"), unique=True, index=True

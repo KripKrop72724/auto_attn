@@ -9,9 +9,11 @@ test_cnic_change.py; names, CNICs and serials are synthetic.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import re
 import time
 from uuid import uuid4
 
@@ -39,6 +41,7 @@ from test_cnic_change import (
 from test_cnic_change_api import api as api  # noqa: F401  (a fixture)
 from test_cnic_change_api import job_count, key, preview, refused, signed_in, start_by_hand, user_url
 from test_cnic_change_chains import refusal
+from test_cnic_change_postgres import MIGRATIONS
 from test_cnic_change_postgres import pg as pg  # noqa: F401  (a fixture)
 from test_cnic_change_true_words import pair
 from zk_add import cnic_change as cc
@@ -801,6 +804,13 @@ def test_two_starts_at_the_same_moment_are_one_correction(pg):
             assert waiting.result(timeout=20) == "CNIC_CHANGE_RUNNING"
         db.expire_all()
         assert db.get(Job, first.id).status == "QUEUED"
+
+
+def test_the_update_builds_the_index_for_the_very_expression_the_queries_use():
+    """In one line: a line break in it would break every query that names a list of CNICs."""
+    source = (MIGRATIONS / "20261228_0068_cnic_leftovers.py").read_text()
+    written = re.search(r"^SENT_CNIC_HASH = (\(.*?^\))", source, re.S | re.M)[1]
+    assert ast.literal_eval(written) == SENT_CNIC_HASH_SQL and "\n" not in SENT_CNIC_HASH_SQL
 
 
 def test_groups_on_postgresql_and_the_release_index_is_used(pg):
