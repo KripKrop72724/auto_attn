@@ -7,7 +7,7 @@ import {
   explainCnicChangeError, fetchCnicChangeSummary, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, previewCnicChange,
 } from '../lib/cnicChangeApi'
 import type { CnicChangeJob, CnicChangePreview, CnicChangeSummary, PastAttendanceChoice } from '../types'
-import { formatCount, formatDay, punchCount, stillToCorrect } from './cnicChangeText'
+import { elsewhereWords, formatCount, formatDay, punchCount, stillToCorrect } from './cnicChangeText'
 import './CnicChange.css'
 
 /** Typing pauses this long before the dashboard is asked about the new CNIC. */
@@ -110,6 +110,12 @@ function OtherMachines({ devices }: { devices: CnicChangePreview['other_devices'
       ))}. Each machine keeps its own copy of the CNIC.</span>
     </p>
   )
+}
+
+/** The punches under the current CNIC that were made on other machines: this edit leaves them there. */
+function PunchesElsewhere({ found, samePerson }: { found: CnicChangePreview['elsewhere']; samePerson: boolean }) {
+  if (!found) return null
+  return <p className="cnic-change-fact"><Icon name="info" /><span>{elsewhereWords(found, samePerson)}</span></p>
 }
 
 /** What HR knows about the CNIC typed now. `waiting` says which punches wait when HR does not have it. */
@@ -315,6 +321,7 @@ export function PastAttendanceBlock({
             </p>
             {/* Still said without past punches: a CNIC that HR does not know is often a typing mistake. */}
             {!sameCnic && <>
+              <PunchesElsewhere found={preview.elsewhere} samePerson={value === 'UPDATE'} />
               <NewCnicInHr known={preview.new_cnic_in_hr} takenBy={preview.taken_by} waiting="New punches will wait in Oracle until HR adds this CNIC." />
               <OtherMachines devices={preview.other_devices} />
             </>}
@@ -339,6 +346,7 @@ export function PastAttendanceBlock({
                 <p className="cnic-change-past-count"><strong>{punchCount(facts.total)}</strong>{sentence.saved} {sentence.sent}</p>
               )}
               {!facts && noneCounted && <p className="cnic-change-past-count">No punches are saved under the current CNIC.</p>}
+              <PunchesElsewhere found={(facts ?? preview)?.elsewhere ?? null} samePerson={value === 'UPDATE'} />
               <OtherMachines devices={machines} />
             </div>
 

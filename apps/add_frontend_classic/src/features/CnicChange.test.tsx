@@ -915,7 +915,7 @@ describe('Past CNICs dialog', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('The dashboard is busy right now. Try again in a moment.')
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(await screen.findByText('No older CNICs')).toBeTruthy()
-    expect(screen.getByText('Every punch of this person on this machine carries the current CNIC.')).toBeTruthy()
+    expect(screen.getByText('The dashboard knows no punch of this person under an older CNIC. If there is one, look for it below.')).toBeTruthy()
   })
 
   it('shows an older CNIC in full however the dashboard wrote it, and the name on its punches as it is', async () => {
