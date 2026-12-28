@@ -22,9 +22,10 @@ is skipped, never applied to the new evidence. Sending a punch-time CNIC that
 another active terminal user holds today needs its own explicit confirmation.
 
 A punch-time CNIC that an operator corrected since ("same person" on a CNIC
-change to today's CNIC) is a wrong number of the same person: it is never
-sent by default or by ADD itself. Today's CNIC is, where it is offered;
-otherwise the punch stays held (docs/cnic-change-leftovers.md, rule 5).
+change, or on several that lead to today's CNIC) is a wrong number of the same
+person: it is never sent by default or by ADD itself. Today's CNIC is, where
+it is offered; otherwise, and while the correction is paused, the punch stays
+held (docs/cnic-change-leftovers.md, rule 5).
 
 A direct approval that stopped (its evidence changed) hands the punch back to
 ADD's own release only if nothing under it can be in Oracle with another
@@ -58,6 +59,7 @@ from zk_add.attendance_release_safety import (
     MATCHES_CURRENT,
     NAME_DIFFERENT,
     NAME_DIFFERS,
+    NAME_SAME,
     NAME_SHORTER,
     NONE,
     OTHER_TERMINAL,
@@ -79,7 +81,7 @@ from zk_add.attendance_release_safety import (
 )
 from zk_add.attendance_repair import _immutable_facts
 from zk_add.audit import append_audit
-from zk_add.cnic_change_facts import corrected_cnics, covers
+from zk_add.cnic_change_facts import CORRECTED, operator_answers
 from zk_add.crypto import (
     cnic_lookup, decrypt_cnic, decrypt_json, encrypt_json, encrypt_text, format_cnic, normalize_cnic,
 )
@@ -786,28 +788,29 @@ def _names_punch_time_cnic(resolution: Resolution) -> bool:
     )
 
 
-def _corrected_punches(session, pairs) -> set[int]:
-    """The punches whose punch-time CNIC an operator corrected to today's CNIC since.
+def _corrected_punches(session, pairs) -> dict[int, str]:
+    """The punches whose punch-time CNIC an operator corrected since, by punch ID.
 
-    ``pairs`` are (punch, resolution); one query for all of them, and none
-    when no punch has another punch-time CNIC.
+    ``CORRECTED`` (to today's CNIC) or ``HELD`` (paused, or not surely to
+    today's), see ``cnic_change_facts``. ``pairs`` are (punch, resolution);
+    one query for all of them, and none when no punch has another punch-time CNIC.
     """
     named = [(event, resolution) for event, resolution in pairs if _names_punch_time_cnic(resolution)]
     if not named:
-        return set()
-    corrected = corrected_cnics(session, {
+        return {}
+    answers = operator_answers(session, {
         resolution.user.id: cnic_lookup(resolution.current_cnic) for _event, resolution in named
     })
     return {
-        event.id for event, resolution in named
-        if covers(
-            corrected.get(resolution.user.id, {}), resolution.punch_time.cnic_hash, event.device_event_time,
+        event.id: said for event, resolution in named
+        if resolution.user.id in answers and (
+            said := answers[resolution.user.id].about(resolution.punch_time.cnic_hash, event.device_event_time)
         )
     }
 
 
 def evidence_digest(
-    event, resolution: Resolution, held_elsewhere: bool, corrected: bool = False,
+    event, resolution: Resolution, held_elsewhere: bool, corrected: str | None = None,
 ) -> str | None:
     """The punch-time evidence the administrator saw; a CNIC choice is bound to it.
 
@@ -831,8 +834,8 @@ def evidence_digest(
         punch.cnic_hash, punch.interval.id if punch.interval is not None else None,
         punch.basis, punch.position, list(choices_for(punch)), bool(held_elsewhere),
         # Only for a corrected CNIC, so the digest of every other punch is as before.
-        # An answer given (or taken back) since makes a choice stale.
-        *(["punch-time-cnic-corrected"] if corrected else []),
+        # An answer given (taken back, paused) since makes a choice stale.
+        *(["punch-time-cnic-corrected", corrected] if corrected else []),
     ])
 
 
@@ -855,8 +858,8 @@ class Assessment:
     replaces_decision: bool = False
     held_elsewhere: bool = False
     evidence_digest: str | None = None
-    # The punch-time CNIC was corrected to today's since: see _corrected_punches.
-    corrected: bool = False
+    # What an operator's answers since say about the punch-time CNIC: see _corrected_punches.
+    corrected: str | None = None
 
 
 def assess_many(
@@ -910,7 +913,7 @@ def assess_many(
             and (resolution.punch_time.cnic_hash, resolution.user.id) in held
         )
         resolution = replace(resolution, held_elsewhere=held_elsewhere)
-        digest = evidence_digest(event, resolution, held_elsewhere, event.id in corrected)
+        digest = evidence_digest(event, resolution, held_elsewhere, corrected.get(event.id))
         outbox, decision = outboxes.get(event.id), decisions.get(event.id)
         block = _replacement_block(session, event, decision, outbox, connector) if decision is not None else None
         replaces = decision is not None and block is None
@@ -959,7 +962,7 @@ def assess_many(
                 error = "AUTO_RELEASE_PENDING"
         checks.append(Assessment(
             event, connector, terminal, resolution, error, auto_release, replaces, held_elsewhere, digest,
-            event.id in corrected,
+            corrected.get(event.id),
         ))
     return checks
 
@@ -995,23 +998,36 @@ def _group_key(kind: str, row: dict, *facts) -> str:
     ])[:24]
 
 
-def _default_choice(punch, choices, *, held_elsewhere: bool, corrected: bool) -> str | None:
+def _name_of_old_record(event, punch) -> bool:
+    """The name saved with the punch is the one ADD kept with the old CNIC's own record then.
+
+    The operator's "same person" was about that record, whatever today's name is.
+    """
+    return bool(punch.cnic) and name_check(
+        event.display_name, punch.display_name, current_cnic=punch.cnic,
+    ) == NAME_SAME
+
+
+def _default_choice(event, punch, choices, *, held_elsewhere: bool, corrected: str | None) -> str | None:
     """The CNIC the send dialog has chosen beforehand; one click and the automatic release use it.
 
     The CNIC ADD's records name for the punch time, unless another person has
     it today. When an operator corrected that CNIC to today's, only today's:
     never the old one, and nothing when today's is not offered. Nothing
-    either when the name saved with the punch is not today's user's: as
-    everywhere, a person looks at such a punch before today's CNIC is sent.
+    either while that correction is paused or does not surely lead to today's
+    CNIC, or when the name saved with the punch is neither today's user's nor
+    the one kept with the old CNIC's record: a person looks at such a punch.
     """
     if punch is None:
         return None
     if corrected:
-        return CURRENT if CURRENT in choices and NAME_DIFFERS not in punch.signals else None
+        return CURRENT if corrected == CORRECTED and CURRENT in choices and (
+            NAME_DIFFERS not in punch.signals or _name_of_old_record(event, punch)
+        ) else None
     return PUNCH_TIME if punch.state == DIFFERS and PUNCH_TIME in choices and not held_elsewhere else None
 
 
-def _decision(row, punch, held_elsewhere: bool) -> tuple[str | None, str | None]:
+def _decision(row, punch, held_elsewhere: bool, corrected: str | None) -> tuple[str | None, str | None]:
     """How the dialog asks for this punch: one choice per group of identical evidence.
 
     Groups never span terminals, serials or user IDs. Punches whose records
@@ -1035,8 +1051,9 @@ def _decision(row, punch, held_elsewhere: bool) -> tuple[str | None, str | None]
     if punch.state == DIFFERS:
         return "CHOOSE_CNIC", _group_key(
             "choose", row, punch.cnic_hash, punch.basis, choices, signals, held_elsewhere,
-            # A correction with a start date covers only some punches of a user ID.
-            *(["corrected"] if row["punch_time_cnic_corrected"] else []),
+            # A correction with a start date covers only some punches of a user ID,
+            # and today's CNIC is recommended only for some saved names.
+            *([corrected, row["default_cnic_choice"]] if corrected else []),
         )
     if punch.state == CHANGED_NEAR_PUNCH:
         return ("CHOOSE_CNIC" if PUNCH_TIME in choices else "CONFIRM_TODAY"), per_row
@@ -1136,10 +1153,11 @@ def preview(session, event_ids) -> dict:
             ),
             # Never preselected, never offered to a group: see CONFIRM_HR.
             "hr_confirmation_required": hr_required,
-            # An operator said "same person" when this CNIC was replaced by today's.
-            "punch_time_cnic_corrected": check.corrected,
+            # An operator said "same person" when this CNIC was replaced by today's
+            # (not while that correction is paused: then nothing is recommended).
+            "punch_time_cnic_corrected": check.corrected == CORRECTED,
             "default_cnic_choice": _default_choice(
-                punch, resolution.choices, held_elsewhere=held_elsewhere, corrected=check.corrected,
+                event, punch, resolution.choices, held_elsewhere=held_elsewhere, corrected=check.corrected,
             ),
             # Echoed with a CNIC choice; ADD skips the choice if the evidence changed.
             "evidence_digest": check.evidence_digest,
@@ -1150,7 +1168,7 @@ def preview(session, event_ids) -> dict:
                 "ALREADY_CONFIRMED", "ALREADY_DELIVERING",
             },
         }
-        row["decision_kind"], row["decision_group"] = _decision(row, punch, held_elsewhere)
+        row["decision_kind"], row["decision_group"] = _decision(row, punch, held_elsewhere, check.corrected)
         result.append(row)
     return {
         "rows": result,
@@ -1499,13 +1517,14 @@ def _queue(session, job, item):
         code = time_refusal(event) or resolution.error
         if not code and newest_slot.newest_only_event_ids(session, [event]):
             code = newest_slot.UNCONFIRMED_CONDITION
-        approved_as = item.result.get("punch_time_cnic_corrected")
         if (
-            not code and approved_as is not None and _names_punch_time_cnic(resolution)
-            and approved_as != bool(_corrected_punches(session, [(event, resolution)]))
+            not code and "punch_time_cnic_corrected" in item.result and _names_punch_time_cnic(resolution)
+            and item.result["punch_time_cnic_corrected"]
+            != _corrected_punches(session, [(event, resolution)]).get(event.id)
         ):
             # An operator answered "same person" or "a different person" for the
-            # punch-time CNIC after this approval: it is chosen again.
+            # punch-time CNIC, or paused its correction, after this approval: it
+            # is chosen again.
             code = "CNIC_CHOICE_STALE"
     if code:
         item.status, item.error_code, item.completed_at = "SKIPPED", code, utc_now()

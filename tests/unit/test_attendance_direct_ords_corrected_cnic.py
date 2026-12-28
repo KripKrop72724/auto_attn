@@ -4,7 +4,8 @@ ADD's records name the CNIC a terminal user had at the punch time. When an
 operator said "same person" on the change from that CNIC to today's, the old
 one is a wrong number: one click, the automatic release and "Release all now"
 send today's CNIC where it is offered, and leave the punch held where it is
-not (docs/cnic-change-leftovers.md, rule 5).
+not, while the correction is paused and when the answers do not surely lead to
+today's CNIC (docs/cnic-change-leftovers.md, rule 5).
 """
 
 from datetime import date, datetime, timedelta, timezone
@@ -27,7 +28,8 @@ from test_attendance_repair import CORRECT_CNIC, SERIAL, repair_store as repair_
 from test_unknown_identity_auto_release import backend as backend  # noqa: F401 - fixture
 from zk_add import attendance_direct_ords as direct
 from zk_add import attendance_unknown_auto_release as auto
-from zk_add.cnic_change_facts import corrected_cnics, covers
+from zk_add import cnic_change
+from zk_add.cnic_change_facts import CORRECTED, operator_answers
 from zk_add.crypto import cnic_lookup, encrypt_cnic
 from zk_add.models import (
     AttendanceEvent,
@@ -40,6 +42,7 @@ from zk_add.models import (
 )
 
 OTHER_CNIC = "3520255555551"
+OLD_NAME = "Toheed at punch time"  # kept with the old CNIC's own record
 STATUS = {"UPDATE": "COMPLETED", "KEEP": "KEPT", "PENDING": "AWAITING_DECISION"}
 DECIDED = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
@@ -203,6 +206,123 @@ def test_a_name_that_is_not_todays_is_left_to_a_person(store):
     assert last_item(sessions) == ("SKIPPED", "CNIC_CHOICE_REQUIRED")
 
 
+@pytest.mark.parametrize("name, choice", [
+    (OLD_NAME, "CURRENT"),
+    (OLD_NAME.upper().replace(" ", "."), "CURRENT"),
+    (f"{OLD_NAME}-{PUNCH_CNIC}", "CURRENT"),
+    # Not the same name as the old CNIC's record: a person looks at it, as before.
+    ("Toheed at punch", None),
+    (f"{OLD_NAME}-{OTHER_CNIC}", None),
+    ("Former Holder", None),
+])
+def test_the_answer_covers_the_name_kept_with_the_old_cnics_record(backend, name, choice):
+    """Name and CNIC were corrected together: the saved name is the old record's, not today's."""
+    event_id = differs_event(backend, {"decision": "UPDATE"}, name=name)
+    row = preview_row(backend, event_id)
+    assert "NAME_DIFFERS" in row["evidence_signals"] and row["name_check"] == "DIFFERENT"
+    assert row["default_cnic_choice"] == choice
+    one_click(backend, event_id)
+    assert sent_cnic(backend, event_id) == (CORRECT_CNIC if choice else None)
+    if choice is None:
+        assert last_item(backend) == ("SKIPPED", "CNIC_CHOICE_REQUIRED")
+
+
+def test_the_old_records_name_never_sends_a_cnic_that_is_not_offered(store):
+    sessions, _connector_id, _uid = store
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = "Retained name"  # as add_interval keeps it with the record
+        not_todays_record(db, event)
+        answer(db)
+        db.commit()
+    row = preview_row(sessions, event_id)
+    assert row["punch_time_display_name"] == "Retained name" and row["cnic_choices"] == ["PUNCH_TIME"]
+    assert row["punch_time_cnic_corrected"] is True and row["default_cnic_choice"] is None
+
+
+def test_punches_with_another_saved_name_are_never_in_one_group_with_the_old_records_name(store):
+    sessions, _connector_id, _uid = store
+    event_id = differs_event(sessions, {"decision": "UPDATE"}, name=OLD_NAME)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        other = clone_event(
+            db, event, display_name="Former Holder", device_event_time=event.device_event_time + timedelta(minutes=1),
+        ).id
+        db.commit()
+        rows = {row["event_id"]: row for row in direct.preview(db, [event_id, other])["rows"]}
+    assert (rows[event_id]["default_cnic_choice"], rows[other]["default_cnic_choice"]) == ("CURRENT", None)
+    assert rows[event_id]["decision_group"] != rows[other]["decision_group"]
+
+
+# A paused correction -----------------------------------------------------------------------
+
+
+def pause(db, action="pause"):
+    getattr(cnic_change, action)(db, db.scalar(select(CnicChangeJob)), "operator")
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_a_paused_correction_keeps_the_punch_held_until_it_goes_on(backend, automatic):
+    """The operator stopped the change, perhaps because the answer was a slip: neither CNIC goes out."""
+    event_id = differs_event(backend, {"decision": "UPDATE", "status": "RUNNING"})
+    with backend() as db:
+        pause(db)
+        db.commit()
+    row = preview_row(backend, event_id)
+    assert row["cnic_choices"] == ["PUNCH_TIME", "CURRENT"] and row["default_cnic_choice"] is None
+    assert row["punch_time_cnic_corrected"] is False
+    if automatic:
+        with backend() as db:
+            auto.run_once(db)
+            db.commit()
+        with backend() as db:
+            direct.advance_once(db)
+            db.commit()
+    else:
+        one_click(backend, event_id)
+    assert last_item(backend) == ("SKIPPED", "CNIC_CHOICE_REQUIRED")
+    assert sent_cnic(backend, event_id) is None
+    with backend() as db:
+        pause(db, "resume")
+        db.commit()
+    one_click(backend, event_id, key="after-resume-1")
+    assert sent_cnic(backend, event_id) == CORRECT_CNIC
+
+
+def test_a_paused_correction_leaves_the_punches_before_its_start_date_alone(store):
+    sessions, _connector_id, _uid = store
+    event_id = differs_event(sessions, {
+        "decision": "UPDATE", "status": "PAUSED", "from_date": date(2026, 8, 21),
+    })
+    assert preview_row(sessions, event_id)["default_cnic_choice"] == "PUNCH_TIME"
+
+
+def test_a_person_can_still_choose_while_the_correction_is_paused(store):
+    sessions, _connector_id, _uid = store
+    event_id = differs_event(sessions, {"decision": "UPDATE", "status": "PAUSED"})
+    with sessions() as db:
+        direct.create(db, actor="operator", request=start(db, event_id, key="paused-by-hand", choice="PUNCH_TIME"))
+        db.commit()
+    with sessions() as db:
+        direct.advance_once(db)
+        db.commit()
+    assert sent_cnic(sessions, event_id) == PUNCH_CNIC
+
+
+@pytest.mark.parametrize("carried_on, choice", [(False, None), (True, "CURRENT")])
+def test_a_correction_that_was_replaced_counts_unless_it_was_paused(store, carried_on, choice):
+    """A change nobody answered goes on with the one it replaces, but never with a paused one."""
+    sessions, _connector_id, _uid = store
+    event_id = differs_event(sessions)
+    with sessions() as db:
+        older = answer(db, status="SUPERSEDED")
+        hashes = [cnic_lookup(CORRECT_CNIC), *([cnic_lookup(PUNCH_CNIC)] if carried_on else [])]
+        older.superseded_by_id = answer(db, "PENDING", old=CORRECT_CNIC, new=OTHER_CNIC, from_hashes=hashes).id
+        db.commit()
+    assert preview_row(sessions, event_id)["default_cnic_choice"] == choice
+
+
 def near_both(db, event):
     add_interval(db, event, cnic=PUNCH_CNIC, start=-timedelta(days=5), end=-timedelta(minutes=1))
     add_interval(db, event, cnic=CORRECT_CNIC, start=timedelta(minutes=2), end=timedelta(days=1), closed=False)
@@ -268,7 +388,7 @@ def test_nothing_held_before_is_released_unless_todays_cnic_was_offered(store, m
 
     row = preview_row(sessions, event_id)
     with monkeypatch.context() as patched:
-        patched.setattr(direct, "_corrected_punches", lambda _session, _pairs: set())
+        patched.setattr(direct, "_corrected_punches", lambda _session, _pairs: {})
         plain = preview_row(sessions, event_id)
     assert (chosen(plain), chosen(row)) == (before, after)
     # What the rule cannot change: what is offered, what is refused and why.
@@ -296,7 +416,12 @@ KEEP, UPDATE = {"decision": "KEEP"}, {"decision": "UPDATE"}
 BACK = {"old": CORRECT_CNIC, "new": PUNCH_CNIC}
 
 
-@pytest.mark.parametrize("answers, corrected", [
+TO_OTHER, ON_TO_TODAYS = {**UPDATE, "new": OTHER_CNIC}, {**UPDATE, "old": OTHER_CNIC}
+KEPT_LINK = {"decision": "KEEP", "old": OTHER_CNIC}
+OTHER_BOARD, OTHER_MACHINE = {"device_user_id": 999}, {"device_user_id": 999, "terminal_serial": "OTHER-SERIAL"}
+
+
+@pytest.mark.parametrize("answers, corrected", [  # None: neither CNIC is sent without a person
     ([UPDATE], True),
     ([{**UPDATE, "source": "MANUAL"}], True),
     ([{**UPDATE, "status": "RUNNING"}], True),
@@ -312,12 +437,38 @@ BACK = {"old": CORRECT_CNIC, "new": PUNCH_CNIC}
     ([UPDATE, {**KEEP, "device_user_id": 999, "terminal_serial": "OTHER-SERIAL"}], True),
     ([UPDATE, {**KEEP, "user_id": "1008"}], True),
     ([UPDATE, {**KEEP, "old": OTHER_CNIC}], True),
-    # Another terminal user, another user ID, a CNIC the person no longer has.
-    ([{**UPDATE, "device_user_id": 999}], False),
+    # "Same person" on the other board counts as well, not on another machine or for another user ID.
+    ([{**UPDATE, **OTHER_BOARD}], True),
+    ([KEEP, {**UPDATE, **OTHER_BOARD}], True),
+    ([{**UPDATE, **OTHER_BOARD, "status": "PAUSED"}], None),
+    ([{**UPDATE, **OTHER_MACHINE}], False),
     ([{**UPDATE, "user_id": "1008"}], False),
-    ([{**UPDATE, "new": OTHER_CNIC}], False),
-    ([UPDATE, {**UPDATE, "new": OTHER_CNIC}], False),
     ([{**UPDATE, "old": OTHER_CNIC}], False),
+    # Corrected twice, "same person" both times: the old CNIC leads to today's.
+    ([TO_OTHER, ON_TO_TODAYS], True),
+    ([{**TO_OTHER, **OTHER_BOARD}, ON_TO_TODAYS], True),
+    ([TO_OTHER, {**ON_TO_TODAYS, **OTHER_BOARD}], True),
+    ([TO_OTHER, {**ON_TO_TODAYS, **OTHER_MACHINE}], None),
+    ([TO_OTHER, {**ON_TO_TODAYS, "user_id": "1008"}], None),
+    # A wrong number, but not surely of the person who has today's CNIC: held.
+    ([TO_OTHER], None),
+    ([UPDATE, TO_OTHER], None),
+    ([TO_OTHER, {**ON_TO_TODAYS, "decision": "PENDING"}], None),
+    ([TO_OTHER, KEPT_LINK], None),
+    ([TO_OTHER, KEPT_LINK, ON_TO_TODAYS], None),
+    ([TO_OTHER, ON_TO_TODAYS, KEPT_LINK], None),
+    ([KEEP, TO_OTHER, ON_TO_TODAYS], None),
+    ([TO_OTHER, ON_TO_TODAYS, KEEP], None),
+    ([{**KEEP, "new": OTHER_CNIC}, TO_OTHER, ON_TO_TODAYS], None),
+    ([{**TO_OTHER, "status": "PAUSED"}, ON_TO_TODAYS], None),
+    ([{**TO_OTHER, "status": "SUPERSEDED"}, ON_TO_TODAYS], None),
+    ([TO_OTHER, {**ON_TO_TODAYS, "status": "PAUSED"}], None),
+    # "A different person" takes back the answer about the same two CNICs: the old one is right again.
+    ([TO_OTHER, {**KEEP, "new": OTHER_CNIC}], False),
+    # A start date of either correction (the punch was made on 20 Aug 2026).
+    ([{**TO_OTHER, "from_date": date(2026, 8, 20)}, {**ON_TO_TODAYS, "from_date": date(2026, 8, 20)}], True),
+    ([{**TO_OTHER, "from_date": date(2026, 8, 21)}, ON_TO_TODAYS], False),
+    ([TO_OTHER, {**ON_TO_TODAYS, "from_date": date(2026, 8, 21)}], None),
     # A correction of another machine's punches says nothing about this machine's.
     ([{**UPDATE, "punch_sources": [{"serial": "OTHER-SERIAL", "user_id": "1007"}]}], False),
     ([KEEP, {**UPDATE, "punch_sources": [{"serial": "OTHER-SERIAL", "user_id": "1007"}]}], False),
@@ -328,10 +479,10 @@ BACK = {"old": CORRECT_CNIC, "new": PUNCH_CNIC}
 def test_only_the_newest_answer_of_this_very_person_counts(backend, answers, corrected):
     event_id = differs_event(backend, *answers)
     row = preview_row(backend, event_id)
-    assert row["punch_time_cnic_corrected"] is corrected
-    assert row["default_cnic_choice"] == ("CURRENT" if corrected else "PUNCH_TIME")
+    assert row["punch_time_cnic_corrected"] is bool(corrected)
+    assert row["default_cnic_choice"] == {True: "CURRENT", False: "PUNCH_TIME", None: None}[corrected]
     one_click(backend, event_id)
-    assert sent_cnic(backend, event_id) == (CORRECT_CNIC if corrected else PUNCH_CNIC)
+    assert sent_cnic(backend, event_id) == {True: CORRECT_CNIC, False: PUNCH_CNIC, None: None}[corrected]
 
 
 def test_a_cnic_carried_on_from_an_earlier_correction_counts(store):
@@ -341,11 +492,14 @@ def test_a_cnic_carried_on_from_an_earlier_correction_counts(store):
     with sessions() as db:
         old, carried = cnic_lookup(OTHER_CNIC), cnic_lookup(PUNCH_CNIC)
         change = answer(db, old=OTHER_CNIC, from_hashes=[old, {"hash": carried, "from_date": "2026-08-01"}])
-        found = corrected_cnics(db, {change.device_user_id: cnic_lookup(CORRECT_CNIC)})
-        assert found == {change.device_user_id: {old: None, carried: date(2026, 8, 1)}}
-        assert covers(found[change.device_user_id], carried, datetime(2026, 7, 31, 19, tzinfo=timezone.utc))
-        assert not covers(found[change.device_user_id], carried, datetime(2026, 7, 31, 18, tzinfo=timezone.utc))
-        assert corrected_cnics(db, {}) == {}
+        found = operator_answers(db, {change.device_user_id: cnic_lookup(CORRECT_CNIC)})
+        assert set(found) == {change.device_user_id}
+        said = found[change.device_user_id].about
+        first, before = (datetime(2026, 7, 31, hour, tzinfo=timezone.utc) for hour in (19, 18))
+        assert (said(old, first), said(old, before), said(old, None)) == (CORRECTED, CORRECTED, CORRECTED)
+        assert (said(carried, first), said(carried, before), said(carried, None)) == (CORRECTED, None, None)
+        assert said(cnic_lookup(CORRECT_CNIC), first) is None
+        assert operator_answers(db, {}) == {}
 
 
 # Choices made before an answer ----------------------------------------------------------------
@@ -379,6 +533,25 @@ def test_an_answer_given_after_the_approval_stops_it_before_it_is_queued(store, 
     assert last_item(sessions) == ("SKIPPED", "CNIC_CHOICE_STALE")
     one_click(sessions, event_id, key="answered-after-2")
     assert sent_cnic(sessions, event_id) == (CORRECT_CNIC if choice == "PUNCH_TIME" else PUNCH_CNIC)
+
+
+@pytest.mark.parametrize("first, action, choice", [("RUNNING", "pause", "CURRENT"), ("PAUSED", "resume", "PUNCH_TIME")])
+def test_a_pause_after_the_approval_stops_it_before_it_is_queued(store, first, action, choice):
+    sessions, _connector_id, _uid = store
+    event_id = differs_event(sessions, {**UPDATE, "status": first})
+    with sessions() as db:
+        direct.create(db, actor="operator", request=start(db, event_id, key="before-the-pause", choice=choice))
+        db.commit()
+        assert db.scalar(select(Item)).status == "READY"
+        pause(db, action)
+        db.commit()
+    with sessions() as db:
+        direct.advance_once(db)
+        db.commit()
+    assert last_item(sessions) == ("SKIPPED", "CNIC_CHOICE_STALE")
+    assert sent_cnic(sessions, event_id) is None
+    one_click(sessions, event_id, key="after-the-pause-1")
+    assert sent_cnic(sessions, event_id) == (None if action == "pause" else CORRECT_CNIC)
 
 
 def test_a_person_can_still_choose_the_old_cnic(store):
