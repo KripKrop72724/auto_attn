@@ -414,13 +414,13 @@ describe('Past attendance in the edit user form', () => {
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.getByText('No punches are saved under the current CNIC, so there is no past attendance to correct.')).toBeTruthy()
+    expect(screen.getByText('No punches are saved under the current CNIC on this machine, so nothing moves now.')).toBeTruthy()
     // The one check that catches a mistyped CNIC is not dropped.
     const warning = screen.getByText('HR does not have the new CNIC yet.').closest('[role="note"]')
     expect(warning?.textContent).toContain('New punches will wait in Oracle until HR adds this CNIC. You can still save.')
     expect(warning?.className).toContain('pattern-waiting')
-    expect(document.querySelector('.cnic-change-nothing')?.textContent).toContain('Also change it on: LF-ZONE-SWAT-02.')
-    expect(radios()).toHaveLength(0)
+    expect(block()?.textContent).toContain('Also change it on: LF-ZONE-SWAT-02.')
+    expect(radios()).toHaveLength(2)
   })
 
   it('does not claim "no punches" for the CNIC already saved when an answer says so in a field of its own', async () => {
@@ -462,11 +462,11 @@ describe('Past attendance in the edit user form', () => {
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(CORRECTED_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.getByText('No punches are saved under the current CNIC, so there is no past attendance to correct.')).toBeTruthy()
+    expect(screen.getByText('No punches are saved under the current CNIC on this machine, so nothing moves now.')).toBeTruthy()
     expect(document.querySelector('.cnic-change-block')?.textContent).not.toMatch(/last four digits|same CNIC|CNIC already saved/)
     // It is a new CNIC, so what is known about it in HR is still said.
     expect(screen.getByText(/Oracle could not be asked just now, so it is not known yet whether HR has the new CNIC\./)).toBeTruthy()
-    expect(radios()).toHaveLength(0)
+    expect(radios()).toHaveLength(2)
   })
 
   it('knows the saved CNIC itself: when the dashboard could not be asked, only that exact CNIC is called "already saved"', async () => {
@@ -517,15 +517,15 @@ describe('Past attendance in the edit user form', () => {
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(CORRECTED_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.getByText(/no past attendance to correct/)).toBeTruthy()
-    expect(radios()).toHaveLength(0)
+    expect(block()?.textContent).toContain('No punches are saved')
+    expect(radios()).toHaveLength(2)
 
     mode = 'fail'
     typeCnic(NEW_CNIC)
     // Nothing is known about this CNIC yet: the earlier sentence is gone at once.
-    expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
+    expect(block()?.textContent).not.toContain('No punches are saved')
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
+    expect(block()?.textContent).not.toContain('No punches are saved')
     expect(block()?.textContent).toContain('The new CNIC could not be checked right now. You can still save. Past attendance is corrected unless you choose otherwise above.')
     // The operator sees the choice before the edit is sent with its default.
     expect(radios()).toHaveLength(2)
@@ -551,14 +551,19 @@ describe('Past attendance in the edit user form', () => {
     expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
   })
 
-  it('collapses to one quiet line when no punches are saved under the current CNIC', async () => {
-    stubFetch({ preview: () => response(previewAnswer({ total: 0, in_oracle: 0, first_at: null, last_at: null })) })
+  it('asks who it is also when no punches are saved under the current CNIC, and sends the answer', async () => {
+    // The answer also decides about punches that are still held, come later, or were made on another machine.
+    const fetchMock = stubFetch({ preview: () => response(previewAnswer({ total: 0, in_oracle: 0, first_at: null, last_at: null })) })
     render(<Harness state={{ mode: 'edit', user: user() }} />)
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.getByText(/No punches are saved under the current CNIC, so there is no past attendance to correct\./)).toBeTruthy()
-    expect(block()).toBeNull()
-    expect(screen.queryAllByRole('radio')).toHaveLength(0)
+    expect(screen.getByRole('group', { name: 'Is this still the same person?' })).toBeTruthy()
+    expect(screen.getByText('No punches are saved under the current CNIC on this machine, so nothing moves now.')).toBeTruthy()
+    expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
+    expect(radios()).toHaveLength(2)
+    fireEvent.click(screen.getByRole('radio', { name: 'A different person now uses this ID. Leave past attendance as it is' }))
+    await save()
+    expect(bodyOf(fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH') as unknown[])).toMatchObject({ cnic: NEW_CNIC, past_attendance: 'KEEP' })
   })
 
   it('shows a small note and keeps the default when the preview fails; saving still works', async () => {
@@ -648,7 +653,7 @@ describe('Past attendance in the edit user form', () => {
     // Not the quiet "nothing to correct" line: the open question is closed by saving, and that is said.
     expect(screen.queryByText(/no past attendance to correct/)).toBeNull()
     expect(block()).not.toBeNull()
-    expect(block()?.textContent).toContain('No punches are saved under the current CNIC.')
+    expect(block()?.textContent).toContain('No punches are saved under the current CNIC on this machine.')
     const note = screen.getByText('An earlier CNIC change for this person still waits for a decision').closest('[role="note"]')
     expect(seen(note)).toBe('An earlier CNIC change for this person still waits for a decision (from 35202-1234111-2 to 35202-1234567-8). Saving a new CNIC closes that question. Its punches are not moved: they stay under the older CNIC.')
     // Read out exactly as drawn: both CNICs in full, nothing kept for a screen reader only.
@@ -662,7 +667,7 @@ describe('Past attendance in the edit user form', () => {
     expect(block()?.textContent).not.toContain('Your choice below covers its punches too')
     expect(block()?.textContent).not.toContain('the earlier change has not moved yet')
     expect(block()?.textContent).not.toContain('the earlier change stops')
-    expect(screen.getByText('No punches are saved under the current CNIC, so nothing moves now. The punches of the earlier change stay where they are. Only if they are this person’s, open Past CNICs… from this person’s row in the Directory afterwards to correct them.')).toBeTruthy()
+    expect(screen.getByText('No punches are saved under the current CNIC on this machine, so nothing moves now. The punches of the earlier change stay where they are. Only if they are this person’s, open Past CNICs… from this person’s row in the Directory afterwards to correct them.')).toBeTruthy()
     expect(screen.getByText('The old punches stay with the previous person. Only new punches use the new CNIC.')).toBeTruthy()
     // The operator can say "a different person", and that is what is sent.
     fireEvent.click(screen.getByRole('radio', { name: 'A different person now uses this ID. Leave past attendance as it is' }))

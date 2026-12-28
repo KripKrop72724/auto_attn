@@ -1,10 +1,11 @@
+import { useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { normalizeCnicChangeJob } from '../lib/cnicChangeApi'
 import type { CnicChangeJob } from '../types'
-import { CnicChangeProgress, PastCnicsDialog, useCnicChanges } from './CnicChange'
+import { CnicChangeProgress, PastCnicsDialog, useCnicChanges, type PastCnicsPerson } from './CnicChange'
 import { PastAttendanceBlock } from './CnicChangePastAttendance'
-import { countsInWords, countsSummary, elsewhereWords, shownStatus } from './cnicChangeText'
+import { countsInWords, countsSummary, elsewhereWords, shownStatus, statusLabel } from './cnicChangeText'
 
 // The punches a CNIC correction left behind (docs/cnic-change-leftovers.md):
 // groups of other machines, a typed CNIC, and what a finished card says.
@@ -65,8 +66,8 @@ function stub({ rows = [], found, all = [], start }: {
   return { state, fetchMock, sent }
 }
 
-const openDialog = (onStarted = vi.fn()) => {
-  render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" user={{ user_key: 'user-one', user_id: '1034', display_name: 'Hamid Khan', cnic_masked: '35202-1234567-1' }} onClose={() => {}} onStarted={onStarted} />)
+const openDialog = (onStarted = vi.fn(), serial?: string) => {
+  render(<PastCnicsDialog connectorId="connector-one" deviceName="LF-ZONE-SWAT-01" serial={serial} user={{ user_key: 'user-one', user_id: '1034', display_name: 'Hamid Khan', cnic_masked: '35202-1234567-1' }} onClose={() => {}} onStarted={onStarted} />)
   return onStarted
 }
 
@@ -97,6 +98,55 @@ describe('Past CNICs: other machines', () => {
     const item = await screen.findByRole('listitem')
     expect(item.textContent).toContain('HR has an employee with this CNIC.')
     expect(within(item).queryByRole('button')).toBeNull()
+  })
+
+  it('never tells to change the CNIC of a machine where somebody else has it', async () => {
+    const used = "Someone with another name has this older CNIC on a machine today, so these punches may be that person's."
+    stub({ rows: [other({ group_token: null, also_change_there: true, display_name: 'Bilal Tariq', blocked: { code: 'OLD_CNIC_IN_USE', text: used } })] })
+    openDialog()
+    const item = await screen.findByRole('listitem')
+    expect(item.textContent).not.toContain('Also change the CNIC')
+    expect(item.textContent).toContain(`${used} If it is this same person with the name written differently, change the CNIC there first.`)
+  })
+
+  // The dashboard may send no row for this machine: then the page says which serial it has.
+  it.each([true, false])('says it when the punches were made on this machine under another user ID (own row in the list: %s)', async (ownRow) => {
+    const text = 'They were made under user ID 77. This person has user ID 1034. Correct them only if you checked that this is the same person.'
+    const same = other({ total: 9, user_id: '77', also_change_there: true, machine: group().machine, confirm: { reasons: ['OTHER_USER_ID'], text } })
+    stub({ rows: [...(ownRow ? [group()] : []), same, other({ group_token: 'token-far' })] })
+    openDialog(vi.fn(), ownRow ? undefined : 'PGB1261300035')
+    expect(await screen.findByRole('heading', { name: 'Other user IDs and machines' })).toBeTruthy()
+    const [here, far] = within(screen.getByRole('list', { name: 'Other user IDs and machines' })).getAllByRole('listitem')
+    expect(here.textContent).toContain('Also change the CNIC of user ID 77 on this machine, or new punches there will use the old one.')
+    expect(far.textContent).toContain('LF-ZONE-X-01 · serial ABC123 · user ID 1034')
+    fireEvent.click(within(here).getByRole('button'))
+    let words = screen.getByRole('dialog').textContent
+    expect(words).toContain('They were made on this machine under user ID 77. Name on these punches: Hamid Khan.')
+    expect(words).toContain('this person’s other punches on this machine under user ID 77.')
+    expect(words).not.toMatch(/another machine|that machine/)
+    expect(screen.getByRole('checkbox', { name: 'I checked: this is the same person' })).toBeTruthy()
+    // A group of another machine in the same list keeps its own words.
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+    fireEvent.click(within(screen.getByRole('list', { name: 'Other user IDs and machines' })).getAllByRole('button')[1])
+    words = screen.getByRole('dialog').textContent
+    expect(words).toContain('They were made on another machine: LF-ZONE-X-01 · serial ABC123 · user ID 1034.')
+  })
+
+  it('asks for the tick for punches of this machine with another name too, and says the name once', async () => {
+    const text = 'The name on these punches is Rashid Ali. This person is Hamid Khan. Correct them only if you checked that this is the same person.'
+    const { sent } = stub({ rows: [group({ display_name: 'Rashid Ali', confirm: { reasons: ['NAME_DIFFERS'], text } })] })
+    const onStarted = openDialog()
+    fireEvent.click(await screen.findByRole('button', { name: /Correct these punches/ }))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.textContent).toContain(text)
+    expect(dialog.textContent?.split('Rashid Ali')).toHaveLength(2)
+    expect(dialog.textContent).not.toContain('Go on only if')
+    const start = screen.getByRole('button', { name: 'Correct 212 punches' }) as HTMLButtonElement
+    expect(start.disabled).toBe(true)
+    fireEvent.click(screen.getByRole('checkbox', { name: 'I checked: this is the same person' }))
+    fireEvent.click(start)
+    await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(1))
+    expect(sent('/users/user-one/cnic-changes')).toMatchObject([{ group_token: 'token-here', confirmed_same_person: true }])
   })
 
   it('starts a group that has to be confirmed only after the box is ticked', async () => {
@@ -169,7 +219,7 @@ describe('Past CNICs: a typed CNIC', () => {
     stub({ found: () => response({ rows: [group({ total: 0, first_at: null, last_at: null, display_name: null, oracle_rows: 0 })] }) })
     openDialog()
     await look('3520212349004')
-    expect(await screen.findByText('Oracle has no punches under this CNIC on all machines together.')).toBeTruthy()
+    expect(await screen.findByText('Oracle has no punches under this CNIC on any machine.')).toBeTruthy()
     expect(within(screen.getByRole('listitem')).queryByRole('button')).toBeNull()
   })
 
@@ -184,8 +234,14 @@ describe('Past CNICs: a typed CNIC', () => {
   })
 })
 
+// The page keeps the Past CNICs window, as UsersWorkspace does.
 function Cards({ revision = 0 }: { revision?: number }) {
-  return <CnicChangeProgress changes={useCnicChanges('connector-one', revision)} onOpenJob={() => {}} onOpenList={() => {}} />
+  const changes = useCnicChanges('connector-one', revision)
+  const [person, setPerson] = useState<PastCnicsPerson | null>(null)
+  return <>
+    <CnicChangeProgress changes={changes} onOpenJob={() => {}} onOpenList={() => {}} onPastCnics={setPerson} />
+    {person && <PastCnicsDialog {...person} onClose={() => setPerson(null)} onStarted={(started) => { setPerson(null); if (started) changes.adopt(started) }} />}
+  </>
 }
 
 describe('CNIC change cards: what is left in Oracle', () => {
@@ -216,9 +272,20 @@ describe('CNIC change cards: what is left in Oracle', () => {
     expect(shownStatus(read(job()))).toBe('COMPLETED')
   })
 
+  it('says in the list what is left when nothing was moved', () => {
+    const counts = { total: 0, updated: 0, already: 0, not_sent_yet: 0, attention: 0, remaining: 0, checking: 0 }
+    const nothingMoved = read(leftJob({ counts }))
+    expect(statusLabel(shownStatus(nothingMoved))).toBe('More left in Oracle')
+    expect(countsSummary(nothingMoved)).toBe('141 left in Oracle')
+    expect(countsSummary(read(job({ counts })))).toBe('No past punches')
+    expect(countsSummary(read(leftJob()))).toBe('212 punches')
+  })
+
   it('says how many punches Oracle is still asked about', () => {
     const counts = { total: 212, updated: 212, already: 0, not_sent_yet: 0, attention: 0, remaining: 0 }
     expect(countsInWords(read(job({ status: 'RUNNING', counts: { ...counts, checking: 40 } })))).toEqual(['212 changed in Oracle', 'Checking 40 more punches in Oracle'])
+    // Not a second time under a detail line that says it.
+    expect(countsInWords(read(job({ status: 'RUNNING', detail_text: '212 of 212 punches corrected in Oracle. 40 more punches to check in Oracle.', counts: { ...counts, checking: 40 } })))).toEqual(['212 changed in Oracle'])
     const only = read(job({ status: 'RUNNING', counts: { ...counts, total: 0, updated: 0, checking: 1 } }))
     expect(countsInWords(only)).toEqual(['Checking 1 punch in Oracle'])
     expect(countsSummary(only)).toBe('Checking 1 punch in Oracle')
@@ -231,18 +298,19 @@ describe('Edit form: punches on other machines', () => {
       ? { punches: { total, in_oracle: total }, new_cnic_in_hr: true, old_cnic_in_hr: false, oracle_ready: true, other_devices: [], elsewhere: { punches: 141, machines: 2 } }
       : { oracle_ready: true })))
     render(<PastAttendanceBlock connectorId="connector-one" userKey="user-one" cnic="3520212345671" savedCnic="3520212345678" value={value} onChange={() => {}} />)
-    return (await screen.findByText(/141 more punches/)).textContent
+    return (await screen.findByText(/^141 punches under/)).textContent
   }
-  const same = '141 more punches under this CNIC are on other machines. This change does not move them: open Past CNICs… afterwards.'
+  const words = '141 punches under this CNIC were made on other machines. This change does not move them. If it is the same person, open Past CNICs… afterwards.'
 
   it('says that this change does not move them, also when none are saved here', async () => {
-    expect(await show('UPDATE')).toBe(same)
+    expect(await show('UPDATE')).toBe(words)
     cleanup()
-    expect(await show('UPDATE', 0)).toBe(same)
+    expect(await show('UPDATE', 0)).toBe(words)
+    expect(screen.getAllByRole('radio')).toHaveLength(2)
   })
 
-  it('never names Past CNICs for a different person: it would move the punches to them', async () => {
-    expect(await show('KEEP')).toBe('141 more punches under this CNIC are on other machines. This change does not move them.')
-    expect(elsewhereWords({ punches: 1, machines: 1 }, true)).toBe('1 more punch under this CNIC is on another machine. This change does not move it: open Past CNICs… afterwards.')
+  it('says the same above both answers, so the choice stays where it is', async () => {
+    expect(await show('KEEP')).toBe(words)
+    expect(elsewhereWords({ punches: 1, machines: 1 })).toBe('1 punch under this CNIC was made on another machine. This change does not move it. If it is the same person, open Past CNICs… afterwards.')
   })
 })

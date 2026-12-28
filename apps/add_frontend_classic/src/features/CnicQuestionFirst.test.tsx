@@ -78,15 +78,17 @@ describe('A new CNIC is saved only after the question about past attendance was 
     expect(button().disabled).toBe(false)
   })
 
-  it('needs no question when the old CNIC has no punches', async () => {
+  it('asks the question also when the old CNIC has no punches', async () => {
     const saved = stubFetch(() => response(punches(0)))
     open()
     typeCnic(NEW_CNIC)
     await settle(PAST_ATTENDANCE_PREVIEW_DELAY_MS)
-    expect(screen.queryAllByRole('radio')).toHaveLength(0)
+    expect(screen.getAllByRole('radio')).toHaveLength(2)
     expect(button().disabled).toBe(false)
+    fireEvent.click(screen.getByRole('radio', { name: /different person/i }))
     await press()
     expect(saved).toHaveLength(1)
+    expect(saved[0].past_attendance).toBe('KEEP')
   })
 
   it('shows the question first when it is still below the buttons, and saves with the next press', async () => {

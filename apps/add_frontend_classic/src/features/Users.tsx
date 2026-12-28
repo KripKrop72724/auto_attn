@@ -83,7 +83,7 @@ export function UserOperationDialog({
   const [pastAttendance, setPastAttendance] = useState<PastAttendanceChoice>('UPDATE')
   // A typed CNIC the dashboard said is the one already saved: no CNIC change, so no choice is sent for it.
   const [unchangedCnic, setUnchangedCnic] = useState('')
-  // The question about past attendance (or the line that there is nothing to correct) is on the form.
+  // The question about past attendance (or the line that this CNIC is already saved) is on the form.
   const [asked, setAsked] = useState(false)
   // The new CNIC whose question was brought into view by a first press.
   const questionShown = useRef({ cnic: '', at: 0 })

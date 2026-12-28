@@ -68,8 +68,8 @@ function Section({ devices, onSelectDevice, cards = false }: { devices?: Device[
   const changes = useCnicChanges('connector-one', 0)
   const toast = useToast()
   return <>
-    {cards && <CnicChangeProgress changes={changes} onOpenJob={() => {}} onOpenList={() => {}} />}
-    <CnicChangesSection connectorId="connector-one" devices={devices} onSelectDevice={onSelectDevice} changes={changes} focus={null} toast={toast} />
+    {cards && <CnicChangeProgress changes={changes} onOpenJob={() => {}} onOpenList={() => {}} onPastCnics={() => {}} />}
+    <CnicChangesSection connectorId="connector-one" devices={devices} onSelectDevice={onSelectDevice} changes={changes} focus={null} onPastCnics={() => {}} toast={toast} />
   </>
 }
 
