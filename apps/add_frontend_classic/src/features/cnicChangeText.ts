@@ -1,4 +1,4 @@
-import type { CnicChangeAttentionItem, CnicChangeJob } from '../types'
+import type { CnicChangeAttentionItem, CnicChangeJob, PastCnicGroup } from '../types'
 
 // Words, numbers and dates for the CNIC change screens. Plain English only:
 // the product is "the dashboard" and the HR database is "Oracle".
@@ -61,13 +61,17 @@ const statusWords: Record<string, { label: string; tone: CnicChangeTone; icon: C
   ON_HOLD: { label: 'On hold', tone: 'waiting', icon: 'alert' },
   PAUSED: { label: 'Paused', tone: 'notice', icon: 'pause' },
   COMPLETED: { label: 'Done', tone: 'confirmed', icon: 'check' },
+  // Not a state of its own on the server either: corrected, but Oracle still has punches under the old CNIC.
+  LEFT_IN_ORACLE: { label: 'More left in Oracle', tone: 'waiting', icon: 'alert' },
   COMPLETED_WITH_ATTENTION: { label: 'Done, needs a look', tone: 'waiting', icon: 'alert' },
   KEPT: { label: 'Left as it is', tone: 'notice', icon: 'info' },
   // Short, so the badge is never cut; the open row says what replaced it.
   SUPERSEDED: { label: 'Replaced', tone: 'notice', icon: 'info' },
 }
 
-type ShownJob = Pick<CnicChangeJob, 'status' | 'waiting'> & { status_text?: string | null; can?: { decide: boolean } }
+type ShownJob = Pick<CnicChangeJob, 'status' | 'waiting'> & { status_text?: string | null; can?: { decide: boolean }
+  oracle?: Pick<CnicChangeJob['oracle'], 'left_rows' | 'old_cnic_in_hr'>
+}
 
 // Why the dashboard holds a change back itself (zk_add/cnic_change.py): the
 // person's CNIC on the machine changed again, the person left the machine,
@@ -84,6 +88,15 @@ export const isOnHold = (job: ShownJob) =>
 // Waits for a decision, but the CNIC is also on someone else on the machine:
 // nothing can be decided before that is put right there.
 const cannotDecideYet = (job: ShownJob) => job.status === 'AWAITING_DECISION' && job.can?.decide === false
+
+/**
+ * A corrected change after which Oracle still has punches under the old CNIC.
+ * When HR has an employee with that CNIC, or it is not known, they may be that
+ * employee's own: then nothing is said about them.
+ */
+export const leftInOracle = (job: ShownJob) =>
+  (job.status === 'COMPLETED' || job.status === 'COMPLETED_WITH_ATTENTION')
+  && (job.oracle?.left_rows ?? 0) > 0 && job.oracle?.old_cnic_in_hr === false
 
 const sentenceCase = (value: string) => {
   const words = value.replaceAll('_', ' ').toLowerCase()
@@ -102,6 +115,7 @@ export const statusIcon = (status: string): CnicChangeIcon => statusWords[status
  */
 export const shownStatus = (job: ShownJob) => {
   if (isOnHold(job) || cannotDecideYet(job)) return 'ON_HOLD'
+  if (job.status === 'COMPLETED' && leftInOracle(job)) return 'LEFT_IN_ORACLE'
   return job.waiting && (job.status === 'QUEUED' || job.status === 'RUNNING') ? 'WAITING_ORACLE' : job.status
 }
 
@@ -130,10 +144,13 @@ export function nextTryWords(value?: string | null, now = Date.now()) {
   return moment - now < 45_000 ? 'Trying again any moment.' : `Next try ${formatWhen(value, now)}.`
 }
 
+/** The punches Oracle is still asked about: only those it has under the old CNIC are corrected. */
+const checkingWords = ({ counts: { checking, total } }: CnicChangeJob) =>
+  checking ? `Checking ${formatCount(checking)} ${total ? 'more ' : ''}${checking === 1 ? 'punch' : 'punches'} in Oracle` : ''
+
 /** How far a change is, as short phrases. Zero counts are left out. */
 export function countsInWords(job: CnicChangeJob): string[] {
-  const { total, updated, already, not_sent_yet: notSentYet, attention, remaining } = job.counts
-  if (!total) return []
+  const { updated, already, not_sent_yet: notSentYet, attention, remaining } = job.counts
   const parts: string[] = []
   if (updated) parts.push(`${formatCount(updated)} changed in Oracle`)
   if (already) parts.push(`${formatCount(already)} already correct there`)
@@ -141,6 +158,8 @@ export function countsInWords(job: CnicChangeJob): string[] {
   if (attention) parts.push(`${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look`)
   // "Still to do", never "left": "left" also means "left as it is" on these screens.
   if (remaining) parts.push(`${formatCount(remaining)} still to do`)
+  // Not said twice: the dashboard's own detail line may already say it.
+  if (job.counts.checking && !/\bto check in Oracle\b/i.test(job.detail_text || '')) parts.push(checkingWords(job))
   return parts
 }
 
@@ -154,6 +173,8 @@ export function checkedSoFar(job: CnicChangeJob) {
 export function countsSummary(job: CnicChangeJob) {
   const { total, attention, remaining } = job.counts
   if (!total) {
+    if (job.counts.checking) return checkingWords(job)
+    if (leftInOracle(job)) return `${formatCount(job.oracle.left_rows ?? 0)} left in Oracle`
     if (job.status === 'AWAITING_DECISION') return 'Not started'
     if (job.status === 'COMPLETED') return 'No past punches'
     // Paused before the start, or Oracle is not ready: nothing was counted, and nothing is being counted.
@@ -165,12 +186,15 @@ export function countsSummary(job: CnicChangeJob) {
   // A change that ended early (replaced, or left as it is) does no more work.
   if (remaining) parts.push(`${formatCount(remaining)} ${unfinishedStatuses.has(job.status) ? 'still to do' : 'not corrected'}`)
   if (attention) parts.push(`${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look`)
+  if (leftInOracle(job)) parts.push(`${formatCount(job.oracle.left_rows ?? 0)} left in Oracle`)
   return parts.join(' · ')
 }
 
 /** What a finished change achieved. Empty while it is still unfinished. */
 export function outcomeWords(job: CnicChangeJob) {
   const { total, attention } = job.counts
+  // The dashboard's own words: it knows what is left in Oracle and what to do about it.
+  if (leftInOracle(job) && job.status_text) return job.status_text
   if (job.status === 'COMPLETED') {
     if (!total) return 'There were no past punches to correct.'
     return total === 1 ? 'The 1 punch now carries the new CNIC.' : `All ${formatCount(total)} punches now carry the new CNIC.`
@@ -200,8 +224,59 @@ function replacedWords(job: CnicChangeJob): [string, string] {
   return end < 0 ? [text, ''] : [text.slice(0, end + 1), text.slice(end + 2)]
 }
 
-/** What a finished change says under its outcome: for a replaced change, what became of its punches. */
-export const outcomeDetail = (job: CnicChangeJob) => (job.status === 'SUPERSEDED' ? replacedWords(job)[1] : '')
+/** What a finished change says under its outcome: what became of its punches when it was replaced, or what is left in Oracle. */
+export const outcomeDetail = (job: CnicChangeJob) =>
+  (job.status === 'SUPERSEDED' ? replacedWords(job)[1] : leftInOracle(job) ? job.detail_text : '')
+
+// Past CNICs ------------------------------------------------------------
+
+/** The first and the last day of a group of punches. */
+export const punchDays = (group: PastCnicGroup) => {
+  const first = formatDay(group.first_at)
+  const last = formatDay(group.last_at)
+  return first && last && first !== last ? `${first} to ${last}` : first || last || 'Dates not known'
+}
+
+/** The name, or both names, on a group of punches. */
+export const punchNames = (group: PastCnicGroup) =>
+  group.other_name ? `More than one name on these punches: ${group.other_name} and ${group.display_name}`
+    : group.display_name ? `Name on these punches: ${group.display_name}` : 'No name on these punches'
+
+/** Where a group of punches was made: the machine, its serial and the user ID there. Empty when the dashboard did not say. */
+export const punchPlace = ({ machine, user_id: userId }: PastCnicGroup) =>
+  machine ? [
+    machine.device_name || 'Machine name not known',
+    machine.serial && `serial ${machine.serial}`,
+    userId && `user ID ${userId}`,
+  ].filter(Boolean).join(' · ') : ''
+
+const confirmWords: Record<string, string> = {
+  NAME_DIFFERS: 'The name on these punches is not this person’s name.',
+  NAME_UNKNOWN: 'No name is known for these punches.',
+  OTHER_USER_ID: 'These punches were made under another user ID.',
+}
+/** Why the operator has to say first that it is the same person: the server's words, or ours for the reasons it sent. */
+export const confirmReason = ({ reasons, text }: NonNullable<PastCnicGroup['confirm']>) =>
+  text || [...reasons.map((reason) => confirmWords[reason]).filter(Boolean), 'Go on only if you checked that it is the same person.'].join(' ')
+
+/** Why a group can never be started. The same person can stand there under another spelling: then there is a way out. */
+export const blockedWords = ({ code, text }: NonNullable<PastCnicGroup['blocked']>) =>
+  (code === 'OLD_CNIC_IN_USE' && !text.includes('written differently')
+    ? `${text} If it is this same person with the name written differently, change the CNIC there first.` : text)
+
+/** What Oracle has under a typed CNIC. `rows` is null when it could not be asked. */
+export const oracleRowsWords = (rows: number | null) =>
+  rows === null ? 'Oracle could not be asked just now, so it is not known how many punches it has under this CNIC.'
+    : rows ? `Oracle has ${punchCount(rows)} under this CNIC on all machines together.` : 'Oracle has no punches under this CNIC on any machine.'
+
+/**
+ * The edit form: the punches under the current CNIC that this edit does not
+ * move. It stands above the choice, so it is the same for both answers.
+ */
+export function elsewhereWords({ punches, machines }: { punches: number; machines: number }) {
+  const one = punches === 1
+  return `${punchCount(punches)} under this CNIC ${one ? 'was' : 'were'} made on ${machines === 1 ? 'another machine' : 'other machines'}. This change does not move ${one ? 'it' : 'them'}. If it is the same person, open Past CNICs… afterwards.`
+}
 
 const attentionWords: Record<string, string> = {
   OTHER_CNIC: 'Oracle holds a different CNIC for this punch.',

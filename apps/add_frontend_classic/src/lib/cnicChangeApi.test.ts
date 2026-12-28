@@ -4,7 +4,7 @@ import {
   decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, listCnicChanges,
   listPastCnics, normalizeCnicChangeJob, normalizeCnicChangeList, normalizeCnicChangePreview, normalizeCnicChangeSummary,
   normalizePastCnics, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, PAST_ATTENDANCE_NOT_NOW_TEXT, PAST_ATTENDANCE_OFF_TEXT, pauseCnicChange,
-  previewCnicChange, resumeCnicChange, retryCnicChange, startManualCnicChange,
+  lookUpPastCnic, previewCnicChange, resumeCnicChange, retryCnicChange, startManualCnicChange,
 } from './cnicChangeApi'
 
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
@@ -152,7 +152,7 @@ describe('CNIC change API', () => {
     vi.stubGlobal('fetch', vi.fn(async () => response({ detail: { code: 'CNIC_UNCHANGED', message: 'This person already has this CNIC.' } }, 409)))
     await expect(previewCnicChange('connector-one', 'user-one', '3520212345678')).resolves.toEqual({
       total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: null, old_cnic_in_hr: null,
-      taken_by: [], other_devices: [], oracle_ready: null, same_cnic: true, active_job: null,
+      taken_by: [], other_devices: [], oracle_ready: null, same_cnic: true, active_job: null, elsewhere: null,
     })
     // Every other refusal is still a refusal.
     vi.stubGlobal('fetch', vi.fn(async () => response({ detail: { code: 'CNIC_INVALID', message: 'A CNIC has exactly 13 digits.' } }, 422)))
@@ -301,10 +301,15 @@ describe('CNIC change API', () => {
     })
     const past = await listPastCnics('connector-one', 'user-one')
     expect(call(fetchMock).path).toBe('/api/v2/devices/connector-one/users/user-one/past-cnics')
+    // An older dashboard says nothing of other machines: then a group is this machine's, and free to start.
+    const olderDashboard = {
+      kind: 'THIS_MACHINE', machine: null, user_id: '', released: 0, asks_oracle: false, oracle_rows: null,
+      also_change_there: false, blocked: null, confirm: null,
+    }
     // The signed token goes back exactly as it came.
     expect(past.rows).toEqual([{
       group_token: 'signed-token-1764830000000', cnic_masked: '35202-1234567-8', count: 212,
-      first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan', other_name: null,
+      first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: 'Hamid Khan', other_name: null, ...olderDashboard,
     }])
     expect(past.current_cnic_masked).toBe('35202-1234567-1')
 
@@ -314,7 +319,7 @@ describe('CNIC change API', () => {
     ])
     expect(bare).toEqual({
       current_cnic_masked: null,
-      rows: [{ group_token: '1764830000.abc', cnic_masked: '35202-1234567-8', count: 40, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: null, other_name: null }],
+      rows: [{ group_token: '1764830000.abc', cnic_masked: '35202-1234567-8', count: 40, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z', display_name: null, other_name: null, ...olderDashboard }],
     })
     expect(normalizePastCnics({ items: [{ group_token: 't', cnic_masked: '35202-1234567-8', count: 2 }] }).rows).toHaveLength(1)
     expect(normalizePastCnics([])).toEqual({ current_cnic_masked: null, rows: [] })
@@ -324,6 +329,47 @@ describe('CNIC change API', () => {
       path: '/api/v2/devices/connector-one/users/user-one/cnic-changes', method: 'POST',
       body: { group_token: 'signed-token-1764830000000', from_date: null, idempotency_key: 'key-5' },
     })
+  })
+
+  it('looks a typed CNIC up in the body of the request, never in the address', async () => {
+    const group = {
+      group_token: 'token-other', cnic_masked: '35202-1234900-4', total: 141, first_at: '2026-03-03T04:00:00Z', last_at: '2026-11-28T04:00:00Z',
+      display_name: 'Hamid Khan', kind: 'OTHER_MACHINE', machine: { serial: 'ABC123', device_name: null, connector_id: null }, user_id: '1034',
+      released: 22, asks_oracle: true, oracle_rows: 0, also_change_there: true, blocked: null,
+      confirm: { reasons: ['NAME_DIFFERS', 7], text: 'The name is another one.' },
+    }
+    const fetchMock = stubFetch({ current_cnic_masked: '35202-1234567-1', rows: [group] })
+    const found = await lookUpPastCnic('connector-one', 'user-one', '3520212349004')
+    expect(call(fetchMock)).toEqual({
+      path: '/api/v2/devices/connector-one/users/user-one/past-cnics/lookup', method: 'POST', body: { cnic: '3520212349004' },
+    })
+    expect(found.rows[0]).toMatchObject({
+      count: 141, kind: 'OTHER_MACHINE', machine: { serial: 'ABC123', device_name: '' }, user_id: '1034', released: 22,
+      // 0 is an answer of Oracle; "not asked" is null.
+      asks_oracle: true, oracle_rows: 0, also_change_there: true, blocked: null,
+      confirm: { reasons: ['NAME_DIFFERS'], text: 'The name is another one.' },
+    })
+  })
+
+  it('never takes a group for free to start when its reason cannot be read', () => {
+    const read = (extra: Record<string, unknown>) => normalizePastCnics([{ group_token: 't', cnic_masked: '35202-1234567-8', total: 2, ...extra }]).rows[0]
+    expect(read({ blocked: true }).blocked).toEqual({ code: '', text: 'These punches cannot be moved from here.' })
+    expect(read({ blocked: { code: 'OLD_CNIC_IN_HR' } }).blocked?.text).toBe('HR has an employee with this CNIC. The punches may be that employee’s own, so they are not moved.')
+    expect(read({ confirm: {} }).confirm).toEqual({ reasons: [], text: '' })
+    // A blocked group is still shown when it came without a token.
+    expect(normalizePastCnics([{ group_token: null, cnic_masked: '35202-1234567-8', blocked: { code: 'X', text: 'No.' } }]).rows).toHaveLength(1)
+  })
+
+  it('reads what is still being checked, what is left in Oracle, and the punches on other machines', () => {
+    const job = normalizeCnicChangeJob({ job_id: 'job-one', status: 'COMPLETED', counts: { total: 2, checking: 5 }, oracle: { left_rows: 0, left_checked_at: '2026-12-04T05:00:00Z' } })
+    expect(job?.counts.checking).toBe(5)
+    expect(job?.oracle).toMatchObject({ left_rows: 0, left_checked_at: '2026-12-04T05:00:00Z' })
+    const older = normalizeCnicChangeJob({ job_id: 'job-one', status: 'COMPLETED' })
+    expect(older?.counts.checking).toBe(0)
+    expect(older?.oracle).toMatchObject({ left_rows: null, left_checked_at: null })
+    expect(normalizeCnicChangePreview({ total: 3, elsewhere: { punches: 141, machines: 1 } }).elsewhere).toEqual({ punches: 141, machines: 1 })
+    expect(normalizeCnicChangePreview({ total: 3, elsewhere: { punches: 0, machines: 0 } }).elsewhere).toBeNull()
+    expect(normalizeCnicChangePreview({ total: 3 }).elsewhere).toBeNull()
   })
 
   it('turns refusals into plain sentences', () => {
@@ -352,14 +398,16 @@ describe('CNIC change API', () => {
       'CNIC_CHANGE_NOTHING_TO_RETRY', 'CNIC_CHANGE_NEWER_CHANGE', 'CNIC_CHANGE_USER_NOT_ACTIVE', 'CNIC_CHANGE_NO_CNIC',
       'CNIC_INVALID', 'CNIC_UNCHANGED', 'CNIC_CHANGE_NO_MACHINE', 'CNIC_CHANGE_USER_NOT_FOUND', 'CNIC_CHANGE_BUSY',
       'IDEMPOTENCY_KEY_REUSED', 'CNIC_CHANGE_TOKEN_INVALID', 'CNIC_CHANGE_TOKEN_EXPIRED', 'CNIC_CHANGE_NOT_RECORDED',
-      'CNIC_CHANGE_SIGNING_UNAVAILABLE',
+      'CNIC_CHANGE_SIGNING_UNAVAILABLE', 'CNIC_CHANGE_RUNNING', 'CNIC_CHANGE_CONFIRM_REQUIRED', 'OLD_CNIC_IN_HR',
+      'OLD_CNIC_IN_USE', 'DIFFERENT_PERSON', 'ORACLE_NOT_ASKED',
     ]
     const fallback = 'The dashboard could not do that. Try again.'
     codes.forEach((code) => {
       const bare = explainCnicChangeError(new ApiError(409, code))
       expect(bare, code).not.toBe(fallback)
       expect(bare, code).not.toContain(code)
-      expect(explainCnicChangeError(new ApiError(409, 'server words', {}, null, code)), code).toBe(bare)
+      expect(explainCnicChangeError(new ApiError(409, 'server words', {}, null, code)), code)
+        .toBe(code === 'CNIC_CHANGE_RUNNING' ? 'server words' : bare)
     })
     expect(explainCnicChangeError(new ApiError(409, 'CNIC_CHANGE_PAUSED'))).toBe('This change is paused. Resume it first.')
     expect(explainCnicChangeError(new ApiError(409, 'CNIC_CHANGE_TOKEN_EXPIRED'))).toBe('This list is out of date. Close it and open Past CNICs again.')

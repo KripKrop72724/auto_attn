@@ -306,7 +306,11 @@ def test_a_start_date_given_to_a_newer_change_does_not_narrow_what_it_takes_over
         token = {
             group["cnic_masked"]: group["group_token"] for group in cc.past_cnics(db, user)
         }[format_cnic(D)]
-        second = cc.start_manual(db, user, token, date(2026, 9, 1), ADMIN)  # D from 1 September.
+        # By hand it is not started beside a correction that is still unfinished.
+        since = date(2026, 9, 1)
+        assert refusal(lambda: cc.start_manual(db, user, token, since, ADMIN)) == "CNIC_CHANGE_RUNNING"
+        assert db.get(Job, first.id).status == "QUEUED"
+        second = record(db, user, D, source="MANUAL", from_date=since)  # D from 1 September.
         db.commit()
         assert db.get(Job, first.id).status == "SUPERSEDED"
         assert second.from_date == date(2026, 9, 1)

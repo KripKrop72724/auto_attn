@@ -2104,6 +2104,8 @@ export interface DirectOrdsPreviewRow {
   uid_matches_current: boolean
   identity_conflict_code?: string | null
   punch_time_cnic_held_by_other?: boolean
+  /** That CNIC was corrected since ("same person"): ADD sends neither CNIC by itself. Absent from an older server. */
+  punch_time_cnic_corrected?: boolean
   cnic_choice_required: boolean
   cnic_choices: DirectOrdsCnicChoice[]
   default_cnic_choice: DirectOrdsCnicChoice | null
@@ -2391,6 +2393,8 @@ export interface CnicChangeCounts {
   not_sent_yet: number
   attention: number
   remaining: number
+  /** Punches Oracle is still asked about. They are not part of `total` or the percentage. */
+  checking: number
 }
 
 export interface CnicChangeWaiting {
@@ -2419,7 +2423,14 @@ export interface CnicChangeJob {
   from_date: string | null
   counts: CnicChangeCounts
   progress_percent: number
-  oracle: { new_cnic_in_hr: boolean | null; old_cnic_in_hr: boolean | null; old_employee_days: number }
+  oracle: {
+    new_cnic_in_hr: boolean | null
+    old_cnic_in_hr: boolean | null
+    old_employee_days: number
+    /** Punches Oracle still has under the old CNIC after the change finished; null while not known. */
+    left_rows: number | null
+    left_checked_at: string | null
+  }
   waiting: CnicChangeWaiting | null
   created_at: string | null
   created_by: string | null
@@ -2485,10 +2496,13 @@ export interface CnicChangePreview {
    * A new change takes it over, together with the punches it has not moved.
    */
   active_job: CnicChangeJob | null
+  /** Punches under the current CNIC on other machines: the edit does not move them. null when there are none. */
+  elsewhere: { punches: number; machines: number } | null
 }
 
-/** An older CNIC that is still on some of a user's punches. */
+/** An older CNIC that is still on some of a user's punches, on one machine under one user ID. */
 export interface PastCnicGroup {
+  /** '' only for a blocked group: it cannot be started. */
   group_token: string
   cnic_masked: string
   count: number
@@ -2498,6 +2512,22 @@ export interface PastCnicGroup {
   display_name: string | null
   /** A second name, when those punches carry more than one. */
   other_name: string | null
+  kind: 'THIS_MACHINE' | 'OTHER_MACHINE'
+  /** Where the punches were made; null when the dashboard did not say. */
+  machine: { serial: string; device_name: string } | null
+  user_id: string
+  /** The part of `count` that was held without a CNIC and sent by a later release. */
+  released: number
+  /** Oracle is also asked about this person's other punches there. */
+  asks_oracle: boolean
+  /** Only for a typed CNIC: what Oracle has under it on all machines together; null when it could not be asked. */
+  oracle_rows: number | null
+  /** The person still has the old CNIC on that machine, so new punches there use it. */
+  also_change_there: boolean
+  /** Why these punches can never be moved from here. */
+  blocked: { code: string; text: string } | null
+  /** Why the operator has to say first that it is the same person. */
+  confirm: { reasons: string[]; text: string } | null
 }
 
 export interface PastCnicList {

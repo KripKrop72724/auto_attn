@@ -24,6 +24,7 @@ from test_cnic_change import (
     B,
     C,
     D,
+    GROUP_KEYS,
     JOB_KEYS,
     OTHER_SERIAL,
     PASSWORD,
@@ -54,7 +55,7 @@ ADMIN_PASSWORD = "synthetic-admin-password"
 ROOT = "/api/v2/cnic-changes"
 PREVIEW_KEYS = {
     "current_cnic_masked", "new_cnic_masked", "punches", "oracle_ready", "new_cnic_in_hr",
-    "old_cnic_in_hr", "new_cnic_taken_by", "other_devices", "active_job",
+    "old_cnic_in_hr", "new_cnic_taken_by", "other_devices", "elsewhere", "active_job",
 }
 
 
@@ -170,6 +171,7 @@ def every_route(job_id: str = "no-such-change", connector_id: str = "no-device",
         ("POST", f"{ROOT}/{job_id}/resume", idempotent),
         ("POST", f"{ROOT}/{job_id}/retry", idempotent),
         ("GET", f"{user}/past-cnics", None),
+        ("POST", f"{user}/past-cnics/lookup", {"cnic": A}),
         ("POST", f"{user}/cnic-changes", {"group_token": "1." + "0" * 64, "from_date": None, **idempotent}),
     ]
 
@@ -196,6 +198,7 @@ def test_the_routes_of_the_contract_are_the_routes_served():
         ("POST", "/api/v2/cnic-changes/{job_id}/resume"),
         ("POST", "/api/v2/cnic-changes/{job_id}/retry"),
         ("GET", "/api/v2/devices/{connector_id}/users/{user_key}/past-cnics"),
+        ("POST", "/api/v2/devices/{connector_id}/users/{user_key}/past-cnics/lookup"),
         ("POST", "/api/v2/devices/{connector_id}/users/{user_key}/cnic-changes"),
     }
     assert len(every_route()) == len(served)
@@ -860,7 +863,8 @@ def test_one_change_with_its_punches_that_need_a_look(api):
     assert set(body) == {"job", "items", "next_cursor"} and set(body["job"]) == JOB_KEYS
     assert body["job"]["status"] == "COMPLETED_WITH_ATTENTION"
     assert body["job"]["counts"] == {
-        "total": 4, "updated": 1, "already": 0, "not_sent_yet": 0, "attention": 3, "remaining": 0}
+        "total": 4, "updated": 1, "already": 0, "not_sent_yet": 0, "attention": 3, "remaining": 0,
+        "checking": 0}
     assert body["job"]["device_name"] == "LF-ZONE-SWAT-01" and body["job"]["connector_id"] == connector.connector_id
     assert len(body["items"]) == 3 and body["next_cursor"] is None
     for item in body["items"]:
@@ -933,7 +937,8 @@ def test_past_cnics_and_a_change_started_by_hand(api):
     assert [(row["cnic_masked"], row["total"]) for row in body["rows"]] == [
         (format_cnic(A), 3), (format_cnic(B), 1),
     ]
-    assert set(body["rows"][0]) == {"cnic_masked", "total", "first_at", "last_at", "display_name", "other_name", "group_token"}
+    assert set(body["rows"][0]) == GROUP_KEYS
+    assert not api.oracle.requests  # Only this machine's punches: nothing to ask Oracle.
     assert body["rows"][0]["first_at"] == "2026-09-01T04:00:00+00:00"
     # The CNICs are shown as written; a lookup hash is never sent.
     for secret in (cnic_lookup(A), cnic_lookup(B), cnic_lookup(C)):
@@ -959,9 +964,11 @@ def test_past_cnics_and_a_change_started_by_hand(api):
     done = api.client.get(f"{ROOT}/{shown['job_id']}").json()["job"]
     assert done["status"] == "COMPLETED" and done["counts"]["updated"] == 2  # From 2 Sep (Pakistan) on.
     left = api.client.get(f"{user_url(connector, user)}/past-cnics").json()["rows"]
-    assert [(row["cnic_masked"], row["total"]) for row in left] == [
-        (format_cnic(A), 1), (format_cnic(B), 1),
+    assert [(row["cnic_masked"], row["user_id"], row["total"]) for row in left] == [
+        (format_cnic(A), "1034", 1), (format_cnic(B), "1034", 1), (format_cnic(A), "2000", 1),
     ]
+    # A is his older CNIC now: the punch under Sara's user ID is shown, and needs a tick.
+    assert left[2]["blocked"] is None and "OTHER_USER_ID" in left[2]["confirm"]["reasons"]
     # A repeat of the first request after the end answers that same change.
     late = start_by_hand(api, connector, user, token, from_date="2026-09-02")
     assert late.json()["job"]["job_id"] == shown["job_id"] and job_count(api.db) == 1

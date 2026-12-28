@@ -2020,6 +2020,8 @@ export interface DirectOrdsPreviewRow {
   punch_time_cnic_held_by_other?: boolean
   cnic_choice_required: boolean
   cnic_choices: DirectOrdsCnicChoice[]
+  /** The punch-time CNIC was corrected since: neither CNIC is sent by itself. Absent from an older server. */
+  punch_time_cnic_corrected?: boolean
   default_cnic_choice: DirectOrdsCnicChoice | null
   /** CHOOSE_CNIC: radio per group; CONFIRM_TODAY: an explicit tick per group; CONFIRM_HR: an explicit tick per punch. */
   decision_kind?: 'CHOOSE_CNIC' | 'CONFIRM_TODAY' | 'CONFIRM_HR' | null

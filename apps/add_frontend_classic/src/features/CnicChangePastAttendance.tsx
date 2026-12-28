@@ -7,7 +7,7 @@ import {
   explainCnicChangeError, fetchCnicChangeSummary, ORACLE_NOT_READY_TEXT, oracleNotReadyWords, previewCnicChange,
 } from '../lib/cnicChangeApi'
 import type { CnicChangeJob, CnicChangePreview, CnicChangeSummary, PastAttendanceChoice } from '../types'
-import { formatCount, formatDay, punchCount, stillToCorrect } from './cnicChangeText'
+import { elsewhereWords, formatCount, formatDay, punchCount, stillToCorrect } from './cnicChangeText'
 import './CnicChange.css'
 
 /** Typing pauses this long before the dashboard is asked about the new CNIC. */
@@ -112,6 +112,12 @@ function OtherMachines({ devices }: { devices: CnicChangePreview['other_devices'
   )
 }
 
+/** The punches under the current CNIC that were made on other machines: this edit leaves them there. */
+function PunchesElsewhere({ found }: { found: CnicChangePreview['elsewhere'] }) {
+  if (!found) return null
+  return <p className="cnic-change-fact"><Icon name="info" /><span>{elsewhereWords(found)}</span></p>
+}
+
 /** What HR knows about the CNIC typed now. `waiting` says which punches wait when HR does not have it. */
 function NewCnicInHr({ known, takenBy, waiting }: { known: boolean | null; takenBy: CnicChangePreview['taken_by']; waiting: string }) {
   // Another person on this machine has it: the dashboard refuses to save it, whatever HR says.
@@ -140,7 +146,9 @@ function NewCnicInHr({ known, takenBy, waiting }: { known: boolean | null; taken
  * The "Past attendance" part of the edit form. It opens once a full
  * replacement CNIC is typed for a person who already has one, asks the
  * dashboard what the change would touch, and lets the operator choose whether
- * the punches saved under the old CNIC move to the new one.
+ * the punches saved under the old CNIC move to the new one. The question is
+ * asked also when no punch is saved here: the answer decides about punches that
+ * are still held or come later, and about those on other machines.
  *
  * It never holds up typing. A new CNIC can be saved once the choice is on the
  * form: with the count, or without it when the count is slow or fails. The
@@ -170,7 +178,7 @@ export function PastAttendanceBlock({
   onChange: (value: PastAttendanceChoice) => void
   /** The dashboard said this typed CNIC is the one already saved: there is no past attendance to choose about. */
   onUnchanged?: (cnic: string) => void
-  /** The choice, or the line that there is nothing to correct, is on the form. */
+  /** The choice, or the line that this CNIC is already saved, is on the form. */
   onAsked?: (asked: boolean) => void
 }) {
   const open = /^\d{13}$/.test(cnic)
@@ -217,10 +225,8 @@ export function PastAttendanceBlock({
             // on the CNIC typed: keep it when Oracle could not be asked this time.
             setKnown((before) => ({ ...preview, old_cnic_in_hr: preview.old_cnic_in_hr ?? before?.old_cnic_in_hr ?? null }))
           }
-          // An unfinished earlier change is taken over by this one with its
-          // punches, or closed by it: the choice is shown even when no punch
-          // is counted here, beside the note that says which.
-          if (preview.total > 0 || preview.active_job) setRevealed(true)
+          // Another CNIC than the saved one: always asked, also when no punch is counted here.
+          if (preview.same_cnic !== true) setRevealed(true)
           setAnswer({ cnic, status: 'ready', preview })
         })
         .catch((error) => {
@@ -267,10 +273,9 @@ export function PastAttendanceBlock({
   const earlierStays = ' The punches of the earlier change stay where they are. Only if they are this person’s, open Past CNICs… from this person’s row in the Directory afterwards to correct them.'
   // The answer for the CNIC typed now counted no punches under the current CNIC.
   const noneCounted = preview !== null && preview.total === 0
-  // "Nothing to correct" is said only by the answer for the CNIC typed now,
-  // and never while an earlier change still has punches to move.
-  const nothingSaved = noneCounted && !earlierJob
-  const asked = revealed || nothingSaved
+  // Nothing is asked only when the CNIC typed now is the one already saved.
+  const unchanged = noneCounted && sameCnic
+  const asked = revealed || unchanged
   useEffect(() => { onAsked?.(asked) }, [asked, onAsked])
   const facts = noneCounted ? null : known
   const machines = facts ? facts.other_devices : preview ? preview.other_devices : []
@@ -305,22 +310,13 @@ export function PastAttendanceBlock({
   return (
     <div className={`cnic-change-block ${open ? 'is-open' : ''}`}>
       <div className="cnic-change-block-inner" inert={!open} aria-hidden={!open || undefined}>
-        {rendered && nothingSaved && preview && (
-          <div className="cnic-change-nothing">
-            <p className="cnic-change-quiet" role="status">
-              <Icon name="check" />
-              <span>{sameCnic
-                ? 'This is the CNIC already saved for this person, so there is no past attendance to correct.'
-                : 'No punches are saved under the current CNIC, so there is no past attendance to correct.'}</span>
-            </p>
-            {/* Still said without past punches: a CNIC that HR does not know is often a typing mistake. */}
-            {!sameCnic && <>
-              <NewCnicInHr known={preview.new_cnic_in_hr} takenBy={preview.taken_by} waiting="New punches will wait in Oracle until HR adds this CNIC." />
-              <OtherMachines devices={preview.other_devices} />
-            </>}
-          </div>
+        {rendered && unchanged && (
+          <p className="cnic-change-quiet" role="status">
+            <Icon name="check" />
+            <span>This is the CNIC already saved for this person, so there is no past attendance to correct.</span>
+          </p>
         )}
-        {rendered && !nothingSaved && (
+        {rendered && !unchanged && (
           <section className="cnic-change-past" aria-labelledby={`${baseId}-title`}>
             <header className="cnic-change-past-head">
               <span className="cnic-change-symbol" aria-hidden="true"><Icon name="clock" /></span>
@@ -338,7 +334,8 @@ export function PastAttendanceBlock({
               {facts && sentence && (
                 <p className="cnic-change-past-count"><strong>{punchCount(facts.total)}</strong>{sentence.saved} {sentence.sent}</p>
               )}
-              {!facts && noneCounted && <p className="cnic-change-past-count">No punches are saved under the current CNIC.</p>}
+              {!facts && noneCounted && <p className="cnic-change-past-count">No punches are saved under the current CNIC on this machine.</p>}
+              <PunchesElsewhere found={(facts ?? preview)?.elsewhere ?? null} />
               <OtherMachines devices={machines} />
             </div>
 
@@ -374,7 +371,7 @@ export function PastAttendanceBlock({
                       ? 'The punches the earlier change has not moved yet move to the new CNIC, in the dashboard and in Oracle.'
                       : 'The punches saved under the current CNIC, and the ones the earlier change has not moved yet, move to the new CNIC, in the dashboard and in Oracle.'
                     : `${noneCounted
-                      ? 'No punches are saved under the current CNIC, so nothing moves now.'
+                      ? 'No punches are saved under the current CNIC on this machine, so nothing moves now.'
                       : facts
                         ? `${facts.total === 1 ? 'The 1 punch moves' : `The ${formatCount(facts.total)} punches move`} to the new CNIC, in the dashboard and in Oracle.`
                         : 'The punches saved under the current CNIC move to the new one, in the dashboard and in Oracle.'}${earlierJob ? earlierStays : ''}`,
@@ -397,7 +394,7 @@ export function PastAttendanceBlock({
                 {state.status === 'failed' && (
                   <p className="cnic-change-fact"><Icon name="info" /><span>{state.message} You can still save. Past attendance is corrected unless you choose otherwise above.</span></p>
                 )}
-                {preview && <NewCnicInHr known={preview.new_cnic_in_hr} takenBy={preview.taken_by} waiting="The punches will wait in Oracle until HR adds this CNIC." />}
+                {preview && <NewCnicInHr known={preview.new_cnic_in_hr} takenBy={preview.taken_by} waiting={`${noneCounted && !takesOver ? 'New punches' : 'The punches'} will wait in Oracle until HR adds this CNIC.`} />}
                 {isSaved && (
                   <p className="cnic-change-fact"><Icon name="info" /><span>This is the CNIC already saved for this person, so nothing changes.</span></p>
                 )}

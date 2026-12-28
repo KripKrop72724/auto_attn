@@ -178,7 +178,8 @@ record times. List hint (`direct_ords_identity`):
 
 `punch_display_name` is filled on every preview row whose saved name is not
 simply today's name (`name_check` `SHORTER` or `DIFFERENT`), not only for
-`NAME_DIFFERS`. In the "Confirm today's CNIC" section a punch whose name is
+`NAME_DIFFERS`, and on every row whose CNIC was corrected since (section 6).
+In the "Confirm today's CNIC" section a punch whose name is
 written shorter gets a tick of its own per saved name
 (`decision_group: "today|..."`), apart from the punches saved under today's
 name, so the person ticking sees which name the match rests on.
@@ -342,3 +343,29 @@ What to know:
   the punch's own CNIC is another one: that sends it for today's person.
 
 Tests: `tests/unit/test_terminal_change.py`.
+
+## 6. A corrected CNIC is not sent again
+
+Code: `zk_add/cnic_change_facts.py`, used by `attendance_direct_ords`; the
+contract, with every case, is rule 5 of `docs/cnic-change-leftovers.md`. ADD's
+records can name an old CNIC for the punch time that an operator corrected
+since ("same person"), in one step or in several that lead to today's CNIC, on
+either board of the machine. ADD then sends neither CNIC by itself: not the old
+one, which is known to be wrong, and not today's, because a user ID can be given
+to the next person by changing only the name and the answer may be about that
+one. One click, the automatic release and "Release all now" leave the punch
+held for a person.
+
+In the send dialog nothing is chosen beforehand for such a punch; it shows the
+name on ADD's record and the name saved with the punch, and one choice is only
+for punches with the same names. The newest answer that names the
+old CNIC counts: "a different person" lifts the rule, a question nobody
+answered changes nothing, and a correction with a start date does not cover the
+punches before it. Preview field: `punch_time_cnic_corrected`. An answer, a
+pause or a resume after an approval, before the punch is queued, stops that
+approval (`CNIC_CHOICE_STALE`), so it is chosen again. The database guards do
+not know these answers and need not: the one for approved punches only asks for
+a saved approval, the one for punches ADD's own proof releases only ever lets
+today's CNIC through.
+
+Tests: `tests/unit/test_attendance_direct_ords_corrected_cnic.py`.
