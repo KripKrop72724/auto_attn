@@ -211,33 +211,32 @@ same way, until the CNIC the person has now is reached (A to B, later B to C).
 
 | the answers | the punch |
 |---|---|
-| lead to today's CNIC | released with today's CNIC when that choice is offered, else held |
+| "same person", also when that correction is paused, was replaced, or leads to another CNIC than today's | **held: ADD sends neither CNIC by itself** |
 | the newest one is "a different person", or its start date is after the punch | as without this rule: released under the CNIC of the punch time |
-| none | as without this rule |
-| lead to another CNIC than today's (the next change was not answered, or is "a different person") | held |
-| a correction on the way is paused, or was replaced by a change that did not go on with it | held |
-| the correction came from the edit form and found no punch of its own: the form of the release before this one saved "same person" for it without asking | held |
-| the name ADD kept with the CNIC of the punch time, or with a corrected CNIC after it, is not today's name, or a name is missing (the ID may have been handed on by changing only the name; ADD's record then keeps the name of the one before) | held |
-| a CNIC corrected more than once: a later correction has a start date after the punch, or any answer "a different person" is about two of the CNICs on the way | held |
 | "a different person", but the CNIC was corrected to a third one as well | held |
+| none | as without this rule |
 
-Held means that ADD sends neither CNIC by itself; a person can choose one that
-is offered. A paused correction that goes on again counts again.
+ADD does not send today's CNIC by itself, however clear the answer looks. The
+answer is about the one who had the user ID when the CNIC was corrected, and
+ADD cannot prove that this is the one who punched: a user ID can be given to the
+next person (and back) by changing only the name, ADD's record of a CNIC keeps
+the name it began with, and the edit form of the release before this one saved
+"same person" without asking when it counted no punch. So compared with the
+release before, this rule can only hold a punch; it never sends another CNIC.
 
-Today's CNIC is not sent by itself either when the name saved with the punch is
-not today's name (`NAME_DIFFERS`). A correction that changed the name together
-with the CNIC therefore leaves the held punches to a person: ADD cannot tell it
-from an ID that was given to somebody else.
+A held punch is on the held list ("choose the CNIC"). The send dialog says that
+the CNIC was corrected since, shows the name on ADD's record and the name saved
+with the punch, and has nothing chosen beforehand. A person looks at the name and
+chooses once for all punches with the same evidence; punches with another name on
+the record or saved with the punch are asked about apart.
 
-One click, the automatic release and "Release all now" follow this, and so does
-the default choice of the send dialog. An answer, a pause or a resume between
-the approval and the queueing stops the approval (`CNIC_CHOICE_STALE`), and the
-punch is chosen again. After the queueing they no longer stop it.
+One click, the automatic release and "Release all now" follow this. An answer, a
+pause or a resume between the approval and the queueing stops the approval
+(`CNIC_CHOICE_STALE`), and the punch is chosen again. After the queueing they no
+longer stop it.
 
-Nothing else in the release rules changes; no punch that was held before is
-released because of this rule unless today's CNIC was already an offered choice.
-New preview field: `punch_time_cnic_corrected`, true only when the answers lead
-to today's CNIC. For a punch held by the rows above it is false and
+Nothing else in the release rules changes. New preview field:
+`punch_time_cnic_corrected`, true for every punch this rule holds; its
 `default_cnic_choice` is null.
 
 ## API

@@ -458,16 +458,18 @@ describe('the send dialog', () => {
     expect(within(again).getAllByRole('checkbox').some((box) => (box as HTMLInputElement).checked)).toBe(false)
   })
 
-  it('recommends today\'s CNIC when the older one was corrected since, and says why', async () => {
-    const rows = [{ ...changed(1, '201', 'Sana Tariq'), punch_time_cnic_corrected: true, default_cnic_choice: 'CURRENT' as const }]
-    expect(directSendDecisions(rows, {}, {}, false).cnicChoices.map((item) => item.choice)).toEqual(['CURRENT'])
+  it('chooses nothing when the older CNIC was corrected since, and says what to check', async () => {
+    const rows = [{ ...changed(1, '201', 'Sana Tariq'), punch_time_cnic_corrected: true, default_cnic_choice: null }]
+    expect(directSendDecisions(rows, {}, {}, false).cnicChoices).toEqual([])
     stubAdd({ preview: () => rows })
     render(<DirectOrdsSend {...props()} selected={rows.map((row) => event({ id: row.event_id, event_uid: `e-${row.event_id}` }))} />)
     openSend('Send 1 punch')
     const sana = within(await region('CNIC changed since the punch')).getByRole('group', { name: /Sana Tariq/ })
-    expect((within(sana).getByLabelText(/Today's CNIC.*recommended/) as HTMLInputElement).checked).toBe(true)
-    expect(within(sana).getByLabelText(/CNIC at punch time/).parentElement?.textContent).not.toMatch(/recommended/)
-    expect(sana.textContent).toMatch(/was corrected to today's CNIC for this person/)
+    expect(within(sana).getAllByRole('radio').some((box) => (box as HTMLInputElement).checked)).toBe(false)
+    expect(sana.textContent).not.toMatch(/recommended/)
+    expect(sana.textContent).toMatch(/was corrected since, so nothing is chosen for you\. Check the name first/)
+    fireEvent.click(within(sana).getByLabelText(/Today's CNIC/))
+    expect((within(sana).getByLabelText(/Today's CNIC/) as HTMLInputElement).checked).toBe(true)
   })
 
   it('applies the recommended CNIC to every group that has one and counts what still needs a choice', async () => {

@@ -76,8 +76,9 @@ RETRY_NEXT_PASS_CODES = tuple(sorted(code for code, group in GROUP_OF.items() if
 
 SENTENCES: dict[str, str] = {
     "CNIC_CHOICE_REQUIRED": (
-        "ADD has no record that proves who had this user ID when the punch was made, so it did "
-        "not pick a CNIC by itself. Open the punch, check the name, choose the CNIC and send it."
+        "ADD has no record that proves who had this user ID when the punch was made, or the CNIC "
+        "was corrected since, so it did not pick a CNIC by itself. Open the punch, check the name, "
+        "choose the CNIC and send it."
     ),
     "PUNCH_TIME_CNIC_HELD_BY_OTHER": (
         "The CNIC this user ID had when the punch was made belongs to another user on the "

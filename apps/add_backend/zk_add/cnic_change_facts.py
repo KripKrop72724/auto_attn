@@ -11,15 +11,15 @@ from __future__ import annotations
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from zk_add.attendance_release_safety import NAME_SAME, NAME_SHORTER, name_check, safe_text
-from zk_add.models import AttendanceIdentityHistory as History, CnicChangeJob as Job, DeviceUser, ZKTDevice
+from zk_add.models import CnicChangeJob as Job, DeviceUser, ZKTDevice
 from zk_add.time_utils import ensure_utc
 
 USERS_PER_QUERY = 500
 
 # What the answers say about the CNIC ADD's records name for a punch.
-CORRECTED = "CORRECTED"  # a wrong number of the person who has today's CNIC: today's is sent
-HELD = "HELD"  # a wrong number, but not (surely) of that person, or paused: neither is sent by itself
+# ADD sends neither CNIC by itself then; an approval given before is made again when this changes.
+CORRECTED = "CORRECTED"  # a wrong number, by the answers of the person who has today's CNIC
+HELD = "HELD"  # a wrong number, but not (surely) of that person, or the correction is paused
 
 
 class Answers:
@@ -69,12 +69,6 @@ class Answers:
             return HELD
         return CORRECTED if len(way) > 1 else None
 
-    def old_cnics(self) -> set[str]:
-        """Every CNIC a "same person" answer moved away from, except today's."""
-        return {
-            old for change in self._answers if change.decision == "UPDATE" for old in _named(change)
-        } - {self._today}
-
     def _corrected_elsewhere(self, answer: Job | None, cnic_hash: str, when) -> bool:
         """"A different person" takes back "same person" about the same two CNICs only.
 
@@ -89,19 +83,12 @@ class Answers:
     def _paused(self, change: Job, cnic_hash: str) -> bool:
         """The operator paused this correction, also when a newer change replaced it since.
 
-        So is an edit that found no punch of its own (see below).
-
         A paused correction is not finished by the change that replaces it
         (``cnic_change._carries_on``). One that is replaced and not finished
         counts as paused: ADD does not keep why.
         """
         from zk_add.cnic_change import _coverage, _took_over
 
-        if change.source == "OPERATOR_EDIT" and not change.total_items:
-            # Nobody may have been asked: the edit form of the release before
-            # this one said "same person" by itself when it counted no punch.
-            # (An answer on the card was always asked for.)
-            return True
         if change.status != "SUPERSEDED":
             return change.status == "PAUSED"
         newer = self._by_id.get(change.superseded_by_id)
@@ -153,46 +140,3 @@ def operator_answers(session: Session, today: dict[int, str]) -> dict[int, Answe
         ).all():
             changes.setdefault(user_pk, []).append(change)
     return {user_pk: Answers(today[user_pk], rows) for user_pk, rows in changes.items()}
-
-
-def handed_on(session: Session, punches: list[tuple]) -> set[int]:
-    """The punches that may be of an earlier holder of the user ID, by punch ID.
-
-    A user ID can be given to the next person by changing only the name: the
-    next person then keeps the CNIC of the one before, and "same person" is
-    said about the last one who had it. A record keeps the name it began with
-    (a new name alone starts no new record), so only today's name tells: every
-    record of a corrected CNIC from the punch on must carry it. A name written
-    shorter is the same name; where a name is missing nobody can tell.
-
-    ``punches`` are (punch ID, terminal user, the user's old CNICs, the
-    punch-time identity, when). One query for all of them.
-    """
-    if not punches:
-        return set()
-    records: dict[tuple, list[tuple]] = {}
-    boards = {user.zkt_device_id for _id, user, *_rest in punches} | {
-        said.interval.zkt_device_id for *_rest, said, _when in punches if said.interval is not None
-    }
-    for record in session.scalars(
-        select(History).where(
-            History.zkt_device_id.in_(boards),
-            History.user_id.in_({user.user_id for _id, user, *_rest in punches}),
-            History.cnic_lookup_hash.in_(set().union(*(old for _id, _user, old, *_rest in punches))),
-            History.revoked.is_(False),
-        )
-    ):
-        records.setdefault((record.user_id, record.terminal_serial), []).append((
-            record.cnic_lookup_hash, ensure_utc(record.observed_until), safe_text(record.display_name_encrypted),
-        ))
-    found = set()
-    for punch_id, user, old_cnics, said, when in punches:
-        serial = said.interval.terminal_serial if said.interval is not None else None
-        names = {said.display_name} | {
-            name
-            for (user_id, on), rows in records.items() if user_id == user.user_id and serial in (None, on)
-            for cnic, until, name in rows if cnic in old_cnics and until >= ensure_utc(when)
-        }
-        if any(name_check(name, user.display_name) not in (NAME_SAME, NAME_SHORTER) for name in names):
-            found.add(punch_id)
-    return found

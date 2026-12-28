@@ -33,6 +33,7 @@ from sqlalchemy import event as sa_event
 from sqlalchemy import insert, select, update
 from sqlalchemy.orm import Session
 
+from test_attendance_release_safety import start as send_request
 from test_cnic_change import store as store  # noqa: F401  (a fixture)
 from test_cnic_change import (
     A,
@@ -1289,9 +1290,19 @@ def held_punch(api, connector, records, *, owner=None):
 
 def one_click(api, event) -> str | None:
     """Release this held punch with one click. Answers the CNIC that goes to Oracle, or None: still held."""
+    return released(api, event, lambda db: direct.quick_release(
+        db, actor=ADMIN, event_ids=[event.id], idempotency_key=f"one-click-{uuid4().hex}")[0])
+
+
+def choose(api, event, choice: str) -> str | None:
+    """The same when a person chooses the CNIC in the send dialog."""
+    return released(api, event, lambda db: direct.create(
+        db, actor=ADMIN, request=send_request(db, event.id, key=f"by-hand-{uuid4().hex}", choice=choice)))
+
+
+def released(api, event, approve) -> str | None:
     with api.sessions() as db:
-        run_, _not_matching = direct.quick_release(
-            db, actor=ADMIN, event_ids=[event.id], idempotency_key=f"one-click-{uuid4().hex}")
+        run_ = approve(db)
         db.commit()
         eligible = run_.eligible_count
     with api.sessions() as db:
@@ -1316,7 +1327,8 @@ CHANGED_LONG_AFTER = [(A, -20 * DAY, -10 * MINUTE), (B, 6 * 60 * MINUTE, 4 * DAY
 
 
 @pytest.mark.parametrize("records", [COVERED, CHANGED_AROUND_IT], ids=["old-cnic-then", "changed-around-it"])
-def test_g_a_held_punch_is_released_with_todays_cnic_after_the_correction(both, records):
+def test_g_a_held_punch_waits_for_a_person_after_the_correction(both, records):
+    """ADD sends neither CNIC by itself. The one a person chooses arrives, and nothing is left to correct."""
     api = both
     connector, user = a_place(api)
     old = punches(api, connector, 2, saved=A)
@@ -1326,9 +1338,8 @@ def test_g_a_held_punch_is_released_with_todays_cnic_after_the_correction(both, 
     event = held_punch(api, connector, records)
     row = send_dialog(api, event)
     assert row["punch_time_cnic_corrected"] is True and "CURRENT" in row["cnic_choices"]
-    assert row["default_cnic_choice"] == "CURRENT"
-    assert one_click(api, event) == B
-    # It arrives in Oracle under today's CNIC, and nothing is left to correct.
+    assert row["default_cnic_choice"] is None and one_click(api, event) is None
+    assert choose(api, event, "CURRENT") == B
     arrives(api, [event.event_uid], B)
     assert api.oracle.under(A) == 0
     again_moves_nothing(api, connector, user, may_learn=[event.event_uid])
@@ -1342,9 +1353,8 @@ def test_g_a_held_punch_stays_held_when_todays_cnic_is_not_on_offer(api, records
     owner = user_of(api.db, connector, "2000") if somebody_elses else None
     event = held_punch(api, connector, records, owner=owner)
     row = send_dialog(api, event)
-    # The edit found no punch of its own, so it does not say for sure who the person was.
-    assert row["cnic_choices"] == ["PUNCH_TIME"] and row["punch_time_cnic_corrected"] is False
-    assert row["default_cnic_choice"] != "PUNCH_TIME"
+    assert row["cnic_choices"] == ["PUNCH_TIME"] and row["punch_time_cnic_corrected"] is True
+    assert row["default_cnic_choice"] is None
     assert one_click(api, event) is None
 
 

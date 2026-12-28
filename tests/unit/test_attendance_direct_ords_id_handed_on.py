@@ -3,7 +3,8 @@
 The user lists go through the real snapshot function. ADD's record of a CNIC
 keeps the name it began with, so nothing in it shows the next person; "same
 person" on the later CNIC correction is then true, but not of the punches
-before.
+before. ADD cannot tell this from one person all along, so it never sends
+today's CNIC by itself.
 """
 
 import hashlib
@@ -78,9 +79,11 @@ def sent_by_itself(sessions, event_id):
 
 @pytest.mark.parametrize("fingerprint", [FINGERPRINT, None])
 @pytest.mark.parametrize("saved", [FIRST, None])
-@pytest.mark.parametrize("then, sent", [(NEXT, None), (FIRST, B)])
-def test_the_former_holders_punch_is_not_sent_with_the_next_persons_cnic(backend, saved, fingerprint, then, sent):
-    """With one holder all along the punch goes out with the corrected CNIC."""
+@pytest.mark.parametrize("then", [NEXT, FIRST])
+@pytest.mark.parametrize("given_back", [False, True])
+def test_the_former_holders_punch_is_not_sent_with_the_next_persons_cnic(
+    backend, saved, fingerprint, then, given_back,
+):
     with backend() as db:
         connector = board(db, "e0:72:a1:00:00:77", "LF-ZONE-SAMPLE-07")
         lists(db, connector, FIRST, A, 0, 48, fingerprint=fingerprint)
@@ -88,8 +91,10 @@ def test_the_former_holders_punch_is_not_sent_with_the_next_persons_cnic(backend
         lists(db, connector, then, A, 48, 96, fingerprint=fingerprint)
         lists(db, connector, then, B, 98, 120, fingerprint=fingerprint)
         same_person(db, connector)
+        if given_back:  # by the name only, once more
+            lists(db, connector, FIRST, B, 122, 140, fingerprint=fingerprint)
         db.commit()
-    assert sent_by_itself(backend, event_id) == sent
+    assert sent_by_itself(backend, event_id) is None
 
 
 @pytest.mark.parametrize("saved", [FIRST, None])
