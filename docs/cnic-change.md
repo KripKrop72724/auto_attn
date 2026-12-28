@@ -3,7 +3,9 @@
 When a person's CNIC is changed on a terminal user in ADD, the punches ADD
 already sent to Oracle under the old CNIC are corrected to the new CNIC. This
 page is the design contract for the three parts: the Oracle procedure, the ADD
-backend and the classic screens.
+backend and the classic screens. Its addition, for the punches a correction
+used to leave behind (sent without a CNIC on them, made on another machine),
+is `docs/cnic-change-leftovers.md`.
 
 ## Why it is needed
 
@@ -183,8 +185,10 @@ valid CNIC to a different valid CNIC:
 | `TERMINAL` | a stable, complete user snapshot shows a different CNIC | waits for the operator (`AWAITING_DECISION`) |
 | `MANUAL` | operator picks an older CNIC still on this user's punches | UPDATE, chosen explicitly |
 
-Missing to valid (a CNIC added for the first time) is not a change: those
-punches were never sent. Valid to missing is not a change either.
+Missing to valid (a CNIC added for the first time) is not a change: there is
+no old CNIC to correct. (Punches saved without a CNIC may still be in Oracle,
+because a direct release sends them with one; a later change finds them, see
+"Which punches".) Valid to missing is not a change either.
 
 An edit that carries no `past_attendance` (a screen without the "Past
 attendance" block, such as the `/new/` preview) never moves a punch by
@@ -303,16 +307,30 @@ Frozen once, when the job starts: every `add_attendance_events` row with
 Matching on the terminal serial, not the board, includes punches captured by a
 replaced ESP or a -DUP backup of the same terminal. Other terminals where the
 person is enrolled are separate terminal users with their own CNIC and their
-own change. An optional `from_date` (Pakistan date) keeps older punches out,
-for a terminal user ID that used to belong to someone else.
+own change. Punches the person made on another terminal are never added
+silently: the operator starts a change of its own for them, and that change
+covers exactly the pairs of serial and user ID in its `punch_sources`, not its
+own (`docs/cnic-change-leftovers.md`, rule 2). A later change does not carry
+such a change on. An optional `from_date` (Pakistan date) keeps older punches
+out, for a terminal user ID that used to belong to someone else.
 
-Each punch is one `add_cnic_change_items` row.
+In the same step the **check items** are chosen: delivered punches of the same
+pairs that carry no CNIC, or the new one already. The dashboard cannot say
+which CNIC Oracle has for those, so Oracle is asked (rule 1 of that page). A
+punch with any other CNIC is never chosen.
+
+Each punch is one `add_cnic_change_items` row. A pending check item has
+`CHECK` as the first note in `result_code`; it is in no counter and no list
+but `counts.checking`.
 
 ### Processing
 
 One worker loop, one Oracle request at a time, batches of at most 100 punches
-of one job. Every punch is put to Oracle, whatever ADD believes about it;
-Oracle's answer decides:
+of one job, all of one terminal serial and one user ID (Oracle checks both).
+The serial is the punch's own. A punch saved without one is asked under the
+machine's serial and then as `unknown`, the serial a direct release sends for
+it, before a `SOURCE_MISMATCH` counts. Every punch is put to Oracle, whatever
+ADD believes about it; Oracle's answer decides:
 
 - `UPDATED` / `ALREADY`: set the punch's `cnic_*` to the new CNIC, set
   `identity_repaired_at` and `identity_repair_reason = 'CNIC_CHANGE'`; item
@@ -325,6 +343,17 @@ Oracle's answer decides:
   its last delivery try is younger than max(60 s, 3 x `ords_timeout_seconds`):
   a try that timed out may still arrive in Oracle with the old CNIC.
 - `REVIEW`: item `NEEDS_REVIEW` with Oracle's code; the punch is left alone.
+
+Check items go last and in requests of their own. `UPDATED` gives the punch
+the new CNIC and counts as corrected; after any other answer the item is
+removed again without a word. When Oracle keeps failing on one, it is removed
+too and only the server's log says so. The job finishes when no item of either
+kind is pending.
+
+What is left: while no change is due, the loop asks Oracle's `preview` how many
+punches it still has under the old CNIC of a finished change (rule 4 of
+`docs/cnic-change-leftovers.md`). The request runs beside the loop, so an
+answer that does not come keeps no correction waiting.
 
 Never rewritten locally: `event_uid`, times, punch, terminal user ID, serial,
 `captured_cnic_lookup_hash`, `display_name`.
@@ -455,9 +484,10 @@ Job JSON:
  "decision": "UPDATE", "decided_by": "StateHealthAdmin", "decided_at": "...",
  "from_date": null,
  "counts": {"total": 212, "updated": 118, "already": 2, "not_sent_yet": 3,
-            "attention": 1, "remaining": 88},
+            "attention": 1, "remaining": 88, "checking": 0},
  "progress_percent": 58,
- "oracle": {"new_cnic_in_hr": true, "old_cnic_in_hr": false, "old_employee_days": 0},
+ "oracle": {"new_cnic_in_hr": true, "old_cnic_in_hr": false, "old_employee_days": 0,
+            "left_rows": null, "left_checked_at": null},
  "waiting": {"code": "ORDS_UNAVAILABLE", "text": "Oracle is not answering.",
              "since": "...", "next_try_at": "..."},
  "created_at": "...", "created_by": "...", "started_at": "...",
@@ -467,7 +497,13 @@ Job JSON:
 
 `waiting` is null unless the job is waiting. In a replaced change
 `counts.remaining` holds only the punches that are still under the old CNIC
-today, 0 when the newer change took them over. `oracle.new_cnic_in_hr` is the
+today, 0 when the newer change took them over. `counts.checking` is how many
+punches of an unfinished change Oracle is still only asked about; they are not
+part of `total`, `remaining` or `progress_percent`. `oracle.left_rows` is how
+many punches Oracle still had under the old CNIC, on all machines together, at
+`oracle.left_checked_at` (null: not asked yet, or no number in the answer).
+While it is above 0 and HR has no employee with the old CNIC, a finished
+change says "Corrected, more left in Oracle". `oracle.new_cnic_in_hr` is the
 answer HR gave while the change ran; when it was false and no punch of a
 finished change carries that CNIC any more, it is null. The `*_cnic_masked` fields keep
 their older names but hold the full CNIC as written (`crypto.format_cnic`,
@@ -589,3 +625,7 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
     not moved stay under the older CNIC ("Past CNICs…" corrects them, as
     long as the ID still belongs to the same person).
 12. To undo a correction, change the CNIC back the same way.
+13. "Corrected, more left in Oracle" means Oracle still has punches under the
+    old CNIC that this correction does not cover: they were made on another
+    machine, or the dashboard has no record of them. "Past CNICs…" corrects
+    the ones the dashboard knows.

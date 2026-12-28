@@ -860,7 +860,8 @@ def test_one_change_with_its_punches_that_need_a_look(api):
     assert set(body) == {"job", "items", "next_cursor"} and set(body["job"]) == JOB_KEYS
     assert body["job"]["status"] == "COMPLETED_WITH_ATTENTION"
     assert body["job"]["counts"] == {
-        "total": 4, "updated": 1, "already": 0, "not_sent_yet": 0, "attention": 3, "remaining": 0}
+        "total": 4, "updated": 1, "already": 0, "not_sent_yet": 0, "attention": 3, "remaining": 0,
+        "checking": 0}
     assert body["job"]["device_name"] == "LF-ZONE-SWAT-01" and body["job"]["connector_id"] == connector.connector_id
     assert len(body["items"]) == 3 and body["next_cursor"] is None
     for item in body["items"]:

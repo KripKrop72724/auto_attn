@@ -355,11 +355,13 @@ def make_due(sessions, job, *, age_items: bool = True) -> None:
 
 
 def assert_counters(sessions, job) -> Job:
-    """The job's counters always equal what its items say."""
+    """The job's counters always equal what its items say (pending check items count nowhere)."""
     with sessions() as db:
         row = db.get(Job, job.id)
         states = dict(db.execute(
-            select(Item.state, func.count(Item.id)).where(Item.job_id == job.id).group_by(Item.state)
+            select(Item.state, func.count(Item.id))
+            .where(Item.job_id == job.id, ~cc._pending_check())
+            .group_by(Item.state)
         ).all())
         assert row.total_items == sum(states.values())
         assert row.oracle_updated == states.get("ORACLE_UPDATED", 0)
@@ -732,10 +734,13 @@ def test_freeze_selects_exactly_the_terminal_users_punches_under_the_old_cnic(st
             "no serial, this board": punch(db, connector, serial=None, when=after),
             "at the first second of the day": punch(db, connector, when=boundary),
         }
-        left_out = {
+        # Delivered, and the dashboard cannot say which CNIC Oracle has: Oracle is asked.
+        checked = {
             "already the new CNIC": punch(db, connector, cnic=B, when=after),
-            "another CNIC": punch(db, connector, cnic=C, when=after),
             "no CNIC": punch(db, connector, cnic=None, when=after),
+        }
+        left_out = {
+            "another CNIC": punch(db, connector, cnic=C, when=after),
             "another terminal user": punch(db, connector, user_id="2000", when=after),
             "another terminal": punch(db, other, when=after),
             "no serial, another board": punch(db, other, serial=None, when=after),
@@ -744,7 +749,10 @@ def test_freeze_selects_exactly_the_terminal_users_punches_under_the_old_cnic(st
         job.from_date = date(2026, 11, 20)
         assert cc.freeze(db, job) == len(expected)
         db.commit()
-        rows = db.scalars(select(Item).where(Item.job_id == job.id)).all()
+        every = db.scalars(select(Item).where(Item.job_id == job.id)).all()
+        checks = [row for row in every if row.result_code == "CHECK"]
+        assert {row.attendance_event_id for row in checks} == {event.id for event in checked.values()}
+        rows = [row for row in every if row not in checks]
         assert {row.attendance_event_id for row in rows} == {event.id for event in expected.values()}
         assert not {row.attendance_event_id for row in rows} & {event.id for event in left_out.values()}
         for row in rows:
@@ -772,7 +780,9 @@ def test_freeze_covers_every_cnic_the_superseded_change_had_not_moved(store):
         cc.freeze(db, second)
         db.commit()
         rows = {row.attendance_event_id: row for row in db.scalars(select(Item).where(Item.job_id == second.id))}
-        assert set(rows) == {under_a.id, under_b.id} and under_c.id not in rows
+        # The punch with the new CNIC already is only checked in Oracle.
+        assert rows.pop(under_c.id).result_code == "CHECK" and second.total_items == 2
+        assert set(rows) == {under_a.id, under_b.id}
         assert decrypt_cnic(rows[under_a.id].before_cnic_encrypted) == A
         assert decrypt_cnic(rows[under_b.id].before_cnic_encrypted) == B
 
@@ -1663,8 +1673,10 @@ def test_the_job_json_matches_the_contract(store):
         shown = cc.serialize(job)
         assert set(shown) == JOB_KEYS
         assert set(shown["user"]) == {"user_key", "user_id", "display_name"}
-        assert set(shown["counts"]) == {"total", "updated", "already", "not_sent_yet", "attention", "remaining"}
-        assert set(shown["oracle"]) == {"new_cnic_in_hr", "old_cnic_in_hr", "old_employee_days"}
+        assert set(shown["counts"]) == {
+            "total", "updated", "already", "not_sent_yet", "attention", "remaining", "checking"}
+        assert set(shown["oracle"]) == {
+            "new_cnic_in_hr", "old_cnic_in_hr", "old_employee_days", "left_rows", "left_checked_at"}
         assert set(shown["can"]) == {"decide", "pause", "resume", "retry"}
         assert shown["job_id"] == job.job_id and shown["connector_id"] == connector.connector_id
         assert shown["device_name"] == "LF-ZONE-SWAT-01" and shown["terminal_serial"] == SERIAL
@@ -1675,7 +1687,9 @@ def test_the_job_json_matches_the_contract(store):
         assert shown["source"] == "OPERATOR_EDIT" and shown["status"] == "QUEUED"
         assert shown["status_text"] == "Waiting to start" and shown["decision"] == "UPDATE"
         assert shown["decided_by"] == ADMIN and shown["from_date"] is None and shown["waiting"] is None
-        assert shown["oracle"] == {"new_cnic_in_hr": None, "old_cnic_in_hr": None, "old_employee_days": 0}
+        assert shown["oracle"] == {
+            "new_cnic_in_hr": None, "old_cnic_in_hr": None, "old_employee_days": 0,
+            "left_rows": None, "left_checked_at": None}
         assert shown["can"] == {"decide": False, "pause": True, "resume": False, "retry": False}
         assert shown["progress_percent"] == 0 and shown["started_at"] is None and shown["finished_at"] is None
         for key in ("created_at", "updated_at", "decided_at"):
@@ -1689,7 +1703,7 @@ def test_the_job_json_matches_the_contract(store):
         assert example["status_text"] == "Correcting past attendance"
         assert example["detail_text"] == "120 of 212 punches corrected in Oracle."
         assert example["counts"] == {"total": 212, "updated": 118, "already": 2, "not_sent_yet": 3,
-                                     "attention": 1, "remaining": 88}
+                                     "attention": 1, "remaining": 88, "checking": 0}
         assert example["progress_percent"] == 58
         db.rollback()
     drain(oracle)
@@ -1796,12 +1810,13 @@ def test_the_edit_dialog_preview_counts_from_the_dashboards_own_records(store):
         assert invalid.value.code == "CNIC_INVALID"
         encrypted = user.cnic_encrypted
     asked = asyncio.run(cc.preview_oracle(encrypted, B, transport=oracle.transport))
-    assert asked == {"new_cnic_in_hr": True, "old_cnic_in_hr": False, "oracle_ready": True}
+    assert asked == {
+        "new_cnic_in_hr": True, "old_cnic_in_hr": False, "old_cnic_rows": 0, "oracle_ready": True}
     assert oracle.calls("preview") == [{"contract_version": "1", "old_cnic": A, "new_cnic": B}]
     oracle.capability_answer = httpx.Response(404)
     cc.reset_oracle_state()
     assert asyncio.run(cc.preview_oracle(encrypted, B, transport=oracle.transport)) == {
-        "new_cnic_in_hr": None, "old_cnic_in_hr": None, "oracle_ready": False}
+        "new_cnic_in_hr": None, "old_cnic_in_hr": None, "old_cnic_rows": None, "oracle_ready": False}
 
 
 def test_a_cnic_that_cannot_be_read_falls_back_to_its_last_four_digits(store):
@@ -1911,7 +1926,7 @@ def test_the_preview_says_nothing_about_hr_while_the_feature_is_off(store, monke
     oracle = FakeOracle()
     monkeypatch.setattr(settings, "cnic_change_enabled", False)
     assert asyncio.run(cc.preview_oracle(encrypt_cnic(A), B, transport=oracle.transport)) == {
-        "new_cnic_in_hr": None, "old_cnic_in_hr": None, "oracle_ready": False}
+        "new_cnic_in_hr": None, "old_cnic_in_hr": None, "old_cnic_rows": None, "oracle_ready": False}
     assert not oracle.requests
 
 

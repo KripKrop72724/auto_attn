@@ -329,7 +329,8 @@ def test_a_replaced_change_does_not_count_punches_the_newer_one_corrected(store,
         first, _second = jobs_of(db)
         assert (first.status, first.remaining) == ("SUPERSEDED", 3)  # Its own record stays.
         assert cc.serialize(first, db)["counts"] == {
-            "total": 5, "updated": 2, "already": 0, "not_sent_yet": 0, "attention": 0, "remaining": 0}
+            "total": 5, "updated": 2, "already": 0, "not_sent_yet": 0, "attention": 0, "remaining": 0,
+            "checking": 0}
 
 
 def test_a_replaced_change_without_punches_left_asks_the_database_nothing_more(store, monkeypatch):
