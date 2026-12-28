@@ -287,7 +287,9 @@ def test_an_edit_result_that_lands_after_the_slot_went_to_another_user_id_leaves
         # Past CNICs for Sara goes to her own CNIC, not to the one of Ali's edit.
         offered = tokens(db, sara)
         assert list(offered) == [format_cnic(D)]
-        manual = cc.start_manual(db, sara, offered[format_cnic(D)], None, ADMIN)
+        manual = cc.start_manual(
+            db, sara, offered[format_cnic(D)], None, ADMIN, confirmed_same_person=True,  # Another name.
+        )
         db.commit()
     drain(oracle)
     assert assert_counters(store, manual).status == "COMPLETED"
@@ -554,7 +556,9 @@ def test_a_manual_start_does_not_close_a_question_raised_on_the_backup_board(sto
         # Once it is answered, the older CNIC can be corrected from the main device's row.
         cc.decide(db, still, "KEEP", None, ADMIN)
         db.commit()
-        manual = cc.start_manual(db, user, tokens(db, user)[format_cnic(D)], None, ADMIN)
+        manual = cc.start_manual(
+            db, user, tokens(db, user)[format_cnic(D)], None, ADMIN, confirmed_same_person=True,  # Another name.
+        )
         db.commit()
     drain(oracle)
     assert assert_counters(store, manual).status == "COMPLETED"

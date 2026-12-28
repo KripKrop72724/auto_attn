@@ -27,7 +27,7 @@ from test_cnic_change_leftovers_groups import (
 )
 from test_cnic_change_postgres import pg as pg  # noqa: F401  (a fixture)
 from zk_add import cnic_change as cc
-from zk_add.crypto import cnic_lookup
+from zk_add.crypto import cnic_lookup, format_cnic
 from zk_add.models import AuditEvent, CnicChangeJob as Job, DeviceUser
 from zk_add.time_utils import utc_now
 
@@ -89,6 +89,129 @@ def test_a_newer_same_person_answer_at_the_end_of_the_links_still_counts(store):
 
 
 # --------------------------------------------------------------------------
+# "The same person" is followed back to the first CNIC
+# --------------------------------------------------------------------------
+
+
+def corrected_again(db, user, *steps: tuple[str, str]) -> list[Job]:
+    """More corrections of this person, each answered "same person" and finished."""
+    jobs = []
+    for number, (old, new) in enumerate(steps, start=1):
+        set_cnic(user, new)
+        job = record(db, user, old)
+        job.status, job.decided_at = "COMPLETED", utc_now() + timedelta(minutes=number)
+        jobs.append(job)
+    return jobs
+
+
+def test_the_first_cnic_is_still_looked_for_after_the_second_correction(store):
+    with store() as db:
+        _connector, user, _job = moved_person(db)
+        other = place(db)
+        punch(db, other)
+        db.commit()
+        [before] = listed(db, user, asked())
+        corrected_again(db, user, (B, C), (C, D))
+        punch(db, other, cnic=C, when=JUNE)
+        db.commit()
+        rows = listed(db, user, asked(False, 0, A, C))
+        assert [(row["cnic_masked"], row["blocked"]) for row in rows] == [(before["cnic_masked"], None), (
+            format_cnic(C), None)]
+        job = begin(db, user, rows[0], asked())
+        assert (job.old_cnic_lookup_hash, job.new_cnic_lookup_hash) == (cnic_lookup(A), cnic_lookup(D))
+        assert job.punch_sources == [{"serial": OTHER_SERIAL, "user_id": "1034"}]
+
+
+def test_a_cnic_that_came_back_ends_the_way_back(store):
+    with store() as db:
+        _connector, user, _job = moved_person(db)
+        other = place(db)
+        for cnic in (A, B, C):
+            punch(db, other, cnic=cnic)
+        corrected_again(db, user, (B, A), (A, B))
+        db.commit()
+        assert [row["cnic_masked"] for row in listed(db, user, asked())] == [format_cnic(A)]
+
+
+def test_what_a_different_person_keeps_apart_is_shown_and_blocked(store):
+    """The list names them, with the reason: leaving them out would hide why nothing can be done."""
+    with store() as db:
+        _connector, user, first = moved_person(db)
+        punch(db, place(db))
+        third = place(db, THIRD_SERIAL, "LF-ZONE-MTN-01", "e0:72:a1:00:00:71")
+        snapshot(db, third, [person(B)])
+        kept = record(db, user_of(db, third), A, decision="KEEP")
+        kept.decided_at = first.decided_at + timedelta(seconds=1)
+        corrected_again(db, user, (B, C))
+        db.commit()
+        [row] = listed(db, user, asked())
+        assert codes([row]) == ["DIFFERENT_PERSON"]
+        assert refusal(
+            lambda: begin(db, user, row, asked(), confirmed_same_person=True)
+        ) == "DIFFERENT_PERSON"
+
+
+# --------------------------------------------------------------------------
+# This machine: another user ID, and another name on saved punches
+# --------------------------------------------------------------------------
+
+
+def test_a_colleagues_own_punches_on_this_machine_are_blocked(store):
+    with store() as db:
+        connector, user, _job = moved_person(db)
+        snapshot(db, connector, [person(B), person(A, "Bilal", "9", "3000")])
+        punch(db, connector, user_id="3000").display_name = "Bilal"
+        db.commit()
+        [row] = listed(db, user, asked())
+        assert (row["kind"], row["machine"]["serial"], row["user_id"]) == ("OTHER_MACHINE", SERIAL, "3000")
+        assert codes([row]) == ["OLD_CNIC_IN_USE"]
+        assert row["also_change_there"] is False and row["confirm"] is None
+        assert refusal(
+            lambda: begin(db, user, row, asked(), confirmed_same_person=True)
+        ) == "OLD_CNIC_IN_USE"
+
+
+@pytest.mark.parametrize(("names", "reasons"), [
+    (["Hamid Khan", None], None), (["Hamid"], None), ([None, ""], None),
+    (["Hamid Khan", "Kamran Azam"], ["NAME_DIFFERS"]),
+])
+def test_another_name_on_this_machines_saved_punches_has_to_be_confirmed(store, names, reasons):
+    """Whoever had this user ID before: their punches stay under their CNIC on purpose."""
+    with store() as db:
+        connector, user, _job = moved_person(db)
+        for name in names:
+            punch(db, connector).display_name = name
+        db.commit()
+        [row] = listed(db, user)
+        assert (row["kind"], row["released"], row["blocked"]) == ("THIS_MACHINE", 0, None)
+        assert (row["confirm"] and row["confirm"]["reasons"]) == reasons
+        if reasons:
+            assert "Kamran Azam" in row["confirm"]["text"]
+            assert refusal(lambda: begin(db, user, row)) == "CNIC_CHANGE_CONFIRM_REQUIRED"
+        assert begin(db, user, row, confirmed_same_person=bool(reasons)).punch_sources is None
+        assert [entry.after["confirmed"] for entry in confirmed(db)] == ([reasons] if reasons else [])
+
+
+# --------------------------------------------------------------------------
+# "Also change the CNIC there"
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("in_hr", "code"), [
+    (False, None), (True, "OLD_CNIC_IN_HR"), (None, "ORACLE_NOT_ASKED"),
+])
+def test_a_blocked_group_never_says_to_change_the_cnic_there(store, in_hr, code):
+    with store() as db:
+        _connector, user, _job = moved_person(db)
+        other = place(db)
+        punch(db, other)
+        snapshot(db, other, [person(A, "Hamid Khan")])  # He still has it there.
+        db.commit()
+        [row] = listed(db, user, asked(in_hr))
+        assert codes([row]) == [code] and row["also_change_there"] is (code is None)
+
+
+# --------------------------------------------------------------------------
 # The people of a board that was removed from ADD
 # --------------------------------------------------------------------------
 
@@ -104,7 +227,7 @@ def test_a_person_of_a_removed_board_is_asked_about_and_blocks_nothing(store, ho
         db.commit()
         [before] = listed(db, user, asked())
         assert codes([before]) == ["OLD_CNIC_IN_USE" if reasons else None]
-        assert before["also_change_there"] is True
+        assert before["also_change_there"] is not bool(reasons)
         old_board.active = False
         if how == "removed":
             old_board.removed_at = utc_now()
@@ -219,7 +342,7 @@ def test_somebody_with_a_third_cnic_under_that_user_id_is_named(store, cnic, ask
         assert row["blocked"] is None
         assert (row["confirm"] and row["confirm"]["reasons"]) == (["OTHER_CNIC"] if asks else None)
         if asks:
-            assert "Hamid Khan has user ID 1034 today" in row["confirm"]["text"]
+            assert "Hamid Khan has user ID 1034 with another CNIC" in row["confirm"]["text"]
             assert "_" not in row["confirm"]["text"]
             assert refusal(lambda: begin(db, user, row, asked())) == "CNIC_CHANGE_CONFIRM_REQUIRED"
         assert begin(db, user, row, asked(), confirmed_same_person=asks).punch_sources
@@ -263,7 +386,8 @@ def test_nothing_starts_while_the_board_may_be_on_another_machine(api):
         )
         assert "which machine" in answer["message"]
     assert job_count(api.db) == 1
-    zkt.identity_snapshot_serial = THIRD_SERIAL  # The list is there, and the person is on it.
+    # The board was seen there, its list has arrived, and the person is on it.
+    zkt.identity_snapshot_serial, zkt.last_online_at = THIRD_SERIAL, utc_now()
     api.db.commit()
     [row] = [row for row in past(api, connector, user) if row["machine"]["serial"] == OTHER_SERIAL]
     assert start_by_hand(api, connector, user, row["group_token"], "settled").status_code == 200
@@ -381,16 +505,21 @@ def test_going_back_pauses_the_corrections_of_other_machines_on_postgresql(pg):
 
 def test_the_new_rules_on_postgresql(pg):
     with pg() as db:
-        _connector, user, _job = moved_person(db)
+        connector, user, _job = moved_person(db)
         other = place(db)
         punch(db, other)
-        snapshot(db, other, [person(C, "Tariq", "7", "1034")])
+        snapshot(db, other, [person(D, "Tariq", "7", "1034")])
         gone = place(db, THIRD_SERIAL, "LF-ZONE-MTN-01", "e0:72:a1:00:00:71")
         snapshot(db, gone, [person(A, "Bilal", "9", "3000")])
         gone.active, gone.removed_at = False, utc_now()
         db.commit()
-        [row] = listed(db, user, asked())
+        corrected_again(db, user, (B, C))
+        punch(db, connector, user_id="900", when=JUNE)
+        db.commit()
+        row, here = listed(db, user, asked())
         assert row["blocked"] is None and row["confirm"]["reasons"] == ["NAME_DIFFERS", "OTHER_CNIC"]
+        assert (here["machine"]["serial"], here["user_id"]) == (SERIAL, "900")
+        assert here["confirm"]["reasons"] == ["NAME_DIFFERS", "OTHER_USER_ID"]
         job = begin(db, user, row, asked(), confirmed_same_person=True)
         db.commit()
         assert job.status == "QUEUED" and confirmed(db)[0].after["confirmed"] == row["confirm"]["reasons"]
