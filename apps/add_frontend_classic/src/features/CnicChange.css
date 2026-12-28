@@ -80,7 +80,6 @@
 .cnic-change-quiet { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 10px 12px; border-radius: var(--radius-md); color: var(--text-secondary); background: var(--surface-subtle); font-size: 13px; line-height: 1.5; }
 .cnic-change-quiet > svg { width: 15px; height: 15px; flex: none; margin-top: 2px; color: var(--text-tertiary); }
 .cnic-change-quiet > span { min-width: 0; overflow-wrap: anywhere; }
-.cnic-change-nothing { display: grid; gap: 8px; }
 
 .cnic-change-choices { min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; padding: 0; border: 0; }
 .cnic-change-choices legend { margin-bottom: 8px; padding: 0; color: var(--text); font-size: 13px; font-weight: 600; }

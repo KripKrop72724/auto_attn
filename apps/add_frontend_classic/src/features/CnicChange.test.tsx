@@ -155,7 +155,7 @@ function CardsHarness({ revision = 0, connector = 'connector-one' }: { revision?
   const changes = useCnicChanges(connector, revision)
   const [opened, setOpened] = useState('')
   return <>
-    <CnicChangeProgress changes={changes} onOpenJob={setOpened} onOpenList={(filter) => setOpened(`list:${filter}`)} />
+    <CnicChangeProgress changes={changes} onOpenJob={setOpened} onOpenList={(filter) => setOpened(`list:${filter}`)} onPastCnics={() => {}} />
     <output data-testid="opened">{opened}</output>
     <output data-testid="needs-you">{`${changes.needsYou.count}${changes.needsYou.more ? '+' : ''}`}</output>
   </>
@@ -173,8 +173,8 @@ function SectionHarness({
   const changes = useCnicChanges('connector-one', 0)
   const toast = useToast()
   return <>
-    {withCards && <CnicChangeProgress changes={changes} onOpenJob={() => {}} onOpenList={() => {}} />}
-    <CnicChangesSection connectorId="connector-one" changes={changes} focus={focus} onFocusApplied={onFocusApplied} toast={toast} />
+    {withCards && <CnicChangeProgress changes={changes} onOpenJob={() => {}} onOpenList={() => {}} onPastCnics={() => {}} />}
+    <CnicChangesSection connectorId="connector-one" changes={changes} focus={focus} onFocusApplied={onFocusApplied} onPastCnics={() => {}} toast={toast} />
     {toast.toast && <div data-testid="toast" data-kind={toast.toast.kind}>{toast.toast.text}</div>}
   </>
 }
@@ -1038,6 +1038,27 @@ describe('CNIC changes in the Users workspace', () => {
     // The cards sit at the top of the page, above the tabs: the toast says where.
     expect(screen.getByTestId('toast').textContent).toBe('Those punches will be corrected. Progress shows at the top of this page.')
     expect(posts(fetchMock, '/users/user-one/cnic-changes')[0].body).toMatchObject({ group_token: 'token-old-a', from_date: null })
+  })
+
+  it('keeps the Past CNICs window of a card, and what is typed in it, when a newer card takes its place', async () => {
+    const left = finishedJob({
+      status_text: 'Corrected, more left in Oracle', finished_at: new Date().toISOString(),
+      oracle: { new_cnic_in_hr: true, old_cnic_in_hr: false, old_employee_days: 0, left_rows: 141 },
+    })
+    const { state } = stubApi({ all: [left] }, workspaceRoutes())
+    render(<Workspace />)
+    const cards = await screen.findByRole('region', { name: 'CNIC changes in progress' })
+    fireEvent.click(within(cards).getByRole('button', { name: 'Past CNICs of Hamid Khan' }))
+    const field = await screen.findByRole('textbox', { name: 'Look for another CNIC' }) as HTMLInputElement
+    fireEvent.change(field, { target: { value: '35202' } })
+    // Another change of this machine finishes: there is one finished card, and it is that one now.
+    state.all = [finishedJob({ job_id: 'job-newer', finished_at: new Date().toISOString(), user: { user_key: 'user-two', user_id: '2051', display_name: 'Sana Gul' } }), left]
+    act(() => setHidden(false))
+    expect(await within(cards).findByRole('article', { name: 'Sana Gul' })).toBeTruthy()
+    expect(within(cards).queryByRole('article', { name: 'Hamid Khan' })).toBeNull()
+    expect(screen.getByRole('dialog', { name: 'Past CNICs of Hamid Khan' })).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: 'Look for another CNIC' })).toBe(field)
+    expect(field.value).toBe('35202')
   })
 
   it('switches Past CNICs off for a person who has no CNIC yet', async () => {

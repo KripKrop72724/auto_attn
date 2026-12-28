@@ -521,7 +521,13 @@ field fall back to the masked last four digits. Audit rows use
   digits are in): how many punches are under the current CNIC and since when,
   whether HR knows the new CNIC, and a choice: "Same person: also correct past
   attendance" (default) or "A different person now uses this ID: leave past
-  attendance as it is". A new CNIC HR does not know shows a warning, not a
+  attendance as it is". It is asked whenever a saved CNIC is replaced by
+  another one, also when no punch is counted ("No punches are saved under the
+  current CNIC on this machine, so nothing moves now."): the answer also
+  decides about punches that are still held, come later, or were made on
+  another machine. Nothing is asked for the CNIC already saved. Punches under
+  the current CNIC on other machines are named above the choice, in the same
+  words for both answers. A new CNIC HR does not know shows a warning, not a
   block. The save button waits until the choice is on the form (2.4 s at most,
   also when the count fails). A choice that is still below the button bar is
   brought into view by the first press; the next press saves.
@@ -537,7 +543,14 @@ field fall back to the masked last four digits. Audit rows use
   many punches are saved under the old CNIC, from when to when, and the name
   (or both names) on them.
 - **Row menu "Past CNICs…"**: older CNICs still on this user's punches, with
-  "Correct these punches" (starts a `MANUAL` change after a confirm).
+  "Correct these punches" (starts a `MANUAL` change after a confirm). A group
+  with `confirm` asks for the tick "I checked: this is the same person", also
+  for this machine's own punches. Punches made on this machine under another
+  user ID stand under "Other user IDs and machines", and the confirm step says
+  "They were made on this machine under user ID 77." A blocked group shows its
+  reason and never the advice to change the CNIC on the other machine too. The
+  page keeps the window, also when a progress card opened it: what is typed
+  stays when a newer card takes that card's place.
 
 Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
 "Oracle".
@@ -548,11 +561,11 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
    form shows how many punches are saved under the old CNIC and whether HR
    already has the new one.
 2. Choose "Same person" (the default) to move those punches to the new CNIC,
-   or "A different person now uses this ID" to leave them. Save with your
-   password as usual. After "a different person" the screens name "Past
-   CNICs…" only for the case that it turns out to be the same person after
-   all: for a different person it would move the old punches to the wrong
-   one.
+   or "A different person now uses this ID" to leave them. The question comes
+   also when no punch is counted. Save with your password as usual. After "a
+   different person" the screens name "Past CNICs…" only for the case that it
+   turns out to be the same person after all: for a different person it would
+   move the old punches to the wrong one.
 3. When the machine confirms the edit, a progress card appears. Nothing else
    is needed: the dashboard corrects the punches in Oracle in the background,
    and HR's own 5-minute job then builds the attendance.
@@ -629,4 +642,5 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
 13. "Corrected, more left in Oracle" means Oracle still has punches under the
     old CNIC that this correction does not cover: they were made on another
     machine, or the dashboard has no record of them. "Past CNICs…" corrects
-    the ones the dashboard knows.
+    the ones the dashboard knows. In the list the badge says "More left in
+    Oracle", and when nothing was moved "N left in Oracle" stands beside it.

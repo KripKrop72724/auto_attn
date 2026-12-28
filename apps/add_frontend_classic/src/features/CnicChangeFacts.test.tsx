@@ -80,14 +80,14 @@ const useFakeClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeo
 
 function CardsHarness() {
   const changes = useCnicChanges('connector-one', 0)
-  return <CnicChangeProgress changes={changes} onOpenJob={() => {}} onOpenList={() => {}} />
+  return <CnicChangeProgress changes={changes} onOpenJob={() => {}} onOpenList={() => {}} onPastCnics={() => {}} />
 }
 function SectionHarness({ filter }: { filter?: CnicChangeFocus['filter'] }) {
   const [focus] = useState<CnicChangeFocus | null>(filter ? { filter, token: 1 } : null)
   const changes = useCnicChanges('connector-one', 0)
   const toast = useToast()
   return <>
-    <CnicChangesSection connectorId="connector-one" changes={changes} focus={focus} toast={toast} />
+    <CnicChangesSection connectorId="connector-one" changes={changes} focus={focus} onPastCnics={() => {}} toast={toast} />
     {toast.toast && <div data-testid="toast">{toast.toast.text}</div>}
   </>
 }

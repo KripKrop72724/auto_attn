@@ -62,7 +62,7 @@ const statusWords: Record<string, { label: string; tone: CnicChangeTone; icon: C
   PAUSED: { label: 'Paused', tone: 'notice', icon: 'pause' },
   COMPLETED: { label: 'Done', tone: 'confirmed', icon: 'check' },
   // Not a state of its own on the server either: corrected, but Oracle still has punches under the old CNIC.
-  LEFT_IN_ORACLE: { label: 'Done, more left', tone: 'waiting', icon: 'alert' },
+  LEFT_IN_ORACLE: { label: 'More left in Oracle', tone: 'waiting', icon: 'alert' },
   COMPLETED_WITH_ATTENTION: { label: 'Done, needs a look', tone: 'waiting', icon: 'alert' },
   KEPT: { label: 'Left as it is', tone: 'notice', icon: 'info' },
   // Short, so the badge is never cut; the open row says what replaced it.
@@ -158,7 +158,8 @@ export function countsInWords(job: CnicChangeJob): string[] {
   if (attention) parts.push(`${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look`)
   // "Still to do", never "left": "left" also means "left as it is" on these screens.
   if (remaining) parts.push(`${formatCount(remaining)} still to do`)
-  if (job.counts.checking) parts.push(checkingWords(job))
+  // Not said twice: the dashboard's own detail line may already say it.
+  if (job.counts.checking && !/\bto check in Oracle\b/i.test(job.detail_text || '')) parts.push(checkingWords(job))
   return parts
 }
 
@@ -173,6 +174,7 @@ export function countsSummary(job: CnicChangeJob) {
   const { total, attention, remaining } = job.counts
   if (!total) {
     if (job.counts.checking) return checkingWords(job)
+    if (leftInOracle(job)) return `${formatCount(job.oracle.left_rows ?? 0)} left in Oracle`
     if (job.status === 'AWAITING_DECISION') return 'Not started'
     if (job.status === 'COMPLETED') return 'No past punches'
     // Paused before the start, or Oracle is not ready: nothing was counted, and nothing is being counted.
@@ -256,15 +258,23 @@ const confirmWords: Record<string, string> = {
 export const confirmReason = ({ reasons, text }: NonNullable<PastCnicGroup['confirm']>) =>
   text || [...reasons.map((reason) => confirmWords[reason]).filter(Boolean), 'Go on only if you checked that it is the same person.'].join(' ')
 
+/** Why a group can never be started. The same person can stand there under another spelling: then there is a way out. */
+export const blockedWords = ({ code, text }: NonNullable<PastCnicGroup['blocked']>) =>
+  (code === 'OLD_CNIC_IN_USE' && !text.includes('written differently')
+    ? `${text} If it is this same person with the name written differently, change the CNIC there first.` : text)
+
 /** What Oracle has under a typed CNIC. `rows` is null when it could not be asked. */
 export const oracleRowsWords = (rows: number | null) =>
   rows === null ? 'Oracle could not be asked just now, so it is not known how many punches it has under this CNIC.'
-    : `Oracle has ${rows ? punchCount(rows) : 'no punches'} under this CNIC on all machines together.`
+    : rows ? `Oracle has ${punchCount(rows)} under this CNIC on all machines together.` : 'Oracle has no punches under this CNIC on any machine.'
 
-/** The edit form: the punches under the current CNIC that this edit does not move. Past CNICs is named only for the same person. */
-export function elsewhereWords({ punches, machines }: { punches: number; machines: number }, samePerson: boolean) {
+/**
+ * The edit form: the punches under the current CNIC that this edit does not
+ * move. It stands above the choice, so it is the same for both answers.
+ */
+export function elsewhereWords({ punches, machines }: { punches: number; machines: number }) {
   const one = punches === 1
-  return `${formatCount(punches)} more ${one ? 'punch' : 'punches'} under this CNIC ${one ? 'is' : 'are'} on ${machines === 1 ? 'another machine' : 'other machines'}. This change does not move ${one ? 'it' : 'them'}${samePerson ? ': open Past CNICs… afterwards' : ''}.`
+  return `${punchCount(punches)} under this CNIC ${one ? 'was' : 'were'} made on ${machines === 1 ? 'another machine' : 'other machines'}. This change does not move ${one ? 'it' : 'them'}. If it is the same person, open Past CNICs… afterwards.`
 }
 
 const attentionWords: Record<string, string> = {
