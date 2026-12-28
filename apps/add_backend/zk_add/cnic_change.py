@@ -960,15 +960,8 @@ def _record(
     for older in unfinished:
         if not _carries_on(
             older, user_id=user.user_id, serial=zkt.serial, old_hash=old_hash,
-            new_hash=new_hash, decision=decision,
+            new_hash=new_hash, decision=decision, punch_sources=punch_sources,
         ):
-            continue
-        if (older.punch_sources or None) != (punch_sources or None) and (
-            older.old_cnic_lookup_hash != new_hash
-        ):
-            # A correction of another machine's punches: carrying on its CNIC
-            # would move the punches of this machine under it, which nobody
-            # was asked about. (Going back to that CNIC adds none.)
             continue
         carried_on.append(older)
         for value, since in _coverage(older).items():
@@ -4091,18 +4084,37 @@ def _on_hold(job: Job) -> bool:
     )
 
 
+def _nothing_for_past_cnics(job: Job, session: Session | None) -> bool:
+    """The punches under this change's old CNIC are not ones "Past CNICs…" should move.
+
+    The person has that CNIC again (then they are where they belong), or a
+    different person has the user ID now: Past CNICs would open for that person.
+    """
+    return session is not None and (
+        _cnic_now(session, job) == job.old_cnic_lookup_hash or _different_person(job, session)[0]
+    )
+
+
+def _left_rows(job: Job, session: Session | None) -> int | None:
+    """How many punches Oracle still has under the old CNIC, for the screens.
+
+    None when it is not known, or when it is nothing for the person of this card.
+    """
+    if job.oracle_left_rows and _nothing_for_past_cnics(job, session):
+        return None
+    return job.oracle_left_rows
+
+
 def _left_in_oracle(job: Job, session: Session | None) -> int:
-    """How many punches Oracle still has under the old CNIC of a finished change.
+    """How many punches left in Oracle the card of a finished change speaks about.
 
     0 when there is nothing to tell the operator: Oracle was not asked yet or
-    has none, HR has an employee with that CNIC (they may be that employee's
-    own), or the person has that CNIC again (then they are where they belong).
+    has none, or HR has an employee with that CNIC (they may be that
+    employee's own).
     """
     if job.status not in FINISHED or not job.oracle_left_rows or job.old_cnic_in_hr is not False:
         return 0
-    if session is not None and _cnic_now(session, job) == job.old_cnic_lookup_hash:
-        return 0
-    return int(job.oracle_left_rows)
+    return int(_left_rows(job, session) or 0)
 
 
 def _left_text(left: int) -> str:
@@ -4303,7 +4315,7 @@ def serialize(job: Job, session: Session | None = None, *, can_reopen: bool | No
             "new_cnic_in_hr": new_in_hr,
             "old_cnic_in_hr": job.old_cnic_in_hr,
             "old_employee_days": int(job.old_employee_days or 0),
-            "left_rows": job.oracle_left_rows,
+            "left_rows": _left_rows(job, session),
             "left_checked_at": _iso(job.oracle_left_checked_at),
         },
         "waiting": waiting,

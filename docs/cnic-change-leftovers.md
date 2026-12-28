@@ -81,6 +81,12 @@ A group of another machine is
   no name is known, or the user ID is not this person's user ID;
 - otherwise ready.
 
+`DIFFERENT_PERSON` also blocks when the operators' newest answers, over all
+machines, say that the old CNIC and the person's CNIC of today are two people.
+A group of this machine that holds directly released punches is to be confirmed
+as well when the name on them differs or is not known: such a release may have
+sent the CNIC of whoever had the user ID before.
+
 These are checked when listed and again when started. A blocked group can never
 be started, not even confirmed.
 
@@ -117,7 +123,10 @@ card says `status_text` "Corrected, more left in Oracle" and `detail_text` gets:
 machine, or the dashboard has no record of them. Open Past CNICs… to correct
 the ones the dashboard knows." When HR has such an employee the punches may be
 that employee's own and nothing is said. Phone app punches are not counted.
-JSON: `oracle.left_rows` (number or null), `oracle.left_checked_at`.
+JSON: `oracle.left_rows` (number or null), `oracle.left_checked_at`. Nothing is
+said either, and `left_rows` is null, when the person has the old CNIC again, or
+when by the operator's answers a different person has the user ID now: "Past
+CNICs…" would open for that person.
 
 ## Rule 5: a corrected CNIC is not sent again
 
@@ -144,6 +153,7 @@ it has today plus:
  "released": 22,
  "asks_oracle": true,
  "oracle_rows": null,
+ "also_change_there": false,
  "blocked": null,
  "confirm": null}
 ```
@@ -155,6 +165,9 @@ it has today plus:
   CNIC; `first_at`, `last_at` and `display_name` are then null.
 - `oracle_rows`: only for a lookup, how many punches Oracle has under the typed
   CNIC on all machines together (null when it could not be asked).
+- `also_change_there`: true when the person still has the older CNIC on that
+  other machine. New punches there go on arriving under it until it is changed
+  there too; the screen says so.
 - `blocked`: `{"code": "...", "text": "..."}` or null.
 - `confirm`: `{"reasons": ["NAME_DIFFERS" | "NAME_UNKNOWN" | "OTHER_USER_ID"], "text": "..."}` or null.
 

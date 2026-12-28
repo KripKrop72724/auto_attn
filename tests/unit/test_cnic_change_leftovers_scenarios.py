@@ -16,6 +16,7 @@ only PostgreSQL has (its JSON operators, the delivery guards) run there too.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -86,6 +87,7 @@ CORRECTED_COLUMNS = {
 GROUP_KEYS = {
     "cnic_masked", "total", "first_at", "last_at", "display_name", "other_name", "group_token",
     "kind", "machine", "user_id", "released", "asks_oracle", "oracle_rows", "blocked", "confirm",
+    "also_change_there",
 }
 CORRECTED, MORE_LEFT = "Past attendance corrected", "Corrected, more left in Oracle"
 
@@ -378,22 +380,40 @@ def run(api, job_id: str, *, limit: int = 300) -> dict:
     raise AssertionError(f"The change did not finish: {shown}")
 
 
-def left_in_oracle(api, expected: dict[str, int], *, seconds: float = 15) -> dict[str, dict]:
-    """The worker until each finished card says how many punches Oracle still has.
+def the_loop(api, enough, *, seconds: float) -> None:
+    """The worker loop for a while: a step, and what is left when there was nothing to correct.
 
-    The worker asks at most every 2 seconds, so this waits in real time.
+    Until ``enough`` says so. In real time: the worker asks at most every 2 seconds.
     """
     api.db.commit()
-    until = time.monotonic() + seconds
-    while True:
-        step(api.oracle)
-        cards = {job_id: card(api, job_id) for job_id in expected}
-        found = {job_id: shown["oracle"]["left_rows"] for job_id, shown in cards.items()}
-        if found == expected:
-            assert all(shown["oracle"]["left_checked_at"] for shown in cards.values())
-            return cards
-        assert time.monotonic() < until, f"the cards say {found}, not {expected}"
-        time.sleep(0.1)
+
+    async def turn() -> None:
+        left_over = cc.LeftOverCheck(api.oracle.transport)
+        until = time.monotonic() + seconds
+        try:
+            while not enough() and time.monotonic() < until:
+                step = await cc.advance_once(transport=api.oracle.transport)
+                if not step.worked:
+                    await left_over.tick()
+                    await asyncio.sleep(0.05)
+        finally:
+            await left_over.close()
+
+    asyncio.run(turn())
+
+
+def left_in_oracle(api, expected: dict[str, int], *, seconds: float = 15) -> dict[str, dict]:
+    """The worker until each finished card says how many punches Oracle still has."""
+    cards: dict[str, dict] = {}
+
+    def told() -> dict[str, int | None]:
+        cards.update({job_id: card(api, job_id) for job_id in expected})
+        return {job_id: shown["oracle"]["left_rows"] for job_id, shown in cards.items()}
+
+    the_loop(api, lambda: told() == expected, seconds=seconds)
+    assert told() == expected, f"the cards say {told()}, not {expected}"
+    assert all(shown["oracle"]["left_checked_at"] for shown in cards.values())
+    return cards
 
 
 def groups(response) -> list[dict]:
@@ -664,6 +684,23 @@ def test_b_punches_of_the_former_machine_move_only_when_the_operator_says_so(bot
     again_moves_nothing(api, connector, user)
 
 
+def test_b_a_correction_of_another_machines_punches_leaves_this_machines_alone(both):
+    """The operator started only the group of the former machine: nobody was asked about these here."""
+    api = both
+    connector, user = a_place(api)
+    here = punches(api, connector, 3, saved=A) + punches(api, connector, 2, sent=A)
+    here += punches(api, connector, 2, saved=B, oracle=A)
+    former = punches(api, connector, 4, saved=A, serial=FORMER_SERIAL)
+    former += punches(api, connector, 3, sent=A, serial=FORMER_SERIAL)
+    before = everything(api)
+    rows = lookup(api, connector, user, A)
+    assert own_group(rows)["total"] == 5 and elsewhere_group(rows)["total"] == 7
+    shown = run(api, begun(begin(api, connector, user, elsewhere_group(rows))))
+    assert shown["counts"]["total"] == shown["counts"]["updated"] == 7
+    only_moved(api, before, former)
+    assert {api.oracle.rows[uid]["cnic"] for uid in here} == {A}
+
+
 def test_b_a_correction_answered_on_another_machine_tells_which_older_cnic_to_look_for(api):
     """Hamid's CNIC was corrected on the third machine. Here he had the new one from the start."""
     connector, user = a_place(api)
@@ -719,10 +756,7 @@ def test_b_changes_finished_before_this_release_are_looked_at_once(api):
     # Bilal's 6 punches are under C in Oracle, too.
     cards = left_in_oracle(api, {jobs[A]: 6, jobs[C]: 8})
     assert cards[jobs[A]]["status_text"] == MORE_LEFT and left_text(6) in cards[jobs[A]]["detail_text"]
-    until = time.monotonic() + 2.5
-    while time.monotonic() < until:
-        step(api.oracle)
-        time.sleep(0.1)
+    the_loop(api, lambda: False, seconds=2.5)
     asked = [body["old_cnic"] for body in api.oracle.calls("preview")]
     assert sorted(asked) == sorted([A, C])
     assert card(api, jobs[D])["oracle"]["left_rows"] == 9
@@ -1131,9 +1165,9 @@ def test_f_oracle_down_or_busy_for_a_while_only_costs_time(api, monkeypatch):
     only_moved(api, before, old, may_learn=new)
     # What is left is asked when Oracle answers again, and that never held the correction up.
     api.oracle.down = True
-    for _ in range(3):
-        step(api.oracle)
+    the_loop(api, lambda: False, seconds=0.5)
     assert card(api, job_id)["status"] == "COMPLETED"
+    assert card(api, job_id)["oracle"]["left_rows"] is None
     api.oracle.down = False
     cc.reset_oracle_state()
     left_in_oracle(api, {job_id: 0})
@@ -1172,8 +1206,8 @@ def test_f_a_punch_on_its_way_with_the_old_cnic_is_waited_for(both):
     flying += punches(api, connector, 1, saved=A, on_its_way=True)
     job_id = corrected(api, user)
     for _ in range(4):
-        step(api.oracle)
-        skip_the_waits(api)
+        if not step(api.oracle).worked:  # As in the loop: it waits only when nothing was left to do.
+            skip_the_waits(api)
     shown = card(api, job_id)
     assert shown["status"] == "RUNNING" and shown["finished_at"] is None
     assert (shown["counts"]["checking"], shown["counts"]["remaining"]) == (2, 1)

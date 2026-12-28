@@ -2104,6 +2104,8 @@ export interface DirectOrdsPreviewRow {
   uid_matches_current: boolean
   identity_conflict_code?: string | null
   punch_time_cnic_held_by_other?: boolean
+  /** That CNIC was corrected to today's since ("same person"): ADD does not send it by itself. Absent from an older server. */
+  punch_time_cnic_corrected?: boolean
   cnic_choice_required: boolean
   cnic_choices: DirectOrdsCnicChoice[]
   default_cnic_choice: DirectOrdsCnicChoice | null

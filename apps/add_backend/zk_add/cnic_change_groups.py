@@ -172,7 +172,6 @@ class Listing:
                     "serial": group.serial,
                     "device_name": group.device_name,
                     "connector_id": group.connector_id,
-                    "also_change_there": group.also_change_there,
                 },
                 "user_id": group.user_id,
                 "cnic_masked": format_cnic(group.cnic) or cc.masked(group.last4),
@@ -188,6 +187,7 @@ class Listing:
                 "oracle_rows": (
                     (oracle.get(group.cnic_hash) or {}).get("old_cnic_rows") if group.typed else None
                 ),
+                "also_change_there": group.also_change_there,
                 "blocked": {"code": blocked, "text": cc.ERROR_TEXT[blocked]} if blocked else None,
                 "confirm": (
                     {"reasons": list(group.reasons), "text": group.confirm_text}
@@ -412,13 +412,6 @@ def _same_name(saved: str | None, user: DeviceUser, *cnics: str | None) -> bool:
     )
 
 
-def _pairs(job: Job) -> set[tuple[str | None, str]]:
-    """The (serial, user ID) pairs a change is about: its own, or those of ``punch_sources``."""
-    if job.punch_sources:
-        return {(entry.get("serial"), entry.get("user_id")) for entry in job.punch_sources}
-    return {(job.terminal_serial, job.user_id)}
-
-
 def _different_people(session: Session, zkt: ZKTDevice, listing: Listing, groups: list[Group]) -> set[int]:
     """The groups (by their place in ``groups``) an operator's answer keeps from this person.
 
@@ -451,7 +444,7 @@ def _different_people(session: Session, zkt: ZKTDevice, listing: Listing, groups
         last = next(
             (
                 job for job in newest_first
-                if (group.serial, group.user_id) in _pairs(job)
+                if (group.serial, group.user_id) in cc.sources_of(job)
                 # Without a serial only the changes of this very board are about this machine.
                 and (group.serial or job.zkt_device_id == zkt.id)
             ),
@@ -696,7 +689,7 @@ def start_manual(
                     user.user_key, replay.user_id, kind, serial, user_id,
                     replay.old_cnic_lookup_hash, replay.new_cnic_lookup_hash,
                 )
-                for serial, user_id in _pairs(replay)
+                for serial, user_id in cc.sources_of(replay)
             )
             if replay.device_user_id != user.id or replay.from_date != from_date or not same_group:
                 raise cc.CnicChangeError("IDEMPOTENCY_KEY_REUSED")

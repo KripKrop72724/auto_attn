@@ -643,7 +643,8 @@ def test_the_card_says_how_many_punches_oracle_still_has(store):
     with store() as db:
         row = db.get(Job, job.id)
         set_cnic(db.get(DeviceUser, row.device_user_id), A)
-        assert cc.serialize(row, db)["status_text"] == "Past attendance corrected"
+        shown = cc.serialize(row, db)
+        assert shown["status_text"] == "Past attendance corrected" and shown["oracle"]["left_rows"] is None
         db.rollback()
         row = db.get(Job, job.id)
         row.oracle_left_rows = 1
@@ -655,6 +656,25 @@ def test_the_card_says_how_many_punches_oracle_still_has(store):
         assert shown["status_text"] == "Corrected, more left in Oracle"
         assert "1 punch needs a look. Oracle still has 1 punch" in shown["detail_text"]
         db.rollback()
+
+
+@pytest.mark.parametrize("answer, said", [("KEEP", False), ("UPDATE", True)])
+def test_the_card_never_points_to_past_cnics_for_the_next_person_with_the_id(store, answer, said):
+    """After "a different person now uses this ID", Past CNICs would open for that person."""
+    oracle = FakeOracle()
+    with store() as db:
+        _connector, _user, job, _own = start(db, punches=1, in_oracle=oracle)
+    drain(oracle)
+    with store() as db:
+        row = db.get(Job, job.id)
+        row.oracle_left_rows, row.old_cnic_in_hr = 2, False
+        user = db.get(DeviceUser, row.device_user_id)
+        set_cnic(user, C)
+        record(db, user, B, decision=answer)
+        shown = cc.serialize(row, db)
+        assert (shown["status_text"] == "Corrected, more left in Oracle") is said
+        assert ("Past CNICs" in shown["detail_text"]) is said
+        assert shown["oracle"]["left_rows"] == (2 if said else None)
 
 
 def test_nothing_is_said_when_hr_has_an_employee_with_the_old_cnic(store):

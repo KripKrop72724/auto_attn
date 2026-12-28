@@ -37,8 +37,9 @@ INDEX = "ix_add_force_decision_sent_cnic"
 # Exactly the text of zk_add.models.SENT_CNIC_HASH_SQL: the index is only used
 # for the same expression.
 SENT_CNIC_HASH = (
-    "coalesce(proof ->> 'sent_cnic_hash', "
-    "CASE WHEN proof ->> 'cnic_source' = 'SYNCED_USER' THEN proof ->> 'current_cnic_hash' END)"
+    "COALESCE(proof ->> 'sent_cnic_hash',\nCASE\n"
+    "    WHEN (proof ->> 'cnic_source') = 'SYNCED_USER' THEN proof ->> 'current_cnic_hash'\n"
+    "    ELSE NULL\nEND)"
 )
 CREATE = f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {INDEX} ON {DECISIONS} (({SENT_CNIC_HASH}))"
 DROP = f"DROP INDEX CONCURRENTLY IF EXISTS {INDEX}"

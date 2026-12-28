@@ -501,7 +501,8 @@ today, 0 when the newer change took them over. `counts.checking` is how many
 punches of an unfinished change Oracle is still only asked about; they are not
 part of `total`, `remaining` or `progress_percent`. `oracle.left_rows` is how
 many punches Oracle still had under the old CNIC, on all machines together, at
-`oracle.left_checked_at` (null: not asked yet, or no number in the answer).
+`oracle.left_checked_at` (null: not asked yet, no number in the answer, or
+the person has the old CNIC again or a different person has the user ID now).
 While it is above 0 and HR has no employee with the old CNIC, a finished
 change says "Corrected, more left in Oracle". `oracle.new_cnic_in_hr` is the
 answer HR gave while the change ran; when it was false and no punch of a

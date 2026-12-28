@@ -144,8 +144,9 @@ def test_punches_on_another_machine_are_a_group_of_their_own_and_start_only_them
         assert (row["kind"], row["user_id"], row["cnic_masked"]) == ("OTHER_MACHINE", "1034", format_cnic(A))
         assert row["machine"] == {
             "serial": OTHER_SERIAL, "device_name": "LF-ZONE-DIR-05",
-            "connector_id": other.connector_id, "also_change_there": False,
+            "connector_id": other.connector_id,
         }
+        assert row["also_change_there"] is False
         assert (row["total"], row["released"], row["asks_oracle"], row["oracle_rows"]) == (2, 0, True, None)
         assert row["first_at"] == first.device_event_time.isoformat()
         assert row["last_at"] == last.device_event_time.isoformat()
@@ -219,7 +220,7 @@ def test_an_active_person_who_has_the_older_cnic(store, name, blocked):
         db.commit()
         [row] = listed(db, user, asked())
         assert codes([row]) == ["OLD_CNIC_IN_USE" if blocked else None]
-        assert row["machine"]["also_change_there"] is True
+        assert row["also_change_there"] is True
         if blocked:
             assert refusal(
                 lambda: begin(db, user, before, asked(), confirmed_same_person=True)
@@ -622,18 +623,6 @@ def test_a_newer_change_never_takes_the_cnic_of_another_machines_correction_home
 # --------------------------------------------------------------------------
 
 
-@pytest.fixture()
-def counted_rows(monkeypatch):
-    """preview_oracle also gives the row count (the engine's part of this release)."""
-    real = cc.preview_oracle
-
-    async def with_rows(old_cnic_encrypted, new_cnic, *, transport=None):
-        answer = await real(old_cnic_encrypted, new_cnic, transport=transport)
-        return {"old_cnic_rows": 7 if answer["old_cnic_in_hr"] is not None else None, **answer}
-
-    monkeypatch.setattr(cc, "preview_oracle", with_rows)
-
-
 def look_up(api, connector, user, cnic: str):
     return api.client.post(
         f"{user_url(connector, user)}/past-cnics/lookup", json={"cnic": cnic}, headers=api.headers
@@ -728,10 +717,14 @@ def test_an_oracle_that_does_not_answer_blocks_and_never_fails_the_list(api, mon
     assert start_by_hand(api, connector, user, rows[0]["group_token"], "near").status_code == 200
 
 
-def test_a_cnic_is_looked_up_and_corrected_by_hand(api, counted_rows):
+def test_a_cnic_is_looked_up_and_corrected_by_hand(api):
     connector = make_connector(api.db)
     snapshot(api.db, connector, [person(B)])
     user = user_of(api.db, connector)
+    for number in range(7):  # Only Oracle knows these.
+        api.oracle.rows[f"{number:064x}"] = {
+            "cnic": A, "serial": SERIAL, "user_id": "1034", "mobile": False,
+        }
     api.db.commit()
     response = look_up(api, connector, user, format_cnic(A))
     assert response.status_code == 200, response.text

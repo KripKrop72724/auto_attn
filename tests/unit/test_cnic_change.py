@@ -1838,7 +1838,8 @@ def test_a_cnic_that_cannot_be_read_falls_back_to_its_last_four_digits(store):
 
 GROUP_KEYS = {
     "kind", "machine", "user_id", "cnic_masked", "total", "released", "first_at", "last_at",
-    "display_name", "other_name", "asks_oracle", "oracle_rows", "blocked", "confirm", "group_token",
+    "display_name", "other_name", "asks_oracle", "oracle_rows", "also_change_there", "blocked", "confirm",
+    "group_token",
 }
 
 

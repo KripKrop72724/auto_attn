@@ -2266,9 +2266,12 @@ class AttendanceForceReleaseUser(Base):
 # does not keep that CNIC. The index is only used for exactly this expression
 # (migration 20261228_0068 has the same text); approvals saved before
 # sent_cnic_hash existed sent today's CNIC when their source was the synced user.
+# Laid out as PostgreSQL gives it back, line breaks too: "alembic check"
+# compares the two as text and would report a changed index otherwise.
 SENT_CNIC_HASH_SQL = (
-    "coalesce(proof ->> 'sent_cnic_hash', "
-    "CASE WHEN proof ->> 'cnic_source' = 'SYNCED_USER' THEN proof ->> 'current_cnic_hash' END)"
+    "COALESCE(proof ->> 'sent_cnic_hash',\nCASE\n"
+    "    WHEN (proof ->> 'cnic_source') = 'SYNCED_USER' THEN proof ->> 'current_cnic_hash'\n"
+    "    ELSE NULL\nEND)"
 )
 
 
