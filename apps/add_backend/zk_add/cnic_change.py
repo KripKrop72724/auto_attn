@@ -186,6 +186,9 @@ MAX_CURSOR = 2_147_483_647
 # shown to the operator instead.
 DEFER_DELAYS = (5, 10, 20, 40, 80, 160, 300)
 DEFER_LIMIT = 12
+# A check item whose punch is still being sent is asked again at the longest
+# delay instead, until this long after the change started.
+CHECK_SENDING_UNTIL = timedelta(hours=24)
 # What Oracle still has under the old CNIC of a finished change: at most one
 # request in this time, asked again every day for this long after it finished.
 LEFT_CHECK_SECONDS = 2.0
@@ -283,6 +286,12 @@ REVIEW_TEXT = {
     ),
 }
 REVIEW_TEXT_DEFAULT = "This punch needs a look."
+# CNIC_CHANGE_RUNNING, when waiting alone does not help or takes longer.
+RUNNING_PAUSED_TEXT = "Another correction of this person is paused. Resume it first."
+RUNNING_SENDING_TEXT = (
+    "Another correction of this person is waiting for punches that are still being sent to Oracle. "
+    "Wait until it has finished. This can take up to a day."
+)
 ERROR_TEXT = {
     "CNIC_CHANGE_NOT_FOUND": "This CNIC change was not found.",
     "CNIC_CHANGE_NOT_AWAITING_DECISION": "This change is not waiting for a decision.",
@@ -2208,13 +2217,40 @@ def _review(item: Item, code: str, now: datetime) -> None:
 def _defer(
     item: Item, now: datetime, *, marker: str | None = None, give_up: str = "STILL_BEING_SENT"
 ) -> None:
-    """Leave the punch pending and ask again later; after too many times, show it."""
+    """Leave the punch pending and ask again later; after too many times, show it.
+
+    A check item is not given up while its punch is still being sent, for a day.
+    """
     item.attempt_count = int(item.attempt_count or 0) + 1
     item.updated_at = now
     if marker:
         _mark(item, marker)
-    if item.attempt_count > DEFER_LIMIT:
+    if item.attempt_count > DEFER_LIMIT and not (
+        give_up == "STILL_BEING_SENT" and _check_still_sending(item, now)
+    ):
         _review(item, give_up, now)
+
+
+def _check_still_sending(item: Item, now: datetime) -> bool:
+    """A check item whose punch is still queued for Oracle, in the first day of its change.
+
+    Taken out now, the change would finish as corrected, and the punch would
+    arrive under the old CNIC after that.
+    """
+    session = object_session(item)
+    if session is None or not _is_check(item):
+        return False
+    started = session.scalar(select(Job.started_at).where(Job.id == item.job_id))
+    if started is None or now >= ensure_utc(started) + CHECK_SENDING_UNTIL:
+        return False
+    return session.scalar(
+        select(OrdsOutbox.id)
+        .where(
+            OrdsOutbox.attendance_event_id == item.attendance_event_id,
+            OrdsOutbox.status.in_(tuple(SENDING_STATUSES)),
+        )
+        .limit(1)
+    ) is not None
 
 
 # -- the person on the machine ------------------------------------------------
@@ -2278,7 +2314,7 @@ def hold_reason(session: Session, job: Job) -> str | None:
         return "CNIC_CHANGED_AGAIN"
     if _in_cnic_conflict(session, user):
         return "CNIC_CHANGE_DUPLICATE_CNIC"
-    if job.punch_sources and _given_to_another(session, job):
+    if _given_to_another(session, job):
         return "DIFFERENT_PERSON"
     return None
 
@@ -2286,8 +2322,11 @@ def hold_reason(session: Session, job: Job) -> str | None:
 def _given_to_another(session: Session, job: Job) -> bool:
     """Is "a different person" the newest answer for a (serial, user ID) pair of this change?
 
-    Its own decision is one of those answers, so only a later one counts.
+    Only asked for a correction of another machine's punches. Its own decision
+    is one of those answers, so only a later one counts.
     """
+    if not job.punch_sources:
+        return False
     pairs = sources_of(job)
     answers = session.scalars(
         select(Job).where(
@@ -3605,9 +3644,9 @@ def resume(
     return job
 
 
-def _reopen_refusal(session: Session, job: Job) -> str | None:
-    """Why a finished change cannot be tried again, if it cannot."""
-    retryable = session.scalar(
+def _can_ask_again(session: Session, job: Job) -> bool:
+    """Has this change a punch that needs a look and may be asked about again?"""
+    return session.scalar(
         select(Item.id)
         .where(
             Item.job_id == job.id,
@@ -3615,8 +3654,21 @@ def _reopen_refusal(session: Session, job: Job) -> str | None:
             Item.result_code.in_(tuple(RETRYABLE_REVIEW_CODES)),
         )
         .limit(1)
-    )
-    if retryable is None:
+    ) is not None
+
+
+def _only_sending_left(session: Session, job: Job) -> bool:
+    """This change only waits for punches that take long to be sent (``_check_still_sending``)."""
+    return job.status == "RUNNING" and not job.remaining and session.scalar(
+        select(Item.id)
+        .where(Item.job_id == job.id, _pending_check(), Item.attempt_count > DEFER_LIMIT)
+        .limit(1)
+    ) is not None
+
+
+def _reopen_refusal(session: Session, job: Job) -> str | None:
+    """Why a finished change cannot be tried again, if it cannot."""
+    if not _can_ask_again(session, job):
         return "CNIC_CHANGE_NOTHING_TO_RETRY"
     others = session.execute(
         select(Job.id, Job.status, Job.punch_sources).where(
@@ -3633,6 +3685,16 @@ def _reopen_refusal(session: Session, job: Job) -> str | None:
     return "CNIC_CHANGE_RUNNING" if any(other.status in UNFINISHED for other in others) else None
 
 
+def running_error(session: Session, other: Job | None) -> CnicChangeError:
+    """CNIC_CHANGE_RUNNING, saying what the operator can do about that ``other`` correction."""
+    text = None
+    if other is not None and other.status == "PAUSED":
+        text = RUNNING_PAUSED_TEXT
+    elif other is not None and _only_sending_left(session, other):
+        text = RUNNING_SENDING_TEXT
+    return CnicChangeError("CNIC_CHANGE_RUNNING", text)
+
+
 def retry(
     session: Session, job: Job, actor: str,
     *, request_id: str | None = None, ip_address: str | None = None,
@@ -3645,6 +3707,15 @@ def retry(
         raise CnicChangeError("CNIC_CHANGE_PAUSED")
     if job.status == "COMPLETED_WITH_ATTENTION":
         refusal = _reopen_refusal(session, job)
+        if refusal == "CNIC_CHANGE_RUNNING":
+            raise running_error(session, session.scalar(
+                select(Job)
+                .where(
+                    Job.device_user_id == job.device_user_id, Job.id != job.id,
+                    Job.status.in_(UNFINISHED),
+                )
+                .limit(1)
+            ))
         if refusal:
             raise CnicChangeError(refusal)
     elif job.status not in WORKABLE:
@@ -3923,6 +3994,10 @@ def _superseded_text(job: Job, session: Session | None) -> str:
     decided, started = job.decision == "UPDATE", job.frozen_at is not None
     left = _left(job, session) if decided and started else 0
     nothing_left = not left if decided and started else _none_under_old_cnic(job, session)
+    theirs = session is not None and _given_to_another(session, job)
+    unchecked = 0
+    if decided and started and fate == "DROPPED" and not theirs:
+        unchecked = _unchecked(job, session)
     if decided and started:
         what = f"{_count(left)} {'stays' if left == 1 else 'stay'} under the old CNIC."
     else:
@@ -3933,7 +4008,7 @@ def _superseded_text(job: Job, session: Session | None) -> str:
             "so this change stopped."
         )
         return lead if nothing_left else f"{lead} {what}"
-    if nothing_left:
+    if nothing_left and not unchecked:
         # No punch, so no word about punches: only what stopped it.
         return OTHER_PERSON_LEAD.get(
             fate, "A newer CNIC change for this person replaced this one."
@@ -3960,10 +4035,28 @@ def _superseded_text(job: Job, session: Session | None) -> str:
             f"{lead} {what} {warning} Leave them as they are. "
             "If they still have to be corrected for the person who had this ID before, ask IT."
         )
-    if decided and started:
+    if theirs:
+        # Past CNICs refuses these punches for the same reason. Those of a change
+        # that had started stay under "needs a look" (``_left_behind_now``).
+        maybe = (
+            " Oracle may already hold the new CNIC for some of them. Ask IT to look at them."
+            if started else ""
+        )
         return (
             "A newer CNIC change for this person replaced this one. "
-            f"{what} Use Past CNICs to correct them."
+            f"{what} {WAIT_TEXT['DIFFERENT_PERSON']}{maybe}"
+        )
+    if decided and started:
+        if unchecked:
+            more = (
+                f"{_count(unchecked).replace(' ', ' more ')} "
+                f"{'was' if unchecked == 1 else 'were'} not checked in Oracle."
+            )
+            what = f"{what} {more}" if left else more
+        them = "it" if unchecked == 1 and not left else "them"
+        return (
+            "A newer CNIC change for this person replaced this one. "
+            f"{what} Use Past CNICs to correct {them}."
         )
     before = "it started" if decided else "it was decided"
     return (
@@ -3992,6 +4085,53 @@ def _left(job: Job, session: Session | None) -> int:
         )
         or 0
     )
+
+
+def _unchecked(job: Job, session: Session | None) -> int:
+    """How many check items a replaced change left that Oracle was not asked about since.
+
+    Not one whose punch was given another CNIC since. None when a later
+    correction of the same punches from the same old CNIC has started (it asks
+    about them, and its own card says what it left), or when the person has
+    the old CNIC again.
+    """
+    if session is None:
+        return 0
+    count = int(
+        session.scalar(
+            select(func.count(Item.id))
+            .join(AttendanceEvent, AttendanceEvent.id == Item.attendance_event_id)
+            .where(
+                Item.job_id == job.id,
+                _pending_check(),
+                or_(
+                    AttendanceEvent.cnic_lookup_hash.is_(None),
+                    AttendanceEvent.cnic_lookup_hash == job.new_cnic_lookup_hash,
+                ),
+            )
+        )
+        or 0
+    )
+    if not count or _cnic_now(session, job) == job.old_cnic_lookup_hash:
+        return 0
+    later = session.scalars(
+        select(Job).where(
+            Job.id > job.id,
+            Job.frozen_at.is_not(None),
+            Job.user_id == job.user_id,
+            or_(
+                Job.device_user_id == job.device_user_id,
+                and_(
+                    Job.terminal_serial.is_not(None), Job.terminal_serial == job.terminal_serial
+                ),
+            ),
+        )
+    ).all()
+    asked = any(
+        job.old_cnic_lookup_hash in _coverage(change) and sources_of(change) == sources_of(job)
+        for change in later
+    )
+    return 0 if asked else count
 
 
 def _left_behind_now(never_started: list[int]):
@@ -4044,9 +4184,14 @@ def _never_started_left(session: Session, job: Job) -> bool:
     Not listed either when Past CNICs would move its punches to someone else
     (``_different_person``): nothing was sent to Oracle for it, its punches
     belong to the earlier person, and Past CNICs, the only thing that would
-    take it off the list, is the one thing its card forbids.
+    take it off the list, is the one thing its card forbids. Nor when Past
+    CNICs refuses them (``_given_to_another``).
     """
-    return not _none_under_old_cnic(job, session) and not _different_person(job, session)[0]
+    return (
+        not _none_under_old_cnic(job, session)
+        and not _different_person(job, session)[0]
+        and not _given_to_another(session, job)
+    )
 
 
 def _none_under_old_cnic(job: Job, session: Session | None) -> bool:
@@ -4366,6 +4511,9 @@ def serialize(job: Job, session: Session | None = None, *, can_reopen: bool | No
             and session is not None
             and _reopen_refusal(session, job) is None
         )
+    if job.needs_review and session is not None and _only_sending_left(session, job):
+        # It would have finished without those: its own punches do not wait for them.
+        can_reopen = _can_ask_again(session, job)
     # A CNIC another person on the machine also has cannot be decided yet.
     in_conflict = (
         status == "AWAITING_DECISION"

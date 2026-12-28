@@ -172,13 +172,14 @@ describe('Past CNICs: other machines', () => {
     expect(sent('/users/user-one/cnic-changes')).toMatchObject([{ group_token: 'token-other', confirmed_same_person: true }])
   })
 
-  it('sends no confirmation nobody gave, and says when another correction still runs', async () => {
-    const { sent } = stub({ rows: [group()], start: () => response({ detail: { code: 'CNIC_CHANGE_RUNNING', message: 'x' } }, 409) })
+  it('sends no confirmation nobody gave, and says what another correction waits for', async () => {
+    const message = 'Another correction of this person is paused. Resume it first.'
+    const { sent } = stub({ rows: [group()], start: () => response({ detail: { code: 'CNIC_CHANGE_RUNNING', message } }, 409) })
     openDialog()
     fireEvent.click(await screen.findByRole('button', { name: /Correct these punches/ }))
     expect(screen.queryByRole('checkbox')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Correct 212 punches' }))
-    expect((await screen.findByRole('alert')).textContent).toBe('Another correction of this person is still running. Wait until it has finished.')
+    expect((await screen.findByRole('alert')).textContent).toBe(message)
     expect(sent('/users/user-one/cnic-changes')[0]).not.toHaveProperty('confirmed_same_person')
   })
 })

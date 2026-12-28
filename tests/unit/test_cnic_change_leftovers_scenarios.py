@@ -1377,19 +1377,18 @@ def test_h_a_second_correction_waits_until_the_first_has_finished(both):
     job_id = begun(begin(api, connector, user, tokens[format_cnic(A)]))
     elsewhere = elsewhere_group(past(api, connector, user))
 
-    def not_now() -> None:
+    def not_now(said: str) -> None:
         for group in (tokens[format_cnic(E)], elsewhere):
             answer = refused(begin(api, connector, user, group, confirmed_same_person=True), 409, "CNIC_CHANGE_RUNNING")
-            assert answer["message"] == (
-                "Another correction of this person is still running. Wait until it has finished.")
+            assert answer["message"] == f"Another correction of this person is {said}"
         assert job_count(api.db) == 1
 
-    not_now()
+    not_now("still running. Wait until it has finished.")
     job = api.db.scalar(select(Job).where(Job.job_id == job_id))
     api.db.commit()
     # A paused one is not finished either.
     assert act(api, job, "pause").status_code == 200
-    not_now()
+    not_now("paused. Resume it first.")
     assert card(api, job_id)["status"] == "PAUSED"
     assert act(api, job, "resume").status_code == 200
     # The first is not disturbed by any of this.
