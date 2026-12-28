@@ -66,10 +66,13 @@ serial: only the punches of its own board are its punches.
 
 They are never added silently. "Past CNICs…" lists them as groups of their own
 and the operator starts each one. A group is (old CNIC, serial, user ID).
+Punches made on this machine under another user ID are such groups too: what
+follows about "another machine" goes for them as well.
 
 Which old CNICs are looked for on other machines: the old CNIC of every change
 an operator decided as "same person" that ended in the CNIC this person has
-now, on any machine; and a CNIC the operator types (rule 3). Found by
+now, on any machine, followed back to the first one (A to B, then B to C: with
+C, both B and A are looked for); and a CNIC the operator types (rule 3). Found by
 the CNIC saved on the punch, or by the CNIC a direct release sent
 (`proof.sent_cnic_hash` of the punch's newest decision; for an older approval
 without that key `proof.current_cnic_hash` when `cnic_source` is
@@ -84,17 +87,36 @@ A group of another machine is
   serial and user ID (`DIFFERENT_PERSON`);
 - **to be confirmed** ("I checked: this is the same person") when a name on
   its punches is not the same name (`name_check` neither SAME nor SHORTER),
-  no name is known, or the user ID is not this person's user ID;
+  no name is known, the user ID is not this person's user ID, or the active
+  person with that serial and user ID has a CNIC that is neither the old one
+  nor this person's (`OTHER_CNIC`; the text names that person);
 - otherwise ready.
+
+A board that was removed from ADD (`removed_at` set, or inactive) keeps its
+people on record, and nobody can change their CNIC any more. Such a person
+with the old CNIC and another name does not block: the group is to be confirmed
+(`NAME_DIFFERS`, the text names that person). They never count for
+`also_change_there`.
 
 `DIFFERENT_PERSON` also blocks when the operators' newest answers, over all
 machines, say that the old CNIC and the person's CNIC of today are two people.
-A group of this machine that holds directly released punches is to be confirmed
-as well when the name on them differs or is not known: such a release may have
-sent the CNIC of whoever had the user ID before.
+The answers are followed to the end: later corrections of either CNIC do not
+hide an earlier "a different person".
+A group of this machine and this user ID is to be confirmed as well when a name
+on its punches is not the same name (`NAME_DIFFERS`): they may be of whoever had
+the user ID before. When it holds directly released punches, also when no name
+is known (`NAME_UNKNOWN`): such a release may have sent that person's CNIC.
 
 These are checked when listed and again when started. A blocked group can never
-be started, not even confirmed.
+be started, not even confirmed. A confirmation counts only for the reasons and
+names the operator was shown: when there is something else to check at the
+start, the list is out of date (`CNIC_CHANGE_TOKEN_INVALID`). The audit row
+`CNIC_CHANGE_CONFIRMED` of the change holds the reasons (`confirmed`), no names.
+
+Nothing is started while the dashboard cannot tell whether the board is still
+on the machine its people were read from (`terminal_change.in_doubt`; a board
+that was never seen on a machine is not in doubt):
+`CNIC_CHANGE_MACHINE_IN_DOUBT`.
 
 `punch_sources` is JSON, `[{"serial": "...", "user_id": "..."}]`, null for none.
 A change started for another machine's group has exactly that one pair and does
@@ -104,6 +126,10 @@ the card stay those of the person the operator opened. When "a different person"
 is answered for that pair after the change was started, it goes on hold
 (`DIFFERENT_PERSON`) and nothing more is sent. It is not a newer change of the
 person's own punches: those can still be tried again, once it has finished.
+the card stay those of the person the operator opened.
+The release before this one does not know `punch_sources`: going back to it
+(the downgrade) pauses such changes when they are unfinished. Do not resume
+them there.
 
 While a decided change of the same person is unfinished, another one cannot be
 started by hand: 409 `CNIC_CHANGE_RUNNING`, "Another correction of this person
@@ -213,31 +239,35 @@ it has today plus:
  "confirm": null}
 ```
 
-- `kind`: `THIS_MACHINE` or `OTHER_MACHINE`. `machine.device_name` and
+- `kind`: `THIS_MACHINE` or `OTHER_MACHINE` (also for this machine's punches
+  under another user ID; `machine.serial` is then this one's). `machine.device_name` and
   `connector_id` are of the board that captured the punches, null when unknown.
 - `total` counts punches the dashboard knows to be under that CNIC: saved, or
   sent by a direct release (`released` is that part). It may be 0 for a typed
   CNIC; `first_at`, `last_at` and `display_name` are then null.
 - `oracle_rows`: only for a lookup, how many punches Oracle has under the typed
   CNIC on all machines together (null when it could not be asked).
-- `also_change_there`: true when the person still has the older CNIC on that
-  other machine. New punches there go on arriving under it until it is changed
-  there too; the screen says so.
+- `also_change_there`: true when this same person (the same name) still has the
+  older CNIC on that other machine. New punches there go on arriving under it
+  until it is changed there too; the screen says so. Never true for a blocked group.
 - `blocked`: `{"code": "...", "text": "..."}` or null.
-- `confirm`: `{"reasons": ["NAME_DIFFERS" | "NAME_UNKNOWN" | "OTHER_USER_ID"], "text": "..."}` or null.
+- `confirm`: `{"reasons": ["NAME_DIFFERS" | "NAME_UNKNOWN" | "OTHER_USER_ID" | "OTHER_CNIC"], "text": "..."}`
+  or null.
 
 `GET .../past-cnics` may ask Oracle (5 seconds at most, as the preview does), and
-only when there is another machine's group.
+only when there is a group of another machine or user ID.
 
 `POST .../cnic-changes` gains `"confirmed_same_person": false`. New refusals
 (409 unless noted): `CNIC_CHANGE_RUNNING`, `CNIC_CHANGE_CONFIRM_REQUIRED`,
 `OLD_CNIC_IN_HR`, `OLD_CNIC_IN_USE`, `DIFFERENT_PERSON`, `ORACLE_NOT_ASKED`,
-`CNIC_UNCHANGED` (the typed CNIC is today's). Tokens bind the serial, the user
-ID and the CNIC as well (`cnic-change-group-v3`); `BACKUP_READ_ONLY` stays.
+`CNIC_CHANGE_MACHINE_IN_DOUBT`, `CNIC_UNCHANGED` (the typed CNIC is today's).
+Tokens bind the serial, the user ID, the CNIC and what is to be confirmed as
+well (`cnic-change-group-v3`); `BACKUP_READ_ONLY` stays.
 
 The edit dialog's preview gains `elsewhere`: `{"punches": 141, "machines": 1}`,
 the punches the dashboard knows under the current CNIC on other machines (saved
-or released). They are not moved by the edit; the dialog and the card say so.
+or released; not this machine's under another user ID). They are not moved by
+the edit; the dialog and the card say so.
 `punches.total` also counts released punches of this machine.
 
 ## Migration `20261228_0068_cnic_leftovers`

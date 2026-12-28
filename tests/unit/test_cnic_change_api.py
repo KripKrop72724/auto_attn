@@ -964,9 +964,11 @@ def test_past_cnics_and_a_change_started_by_hand(api):
     done = api.client.get(f"{ROOT}/{shown['job_id']}").json()["job"]
     assert done["status"] == "COMPLETED" and done["counts"]["updated"] == 2  # From 2 Sep (Pakistan) on.
     left = api.client.get(f"{user_url(connector, user)}/past-cnics").json()["rows"]
-    assert [(row["cnic_masked"], row["total"]) for row in left] == [
-        (format_cnic(A), 1), (format_cnic(B), 1),
+    assert [(row["cnic_masked"], row["user_id"], row["total"]) for row in left] == [
+        (format_cnic(A), "1034", 1), (format_cnic(B), "1034", 1), (format_cnic(A), "2000", 1),
     ]
+    # A is his older CNIC now: the punch under Sara's user ID is shown, and needs a tick.
+    assert left[2]["blocked"] is None and "OTHER_USER_ID" in left[2]["confirm"]["reasons"]
     # A repeat of the first request after the end answers that same change.
     late = start_by_hand(api, connector, user, token, from_date="2026-09-02")
     assert late.json()["job"]["job_id"] == shown["job_id"] and job_count(api.db) == 1

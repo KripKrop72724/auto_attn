@@ -1903,7 +1903,11 @@ def test_past_cnics_and_a_manual_change(store):
     assert [event_cnic(store, event) for event in old] == [A, C, C] and event_cnic(store, older) == B
     with store() as db:
         user = db.get(DeviceUser, user.id)
-        assert [group["total"] for group in cc.past_cnics(db, user)] == [1, 1]
+        *own, sara = cc.past_cnics(db, user)
+        assert [(group["kind"], group["total"]) for group in own] == [("THIS_MACHINE", 1)] * 2
+        # A is Hamid's older CNIC now, so Sara's punch under it is shown as well, and kept from him.
+        assert (sara["kind"], sara["user_id"], sara["total"]) == ("OTHER_MACHINE", "2000", 1)
+        assert sara["blocked"]["code"] == "ORACLE_NOT_ASKED"
         set_cnic(user, None)
         with pytest.raises(cc.CnicChangeError) as no_cnic:
             cc.start_manual(db, user, token, None, ADMIN)

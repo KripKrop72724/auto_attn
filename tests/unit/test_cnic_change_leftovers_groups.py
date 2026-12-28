@@ -223,7 +223,8 @@ def test_an_active_person_who_has_the_older_cnic(store, name, blocked):
         db.commit()
         [row] = listed(db, user, asked())
         assert codes([row]) == ["OLD_CNIC_IN_USE" if blocked else None]
-        assert row["also_change_there"] is True
+        # Somebody else's CNIC there is never to be changed.
+        assert row["also_change_there"] is not blocked
         if blocked:
             assert refusal(
                 lambda: begin(db, user, before, asked(), confirmed_same_person=True)
@@ -301,18 +302,20 @@ def test_what_the_operator_has_to_confirm(store, names, user_id, reasons):
         assert job.punch_sources == [{"serial": OTHER_SERIAL, "user_id": user_id}]
 
 
-def test_this_machine_under_another_user_id_is_only_listed_for_a_typed_cnic(store):
+def test_this_machine_under_another_user_id_is_listed_and_has_to_be_confirmed(store):
     with store() as db:
         connector, user, _job = moved_person(db)
         punch(db, connector, user_id="900")
         punch(db, connector, serial=None, user_id="900")  # No serial: not told apart, not offered.
         db.commit()
-        assert listed(db, user, asked()) == []
-        _own, row = listed(db, user, asked(), typed=A)
-        assert (row["kind"], row["machine"]["serial"], row["user_id"], row["total"]) == (
-            "OTHER_MACHINE", SERIAL, "900", 1,  # Checked like any other machine's.
-        )
-        assert row["confirm"]["reasons"] == ["OTHER_USER_ID"]
+        [row] = listed(db, user, asked())
+        _own, typed = listed(db, user, asked(), typed=A)
+        for found in (row, typed):
+            assert (found["kind"], found["machine"]["serial"], found["user_id"], found["total"]) == (
+                "OTHER_MACHINE", SERIAL, "900", 1,  # Checked like any other machine's.
+            )
+            assert found["blocked"] is None and found["confirm"]["reasons"] == ["OTHER_USER_ID"]
+        assert refusal(lambda: begin(db, user, row, asked())) == "CNIC_CHANGE_CONFIRM_REQUIRED"
         job = begin(db, user, row, asked(), confirmed_same_person=True)
         assert job.punch_sources == [{"serial": SERIAL, "user_id": "900"}]
 
@@ -351,6 +354,7 @@ def test_released_punches_count_to_the_cnic_that_was_sent(store):
             ("THIS_MACHINE", "1034", format_cnic(C), 1, 1),
             ("THIS_MACHINE", "1034", format_cnic(A), 2, 1),
             ("OTHER_MACHINE", "1034", format_cnic(A), 2, 2),
+            ("OTHER_MACHINE", "2000", format_cnic(A), 1, 1),  # This machine, another user ID.
             ("OTHER_MACHINE", "2000", format_cnic(A), 1, 1),
         ]
         assert rows[1]["first_at"] == saved.device_event_time.isoformat()

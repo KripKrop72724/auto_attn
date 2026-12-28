@@ -3,17 +3,19 @@
 docs/cnic-change.md and docs/cnic-change-leftovers.md (rules 2 and 3) are the
 contract; zk_add/cnic_change.py corrects what is started here.
 
-A group is (older CNIC, terminal serial, terminal user ID). The groups of the
-person's own user ID on this machine (``THIS_MACHINE``) are listed as before.
-All others (``OTHER_MACHINE``; for a CNIC the operator typed also this machine
-under another user ID), and every group of a typed CNIC, may belong to
-somebody else, so they are checked:
+A group is (older CNIC, terminal serial, terminal user ID). For the groups of
+the person's own user ID on this machine (``THIS_MACHINE``) only the name is
+compared: another one has to be confirmed. All others (``OTHER_MACHINE``, also
+this machine under another user ID), and every group of a typed CNIC, may
+belong to somebody else, so they are checked:
 
 * blocked, and never started: HR has an employee with the older CNIC, Oracle
   could not be asked, somebody with another name has it on a machine today, or
   the operator's last answer for those punches was "a different person";
 * to be confirmed by the operator: the name on the punches is another one, no
-  name is known, or they were made under another user ID.
+  name is known, they were made under another user ID, somebody with another
+  name has the older CNIC on a board that was removed from ADD, or whoever has
+  that user ID on that machine today has a third CNIC.
 
 The checks run when the groups are listed and again, on fresh data, when one
 is started. This module never talks to Oracle and never waits for it: the API
@@ -51,6 +53,7 @@ from zk_add.models import (
 )
 from zk_add.ords_states import ORDS_ACKNOWLEDGED_STATUSES
 from zk_add.settings import settings
+from zk_add.terminal_change import in_doubt
 from zk_add.time_utils import ensure_utc, utc_now
 
 
@@ -59,14 +62,21 @@ OTHER_MACHINE = "OTHER_MACHINE"
 NAME_DIFFERS = "NAME_DIFFERS"
 NAME_UNKNOWN = "NAME_UNKNOWN"
 OTHER_USER_ID = "OTHER_USER_ID"
+OTHER_CNIC = "OTHER_CNIC"
+MACHINE_IN_DOUBT = "CNIC_CHANGE_MACHINE_IN_DOUBT"
+MACHINE_IN_DOUBT_TEXT = (
+    "The dashboard is not sure which machine this device is on right now. "
+    "Wait until it has read the people of that machine, then open Past CNICs again."
+)
 # Not the serial of a machine: punches with one of these cannot be told apart by machine.
 NO_SERIAL = ("", "unknown")
 READ_CHUNK = 500
 # A row this session already holds is filled again from the database.
 FRESH = {"populate_existing": True}
-# "<expiry>.<signature>", and for a typed CNIC ".<that CNIC, encrypted>": the
-# dashboard may know no punch and no change that names a typed CNIC.
-_TOKEN = re.compile(r"([0-9]{1,12})\.([0-9a-f]{64})(?:\.([A-Za-z0-9_=-]{1,120}))?")
+# "<expiry>.<signature><seal>", and for a typed CNIC ".<that CNIC, encrypted>": the
+# dashboard may know no punch and no change that names a typed CNIC. The seal
+# stands for what the operator was asked to check (``Group.seal``).
+_TOKEN = re.compile(r"([0-9]{1,12})\.([0-9a-f]{64})([0-9a-f]{16})(?:\.([A-Za-z0-9_=-]{1,120}))?")
 # The CNIC (lookup hash) a direct release sent: exactly the text of its index.
 _SENT = literal_column(SENT_CNIC_HASH_SQL, String)
 
@@ -91,6 +101,7 @@ class Group:
     blocked: str | None = None  # By the dashboard's own records; Oracle's answer comes on top.
     reasons: list[str] = field(default_factory=list)
     confirm_text: str | None = field(default=None, repr=False)
+    asked_about: list[str] = field(default_factory=list, repr=False)  # Every name behind the reasons.
     board: int | None = None
     board_at: datetime | None = None
 
@@ -108,6 +119,11 @@ class Group:
             self.board, self.board_at = board, last_at
         if name and name.strip():
             self.names.add(name)
+
+    @property
+    def seal(self) -> str:
+        """The reasons and names the operator has to check. A tick counts only for these."""
+        return _signed("cnic-change-confirm-v1", self.reasons, self.asked_about, self.confirm_text)[:16]
 
     def refusal(self, oracle: dict[str, dict]) -> str | None:
         """Why this group can never be started, if there is a reason."""
@@ -151,11 +167,12 @@ class Listing:
 
         ``sealed`` is a typed CNIC, encrypted.
         """
+        seal = group.seal
         signature = _sign_group(
             self.user_key, self.user_id, group.kind, group.serial, group.user_id,
-            group.cnic_hash, self.target_hash, expires, typed=group.typed,
+            group.cnic_hash, self.target_hash, expires, typed=group.typed, seal=seal,
         )
-        return f"{expires}.{signature}.{sealed}" if group.typed else f"{expires}.{signature}"
+        return f"{expires}.{signature}{seal}" + (f".{sealed}" if group.typed else "")
 
     def rows(self, oracle: dict[str, dict] | None = None, *, now: datetime | None = None) -> list[dict]:
         """The groups as the API answers them. ``oracle`` is what Oracle said, by lookup hash."""
@@ -187,7 +204,7 @@ class Listing:
                 "oracle_rows": (
                     (oracle.get(group.cnic_hash) or {}).get("old_cnic_rows") if group.typed else None
                 ),
-                "also_change_there": group.also_change_there,
+                "also_change_there": group.also_change_there and not blocked,
                 "blocked": {"code": blocked, "text": cc.ERROR_TEXT[blocked]} if blocked else None,
                 "confirm": (
                     {"reasons": list(group.reasons), "text": group.confirm_text}
@@ -203,8 +220,8 @@ class Listing:
 # --------------------------------------------------------------------------
 
 
-def _elsewhere(user: DeviceUser, zkt: ZKTDevice, *, typed: bool = False):
-    """Punches made on any other machine; for a typed CNIC also on this one under another user ID.
+def _elsewhere(user: DeviceUser, zkt: ZKTDevice, *, other_ids: bool):
+    """Punches made on any other machine; with ``other_ids`` also on this one under another user ID.
 
     Never punches without a serial: nobody can say which machine they are from.
     """
@@ -212,7 +229,7 @@ def _elsewhere(user: DeviceUser, zkt: ZKTDevice, *, typed: bool = False):
     if not zkt.serial:
         return known
     other = AttendanceEvent.device_serial != zkt.serial
-    return and_(known, or_(other, AttendanceEvent.user_id != user.user_id) if typed else other)
+    return and_(known, or_(other, AttendanceEvent.user_id != user.user_id) if other_ids else other)
 
 
 def _released_punches():
@@ -326,15 +343,25 @@ class _Finder:
 
 
 def _same_person_cnics(session: Session, target_hash: str) -> dict[str, str | None]:
-    """The older CNICs an operator said belong to the person with this CNIC, on any machine."""
+    """The older CNICs an operator said belong to the person with this CNIC, on any machine.
+
+    Followed back to the first one: when A was corrected to B and B to C, the
+    person with C is the one with A. ``_check`` decides what may be started.
+    """
     found: dict[str, str | None] = {}
-    for job in session.scalars(
-        select(Job).where(Job.decision == "UPDATE", Job.new_cnic_lookup_hash == target_hash)
-    ).all():
-        found.setdefault(job.old_cnic_lookup_hash, None)
-        found[job.old_cnic_lookup_hash] = found[job.old_cnic_lookup_hash] or cc._readable(job.old_cnic_encrypted)
-        for value in cc._coverage(job):
-            found.setdefault(value, None)
+    followed: set[str] = set()
+    newer = {target_hash}
+    while newer:
+        followed |= newer
+        for job in session.scalars(
+            select(Job).where(Job.decision == "UPDATE", Job.new_cnic_lookup_hash.in_(newer))
+        ).all():
+            old = job.old_cnic_lookup_hash
+            found[old] = found.get(old) or cc._readable(job.old_cnic_encrypted)
+            for value in cc._coverage(job):
+                found.setdefault(value, None)
+        newer = set(found) - followed
+    found.pop(target_hash, None)
     return found
 
 
@@ -367,9 +394,8 @@ def find_groups(session: Session, user: DeviceUser, *, typed: str | None = None)
         finder.released(THIS_MACHINE, own, *([_SENT != target_hash] if target_hash else []))
         if target_hash and user.lifecycle_state == "ACTIVE":
             wanted = _same_person_cnics(session, target_hash)
-            wanted.pop(target_hash, None)
     if wanted:
-        others = _elsewhere(user, zkt, typed=typed is not None)
+        others = _elsewhere(user, zkt, other_ids=True)
         finder.saved(OTHER_MACHINE, others, AttendanceEvent.cnic_lookup_hash.in_(list(wanted)))
         finder.released(OTHER_MACHINE, others, _SENT.in_(list(wanted)))
     for group in finder.groups.values():
@@ -388,9 +414,11 @@ def find_groups(session: Session, user: DeviceUser, *, typed: str | None = None)
 def _name_machines(session: Session, zkt: ZKTDevice, groups: list[Group]) -> None:
     from zk_add.device_names import device_code
 
+    wanted = {zkt.connector_id, *(group.board for group in groups if group.board is not None)}
+    boards = {board.id: board for board in session.scalars(select(Connector).where(Connector.id.in_(wanted)))}
     for group in groups:
         # For another machine: the board that captured its newest punch.
-        board = session.get(Connector, zkt.connector_id if group.kind == THIS_MACHINE else group.board)
+        board = boards.get(zkt.connector_id if group.kind == THIS_MACHINE else group.board)
         if board is not None:
             group.device_name, group.connector_id = device_code(board) or None, board.connector_id
 
@@ -412,6 +440,31 @@ def _same_name(saved: str | None, user: DeviceUser, *cnics: str | None) -> bool:
     )
 
 
+def _linked_answers(session: Session, cnics: set[str]) -> list[Job]:
+    """Every answer about these CNICs, and about those they are linked to, to the end.
+
+    A CNIC may have been corrected again and again since "a different person"
+    was answered: each correction in between is a link that leads to it.
+    """
+    found: dict[int, Job] = {}
+    known: set[str] = set()
+    while cnics:
+        known |= cnics
+        jobs = session.scalars(
+            select(Job).where(
+                Job.decision.in_(("UPDATE", "KEEP")),
+                or_(Job.old_cnic_lookup_hash.in_(cnics), Job.new_cnic_lookup_hash.in_(cnics)),
+            ),
+            execution_options=FRESH,
+        ).all()
+        found.update({job.id: job for job in jobs})
+        cnics = {
+            cnic for job in jobs
+            for cnic in (job.old_cnic_lookup_hash, job.new_cnic_lookup_hash, *cc._coverage(job))
+        } - known
+    return list(found.values())
+
+
 def _different_people(session: Session, zkt: ZKTDevice, listing: Listing, groups: list[Group]) -> set[int]:
     """The groups (by their place in ``groups``) an operator's answer keeps from this person.
 
@@ -420,7 +473,6 @@ def _different_people(session: Session, zkt: ZKTDevice, listing: Listing, groups
     person's CNIC of today are two people. (An answer a newer one contradicts
     does not count: cnic_change._People.)
     """
-    hashes = {group.cnic_hash for group in groups} | {listing.target_hash}
     serials = {group.serial for group in groups if group.serial}
     answers = session.scalars(
         select(Job).where(
@@ -429,15 +481,13 @@ def _different_people(session: Session, zkt: ZKTDevice, listing: Listing, groups
                 Job.terminal_serial.in_(serials),
                 Job.zkt_device_id == zkt.id,
                 Job.punch_sources.is_not(None),
-                Job.old_cnic_lookup_hash.in_(hashes),
-                Job.new_cnic_lookup_hash.in_(hashes),
             ),
         ),
         execution_options=FRESH,
     ).all()
-    people = cc._People([
-        job for job in answers if {job.old_cnic_lookup_hash, job.new_cnic_lookup_hash} & hashes
-    ])
+    people = cc._People(
+        _linked_answers(session, {group.cnic_hash for group in groups} | {listing.target_hash})
+    )
     newest_first = sorted(answers, key=cc._answered_at, reverse=True)
     apart = set()
     for place, group in enumerate(groups):
@@ -457,21 +507,47 @@ def _different_people(session: Session, zkt: ZKTDevice, listing: Listing, groups
     return apart
 
 
+def _people_with_these_ids(
+    session: Session, user: DeviceUser, groups: list[Group],
+) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """Who has the user IDs of other machines' groups there today: (name, CNIC) by (serial, user ID)."""
+    found: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    places = {(group.serial, group.user_id) for group in groups if group.kind == OTHER_MACHINE}
+    if places:
+        for serial, user_id, name, cnic_hash in session.execute(
+            select(ZKTDevice.serial, DeviceUser.user_id, DeviceUser.display_name, DeviceUser.cnic_lookup_hash)
+            .join(ZKTDevice, ZKTDevice.id == DeviceUser.zkt_device_id)
+            .where(
+                ZKTDevice.serial.in_({serial for serial, _user_id in places}),
+                DeviceUser.user_id.in_({user_id for _serial, user_id in places}),
+                DeviceUser.lifecycle_state == "ACTIVE",
+                DeviceUser.cnic_lookup_hash.is_not(None),
+                DeviceUser.id != user.id,
+            )
+        ):
+            found.setdefault((serial, user_id), []).append((name, cnic_hash))
+    return found
+
+
 def _check(session: Session, user: DeviceUser, zkt: ZKTDevice, listing: Listing) -> None:
     """Block, or ask to confirm, every group that may be somebody else's."""
     if not listing.target_hash:
         return
     for group in listing.groups:
-        if group.released and not group.checked:
-            # Under the person's own user ID, but a direct release may have
-            # sent it for whoever had that ID before. Only the name tells.
+        if not group.checked:
+            # Under the person's own user ID, but they may be of whoever had
+            # that ID before. Only the name tells.
             _ask_to_confirm(user, group, listing.target)
     groups = [group for group in listing.groups if group.checked]
     if not groups:
         return
+    # The people of a board that was removed from ADD stay on record, and nobody
+    # can change their CNIC any more: such a person never blocks for good.
+    removed = or_(Connector.removed_at.is_not(None), Connector.active.is_(False))
     holders = session.execute(
-        select(DeviceUser, ZKTDevice.serial)
+        select(DeviceUser, ZKTDevice.serial, removed)
         .outerjoin(ZKTDevice, ZKTDevice.id == DeviceUser.zkt_device_id)
+        .outerjoin(Connector, Connector.id == ZKTDevice.connector_id)
         .where(
             DeviceUser.cnic_lookup_hash.in_({group.cnic_hash for group in groups}),
             DeviceUser.lifecycle_state == "ACTIVE",
@@ -480,31 +556,63 @@ def _check(session: Session, user: DeviceUser, zkt: ZKTDevice, listing: Listing)
         execution_options=FRESH,
     ).all()
     different = _different_people(session, zkt, listing, groups)
+    with_these_ids = _people_with_these_ids(session, user, groups)
     for place, group in enumerate(groups):
-        having_it = [(holder, serial) for holder, serial in holders if holder.cnic_lookup_hash == group.cnic_hash]
-        if any(
-            not _same_name(holder.display_name, user, listing.target, group.cnic) for holder, _serial in having_it
-        ):
+        having_it, had_it = [], []
+        for holder, serial, gone in holders:
+            if holder.cnic_lookup_hash == group.cnic_hash:
+                (had_it if gone else having_it).append((holder, serial))
+        others, had_by = (
+            [
+                holder.display_name for holder, _serial in some
+                if not _same_name(holder.display_name, user, listing.target, group.cnic)
+            ]
+            for some in (having_it, had_it)
+        )
+        if others:
             group.blocked = "OLD_CNIC_IN_USE"
         elif place in different:
             group.blocked = "DIFFERENT_PERSON"
-        # The same person still has the older CNIC on that machine: new punches
-        # there go on arriving under it until it is changed there too.
+        # The same person (somebody with another name blocks the group) still has
+        # the older CNIC on that machine: new punches there go on arriving under
+        # it until it is changed there too.
         group.also_change_there = group.kind == OTHER_MACHINE and any(
             serial == group.serial for _holder, serial in having_it
         )
-        _ask_to_confirm(user, group, listing.target)
+        _ask_to_confirm(user, group, listing.target, had_by=had_by, id_of=[
+            name for name, cnic_hash in with_these_ids.get((group.serial, group.user_id), ())
+            if cnic_hash not in (group.cnic_hash, listing.target_hash)
+        ])
 
 
-def _ask_to_confirm(user: DeviceUser, group: Group, target: str | None) -> None:
-    """What the operator has to check before these punches are this person's."""
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:3]) + (" and others" if len(names) > 3 else "")
+
+
+def _ask_to_confirm(
+    user: DeviceUser, group: Group, target: str | None, *,
+    had_by: list[str] | tuple = (), id_of: list[str] | tuple = (),
+) -> None:
+    """What the operator has to check before these punches are this person's.
+
+    ``had_by``: people with another name who have the older CNIC on a removed
+    board. ``id_of``: people with a third CNIC who have the group's user ID on
+    its machine.
+    """
     said = []
     other_names = [name for name in sorted(group.names) if not _same_name(name, user, target, group.cnic)]
-    if other_names:
+    had_by, id_of = (sorted({name or "someone without a name" for name in names}) for names in (had_by, id_of))
+    group.asked_about = [*other_names, *had_by, *id_of]
+    if other_names or had_by:
         group.reasons.append(NAME_DIFFERS)
-        shown = ", ".join(other_names[:3]) + (" and others" if len(other_names) > 3 else "")
-        said.append(f"The name on these punches is {shown}. This person is {user.display_name or 'without a name'}.")
-    if not group.names:
+        if other_names:
+            said.append(f"The name on these punches is {_some(other_names)}.")
+        if had_by:
+            said.append(f"On a device that was removed from the dashboard, {_some(had_by)} had this older CNIC.")
+        said.append(f"This person is {user.display_name or 'without a name'}.")
+    # The person's own punches, saved with the older CNIC, need no name: only a
+    # direct release may have sent somebody else's CNIC for them.
+    if not group.names and (group.checked or group.released):
         group.reasons.append(NAME_UNKNOWN)
         said.append(
             "The dashboard has no name on these punches." if group.total
@@ -513,6 +621,9 @@ def _ask_to_confirm(user: DeviceUser, group: Group, target: str | None) -> None:
     if group.user_id != user.user_id:
         group.reasons.append(OTHER_USER_ID)
         said.append(f"They were made under user ID {group.user_id}. This person has user ID {user.user_id}.")
+    if id_of:
+        group.reasons.append(OTHER_CNIC)
+        said.append(f"On that machine, {_some(id_of)} has user ID {group.user_id} with another CNIC.")
     if said:
         group.confirm_text = " ".join([*said, "Correct them only if you checked that this is the same person."])
 
@@ -522,20 +633,21 @@ def _ask_to_confirm(user: DeviceUser, group: Group, target: str | None) -> None:
 # --------------------------------------------------------------------------
 
 
-def _sign_group(
-    user_key: str, own_user_id: str, kind: str, serial: str | None, user_id: str, cnic_hash: str,
-    target_hash: str | None, expires: int, *, typed: bool,
-) -> str:
+def _signed(*parts) -> str:
     if not settings.pii_lookup_key:
         raise cc.CnicChangeError("CNIC_CHANGE_SIGNING_UNAVAILABLE")
-    material = json.dumps(
-        [
-            "cnic-change-group-v3", user_key, own_user_id, kind, "typed" if typed else "listed",
-            serial or "", user_id, cnic_hash, target_hash or "", expires,
-        ],
-        separators=(",", ":"),
-    )
+    material = json.dumps(parts, separators=(",", ":"))
     return hmac.new(settings.pii_lookup_key.encode(), material.encode(), hashlib.sha256).hexdigest()
+
+
+def _sign_group(
+    user_key: str, own_user_id: str, kind: str, serial: str | None, user_id: str, cnic_hash: str,
+    target_hash: str | None, expires: int, *, typed: bool, seal: str,
+) -> str:
+    return _signed(
+        "cnic-change-group-v3", user_key, own_user_id, kind, "typed" if typed else "listed",
+        serial or "", user_id, cnic_hash, target_hash or "", expires, seal,
+    )
 
 
 def past_cnics(
@@ -546,9 +658,10 @@ def past_cnics(
 
     Each row shows its CNIC in full. The token binds the person (user key and
     user ID), the kind, serial and user ID of the group, its older CNIC, the
-    CNIC the person has now (where the punches would go) and an expiry. When
-    the person's CNIC changes, the tokens of the list the operator was looking
-    at stop working. Without ``oracle`` the groups of other machines are blocked.
+    CNIC the person has now (where the punches would go), what the operator is
+    asked to check, and an expiry. When the person's CNIC changes, the tokens of
+    the list the operator was looking at stop working. Without ``oracle`` the
+    groups of other machines are blocked.
     """
     return find_groups(session, user).rows(oracle, now=now)
 
@@ -571,17 +684,18 @@ def look_up(session: Session, user: DeviceUser, cnic: str | None) -> Listing:
 class _Token:
     expires: int
     signature: str
+    seal: str
     sealed: str | None
 
     @classmethod
     def read(cls, value: str) -> _Token | None:
         match = _TOKEN.fullmatch(str(value or ""))
-        return cls(int(match[1]), match[2], match[3]) if match else None
+        return cls(int(match[1]), match[2], match[3], match[4]) if match else None
 
     def names(self, *parts) -> bool:
         """True when this token was signed for exactly these parts (see ``_sign_group``)."""
         return hmac.compare_digest(
-            _sign_group(*parts, self.expires, typed=self.sealed is not None), self.signature
+            _sign_group(*parts, self.expires, typed=self.sealed is not None, seal=self.seal), self.signature
         )
 
 
@@ -659,6 +773,15 @@ def _refuse_beside_another(
             raise cc.CnicChangeError("CNIC_CHANGE_DECIDE_FIRST")
 
 
+def _machine_in_doubt(connector: Connector, zkt: ZKTDevice) -> bool:
+    """Today's people may be of another machine than the one the board is on.
+
+    A board that was never seen on a machine did not leave one either.
+    """
+    seen = zkt.last_online_at is not None or zkt.identity_snapshot_serial is not None
+    return seen and in_doubt(connector)
+
+
 def start_manual(
     session: Session,
     user: DeviceUser,
@@ -715,18 +838,22 @@ def start_manual(
     session.flush()
     cc._lock_audit_first(session)
     session.refresh(user)
+    zkt = cc._user_terminal(session, user)
+    session.refresh(zkt)
     listing, group = _named_group(session, user, token)
     if group is None or user.lifecycle_state != "ACTIVE":
         raise cc.CnicChangeError("CNIC_CHANGE_TOKEN_INVALID")
     if token.expires <= int(now.timestamp()):
         raise cc.CnicChangeError("CNIC_CHANGE_TOKEN_EXPIRED")
-    zkt = cc._user_terminal(session, user)
-    connector = session.get(Connector, zkt.connector_id)
+    connector = session.get(Connector, zkt.connector_id, populate_existing=True)
     if connector is not None and connector.redundancy_role == "BACKUP":
         # A backup's people list can be older than its main device's. A CNIC that
         # was already corrected looks like an older one there, and this would
         # move the punches back to the wrong CNIC.
         raise cc.CnicChangeError("BACKUP_READ_ONLY")
+    if connector is not None and _machine_in_doubt(connector, zkt):
+        # "This machine" may be another one than the person is from.
+        raise cc.CnicChangeError(MACHINE_IN_DOUBT, MACHINE_IN_DOUBT_TEXT)
     sources = (
         [{"serial": group.serial, "user_id": group.user_id}] if group.kind == OTHER_MACHINE else None
     )
@@ -737,8 +864,12 @@ def start_manual(
     blocked = group.refusal(oracle or {})
     if blocked:
         raise cc.CnicChangeError(blocked)
-    if group.reasons and not confirmed_same_person:
-        raise cc.CnicChangeError("CNIC_CHANGE_CONFIRM_REQUIRED")
+    if group.reasons:
+        if not confirmed_same_person:
+            raise cc.CnicChangeError("CNIC_CHANGE_CONFIRM_REQUIRED")
+        if not hmac.compare_digest(token.seal, group.seal):
+            # There is something else to check now than what the operator ticked.
+            raise cc.CnicChangeError("CNIC_CHANGE_TOKEN_INVALID")
     job = cc.record_change(
         session,
         user=user,
@@ -756,6 +887,8 @@ def start_manual(
         raise cc.CnicChangeError("CNIC_CHANGE_NOT_RECORDED")
     if from_date is not None and job.status == "QUEUED" and job.frozen_at is None:
         job.from_date = from_date  # The same correction was already waiting to start.
+    if group.reasons:  # The reasons only: an audit row holds no names.
+        cc._audit(session, job, "CNIC_CHANGE_CONFIRMED", actor, extra={"confirmed": list(group.reasons)})
     session.flush()
     return job
 
@@ -812,7 +945,7 @@ def user_preview(session: Session, user: DeviceUser, new_cnic: str) -> dict:
         answer["first_at"] = cc._iso(min(ensure_utc(row[1]) for row in own))
         answer["last_at"] = cc._iso(max(ensure_utc(row[2]) for row in own))
         answer["in_oracle"] = sum(int(row[3] or 0) for row in own)
-    far = _count_punches(session, current, _elsewhere(user, zkt), AttendanceEvent.device_serial)
+    far = _count_punches(session, current, _elsewhere(user, zkt, other_ids=False), AttendanceEvent.device_serial)
     answer["elsewhere"] = {
         "punches": sum(int(row[0]) for row in far), "machines": len({row[4] for row in far}),
     }
