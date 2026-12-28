@@ -17,8 +17,7 @@ from test_attendance_force_release import store as store  # noqa: F401 - fixture
 from test_attendance_release_safety import (
     PUNCH_CNIC,
     add_colleague_holding,
-    add_interval,
-    add_punch_time_interval,
+    add_interval as add_named_interval,
     approved,
     clone_event,
     held_event,
@@ -34,6 +33,7 @@ from zk_add.crypto import cnic_lookup, encrypt_cnic
 from zk_add.models import (
     AttendanceEvent,
     AttendanceForceReleaseDecision as Decision,
+    AttendanceIdentityHistory,
     AttendanceRecoveryItem as Item,
     AttendanceRecoveryJob as Run,
     AuditEvent,
@@ -42,7 +42,8 @@ from zk_add.models import (
 )
 
 OTHER_CNIC = "3520255555551"
-OLD_NAME = "Toheed at punch time"  # kept with the old CNIC's own record
+TODAYS_NAME = "Correct Name"
+OLD_NAME = "Toheed at punch time"
 STATUS = {"UPDATE": "COMPLETED", "KEEP": "KEPT", "PENDING": "AWAITING_DECISION"}
 DECIDED = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
@@ -67,13 +68,22 @@ def answer(db, decision="UPDATE", *, old=PUNCH_CNIC, new=CORRECT_CNIC, **changes
     return change
 
 
-def differs_event(sessions, *answers, name=None) -> int:
+def add_interval(db, event, *, name=TODAYS_NAME, **record):
+    """A record kept under today's name: only the CNIC was corrected."""
+    add_named_interval(db, event, name=name, **record)
+
+
+def add_punch_time_interval(db, event, *, cnic=PUNCH_CNIC, **record):
+    add_interval(db, event, cnic=cnic, start=-timedelta(days=1), end=timedelta(days=1), **record)
+
+
+def differs_event(sessions, *answers, name=None, kept_name=TODAYS_NAME) -> int:
     """A held punch made under PUNCH_CNIC; the user has CORRECT_CNIC today."""
     event_id = held_event(sessions)
     with sessions() as db:
         event = db.get(AttendanceEvent, event_id)
         event.display_name = name
-        add_punch_time_interval(db, event)
+        add_punch_time_interval(db, event, name=kept_name)
         for given in answers:
             answer(db, **given)
         db.commit()
@@ -206,53 +216,26 @@ def test_a_name_that_is_not_todays_is_left_to_a_person(store):
     assert last_item(sessions) == ("SKIPPED", "CNIC_CHOICE_REQUIRED")
 
 
-@pytest.mark.parametrize("name, choice", [
-    (OLD_NAME, "CURRENT"),
-    (OLD_NAME.upper().replace(" ", "."), "CURRENT"),
-    (f"{OLD_NAME}-{PUNCH_CNIC}", "CURRENT"),
-    # Not the same name as the old CNIC's record: a person looks at it, as before.
-    ("Toheed at punch", None),
-    (f"{OLD_NAME}-{OTHER_CNIC}", None),
-    ("Former Holder", None),
-])
-def test_the_answer_covers_the_name_kept_with_the_old_cnics_record(backend, name, choice):
-    """Name and CNIC were corrected together: the saved name is the old record's, not today's."""
-    event_id = differs_event(backend, {"decision": "UPDATE"}, name=name)
+@pytest.mark.parametrize("name", [OLD_NAME, TODAYS_NAME, None])
+@pytest.mark.parametrize("kept_name", [OLD_NAME, None])
+def test_a_name_kept_with_the_old_cnic_that_is_not_todays_is_left_to_a_person(backend, name, kept_name):
+    """Name and CNIC changed together: ADD cannot tell it from an ID given to somebody else."""
+    event_id = differs_event(backend, {"decision": "UPDATE"}, name=name, kept_name=kept_name)
     row = preview_row(backend, event_id)
-    assert "NAME_DIFFERS" in row["evidence_signals"] and row["name_check"] == "DIFFERENT"
-    assert row["default_cnic_choice"] == choice
+    assert row["cnic_choices"] == ["PUNCH_TIME", "CURRENT"]
+    assert row["punch_time_cnic_corrected"] is False and row["default_cnic_choice"] is None
     one_click(backend, event_id)
-    assert sent_cnic(backend, event_id) == (CORRECT_CNIC if choice else None)
-    if choice is None:
-        assert last_item(backend) == ("SKIPPED", "CNIC_CHOICE_REQUIRED")
+    assert last_item(backend) == ("SKIPPED", "CNIC_CHOICE_REQUIRED") and sent_cnic(backend, event_id) is None
 
 
-def test_the_old_records_name_never_sends_a_cnic_that_is_not_offered(store):
-    sessions, _connector_id, _uid = store
-    event_id = held_event(sessions)
-    with sessions() as db:
-        event = db.get(AttendanceEvent, event_id)
-        event.display_name = "Retained name"  # as add_interval keeps it with the record
-        not_todays_record(db, event)
-        answer(db)
+def test_a_kept_name_nobody_can_read_holds_only_its_own_punch(backend):
+    event_id = differs_event(backend, {"decision": "UPDATE"})
+    with backend() as db:
+        db.scalar(select(AttendanceIdentityHistory).where(
+            AttendanceIdentityHistory.cnic_lookup_hash == cnic_lookup(PUNCH_CNIC)
+        )).display_name_encrypted = "not readable"
         db.commit()
-    row = preview_row(sessions, event_id)
-    assert row["punch_time_display_name"] == "Retained name" and row["cnic_choices"] == ["PUNCH_TIME"]
-    assert row["punch_time_cnic_corrected"] is True and row["default_cnic_choice"] is None
-
-
-def test_punches_with_another_saved_name_are_never_in_one_group_with_the_old_records_name(store):
-    sessions, _connector_id, _uid = store
-    event_id = differs_event(sessions, {"decision": "UPDATE"}, name=OLD_NAME)
-    with sessions() as db:
-        event = db.get(AttendanceEvent, event_id)
-        other = clone_event(
-            db, event, display_name="Former Holder", device_event_time=event.device_event_time + timedelta(minutes=1),
-        ).id
-        db.commit()
-        rows = {row["event_id"]: row for row in direct.preview(db, [event_id, other])["rows"]}
-    assert (rows[event_id]["default_cnic_choice"], rows[other]["default_cnic_choice"]) == ("CURRENT", None)
-    assert rows[event_id]["decision_group"] != rows[other]["decision_group"]
+    assert preview_row(backend, event_id)["default_cnic_choice"] is None
 
 
 # A paused correction -----------------------------------------------------------------------
@@ -617,7 +600,7 @@ def test_the_answers_are_read_once_for_a_page_and_not_at_all_without_a_changed_c
 # Answers that do not say who the person at the punch time was --------------------------
 
 
-@pytest.mark.parametrize("name", [OLD_NAME, None])
+@pytest.mark.parametrize("name", [TODAYS_NAME, None])
 def test_same_person_that_the_old_edit_form_saved_without_asking_sends_nothing(backend, name):
     """That form asked nobody when it counted no punch: the ID may have gone to somebody else."""
     event_id = differs_event(backend, {"decision": "UPDATE", "source": "OPERATOR_EDIT"}, name=name)
@@ -639,11 +622,15 @@ DAY = timedelta(days=1)
 
 
 def handed_on_event(sessions, records, *answers, saved=None) -> int:
-    """A held punch, and the names ADD kept under each CNIC: (CNIC, name, from day, to day)."""
+    """A held punch, and the names ADD kept under each CNIC: (CNIC, name, from day, to day).
+
+    The last one is today's.
+    """
     event_id = held_event(sessions)
     with sessions() as db:
         event = db.get(AttendanceEvent, event_id)
         event.display_name = saved
+        db.scalar(select(DeviceUser).where(DeviceUser.user_id == "1007")).display_name = records[-1][1]
         for cnic, name, first, last in records:
             add_interval(db, event, cnic=cnic, start=first * DAY, end=last * DAY, name=name)
         for given in answers:

@@ -11,8 +11,7 @@ from __future__ import annotations
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from zk_add.attendance_release_safety import NAME_SAME, NAME_SHORTER, name_check
-from zk_add.crypto import decrypt_text
+from zk_add.attendance_release_safety import NAME_SAME, NAME_SHORTER, name_check, safe_text
 from zk_add.models import AttendanceIdentityHistory as History, CnicChangeJob as Job, DeviceUser, ZKTDevice
 from zk_add.time_utils import ensure_utc
 
@@ -157,20 +156,21 @@ def operator_answers(session: Session, today: dict[int, str]) -> dict[int, Answe
 
 
 def handed_on(session: Session, punches: list[tuple]) -> set[int]:
-    """The punches whose old CNIC had another holder since, by punch ID.
+    """The punches that may be of an earlier holder of the user ID, by punch ID.
 
     A user ID can be given to the next person by changing only the name: the
     next person then keeps the CNIC of the one before, and "same person" is
-    said about the last one who had it. So every record of a corrected CNIC
-    from the punch on must carry the name of its last record. A name written
-    shorter is the same name; a missing one is not.
+    said about the last one who had it. A record keeps the name it began with
+    (a new name alone starts no new record), so only today's name tells: every
+    record of a corrected CNIC from the punch on must carry it. A name written
+    shorter is the same name; where a name is missing nobody can tell.
 
     ``punches`` are (punch ID, terminal user, the user's old CNICs, the
     punch-time identity, when). One query for all of them.
     """
     if not punches:
         return set()
-    records: dict[tuple, list[History]] = {}
+    records: dict[tuple, list[tuple]] = {}
     boards = {user.zkt_device_id for _id, user, *_rest in punches} | {
         said.interval.zkt_device_id for *_rest, said, _when in punches if said.interval is not None
     }
@@ -180,28 +180,19 @@ def handed_on(session: Session, punches: list[tuple]) -> set[int]:
             History.user_id.in_({user.user_id for _id, user, *_rest in punches}),
             History.cnic_lookup_hash.in_(set().union(*(old for _id, _user, old, *_rest in punches))),
             History.revoked.is_(False),
-        ).order_by(History.observed_until, History.id)
+        )
     ):
-        records.setdefault((record.user_id, record.terminal_serial), []).append(record)
+        records.setdefault((record.user_id, record.terminal_serial), []).append((
+            record.cnic_lookup_hash, ensure_utc(record.observed_until), safe_text(record.display_name_encrypted),
+        ))
     found = set()
     for punch_id, user, old_cnics, said, when in punches:
         serial = said.interval.terminal_serial if said.interval is not None else None
-        names: dict[str, list[str | None]] = {said.cnic_hash: [said.display_name]}
-        for (user_id, on), rows in records.items():
-            if user_id != user.user_id or (serial is not None and on != serial):
-                continue
-            for record in rows:
-                if record.cnic_lookup_hash in old_cnics and ensure_utc(record.observed_until) >= ensure_utc(when):
-                    names.setdefault(record.cnic_lookup_hash, []).append(decrypt_text(record.display_name_encrypted))
-        if any(not _one_name(kept) for kept in names.values()):
+        names = {said.display_name} | {
+            name
+            for (user_id, on), rows in records.items() if user_id == user.user_id and serial in (None, on)
+            for cnic, until, name in rows if cnic in old_cnics and until >= ensure_utc(when)
+        }
+        if any(name_check(name, user.display_name) not in (NAME_SAME, NAME_SHORTER) for name in names):
             found.add(punch_id)
     return found
-
-
-def _one_name(names: list[str | None]) -> bool:
-    last = names[-1]
-    return all(
-        name_check(name, last) in (NAME_SAME, NAME_SHORTER)
-        or not ((name or "").strip() or (last or "").strip())
-        for name in names
-    )

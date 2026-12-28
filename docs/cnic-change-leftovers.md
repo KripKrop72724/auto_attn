@@ -217,7 +217,7 @@ same way, until the CNIC the person has now is reached (A to B, later B to C).
 | lead to another CNIC than today's (the next change was not answered, or is "a different person") | held |
 | a correction on the way is paused, or was replaced by a change that did not go on with it | held |
 | the correction came from the edit form and found no punch of its own: the form of the release before this one saved "same person" for it without asking | held |
-| anybody with another name had one of the corrected CNICs under this user ID after the punch (the ID was handed on by changing only the name) | held |
+| the name ADD kept with the CNIC of the punch time, or with a corrected CNIC after it, is not today's name, or a name is missing (the ID may have been handed on by changing only the name; ADD's record then keeps the name of the one before) | held |
 | a CNIC corrected more than once: a later correction has a start date after the punch, or any answer "a different person" is about two of the CNICs on the way | held |
 | "a different person", but the CNIC was corrected to a third one as well | held |
 
@@ -225,10 +225,9 @@ Held means that ADD sends neither CNIC by itself; a person can choose one that
 is offered. A paused correction that goes on again counts again.
 
 Today's CNIC is not sent by itself either when the name saved with the punch is
-not today's name (`NAME_DIFFERS`), with one exception: it is the same name
-(`name_check` answers `SAME`) as the one kept with the old CNIC's own record at
-the punch time. The answer "same person" was about that record. Any other name,
-also that one written shorter, leaves the punch to a person.
+not today's name (`NAME_DIFFERS`). A correction that changed the name together
+with the CNIC therefore leaves the held punches to a person: ADD cannot tell it
+from an ID that was given to somebody else.
 
 One click, the automatic release and "Release all now" follow this, and so does
 the default choice of the send dialog. An answer, a pause or a resume between

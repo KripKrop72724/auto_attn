@@ -351,9 +351,10 @@ records can name an old CNIC for the punch time that an operator corrected
 since ("same person"), in one step or in several that lead to today's CNIC, on
 either board of the machine. One click, the automatic release and "Release all
 now" then send today's CNIC where it is an offered choice and the name saved
-with the punch is not somebody else's (`NAME_DIFFERS`); the name kept with the
-old CNIC's own record is not somebody else's, because the answer was about that
-record. Otherwise the punch stays held for a person. It also stays held while
+with the punch is not somebody else's (`NAME_DIFFERS`). The name ADD kept with
+the old CNIC must be today's name too (or that written shorter): a user ID can
+be given to the next person by changing only the name, and the answer is then
+about the next person only. Otherwise the punch stays held for a person. It also stays held while
 the correction is paused, and when the answers do not surely lead to today's
 CNIC: the old number is known to be wrong then, but not whose punch it is.
 

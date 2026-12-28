@@ -59,7 +59,6 @@ from zk_add.attendance_release_safety import (
     MATCHES_CURRENT,
     NAME_DIFFERENT,
     NAME_DIFFERS,
-    NAME_SAME,
     NAME_SHORTER,
     NONE,
     OTHER_TERMINAL,
@@ -807,7 +806,8 @@ def _corrected_punches(session, pairs) -> dict[int, str]:
             said := answers[resolution.user.id].about(resolution.punch_time.cnic_hash, event.device_event_time)
         )
     }
-    # "Same person" was said about the last one who had the old CNIC.
+    # "Same person" was said about the last one who had the old CNIC, and that
+    # must be the one of the punch: by the name, all the way to today's.
     for event_id in handed_on(session, [
         (event.id, resolution.user, answers[resolution.user.id].old_cnics(), resolution.punch_time,
          event.device_event_time)
@@ -1006,16 +1006,6 @@ def _group_key(kind: str, row: dict, *facts) -> str:
     ])[:24]
 
 
-def _name_of_old_record(event, punch) -> bool:
-    """The name saved with the punch is the one ADD kept with the old CNIC's own record then.
-
-    The operator's "same person" was about that record, whatever today's name is.
-    """
-    return bool(punch.cnic) and name_check(
-        event.display_name, punch.display_name, current_cnic=punch.cnic,
-    ) == NAME_SAME
-
-
 def _default_choice(event, punch, choices, *, held_elsewhere: bool, corrected: str | None) -> str | None:
     """The CNIC the send dialog has chosen beforehand; one click and the automatic release use it.
 
@@ -1023,14 +1013,14 @@ def _default_choice(event, punch, choices, *, held_elsewhere: bool, corrected: s
     it today. When an operator corrected that CNIC to today's, only today's:
     never the old one, and nothing when today's is not offered. Nothing
     either while that correction is paused or does not surely lead to today's
-    CNIC, or when the name saved with the punch is neither today's user's nor
-    the one kept with the old CNIC's record: a person looks at such a punch.
+    CNIC, or when the name saved with the punch is not today's user's: a
+    person looks at such a punch.
     """
     if punch is None:
         return None
     if corrected:
-        return CURRENT if corrected == CORRECTED and CURRENT in choices and (
-            NAME_DIFFERS not in punch.signals or _name_of_old_record(event, punch)
+        return CURRENT if (
+            corrected == CORRECTED and CURRENT in choices and NAME_DIFFERS not in punch.signals
         ) else None
     return PUNCH_TIME if punch.state == DIFFERS and PUNCH_TIME in choices and not held_elsewhere else None
 
