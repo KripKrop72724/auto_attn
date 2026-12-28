@@ -1794,7 +1794,8 @@ def test_the_edit_dialog_preview_counts_from_the_dashboards_own_records(store):
         db.commit()
         preview = cc.user_preview(db, user, B)
         assert set(preview) == {"total", "in_oracle", "first_at", "last_at", "new_cnic_in_hr",
-                                "old_cnic_in_hr", "other_devices", "oracle_ready"}
+                                "old_cnic_in_hr", "other_devices", "elsewhere", "oracle_ready"}
+        assert preview["elsewhere"] == {"punches": 1, "machines": 1}  # The edit does not move it.
         assert (preview["total"], preview["in_oracle"]) == (2, 1)
         assert preview["first_at"] == ensure_utc(first.device_event_time).isoformat()
         assert preview["last_at"] == ensure_utc(last.device_event_time).isoformat()
@@ -1835,6 +1836,12 @@ def test_a_cnic_that_cannot_be_read_falls_back_to_its_last_four_digits(store):
         assert shown["new_cnic_masked"] == format_cnic(B)
 
 
+GROUP_KEYS = {
+    "kind", "machine", "user_id", "cnic_masked", "total", "released", "first_at", "last_at",
+    "display_name", "other_name", "asks_oracle", "oracle_rows", "blocked", "confirm", "group_token",
+}
+
+
 def test_past_cnics_and_a_manual_change(store):
     oracle = FakeOracle()
     with store() as db:
@@ -1852,7 +1859,8 @@ def test_past_cnics_and_a_manual_change(store):
         assert [(group["cnic_masked"], group["total"]) for group in groups] == [
             (format_cnic(A), 3), (format_cnic(B), 1),
         ]
-        assert set(groups[0]) == {"cnic_masked", "total", "first_at", "last_at", "display_name", "other_name", "group_token"}
+        assert set(groups[0]) == GROUP_KEYS
+        assert all(group["kind"] == "THIS_MACHINE" and not group["blocked"] for group in groups)
         assert groups[0]["first_at"] == "2026-09-01T04:00:00+00:00" and groups[0]["display_name"] == "Hamid Khan"
         token = groups[0]["group_token"]
         # The token names no CNIC and no lookup hash, and is bound to this user and its expiry.

@@ -61,9 +61,6 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as day_time, timedelta, timezone
-import hashlib
-import hmac
-import json
 import logging
 import re
 import threading
@@ -308,6 +305,29 @@ ERROR_TEXT = {
     "CNIC_CHANGE_TOKEN_EXPIRED": "This list has expired. Open Past CNICs again.",
     "CNIC_CHANGE_NOT_RECORDED": "The dashboard could not start this change. Try again.",
     "CNIC_CHANGE_SIGNING_UNAVAILABLE": "The dashboard cannot sign this request right now.",
+    "CNIC_CHANGE_RUNNING": (
+        "Another correction of this person is still running. Wait until it has finished."
+    ),
+    "CNIC_CHANGE_CONFIRM_REQUIRED": (
+        "Check that these punches belong to this same person, and confirm it first."
+    ),
+    # Why the punches of an older CNIC cannot be given to this person at all.
+    "OLD_CNIC_IN_HR": (
+        "HR has an employee with this older CNIC, so these punches may be that employee's. "
+        "Ask HR whose CNIC it is."
+    ),
+    "OLD_CNIC_IN_USE": (
+        "Someone with another name has this older CNIC on a machine today, "
+        "so these punches may be that person's."
+    ),
+    "DIFFERENT_PERSON": (
+        "The last answer for these punches was that they belong to a different person, "
+        "so they stay as they are."
+    ),
+    "ORACLE_NOT_ASKED": (
+        "Oracle could not be asked whether HR has an employee with this older CNIC. "
+        "Try again in a few minutes."
+    ),
 }
 
 
@@ -372,8 +392,12 @@ def record_change(
     command_id: int | None = None,
     idempotency_key: str | None = None,
     from_date: date | None = None,
+    punch_sources: list[dict] | None = None,
 ) -> Job | None:
     """Record that ``user`` now has a different CNIC than the one given as old.
+
+    ``punch_sources`` names the machine and user ID of the punches when the
+    change is about another machine's punches instead of the user's own.
 
     Returns the job, or None when this is not a change to record (the user is
     not ACTIVE, either CNIC is missing, or both are the same). Safe inside the
@@ -385,7 +409,7 @@ def record_change(
         session, user=user,
         old=(old_cnic_encrypted, old_cnic_lookup_hash, old_cnic_last4),
         source=source, actor=actor, decision=decision, command_id=command_id,
-        idempotency_key=idempotency_key, from_date=from_date,
+        idempotency_key=idempotency_key, from_date=from_date, punch_sources=punch_sources,
     )
     return job
 
@@ -401,6 +425,7 @@ def _try_record(
     command_id: int | None = None,
     idempotency_key: str | None = None,
     from_date: date | None = None,
+    punch_sources: list[dict] | None = None,
     again: bool = True,
 ) -> tuple[Job | None, bool]:
     """record_change, also saying whether recording failed (True) or was not needed.
@@ -459,7 +484,7 @@ def _try_record(
             job = _record(
                 session, user=user, old=(old_encrypted, old_hash, old_last4), source=source,
                 actor=actor, decision=decision, command_id=command_id,
-                idempotency_key=idempotency_key, from_date=from_date,
+                idempotency_key=idempotency_key, from_date=from_date, punch_sources=punch_sources,
             )
     except Exception as exc:
         logger.error(
@@ -855,6 +880,7 @@ def _record(
     command_id: int | None,
     idempotency_key: str | None,
     from_date: date | None = None,
+    punch_sources: list[dict] | None = None,
 ) -> Job | None:
     if source not in SOURCES or decision not in DECISIONS:
         raise ValueError("Unknown CNIC change source or decision.")
@@ -898,6 +924,8 @@ def _record(
             or same.user_id != user.user_id  # The row was given to another user ID.
             or same.old_cnic_lookup_hash != old_hash
             or same.new_cnic_lookup_hash != new_hash
+            # The same two CNICs, but about the punches of another machine.
+            or (same.punch_sources or None) != (punch_sources or None)
         ):
             continue
         if source == "TERMINAL":
@@ -935,6 +963,13 @@ def _record(
             new_hash=new_hash, decision=decision,
         ):
             continue
+        if (older.punch_sources or None) != (punch_sources or None) and (
+            older.old_cnic_lookup_hash != new_hash
+        ):
+            # A correction of another machine's punches: carrying on its CNIC
+            # would move the punches of this machine under it, which nobody
+            # was asked about. (Going back to that CNIC adds none.)
+            continue
         carried_on.append(older)
         for value, since in _coverage(older).items():
             if value not in known:
@@ -962,6 +997,7 @@ def _record(
         new_cnic_lookup_hash=new_hash,
         new_cnic_last4=user.cnic_last4,
         from_hashes=covers,
+        punch_sources=punch_sources or None,
         from_date=from_date if decision == "UPDATE" else None,
         source=source,
         decision=decision,
@@ -993,6 +1029,8 @@ def _record(
             "superseded": [older.job_id for older in unfinished],
             # The older changes whose unfinished punches this one also covers.
             "carries_on": [older.job_id for older in carried_on],
+            # The other machine and user ID whose punches it is about, if it is.
+            **({"punch_sources": punch_sources} if punch_sources else {}),
         },
         # A change started by hand: its key is found again by _same_request.
         request_id=idempotency_key,
@@ -4458,74 +4496,6 @@ def _user_terminal(session: Session, user: DeviceUser) -> ZKTDevice:
     return zkt
 
 
-def user_preview(session: Session, user: DeviceUser, new_cnic: str) -> dict:
-    """What changing this user's CNIC would cover, from the dashboard's own records.
-
-    The Oracle answers (new_cnic_in_hr, old_cnic_in_hr) are None here; the API
-    fills them with preview_oracle, outside the database transaction.
-    """
-    from zk_add.device_names import device_code
-
-    if normalize_cnic(new_cnic) is None:
-        raise CnicChangeError("CNIC_INVALID")
-    answer = {
-        "total": 0, "in_oracle": 0, "first_at": None, "last_at": None,
-        "new_cnic_in_hr": None, "old_cnic_in_hr": None, "other_devices": [],
-        "oracle_ready": oracle_status()["ready"] is True,
-    }
-    current = user.cnic_lookup_hash
-    if user.lifecycle_state != "ACTIVE" or not current or current == cnic_lookup(new_cnic):
-        return answer  # Nothing to correct: no CNIC yet, or the same CNIC.
-    zkt = _user_terminal(session, user)
-    punches = and_(
-        AttendanceEvent.cnic_lookup_hash == current,
-        _terminal_punches(user.user_id, zkt.serial, zkt.id),
-    )
-    total, first_at, last_at = session.execute(
-        select(
-            func.count(AttendanceEvent.id),
-            func.min(AttendanceEvent.device_event_time),
-            func.max(AttendanceEvent.device_event_time),
-        ).where(punches)
-    ).one()
-    answer["total"] = int(total or 0)
-    answer["first_at"], answer["last_at"] = _iso(first_at), _iso(last_at)
-    if total:
-        answer["in_oracle"] = int(
-            session.scalar(
-                select(func.count(AttendanceEvent.id)).where(
-                    punches, AttendanceEvent.ords_status.in_(tuple(ORDS_ACKNOWLEDGED_STATUSES))
-                )
-            )
-            or 0
-        )
-    # Other machines where a person has the same CNIC today: each has its own change.
-    others = session.execute(
-        select(Connector, ZKTDevice.serial)
-        .join(ZKTDevice, ZKTDevice.connector_id == Connector.id)
-        .join(DeviceUser, DeviceUser.zkt_device_id == ZKTDevice.id)
-        .where(
-            DeviceUser.cnic_lookup_hash == current,
-            DeviceUser.lifecycle_state == "ACTIVE",
-            DeviceUser.zkt_device_id != zkt.id,
-            Connector.active.is_(True),
-            Connector.removed_at.is_(None),
-        )
-    ).all()
-    named: dict[str, str] = {}
-    for connector, serial in others:
-        if zkt.serial and serial == zkt.serial:
-            continue  # A backup board of this same machine.
-        name = device_code(connector)
-        if name:
-            named.setdefault(connector.connector_id, name)
-    answer["other_devices"] = [
-        {"connector_id": connector_id, "device_name": name}
-        for connector_id, name in sorted(named.items(), key=lambda item: (item[1], item[0]))
-    ]
-    return answer
-
-
 def unfinished_job(session: Session, user: DeviceUser) -> Job | None:
     """The user's change that has not finished yet, if there is one.
 
@@ -4563,187 +4533,17 @@ def unfinished_job(session: Session, user: DeviceUser) -> Job | None:
     )
 
 
-def _sign_group(user_key: str, cnic_hash: str, target_hash: str | None, expires: int) -> str:
-    if not settings.pii_lookup_key:
-        raise CnicChangeError("CNIC_CHANGE_SIGNING_UNAVAILABLE")
-    material = json.dumps(
-        ["cnic-change-group-v2", user_key, cnic_hash, target_hash or "", expires],
-        separators=(",", ":"),
-    )
-    return hmac.new(settings.pii_lookup_key.encode(), material.encode(), hashlib.sha256).hexdigest()
+# "Past CNICs…" and the counts of the edit dialog live in zk_add/cnic_change_groups.py,
+# which builds on this module. Their names still work from here.
+_IN_GROUPS = frozenset({"user_preview", "past_cnics", "start_manual"})
 
 
-def _past_groups(session: Session, user: DeviceUser) -> list[dict]:
-    zkt = _user_terminal(session, user)
-    conditions = [
-        _terminal_punches(user.user_id, zkt.serial, zkt.id),
-        AttendanceEvent.cnic_lookup_hash.is_not(None),
-        AttendanceEvent.cnic_encrypted.is_not(None),
-    ]
-    if user.cnic_lookup_hash:
-        conditions.append(AttendanceEvent.cnic_lookup_hash != user.cnic_lookup_hash)
-    rows = session.execute(
-        select(
-            AttendanceEvent.cnic_lookup_hash,
-            func.count(AttendanceEvent.id),
-            func.min(AttendanceEvent.device_event_time),
-            func.max(AttendanceEvent.device_event_time),
-            func.max(AttendanceEvent.cnic_last4),
-            func.max(AttendanceEvent.display_name),
-            func.max(AttendanceEvent.id),
-            # Any ciphertext of the group reads as the same CNIC: the group
-            # key is its lookup hash. The list shows that CNIC in full.
-            func.max(AttendanceEvent.cnic_encrypted),
-            # A second name on these punches, if there is one: it may be another person.
-            func.min(func.nullif(AttendanceEvent.display_name, "")),
-        )
-        .where(*conditions)
-        .group_by(AttendanceEvent.cnic_lookup_hash)
-    ).all()
-    groups = [
-        {
-            "hash": cnic_hash, "total": int(total), "first_at": first_at, "last_at": last_at,
-            "last4": last4, "display_name": name, "sample_event_id": sample,
-            "encrypted": encrypted, "other_name": other if other != name else None,
-        }
-        for cnic_hash, total, first_at, last_at, last4, name, sample, encrypted, other in rows
-    ]
-    return sorted(groups, key=lambda group: ensure_utc(group["last_at"]), reverse=True)
+def __getattr__(name: str):
+    if name in _IN_GROUPS:
+        from zk_add import cnic_change_groups
 
-
-def past_cnics(session: Session, user: DeviceUser, *, now: datetime | None = None) -> list[dict]:
-    """Older CNICs still on this user's punches, each with a signed group_token.
-
-    Each row shows its CNIC in full. The token binds the terminal user, that
-    older CNIC, the CNIC the person has now (where the punches would go) and
-    an expiry. It carries no CNIC and no lookup hash. When the person's CNIC
-    changes, the tokens of the list the operator was looking at stop working.
-    """
-    expires = int(ensure_utc(now or utc_now()).timestamp()) + GROUP_TOKEN_SECONDS
-    return [
-        {
-            "cnic_masked": shown_cnic(group["encrypted"], group["last4"], group["hash"]),
-            "total": group["total"],
-            "first_at": _iso(group["first_at"]),
-            "last_at": _iso(group["last_at"]),
-            "display_name": group["display_name"],
-            "other_name": group["other_name"],
-            "group_token": "{}.{}".format(
-                expires,
-                _sign_group(user.user_key, group["hash"], user.cnic_lookup_hash, expires),
-            ),
-        }
-        for group in _past_groups(session, user)
-    ]
-
-
-def start_manual(
-    session: Session,
-    user: DeviceUser,
-    group_token: str,
-    from_date: date | None,
-    actor: str,
-    *,
-    idempotency_key: str | None = None,
-    now: datetime | None = None,
-) -> Job:
-    """Start a MANUAL change: move an older CNIC's punches to the user's CNIC of today."""
-    now = ensure_utc(now or utc_now())
-    expires_text, _, signature = str(group_token or "").partition(".")
-    well_formed = expires_text.isdigit() and re.fullmatch(r"[0-9a-f]{64}", signature) is not None
-    if idempotency_key:
-        replay = session.scalar(select(Job).where(Job.idempotency_key == idempotency_key))
-        if replay is not None:
-            # The same request: the same person, the same start date and a
-            # token for the very CNICs that change was started for.
-            same_group = well_formed and hmac.compare_digest(
-                _sign_group(
-                    user.user_key, replay.old_cnic_lookup_hash, replay.new_cnic_lookup_hash,
-                    int(expires_text),
-                ),
-                signature,
-            )
-            if replay.device_user_id != user.id or replay.from_date != from_date or not same_group:
-                raise CnicChangeError("IDEMPOTENCY_KEY_REUSED")
-            return replay
-        used = session.scalar(
-            select(AuditEvent.id).where(AuditEvent.request_id == idempotency_key).limit(1)
-        )
-        if used is not None:  # The key of a decision, a pause or another request.
-            raise CnicChangeError("IDEMPOTENCY_KEY_REUSED")
-    if user.lifecycle_state != "ACTIVE":
-        raise CnicChangeError("CNIC_CHANGE_USER_NOT_ACTIVE")
-    if not (user.cnic_encrypted and user.cnic_lookup_hash and user.cnic_last4):
-        raise CnicChangeError("CNIC_CHANGE_NO_CNIC")
-    if _in_cnic_conflict(session, user):
-        raise CnicChangeError("CNIC_CHANGE_DUPLICATE_CNIC")
-    if not well_formed:
-        raise CnicChangeError("CNIC_CHANGE_TOKEN_INVALID")
-    expires = int(expires_text)
-    if _date_refusal(from_date, now):
-        raise CnicChangeError("CNIC_CHANGE_INVALID_DATE")
-    group = next(
-        (
-            candidate
-            for candidate in _past_groups(session, user)
-            if hmac.compare_digest(
-                _sign_group(user.user_key, candidate["hash"], user.cnic_lookup_hash, expires),
-                signature,
-            )
-        ),
-        None,
-    )
-    if group is None:
-        raise CnicChangeError("CNIC_CHANGE_TOKEN_INVALID")
-    if expires <= int(now.timestamp()):
-        raise CnicChangeError("CNIC_CHANGE_TOKEN_EXPIRED")
-    zkt = _user_terminal(session, user)
-    connector = session.get(Connector, zkt.connector_id)
-    if connector is not None and connector.redundancy_role == "BACKUP":
-        # A backup's people list can be older than its main device's. A CNIC that
-        # was already corrected looks like an older one there, and this would
-        # move the punches back to the wrong CNIC.
-        raise CnicChangeError("BACKUP_READ_ONLY")
-    asked = [unfinished_job(session, user)]
-    if connector is not None:
-        # The same person's change recorded from a backup board of this machine.
-        asked += _partner_jobs(session, connector, zkt, user, lock=False)
-    for waiting in asked:
-        if waiting is None or waiting.status != "AWAITING_DECISION":
-            continue
-        if waiting.old_cnic_lookup_hash != group["hash"] or len(_coverage(waiting)) > 1:
-            # Starting this would replace the change that waits, and nobody
-            # would be asked about its punches any more. And a waiting change
-            # that also finishes an earlier correction moves more punches than
-            # this one older CNIC: its card says so, so it is answered there.
-            raise CnicChangeError("CNIC_CHANGE_DECIDE_FIRST")
-    sample = session.get(AttendanceEvent, group["sample_event_id"])
-    try:
-        old_cnic = normalize_cnic(decrypt_cnic(sample.cnic_encrypted)) if sample is not None else None
-        old_encrypted = encrypt_cnic(old_cnic)
-    except Exception:
-        old_cnic = old_encrypted = None
-    if not old_cnic or not old_encrypted or cnic_lookup(old_cnic) != group["hash"]:
-        raise CnicChangeError("CNIC_CHANGE_TOKEN_INVALID")
-    session.flush()
-    job = record_change(
-        session,
-        user=user,
-        old_cnic_encrypted=old_encrypted,
-        old_cnic_lookup_hash=group["hash"],
-        old_cnic_last4=old_cnic[-4:],
-        source="MANUAL",
-        actor=actor,
-        decision="UPDATE",
-        idempotency_key=idempotency_key,
-        from_date=from_date,
-    )
-    if job is None:
-        raise CnicChangeError("CNIC_CHANGE_NOT_RECORDED")
-    if from_date is not None and job.status == "QUEUED" and job.frozen_at is None:
-        job.from_date = from_date  # The same correction was already waiting to start.
-    session.flush()
-    return job
+        return getattr(cnic_change_groups, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # --------------------------------------------------------------------------

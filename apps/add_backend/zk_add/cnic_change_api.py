@@ -1,6 +1,8 @@
 """CNIC change: the administrator routes (docs/cnic-change.md, "API").
 
-The routes are thin; zk_add/cnic_change.py does the work.
+The routes are thin; zk_add/cnic_change.py does the work, and
+zk_add/cnic_change_groups.py for "Past CNICs…" and the edit dialog's counts
+(docs/cnic-change-leftovers.md).
 
 * Every route needs an administrator session. Every route that changes
   something also needs the CSRF token and an idempotency key, and is audited.
@@ -33,6 +35,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from zk_add import cnic_change as cc
+from zk_add import cnic_change_groups as groups
 from zk_add.crypto import cnic_lookup, format_cnic, normalize_cnic
 from zk_add.db import database_busy
 from zk_add.models import CnicChangeJob, Connector, DeviceUser, ZKTDevice
@@ -85,9 +88,15 @@ class CnicChangeActionRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=120, pattern=KEY_PATTERN)
 
 
+class PastCnicLookupRequest(BaseModel):
+    cnic: str = Field(min_length=1, max_length=40)
+
+
 class CnicChangeManualRequest(BaseModel):
     group_token: str = Field(min_length=1, max_length=200)
     from_date: date | None = None
+    # The operator's "I checked: this is the same person", for a group that asks it.
+    confirmed_same_person: bool = False
     idempotency_key: str = Field(min_length=8, max_length=120, pattern=KEY_PATTERN)
 
 
@@ -166,6 +175,29 @@ async def _oracle_preview(old_cnic_encrypted: str, new_cnic: str) -> dict:
         logger.warning("CNIC change preview could not ask Oracle error=%s", type(exc).__name__)
         return unknown
     return {key: (answer or unknown).get(key, unknown[key]) for key in unknown}
+
+
+async def _oracle_about(questions: list[tuple[str, str]], new_cnic: str | None) -> dict[str, dict]:
+    """What Oracle knows about older CNICs, by lookup hash. Never raises and never waits long.
+
+    One wait for all of them together. A CNIC without an answer is left out,
+    and its punches then cannot be started.
+    """
+    answers: dict[str, dict] = {}
+    if not questions or not new_cnic or _oracle_paused():
+        return answers
+
+    async def ask() -> None:
+        for cnic_hash, old_cnic_encrypted in questions:
+            answers[cnic_hash] = await cc.preview_oracle(
+                old_cnic_encrypted, new_cnic, transport=ORACLE_TRANSPORT
+            )
+
+    try:
+        await _within_the_wait(ask())
+    except Exception as exc:
+        logger.warning("Past CNICs could not ask Oracle error=%s", type(exc).__name__)
+    return answers
 
 
 async def _oracle_readiness() -> dict:
@@ -260,7 +292,7 @@ def build_router(
                 user = _user(db, connector_id, user_key)
                 if user.cnic_lookup_hash and user.cnic_lookup_hash == cnic_lookup(new_cnic):
                     raise cc.CnicChangeError("CNIC_UNCHANGED")
-                counted = cc.user_preview(db, user, new_cnic)
+                counted = groups.user_preview(db, user, new_cnic)
                 active = cc.unfinished_job(db, user)
                 # The look-up that refuses the save: other people on this machine with this CNIC.
                 taken = find_terminal_cnic_claims(
@@ -282,6 +314,8 @@ def build_router(
                         {"user_id": row.user_id, "display_name": row.display_name} for row in taken[:5]
                     ],
                     "other_devices": counted["other_devices"],
+                    # Under the same CNIC on other machines: the edit does not move them.
+                    "elsewhere": counted["elsewhere"],
                     "active_job": cc.serialize(active, db) if active is not None else None,
                 }
                 replaced = (
@@ -399,22 +433,55 @@ def build_router(
 
     # ------------------------------------------------------------ Past CNICs
 
+    async def _groups(
+        db: Session, connector_id: str, user_key: str,
+        find: Callable[[DeviceUser], groups.Listing], *, every: bool,
+    ) -> dict:
+        """The groups ``find`` gives for a person, with what Oracle says about them."""
+
+        def read() -> tuple[str | None, groups.Listing]:
+            with _refusals(db):
+                user = _user(db, connector_id, user_key)
+                current = cc.shown_cnic(user.cnic_encrypted, user.cnic_last4, user.cnic_lookup_hash)
+                listing = find(user)
+                db.commit()  # The database is not held while Oracle is asked.
+            return current, listing
+
+        current, listing = await run_in_threadpool(read)
+        oracle = await _oracle_about(listing.questions(every=every), listing.target)
+        with _refusals(db):
+            return {"current_cnic_masked": current, "rows": listing.rows(oracle)}
+
     @router.get("/api/v2/devices/{connector_id}/users/{user_key}/past-cnics")
-    def past_cnics(
+    async def past_cnics(
         connector_id: str,
         user_key: str,
         auth: Auth = Depends(require_admin),
     ):
-        """Older CNICs still on this person's punches (in full), each with a signed token."""
+        """Older CNICs still on this person's punches (in full), each with a signed token.
+
+        Oracle is only asked when punches of another machine are among them.
+        """
         db, _context = auth
-        with _refusals(db):
-            user = _user(db, connector_id, user_key)
-            return {
-                "current_cnic_masked": cc.shown_cnic(
-                    user.cnic_encrypted, user.cnic_last4, user.cnic_lookup_hash
-                ),
-                "rows": cc.past_cnics(db, user),
-            }
+        return await _groups(
+            db, connector_id, user_key, lambda user: groups.find_groups(db, user), every=False
+        )
+
+    @router.post("/api/v2/devices/{connector_id}/users/{user_key}/past-cnics/lookup")
+    async def look_up_past_cnic(
+        connector_id: str,
+        user_key: str,
+        body: PastCnicLookupRequest,
+        auth: Auth = Depends(require_admin_mutation),
+    ):
+        """The punches under a CNIC the operator types, on every machine. Changes nothing.
+
+        A POST, so the typed CNIC stays out of URLs and logs.
+        """
+        db, _context = auth
+        return await _groups(
+            db, connector_id, user_key, lambda user: groups.look_up(db, user, body.cnic), every=True
+        )
 
     @router.post("/api/v2/devices/{connector_id}/users/{user_key}/cnic-changes")
     async def start_cnic_change(
@@ -426,12 +493,26 @@ def build_router(
         """Move the punches of one older CNIC to the person's CNIC of today."""
         db, context = auth
 
+        def question() -> tuple[list[tuple[str, str]], str] | None:
+            with _refusals(db):
+                asked = groups.manual_question(
+                    db, _user(db, connector_id, user_key), body.group_token,
+                    idempotency_key=body.idempotency_key,
+                )
+                db.commit()  # The database is not held while Oracle is asked.
+            return asked
+
+        asked = await run_in_threadpool(question)
+        oracle = await _oracle_about(*asked) if asked else {}
+
         def persist() -> tuple[dict, dict]:
             with _refusals(db):
+                db.expire_all()  # Oracle was asked in between: everything is read and checked again.
                 user = _user(db, connector_id, user_key)
-                job = cc.start_manual(
+                job = groups.start_manual(
                     db, user, body.group_token, body.from_date, context.username,
                     idempotency_key=body.idempotency_key,
+                    confirmed_same_person=body.confirmed_same_person, oracle=oracle,
                 )
                 answer, event = cc.serialize(job, db), cc.browser_event(job, db)
                 db.commit()
