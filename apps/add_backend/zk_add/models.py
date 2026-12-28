@@ -2262,10 +2262,21 @@ class AttendanceForceReleaseUser(Base):
     identity_fingerprint: Mapped[str | None] = mapped_column(String(64))
 
 
+# The lookup hash of the CNIC a direct release sent to Oracle. The punch itself
+# does not keep that CNIC. The index is only used for exactly this expression
+# (migration 20261228_0068 has the same text); approvals saved before
+# sent_cnic_hash existed sent today's CNIC when their source was the synced user.
+SENT_CNIC_HASH_SQL = (
+    "coalesce(proof ->> 'sent_cnic_hash', "
+    "CASE WHEN proof ->> 'cnic_source' = 'SYNCED_USER' THEN proof ->> 'current_cnic_hash' END)"
+)
+
+
 class AttendanceForceReleaseDecision(Base):
     """Append-only approval and protected frozen payload; no source fact is rewritten."""
 
     __tablename__ = "add_attendance_force_release_decisions"
+    __table_args__ = (Index("ix_add_force_decision_sent_cnic", text(f"({SENT_CNIC_HASH_SQL})")),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     item_id: Mapped[int] = mapped_column(
         ForeignKey("add_attendance_recovery_items.id"), unique=True, index=True
@@ -2516,6 +2527,12 @@ class CnicChangeJob(Base):
     new_cnic_in_hr: Mapped[bool | None] = mapped_column(Boolean)
     old_cnic_in_hr: Mapped[bool | None] = mapped_column(Boolean)
     old_employee_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Another machine's punches this change is about instead of its own:
+    # [{"serial": ..., "user_id": ...}] (docs/cnic-change-leftovers.md). None: its own.
+    punch_sources: Mapped[list | None] = mapped_column(JSON(none_as_null=True))
+    # Punches Oracle still had under the old CNIC when it was last asked.
+    oracle_left_rows: Mapped[int | None] = mapped_column(Integer)
+    oracle_left_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     wait_code: Mapped[str | None] = mapped_column(String(60))
     wait_message: Mapped[str | None] = mapped_column(Text)
     wait_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
