@@ -45,7 +45,11 @@ carries on, on `OTHER_CNIC`). Oracle decides by what its row holds:
 A check item never becomes `NEEDS_REVIEW` for an answer of Oracle, and never
 appears in `total`, `remaining` or the percentage while it is pending. The job
 JSON has the new `counts.checking` (pending check items). The job finishes only
-when no item of either kind is pending. A crash repeats the batch; a repeated
+when no item of either kind is pending. A check item whose punch is still being
+sent (its outbox row is in a sending status) is not given up like other punches:
+it is asked again every 5 minutes until 24 hours after the job started, and only
+then removed. While only such items are left, the job's punches that need a look
+can already be tried again. A crash repeats the batch; a repeated
 `UPDATED` arrives as `ALREADY`, so an item whose request was sent keeps a mark
 and an `ALREADY` after a repeat still gives the punch the new CNIC when the
 dashboard has none saved. (`ALREADY` proves that Oracle holds the new CNIC.)
@@ -130,10 +134,25 @@ the card stay those of the person the operator opened.
 The release before this one does not know `punch_sources`: going back to it
 (the downgrade) pauses such changes when they are unfinished. Do not resume
 them there.
+Going back also leaves check items it does not know. Before running the previous
+release with Oracle switched on, delete the pending ones:
+`DELETE FROM add_cnic_change_items WHERE state = 'PENDING' AND result_code LIKE 'CHECK%';`
 
 While a decided change of the same person is unfinished, another one cannot be
 started by hand: 409 `CNIC_CHANGE_RUNNING`, "Another correction of this person
-is still running. Wait until it has finished." (Before, it was replaced.)
+is still running. Wait until it has finished." (Before, it was replaced.) The
+same code says "Another correction of this person is paused. Resume it first."
+for a paused one, and "Another correction of this person is waiting for punches
+that are still being sent to Oracle. Wait until it has finished. This can take up
+to a day." when only such check items are left. The page shows the server's
+sentence. One that is on hold with `DIFFERENT_PERSON` blocks no other start: the
+start replaces it. Its card then says that its punches stay under the old CNIC
+and why, and does not name "Past CNICs…", which refuses them.
+
+When a paused change is replaced by one that does not carry it on, while it still
+has check items, its card adds "N more punches were not checked in Oracle. Use
+Past CNICs to correct them." It stops saying so once a later correction from the
+same old CNIC has started for the same punches.
 
 ## Rule 3: a CNIC the operator types
 

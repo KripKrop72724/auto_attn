@@ -54,6 +54,7 @@ from zk_add.models import (
     AttendanceRecoveryItem,
     AttendanceRecoveryJob,
     AuditEvent,
+    CnicChangeItem as Item,
     CnicChangeJob as Job,
     DeviceUser,
 )
@@ -577,6 +578,74 @@ def test_a_running_correction_is_not_replaced_by_hand(store, status):
         assert begin(db, user, rows["THIS_MACHINE", format_cnic(A)]).id == job.id
         db.expire_all()
         assert job.status == status and db.scalar(select(Job.id).where(Job.id != job.id)) is None
+
+
+def test_a_refusal_says_what_the_other_correction_waits_for(store):
+    with store() as db:
+        connector, user, job = moved_person(db, finished=False)
+        late = release(db, connector, manual=True)
+        late.ords_status = "PENDING"  # Still on its way.
+        punch(db, place(db))
+        db.flush()
+        cc.freeze(db, job)
+        job.status = "RUNNING"
+        db.commit()
+        (far,) = [row for row in listed(db, user, asked()) if row["kind"] == "OTHER_MACHINE"]
+
+        def said() -> str:
+            with pytest.raises(cc.CnicChangeError) as refused:
+                begin(db, user, far, asked())
+            assert refused.value.code == "CNIC_CHANGE_RUNNING"
+            return refused.value.message
+
+        assert said() == cc.ERROR_TEXT["CNIC_CHANGE_RUNNING"]
+        item = db.scalar(select(Item).where(Item.attendance_event_id == late.id))
+        item.attempt_count = cc.DEFER_LIMIT + 1
+        db.commit()
+        assert said() == (
+            "Another correction of this person is waiting for punches that are still being sent to "
+            "Oracle. Wait until it has finished. This can take up to a day.")
+        cc.pause(db, job, ADMIN)
+        assert said() == "Another correction of this person is paused. Resume it first."
+
+
+@pytest.mark.parametrize("state", ["never started", "started", "paused"])
+def test_a_start_replaces_a_correction_held_for_a_different_person(store, state):
+    """Its punches were said to be somebody else's, so it would never finish by itself."""
+    with store() as db:
+        connector, user, _job = moved_person(db)
+        other = place(db)
+        punch(db, connector)
+        theirs = punch(db, other)
+        snapshot(db, other, [person(C, "Bilal", "9", "1034")])
+        db.commit()
+        rows = {row["kind"]: row for row in listed(db, user, asked())}
+        far = begin(db, user, rows["OTHER_MACHINE"], asked(), confirmed_same_person=True)
+        if state == "started":
+            cc.freeze(db, far)
+        db.commit()
+        assert refusal(lambda: begin(db, user, rows["THIS_MACHINE"])) == "CNIC_CHANGE_RUNNING"
+        record(db, user_of(db, other), A, decision="KEEP")
+        assert cc.hold_reason(db, far) == "DIFFERENT_PERSON"
+        far.status, far.wait_code = "WAITING_ORACLE", "DIFFERENT_PERSON"
+        if state == "paused":
+            cc.pause(db, far, ADMIN)
+        db.commit()
+        # Not by a start for the very punches it is about.
+        assert refusal(
+            lambda: begin(db, user, rows["OTHER_MACHINE"], asked(), confirmed_same_person=True)
+        ) == "DIFFERENT_PERSON"
+        near = begin(db, user, rows["THIS_MACHINE"])
+        db.commit()
+        assert (near.status, near.punch_sources) == ("QUEUED", None)
+        assert (far.status, far.superseded_by_id) == ("SUPERSEDED", near.id)
+        cc.freeze(db, near)
+        assert theirs.id not in db.scalars(select(Item.attendance_event_id).where(Item.job_id == near.id)).all()
+        said = cc.serialize(far, db)["detail_text"]
+        assert said.startswith("A newer CNIC change for this person replaced this one. ")
+        assert cc.WAIT_TEXT["DIFFERENT_PERSON"] in said and "Past CNICs" not in said
+        listed_now = [job["job_id"] for job in cc.list_jobs(db, state="attention")["items"]]
+        assert listed_now == ([far.job_id] if state == "started" else [])
 
 
 def test_the_same_two_cnics_on_two_machines_are_two_corrections(store):

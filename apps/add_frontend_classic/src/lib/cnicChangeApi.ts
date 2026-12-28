@@ -406,7 +406,8 @@ const ORACLE_NOT_ANSWERING = 'Oracle is not answering right now. The dashboard k
 
 // Plain words for the dashboard's refusal codes (zk_add/cnic_change.py). They
 // are used when a refusal arrives as a bare code; a refusal that carries its
-// own sentence for a code not listed here shows that sentence.
+// own sentence for a code not listed here shows that sentence. So does
+// CNIC_CHANGE_RUNNING: only the dashboard knows what that correction waits for.
 const refusals: Record<string, string> = {
   CNIC_CHANGE_NOT_FOUND: 'This CNIC change is no longer in the dashboard. Refresh the list.',
   CNIC_CHANGE_NOT_AWAITING_DECISION: 'This change is not waiting for a decision any more.',
@@ -460,11 +461,12 @@ export function explainCnicChangeError(error: unknown, fallback = 'The dashboard
       : error.message
   }
   const code = cnicChangeErrorCode(error)
+  const said = error.message && error.message !== code && !/^Request failed \(\d+\)$/.test(error.message)
+  if (code === 'CNIC_CHANGE_RUNNING' && said) return error.message
   if (code && refusals[code]) return refusals[code]
   if (code === SESSION_CHANGED_CODE) return error.message
   if (error.status === 401) return 'You are signed out. Sign in again, then retry.'
   if (error.status === 404) return 'This is no longer in the dashboard. Refresh and try again.'
   if (error.retryable) return 'The dashboard is busy right now. Try again in a moment.'
-  const said = error.message && error.message !== code && !/^Request failed \(\d+\)$/.test(error.message)
   return said ? error.message : fallback
 }

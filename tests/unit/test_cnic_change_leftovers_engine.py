@@ -360,15 +360,67 @@ def test_a_release_on_its_way_is_waited_for_and_then_corrected(store):
     assert event_cnic(store, flying) == event_cnic(store, queued) == B
 
 
+def wait_long(sessions, oracle, *jobs) -> None:
+    """More tries than a punch that is being sent usually gets."""
+    for _ in range(cc.DEFER_LIMIT + 2):
+        for job in jobs:
+            make_due(sessions, job)
+        drain(oracle)
+
+
+def test_a_release_that_takes_hours_is_waited_for_and_holds_nothing_else_up(store):
+    oracle = FakeOracle()
+    with store() as db:
+        connector, _user, job, (own,) = start(db, punches=1)
+        oracle.hold(own, D)  # OTHER_CNIC: it needs a look.
+        late = released(db, connector, A, status="PENDING")
+        db.commit()
+    wait_long(store, oracle, job)
+    waiting = assert_counters(store, job)
+    assert (waiting.status, waiting.remaining, waiting.needs_review) == ("RUNNING", 0, 1)
+    assert set(chosen(store, job)) == {own.id, late.id}
+    # Asked at the longest delay, and not due before that: others get every turn.
+    assert timedelta(seconds=280) < ensure_utc(waiting.next_attempt_at) - utc_now() <= timedelta(seconds=300)
+    assert not cc._has_due_job() and len(oracle.calls("changes")) == 1
+    with store() as db:
+        shown = card(db, job)
+        assert shown["detail_text"] == (
+            "0 of 1 punch corrected in Oracle. 1 more punch to check in Oracle.")
+        # The punch that needs a look can be tried again now, not in a day.
+        assert shown["can"]["retry"] is True
+        assert cc.list_jobs(db)["items"][0]["can"]["retry"] is True
+        oracle.rows[own.event_uid]["cnic"] = A
+        cc.retry(db, db.get(Job, job.id), ADMIN)
+        db.commit()
+        assert card(db, job)["can"]["retry"] is False
+    drain(oracle)
+    assert event_cnic(store, own) == B and reload_job(store, job).status == "RUNNING"
+    wait_long(store, oracle, job)
+    with store() as db:
+        row = db.get(AttendanceEvent, late.id)
+        row.ords_status, row.oracle_confirmed_at = "ACKED", utc_now()
+        db.scalar(select(OrdsOutbox).where(OrdsOutbox.attendance_event_id == late.id)).status = "ACKED"
+        oracle.hold(row, A)
+        db.commit()
+    make_due(store, job)
+    drain(oracle)
+    done = assert_counters(store, job)
+    assert (done.status, done.oracle_updated) == ("COMPLETED", 2) and event_cnic(store, late) == B
+
+
 def test_a_release_that_never_arrives_does_not_keep_the_change_open(store, caplog):
     oracle = FakeOracle()
     with store() as db:
         connector, _user, job, _own = start(db)
         stuck = released(db, connector, A, status="PENDING")
         db.commit()
-    for _ in range(cc.DEFER_LIMIT + 2):
-        drain(oracle)
-        make_due(store, job)
+    wait_long(store, oracle, job)
+    assert reload_job(store, job).status == "RUNNING" and "stopped checking" not in caplog.text
+    with store() as db:
+        db.get(Job, job.id).started_at -= cc.CHECK_SENDING_UNTIL
+        db.commit()
+    make_due(store, job)
+    drain(oracle)
     done = assert_counters(store, job)
     assert (done.status, done.total_items, done.needs_review) == ("COMPLETED", 0, 0)
     assert "stopped checking a punch" in caplog.text
@@ -544,7 +596,9 @@ def test_the_check_items_of_a_stopped_change_are_not_punches_left_behind(store):
         stopped = card(db, first)
         assert first.status == "SUPERSEDED" and first.wait_code is None
         assert stopped["counts"]["remaining"] == stopped["counts"]["checking"] == 0
-        assert stopped["detail_text"] == "A newer CNIC change for this person replaced this one."
+        assert stopped["detail_text"] == (
+            "A newer CNIC change for this person replaced this one. "
+            "1 more punch was not checked in Oracle. Use Past CNICs to correct it.")
         assert attention(db) == []
 
 
@@ -565,6 +619,47 @@ def test_trying_again_leaves_check_items_check_items(store):
     assert items[flying.id].attempt_count == 0
     waiting = assert_counters(store, job)
     assert (waiting.total_items, waiting.remaining) == (1, 1)
+
+
+@pytest.mark.parametrize("steps, said", [
+    (1, "5 more punches were not checked in Oracle. Use Past CNICs to correct them."),
+    (0, "2 punches stay under the old CNIC. 5 more punches were not checked in Oracle. "
+        "Use Past CNICs to correct them."),
+])
+def test_a_paused_change_that_is_replaced_says_what_was_not_checked(store, steps, said):
+    oracle = FakeOracle()
+    with store() as db:
+        connector, user, job, own = start(db, punches=2, in_oracle=oracle)
+        late = [released(db, connector, A) for _ in range(5)]
+        for event in late:
+            oracle.hold(event, A)
+        db.commit()
+    if steps:
+        step(oracle)
+    with store() as db:
+        row = db.get(Job, job.id)
+        if not steps:
+            cc.freeze(db, row)
+            row.status = "RUNNING"
+            db.commit()
+        cc.pause(db, row, ADMIN)
+        user = db.get(DeviceUser, user.id)
+        set_cnic(user, C)
+        newer = record(db, user, B)
+        db.commit()
+        replaced = "A newer CNIC change for this person replaced this one. "
+        assert card(db, job)["detail_text"] == replaced + said
+    drain(oracle)
+    with store() as db:  # The newer change asked about them, but not whether they are under A.
+        assert db.get(Job, newer.id).status == "COMPLETED"
+        assert card(db, job)["detail_text"] == replaced + said
+        again = record(db, db.get(DeviceUser, user.id), A, source="MANUAL")
+        db.commit()
+    drain(oracle)
+    assert reload_job(store, again).status == "COMPLETED"
+    assert {oracle_cnic(oracle, event) for event in (*own, *late)} == {C}
+    with store() as db:
+        assert card(db, job)["detail_text"] == replaced.strip()
 
 
 # --------------------------------------------------------------------------

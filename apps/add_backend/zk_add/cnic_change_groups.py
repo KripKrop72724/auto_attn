@@ -749,7 +749,12 @@ def _refuse_beside_another(
     session: Session, user: DeviceUser, zkt: ZKTDevice, connector: Connector | None,
     group: Group, sources: list[dict] | None,
 ) -> None:
-    """One change of a person at a time: an unfinished one is never replaced by hand."""
+    """One change of a person at a time: an unfinished one is never replaced by hand.
+
+    Except one that is on hold because its punches were said to be a
+    different person's: it would hold up every other start until that answer
+    is taken back. The start replaces it.
+    """
     asked = [cc.unfinished_job(session, user)]
     if connector is not None:
         # The same person's change recorded from a backup board of this machine.
@@ -758,11 +763,11 @@ def _refuse_beside_another(
         if other is None:
             continue
         session.refresh(other)
-        if other.status not in cc.UNFINISHED:
+        if other.status not in cc.UNFINISHED or cc._given_to_another(session, other):
             continue
         if other.status != "AWAITING_DECISION":
             if not _is_the_same_change(other, user, group, sources):
-                raise cc.CnicChangeError("CNIC_CHANGE_RUNNING")
+                raise cc.running_error(session, other)
         elif (
             other.old_cnic_lookup_hash != group.cnic_hash or len(cc._coverage(other)) > 1 or sources
         ):
