@@ -4377,13 +4377,16 @@ def _left_text(left: int, attention: int = 0) -> str:
     """
     if not left:
         return ""
-    made, them = ("It was", "it") if left == 1 else ("They were", "them")
-    if attention:
-        made = "Some of them may be the punches that need a look. The others were"
+    if left == 1:
+        return (
+            " Oracle still has 1 punch under the old CNIC that this correction did not cover. "
+            "Open Past CNICs… to see whether the dashboard knows it. If it does not, ask HR."
+        )
     return (
-        f" Oracle still has {_count(left)} under the old CNIC. {made} made on another machine or "
-        f"under another user ID, or the dashboard has no record of {them}. "
-        "Open Past CNICs… to correct the ones the dashboard knows."
+        f" Oracle still has {_count(left)} under the old CNIC"
+        + (". Some of them may be the punches that need a look." if attention
+           else " that this correction did not cover.")
+        + " Open Past CNICs… to see which of them the dashboard knows. Ask HR about the others."
     )
 
 

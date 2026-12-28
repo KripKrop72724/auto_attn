@@ -279,7 +279,8 @@ describe('CNIC change cards: what is left in Oracle', () => {
     expect(statusLabel(shownStatus(nothingMoved))).toBe('More left in Oracle')
     expect(countsSummary(nothingMoved)).toBe('141 left in Oracle')
     expect(countsSummary(read(job({ counts })))).toBe('No past punches')
-    expect(countsSummary(read(leftJob()))).toBe('212 punches')
+    // The number under "More left in Oracle" is not the one that was gone through.
+    expect(countsSummary(read(leftJob()))).toBe('212 punches · 141 left in Oracle')
   })
 
   it('says how many punches Oracle is still asked about', () => {

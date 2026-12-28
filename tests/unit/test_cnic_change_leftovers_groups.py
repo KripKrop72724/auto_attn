@@ -227,6 +227,8 @@ def test_an_active_person_who_has_the_older_cnic(store, name, blocked):
         # Somebody else's CNIC there is never to be changed.
         assert row["also_change_there"] is not blocked
         if blocked:
+            assert row["blocked"]["text"].startswith(
+                f"{name or 'Someone without a name'} (user ID 3000) has this older CNIC today on ")
             assert refusal(
                 lambda: begin(db, user, before, asked(), confirmed_same_person=True)
             ) == "OLD_CNIC_IN_USE"

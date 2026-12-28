@@ -872,9 +872,9 @@ def test_the_card_says_how_many_punches_oracle_still_has(store):
         assert shown["oracle"]["old_cnic_in_hr"] is False
         assert shown["status_text"] == "Corrected, more left in Oracle"
         assert shown["detail_text"] == (
-            "2 punches corrected in Oracle. Oracle still has 2 punches under the old CNIC. "
-            "They were made on another machine or under another user ID, or the dashboard has no "
-            "record of them. Open Past CNICs… to correct the ones the dashboard knows.")
+            "2 punches corrected in Oracle. Oracle still has 2 punches under the old CNIC "
+            "that this correction did not cover. Open Past CNICs… to see which of them the dashboard knows. "
+            "Ask HR about the others.")
         assert shown["status"] == "COMPLETED"
     assert look(check) == [] and len(oracle.calls("preview")) == 1  # Once, not all the time.
     # The person has the old CNIC again: those punches are where they belong.
@@ -887,9 +887,8 @@ def test_the_card_says_how_many_punches_oracle_still_has(store):
         row = db.get(Job, job.id)
         row.oracle_left_rows = 1
         assert cc.serialize(row, db)["detail_text"].endswith(
-            "Oracle still has 1 punch under the old CNIC. It was made on another machine or under "
-            "another user ID, or the dashboard has no record of it. "
-            "Open Past CNICs… to correct the ones the dashboard knows.")
+            "Oracle still has 1 punch under the old CNIC that this correction did not cover. "
+            "Open Past CNICs… to see whether the dashboard knows it. If it does not, ask HR.")
         # The punches this card lists as needing a look are not left a second time.
         row.status, row.needs_review = "COMPLETED_WITH_ATTENTION", 2
         for left, said in ((1, False), (2, False), (5, True)):
@@ -901,8 +900,7 @@ def test_the_card_says_how_many_punches_oracle_still_has(store):
             assert shown["detail_text"] == "2 of 2 punches corrected in Oracle. 2 punches need a look." + (
                 " Oracle still has 5 punches under the old CNIC. "
                 "Some of them may be the punches that need a look. "
-                "The others were made on another machine or under another user ID, or the dashboard "
-                "has no record of them. Open Past CNICs… to correct the ones the dashboard knows."
+                "Open Past CNICs… to see which of them the dashboard knows. Ask HR about the others."
                 if said else "")
         db.rollback()
 
@@ -927,7 +925,8 @@ def test_a_correction_that_found_nothing_does_not_say_corrected(store):
         assert shown["counts"]["total"] == 0 and shown["oracle"]["left_rows"] == 3
         assert shown["status_text"] == cc.NOTHING_CORRECTED_TEXT == "Nothing corrected yet, more left in Oracle"
         assert shown["detail_text"].startswith(
-            "This correction found no punch to move here. Oracle still has 3 punches under the old CNIC. ")
+            "This correction found no punch to move here. Oracle still has 3 punches under the old CNIC "
+            "that this correction did not cover. ")
         # Neither when every punch it found needs a look.
         row = db.get(Job, job.id)
         row.status, row.total_items, row.needs_review = "COMPLETED_WITH_ATTENTION", 1, 1

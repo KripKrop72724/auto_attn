@@ -643,9 +643,9 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
     long as the ID still belongs to the same person).
 12. To undo a correction, change the CNIC back the same way.
 13. "Corrected, more left in Oracle" means Oracle still has punches under the
-    old CNIC that this correction does not cover: they were made on another
-    machine or under another user ID, or the dashboard has no record of them.
-    "Past CNICs…" corrects the ones the dashboard knows. "Nothing corrected yet,
+    old CNIC that this correction did not cover, for example from another
+    machine. "Past CNICs…" shows and corrects the ones the dashboard knows; ask
+    HR about the others. "Nothing corrected yet,
     more left in Oracle" is the same after a correction that moved no punch. In
-    the list the badge says "More left in Oracle", and when nothing was moved
+    the list the badge says "More left in Oracle", and
     "N left in Oracle" stands beside it.

@@ -81,7 +81,7 @@ from zk_add.attendance_release_safety import (
 )
 from zk_add.attendance_repair import _immutable_facts
 from zk_add.audit import append_audit
-from zk_add.cnic_change_facts import CORRECTED, operator_answers
+from zk_add.cnic_change_facts import CORRECTED, HELD, handed_on, operator_answers
 from zk_add.crypto import (
     cnic_lookup, decrypt_cnic, decrypt_json, encrypt_json, encrypt_text, format_cnic, normalize_cnic,
 )
@@ -793,7 +793,7 @@ def _corrected_punches(session, pairs) -> dict[int, str]:
 
     ``CORRECTED`` (to today's CNIC) or ``HELD`` (paused, or not surely to
     today's), see ``cnic_change_facts``. ``pairs`` are (punch, resolution);
-    one query for all of them, and none when no punch has another punch-time CNIC.
+    two queries for all of them, and none when no punch has another punch-time CNIC.
     """
     named = [(event, resolution) for event, resolution in pairs if _names_punch_time_cnic(resolution)]
     if not named:
@@ -801,12 +801,20 @@ def _corrected_punches(session, pairs) -> dict[int, str]:
     answers = operator_answers(session, {
         resolution.user.id: cnic_lookup(resolution.current_cnic) for _event, resolution in named
     })
-    return {
+    found = {
         event.id: said for event, resolution in named
         if resolution.user.id in answers and (
             said := answers[resolution.user.id].about(resolution.punch_time.cnic_hash, event.device_event_time)
         )
     }
+    # "Same person" was said about the last one who had the old CNIC.
+    for event_id in handed_on(session, [
+        (event.id, resolution.user, answers[resolution.user.id].old_cnics(), resolution.punch_time,
+         event.device_event_time)
+        for event, resolution in named if found.get(event.id) == CORRECTED
+    ]):
+        found[event_id] = HELD
+    return found
 
 
 def evidence_digest(

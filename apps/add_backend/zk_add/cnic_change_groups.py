@@ -99,6 +99,7 @@ class Group:
     connector_id: str | None = None
     also_change_there: bool = False
     blocked: str | None = None  # By the dashboard's own records; Oracle's answer comes on top.
+    held_by: str | None = field(default=None, repr=False)  # Who has the older CNIC today, and where.
     reasons: list[str] = field(default_factory=list)
     confirm_text: str | None = field(default=None, repr=False)
     asked_about: list[str] = field(default_factory=list, repr=False)  # Every name behind the reasons.
@@ -124,6 +125,11 @@ class Group:
     def seal(self) -> str:
         """The reasons and names the operator has to check. A tick counts only for these."""
         return _signed("cnic-change-confirm-v1", self.reasons, self.asked_about, self.confirm_text)[:16]
+
+    def blocked_text(self, code: str) -> str:
+        if code == "OLD_CNIC_IN_USE" and self.held_by:
+            return f"{self.held_by}, so these punches may be that person's."
+        return cc.ERROR_TEXT[code]
 
     def refusal(self, oracle: dict[str, dict]) -> str | None:
         """Why this group can never be started, if there is a reason."""
@@ -205,7 +211,7 @@ class Listing:
                     (oracle.get(group.cnic_hash) or {}).get("old_cnic_rows") if group.typed else None
                 ),
                 "also_change_there": group.also_change_there and not blocked,
-                "blocked": {"code": blocked, "text": cc.ERROR_TEXT[blocked]} if blocked else None,
+                "blocked": {"code": blocked, "text": group.blocked_text(blocked)} if blocked else None,
                 "confirm": (
                     {"reasons": list(group.reasons), "text": group.confirm_text}
                     if group.reasons and not blocked else None
@@ -545,7 +551,7 @@ def _check(session: Session, user: DeviceUser, zkt: ZKTDevice, listing: Listing)
     # can change their CNIC any more: such a person never blocks for good.
     removed = or_(Connector.removed_at.is_not(None), Connector.active.is_(False))
     holders = session.execute(
-        select(DeviceUser, ZKTDevice.serial, removed)
+        select(DeviceUser, ZKTDevice.serial, removed, Connector)
         .outerjoin(ZKTDevice, ZKTDevice.id == DeviceUser.zkt_device_id)
         .outerjoin(Connector, Connector.id == ZKTDevice.connector_id)
         .where(
@@ -559,30 +565,43 @@ def _check(session: Session, user: DeviceUser, zkt: ZKTDevice, listing: Listing)
     with_these_ids = _people_with_these_ids(session, user, groups)
     for place, group in enumerate(groups):
         having_it, had_it = [], []
-        for holder, serial, gone in holders:
+        for holder, serial, gone, board in holders:
             if holder.cnic_lookup_hash == group.cnic_hash:
-                (had_it if gone else having_it).append((holder, serial))
+                (had_it if gone else having_it).append((holder, serial, board))
         others, had_by = (
             [
-                holder.display_name for holder, _serial in some
+                holder.display_name for holder, _serial, _board in some
                 if not _same_name(holder.display_name, user, listing.target, group.cnic)
             ]
             for some in (having_it, had_it)
         )
         if others:
             group.blocked = "OLD_CNIC_IN_USE"
+            group.held_by = _held_by(next(
+                (holder, board) for holder, _serial, board in having_it
+                if not _same_name(holder.display_name, user, listing.target, group.cnic)
+            ))
         elif place in different:
             group.blocked = "DIFFERENT_PERSON"
         # The same person (somebody with another name blocks the group) still has
         # the older CNIC on that machine: new punches there go on arriving under
         # it until it is changed there too.
         group.also_change_there = group.kind == OTHER_MACHINE and any(
-            serial == group.serial for _holder, serial in having_it
+            serial == group.serial for _holder, serial, _board in having_it
         )
         _ask_to_confirm(user, group, listing.target, had_by=had_by, id_of=[
             name for name, cnic_hash in with_these_ids.get((group.serial, group.user_id), ())
             if cnic_hash not in (group.cnic_hash, listing.target_hash)
         ])
+
+
+def _held_by(found: tuple[DeviceUser, Connector | None]) -> str:
+    from zk_add.device_names import device_code
+
+    holder, board = found
+    name = (holder.display_name or "").strip() or "Someone without a name"
+    place = (device_code(board) if board is not None else None) or "another machine"
+    return f"{name} (user ID {holder.user_id}) has this older CNIC today on {place}"
 
 
 def _some(names: list[str]) -> str:

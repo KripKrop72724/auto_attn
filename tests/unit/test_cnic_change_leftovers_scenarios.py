@@ -95,8 +95,8 @@ NOTHING_YET = "Nothing corrected yet, more left in Oracle"
 
 def left_text(rows: int) -> str:
     return (
-        f"Oracle still has {rows} punches under the old CNIC. They were made on another machine or "
-        "under another user ID, or the dashboard has no record of them. Open Past CNICs… to correct the ones the dashboard knows."
+        f"Oracle still has {rows} punches under the old CNIC that this correction did not cover. "
+        "Open Past CNICs… to see which of them the dashboard knows. Ask HR about the others."
     )
 
 
@@ -1342,7 +1342,8 @@ def test_g_a_held_punch_stays_held_when_todays_cnic_is_not_on_offer(api, records
     owner = user_of(api.db, connector, "2000") if somebody_elses else None
     event = held_punch(api, connector, records, owner=owner)
     row = send_dialog(api, event)
-    assert row["cnic_choices"] == ["PUNCH_TIME"] and row["punch_time_cnic_corrected"] is True
+    # The edit found no punch of its own, so it does not say for sure who the person was.
+    assert row["cnic_choices"] == ["PUNCH_TIME"] and row["punch_time_cnic_corrected"] is False
     assert row["default_cnic_choice"] != "PUNCH_TIME"
     assert one_click(api, event) is None
 

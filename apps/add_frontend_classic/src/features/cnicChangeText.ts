@@ -186,6 +186,7 @@ export function countsSummary(job: CnicChangeJob) {
   // A change that ended early (replaced, or left as it is) does no more work.
   if (remaining) parts.push(`${formatCount(remaining)} ${unfinishedStatuses.has(job.status) ? 'still to do' : 'not corrected'}`)
   if (attention) parts.push(`${formatCount(attention)} ${attention === 1 ? 'needs' : 'need'} a look`)
+  if (leftInOracle(job)) parts.push(`${formatCount(job.oracle.left_rows ?? 0)} left in Oracle`)
   return parts.join(' · ')
 }
 

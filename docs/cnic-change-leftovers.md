@@ -130,7 +130,6 @@ the card stay those of the person the operator opened. When "a different person"
 is answered for that pair after the change was started, it goes on hold
 (`DIFFERENT_PERSON`) and nothing more is sent. It is not a newer change of the
 person's own punches: those can still be tried again, once it has finished.
-the card stay those of the person the operator opened.
 The release before this one does not know `punch_sources`: going back to it
 (the downgrade) pauses such changes when they are unfinished. Do not resume
 them there.
@@ -173,9 +172,9 @@ Changes finished before this release are checked the same way, once.
 
 When `oracle_left_rows` > 0 and HR has no employee with the old CNIC, a finished
 card says `status_text` "Corrected, more left in Oracle" and `detail_text` gets:
-"Oracle still has N punches under the old CNIC. They were made on another
-machine or under another user ID, or the dashboard has no record of them. Open
-Past CNICs… to correct the ones the dashboard knows." When the change moved no
+"Oracle still has N punches under the old CNIC that this correction did not
+cover. Open Past CNICs… to see which of them the dashboard knows. Ask HR about
+the others." When the change moved no
 punch, the card says "Nothing corrected yet, more left in Oracle", and one that
 found none (`total` 0) begins with "This correction found no punch to move
 here." When HR has such an employee the punches may be that employee's own and
@@ -195,7 +194,7 @@ Nothing is said either, and `left_rows` is null, when
   rule of `OLD_CNIC_IN_USE`): they may be that person's own;
 - there are no more of them than punches that need a look on the same card. When
   there are more, the text says "Some of them may be the punches that need a
-  look. The others were made on another machine …".
+  look."
 
 ## Rule 5: a corrected CNIC is not sent again
 
@@ -217,6 +216,8 @@ same way, until the CNIC the person has now is reached (A to B, later B to C).
 | none | as without this rule |
 | lead to another CNIC than today's (the next change was not answered, or is "a different person") | held |
 | a correction on the way is paused, or was replaced by a change that did not go on with it | held |
+| the correction came from the edit form and found no punch of its own: the form of the release before this one saved "same person" for it without asking | held |
+| anybody with another name had one of the corrected CNICs under this user ID after the punch (the ID was handed on by changing only the name) | held |
 | a CNIC corrected more than once: a later correction has a start date after the punch, or any answer "a different person" is about two of the CNICs on the way | held |
 | "a different person", but the CNIC was corrected to a third one as well | held |
 

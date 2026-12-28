@@ -612,3 +612,77 @@ def test_the_answers_are_read_once_for_a_page_and_not_at_all_without_a_changed_c
             assert len(reads) == 1
         finally:
             sa_event.remove(db.get_bind(), "before_cursor_execute", record)
+
+
+# Answers that do not say who the person at the punch time was --------------------------
+
+
+@pytest.mark.parametrize("name", [OLD_NAME, None])
+def test_same_person_that_the_old_edit_form_saved_without_asking_sends_nothing(backend, name):
+    """That form asked nobody when it counted no punch: the ID may have gone to somebody else."""
+    event_id = differs_event(backend, {"decision": "UPDATE", "source": "OPERATOR_EDIT"}, name=name)
+    row = preview_row(backend, event_id)
+    assert row["default_cnic_choice"] is None and row["punch_time_cnic_corrected"] is False
+    auto.tick()
+    with backend() as db:
+        direct.advance_once(db)
+        db.commit()
+    assert sent_cnic(backend, event_id) is None
+    # An edit that found punches of its own was asked about.
+    with backend() as db:
+        db.scalar(select(CnicChangeJob)).total_items = 2
+        db.commit()
+    assert preview_row(backend, event_id)["default_cnic_choice"] == "CURRENT"
+
+
+DAY = timedelta(days=1)
+
+
+def handed_on_event(sessions, records, *answers, saved=None) -> int:
+    """A held punch, and the names ADD kept under each CNIC: (CNIC, name, from day, to day)."""
+    event_id = held_event(sessions)
+    with sessions() as db:
+        event = db.get(AttendanceEvent, event_id)
+        event.display_name = saved
+        for cnic, name, first, last in records:
+            add_interval(db, event, cnic=cnic, start=first * DAY, end=last * DAY, name=name)
+        for given in answers:
+            answer(db, **given)
+        db.commit()
+    return event_id
+
+
+@pytest.mark.parametrize("saved", ["Bilal Aslam", None])
+@pytest.mark.parametrize("next_name", ["Hamid Khan", None])
+def test_a_cnic_the_next_person_took_over_with_the_id_sends_nothing(backend, saved, next_name):
+    """The ID was handed on by changing only the name. "Same person" is about the last holder."""
+    event_id = handed_on_event(backend, [
+        (PUNCH_CNIC, "Bilal Aslam", -3, 3), (PUNCH_CNIC, next_name, 4, 9), (CORRECT_CNIC, "Hamid Khan", 10, 20),
+    ], {"decision": "UPDATE"}, saved=saved)
+    assert preview_row(backend, event_id)["default_cnic_choice"] is None
+    auto.tick()
+    with backend() as db:
+        direct.advance_once(db)
+        db.commit()
+    assert sent_cnic(backend, event_id) is None
+
+
+@pytest.mark.parametrize("records, sent", [
+    # Renamed, or written shorter, together with the correction: still one person.
+    ([(PUNCH_CNIC, "Hamid", -3, 3), (PUNCH_CNIC, "Hamid Khan", 4, 9), (CORRECT_CNIC, "Hamid Khan", 10, 20)], "CURRENT"),
+    # Somebody else had the wrong CNIC BEFORE the punch: that says nothing about the punch.
+    ([(PUNCH_CNIC, "Bilal Aslam", -9, -4), (PUNCH_CNIC, "Hamid Khan", -3, 3), (CORRECT_CNIC, "Hamid Khan", 10, 20)],
+     "CURRENT"),
+])
+def test_one_holder_of_the_old_cnic_from_the_punch_on_is_enough(backend, records, sent):
+    event_id = handed_on_event(backend, records, {"decision": "UPDATE"})
+    assert preview_row(backend, event_id)["default_cnic_choice"] == sent
+
+
+@pytest.mark.parametrize("second_name, sent", [("Hamid Khan", "CURRENT"), ("Zed Ali", None)])
+def test_a_cnic_on_the_way_that_was_handed_on_sends_nothing_either(backend, second_name, sent):
+    event_id = handed_on_event(backend, [
+        (PUNCH_CNIC, "Hamid Khan", -3, 3), (OTHER_CNIC, "Hamid Khan", 4, 6), (OTHER_CNIC, second_name, 7, 9),
+        (CORRECT_CNIC, second_name, 10, 20),
+    ], {"decision": "UPDATE", "new": OTHER_CNIC}, {"decision": "UPDATE", "old": OTHER_CNIC})
+    assert preview_row(backend, event_id)["default_cnic_choice"] == sent
