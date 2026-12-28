@@ -2,11 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { ApiError } from '../api'
 import { dateTime, Dialog, idempotency } from '../App'
 import { Icon } from '../Icon'
-import { cnicDigitsOf, formatCnic } from '../lib/cnic'
+import { cnicDigitsOf, cnicTooLong, formatCnic, typedCnicDigits } from '../lib/cnic'
 import {
   decideCnicChange, explainCnicChangeError, fetchCnicChange, fetchCnicChangeSummary, isMovingCnicChange,
-  isUnfinishedCnicChange, listCnicChanges, listPastCnics, oracleNotReadyWords, pauseCnicChange, resumeCnicChange,
-  retryCnicChange, startManualCnicChange,
+  isUnfinishedCnicChange, listCnicChanges, listPastCnics, lookUpPastCnic, oracleNotReadyWords, pauseCnicChange,
+  resumeCnicChange, retryCnicChange, startManualCnicChange,
 } from '../lib/cnicChangeApi'
 import { primaryOf } from '../lib/redundancy'
 import { useShownTab } from '../lib/shownTab'
@@ -17,9 +17,10 @@ import type {
 } from '../types'
 import { OracleNotReadyBanner } from './CnicChangePastAttendance'
 import {
-  attentionReason, checkedSoFar, countsInWords, countsSummary, formatCalendarDay, formatCount, formatDay,
-  formatWhen, hrNote, nextTryWords, outcomeDetail, outcomeWords, pakistanToday, punchCount, punchLabel, shownStatus,
-  sourceLabel, statusIcon, statusLabel, statusLine, statusTone, type CnicChangeTone,
+  attentionReason, checkedSoFar, confirmReason, countsInWords, countsSummary, formatCalendarDay, formatCount, formatDay,
+  formatWhen, hrNote, leftInOracle, nextTryWords, oracleRowsWords, outcomeDetail, outcomeWords, pakistanToday,
+  punchCount, punchDays, punchLabel, punchNames, punchPlace, shownStatus, sourceLabel, statusIcon, statusLabel,
+  statusLine, statusTone, type CnicChangeTone,
 } from './cnicChangeText'
 import './CnicChange.css'
 
@@ -279,7 +280,11 @@ export function useCnicChanges(connectorId: string, revision: number) {
       // A finished change can be tried again, also in another window. Then it is at
       // work again: the old "finished" card goes, and its next end gets a new one.
       nextActive.forEach((job) => announced.current.delete(job.job_id))
-      setFinished((current) => (current && nextActive.some((job) => job.job_id === current.job_id) ? null : current))
+      setFinished((current) => {
+        if (!current || nextActive.some((job) => job.job_id === current.job_id)) return null
+        // What is left in Oracle is counted only after the change finished: the card says it when it is known.
+        return recentList?.rows.find((job) => job.job_id === current.job_id && !isUnfinishedCnicChange(job)) || current
+      })
       const gone = before.filter((job) => !statusNow.has(job.job_id) && !announced.current.has(job.job_id))
       // What just ended keeps its card until showFinished has read how it ended.
       setActive(gone.length ? [...nextActive, ...gone] : nextActive)
@@ -386,8 +391,8 @@ export function useCnicChanges(connectorId: string, revision: number) {
   }, [cards, connectorId, failures, hidden, runner, settled])
 
   const finishedId = finished?.job_id
-  // A card that says what HR still has to do stays until it is closed.
-  const finishedStays = Boolean(finished && hrHasWork(finished))
+  // A card that says what HR, or the operator, still has to do stays until it is closed.
+  const finishedStays = Boolean(finished && (hrHasWork(finished) || leftInOracle(finished)))
   useEffect(() => {
     if (!finishedId || finishedStays) return
     // Everything below the card moves up when it leaves. So it waits while the
@@ -486,6 +491,13 @@ export function useCnicChanges(connectorId: string, revision: number) {
   }, [])
   const jumpToCards = useCallback(() => setFocusToken((value) => value + 1), [])
   const clearFailure = useCallback(() => setFailure(null), [])
+  /** A change was started under Past CNICs from a card or a row. Its own card shows it, with the warning about its start date. */
+  const started = useCallback((job: CnicChangeJob | null, warning: string) => {
+    if (job) adopt(job)
+    setFailure(job && warning ? { jobId: job.job_id, text: warning } : null)
+    void refresh()
+    jumpToCards()
+  }, [adopt, jumpToCards, refresh])
 
   const decisionCount = useMemo(() => cards.filter(awaitsDecision).length, [cards])
   // The exact number is not known when a list was cut short.
@@ -498,10 +510,10 @@ export function useCnicChanges(connectorId: string, revision: number) {
 
   return useMemo(() => ({
     cards, cardsMore: activeMore, decisionMore, finished, reconnecting, summary, version, busy, failure, focusToken,
-    needsYou, refresh, adopt, act, decide, dismissFinished, jumpToCards, clearFailure,
+    needsYou, refresh, adopt, act, decide, dismissFinished, jumpToCards, clearFailure, started,
   }), [
     act, activeMore, adopt, busy, cards, clearFailure, decide, decisionMore, dismissFinished, failure, finished,
-    focusToken, jumpToCards, needsYou, reconnecting, refresh, summary, version,
+    focusToken, jumpToCards, needsYou, reconnecting, refresh, started, summary, version,
   ])
 }
 
@@ -642,6 +654,30 @@ function ActionFailure({ job, changes }: { job: CnicChangeJob; changes: CnicChan
   return <p className="message pattern-blocked cnic-change-failure" role="alert"><Icon name="alert" /><span>{changes.failure.text}</span></p>
 }
 
+/** Opens Past CNICs for the person of a finished change after which Oracle still has punches under the old CNIC. */
+function PastCnicsButton({ job, changes }: { job: CnicChangeJob; changes: CnicChanges }) {
+  const [open, setOpen] = useState(false)
+  if (!leftInOracle(job) || !job.connector_id || !job.user.user_key) return null
+  const name = personName(job)
+  return (
+    <>
+      <button className="button secondary small" type="button" aria-label={`Past CNICs of ${name}`} onClick={() => setOpen(true)}>Past CNICs…</button>
+      {open && (
+        <PastCnicsDialog
+          connectorId={job.connector_id}
+          deviceName={job.device_name}
+          user={{ ...job.user, display_name: name, cnic_masked: job.new_cnic_masked }}
+          onClose={() => setOpen(false)}
+          onStarted={(next, warning) => {
+            setOpen(false)
+            changes.started(next, warning)
+          }}
+        />
+      )}
+    </>
+  )
+}
+
 /** What HR still has to do. HR is asked while the change runs, so a finished change names the day of the answer. */
 function HrNotes({ job }: { job: CnicChangeJob }) {
   const note = hrNote(job)
@@ -728,6 +764,7 @@ function CnicChangeCard({
           </button>
         )}
         {offersRetry(job) && <RetryButton job={job} changes={changes} run={run} />}
+        <PastCnicsButton job={job} changes={changes} />
         {done && (
           <button className="icon-button" type="button" aria-label={`Dismiss the finished change for ${name}`} title="Dismiss" onClick={onDismiss}>
             <Icon name="x" />
@@ -844,13 +881,6 @@ function FromDateField({ id, value, onChange }: { id: string; value: string; onC
   )
 }
 
-/** The first and the last day of a group of punches. */
-const punchDays = (group: PastCnicGroup) => {
-  const first = formatDay(group.first_at)
-  const last = formatDay(group.last_at)
-  return first && last && first !== last ? `${first} to ${last}` : first || last || 'Dates not known'
-}
-
 /** What the decision is about: how many punches are saved under the old CNIC, from when to when, and the name on them. */
 function OldCnicPunches({ job }: { job: CnicChangeJob }) {
   const { connector_id: connectorId, old_cnic_masked: oldCnic } = job
@@ -860,8 +890,10 @@ function OldCnicPunches({ job }: { job: CnicChangeJob }) {
     if (!connectorId || !userKey) return
     const controller = new AbortController()
     listPastCnics(connectorId, userKey, controller.signal)
-      .then(({ rows }) => {
+      .then((past) => {
         if (controller.signal.aborted) return
+        // The decision is about the punches of this machine only.
+        const rows = past.rows.filter((row) => row.kind === 'THIS_MACHINE')
         // A CNIC that could not be read comes with stars: then "none" would not be certain.
         const readable = [oldCnic, ...rows.map((row) => row.cnic_masked)].every((cnic) => cnicDigitsOf(cnic).length === 13)
         setFound(rows.find((row) => row.cnic_masked === oldCnic) || (readable ? 'none' : 'failed'))
@@ -1121,6 +1153,7 @@ function CnicChangeRow({
             <div className="cnic-change-row-actions">
               <PauseResume job={job} changes={changes} run={run} />
               {offersRetry(job) && <RetryButton job={job} changes={changes} run={run} />}
+              <PastCnicsButton job={job} changes={changes} />
             </div>
           </footer>
         </div>
@@ -1474,8 +1507,70 @@ export function CnicChangesSection({
   )
 }
 
+const ALSO_CHANGE_THERE = 'Also change the CNIC on that machine, or new punches there will use the old one.'
+
+/** The groups of a list: this machine's first, then those of the other machines under their own title. */
+function PastCnicGroups({ groups, choose, buttons }: {
+  groups: PastCnicGroup[]
+  choose: (group: PastCnicGroup) => void
+  /** The button of each group, so the keyboard can go back to it. */
+  buttons: Map<string, HTMLButtonElement>
+}) {
+  const list = (rows: PastCnicGroup[], label: string) => (
+    <ul className="cnic-change-past-list" aria-label={label}>
+      {rows.map((group, index) => {
+        const cnic = formatCnic(group.cnic_masked)
+        const place = punchPlace(group)
+        // Neither the dashboard nor Oracle has a punch under this CNIC.
+        const nothing = !group.count && group.oracle_rows === 0
+        const action = group.count ? 'Correct these punches' : 'Check in Oracle'
+        return (
+          <li key={group.group_token || index} className="cnic-change-past-item">
+            <div>
+              <Cnic value={group.cnic_masked} spoken="CNIC" unknown="CNIC not known" />
+              <strong>{group.count ? punchCount(group.count) : 'No punches known in the dashboard'}</strong>
+              {group.released > 0 && <small>{formatCount(group.released)} of them {group.released === 1 ? 'was' : 'were'} held first and released later</small>}
+              {group.count > 0 && <small>{punchDays(group)}</small>}
+              {place && <small>{place}</small>}
+              {group.count > 0 && <small>{punchNames(group)}</small>}
+              {group.also_change_there && <p className="cnic-change-fact"><Icon name="info" /><span>{ALSO_CHANGE_THERE}</span></p>}
+              {group.blocked && <p className="cnic-change-fact"><Icon name="alert" /><span>{group.blocked.text}</span></p>}
+            </div>
+            {!group.blocked && !nothing && (
+              <button
+                ref={(node) => {
+                  if (node) buttons.set(group.group_token, node)
+                  else buttons.delete(group.group_token)
+                }}
+                className="button secondary small"
+                type="button"
+                aria-label={`${action}: ${group.count ? `${punchCount(group.count)} ` : ''}under ${cnic ? `CNIC ${cnic}` : 'an older CNIC'}${group.kind === 'OTHER_MACHINE' && place ? `, ${place}` : ''}`}
+                onClick={() => choose(group)}
+              >
+                {action}
+              </button>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
+  const here = groups.filter((group) => group.kind === 'THIS_MACHINE')
+  const others = groups.filter((group) => group.kind === 'OTHER_MACHINE')
+  return (
+    <>
+      {here.length > 0 && list(here, 'This machine')}
+      {others.length > 0 && <>
+        <h3 className="cnic-change-past-title">Other machines</h3>
+        {list(others, 'Other machines')}
+      </>}
+    </>
+  )
+}
+
 /**
- * Older CNICs that are still on a person's punches. Picking one, then
+ * Older CNICs that are still on a person's punches, on this machine and on
+ * others, and a search for one that is not listed. Picking a group, then
  * confirming, starts a change by hand that moves those punches to the
  * person's current CNIC.
  */
@@ -1502,8 +1597,19 @@ export function PastCnicsDialog({
   const [attempt, setAttempt] = useState(0)
   const [chosen, setChosen] = useState<PastCnicGroup | null>(null)
   const [fromDate, setFromDate] = useState('')
+  // "I checked: this is the same person" is ticked for the chosen group.
+  const [checked, setChecked] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [typed, setTyped] = useState('')
+  // What is known about the typed CNIC. Typing on forgets it: an answer never shows for another CNIC.
+  const [lookup, setLookup] = useState<{ busy: boolean; list: PastCnicList | null; error: string } | null>(null)
+  const lookupRequest = useRef<AbortController | null>(null)
+  useEffect(() => () => lookupRequest.current?.abort(), [])
+  // The answer appears at the end of the window, often behind its button bar: bring it into view.
+  const lookupAnswer = useRef<HTMLDivElement>(null)
+  const lookupList = lookup?.list
+  useEffect(() => { if (lookupList) lookupAnswer.current?.scrollIntoView?.({ block: 'center' }) }, [lookupList])
   const key = useRef(idempotency('cnic-change-manual'))
   const groupButtons = useRef(new Map<string, HTMLButtonElement>())
   const cameFrom = useRef<string | null>(null)
@@ -1535,6 +1641,7 @@ export function PastCnicsDialog({
   const choose = (group: PastCnicGroup | null) => {
     setChosen(group)
     setFromDate('')
+    setChecked(false)
     setError('')
     // Another group, or another look at the same one, is a new request.
     key.current = idempotency('cnic-change-manual')
@@ -1546,15 +1653,40 @@ export function PastCnicsDialog({
     key.current = idempotency('cnic-change-manual')
   }
 
+  const type = (value: string) => {
+    lookupRequest.current?.abort()
+    setTyped(typedCnicDigits(value))
+    setLookup(null)
+  }
+  const look = (event: FormEvent) => {
+    event.preventDefault()
+    if (lookup?.busy) return
+    if (typed.length !== 13) {
+      setLookup({ busy: false, list: null, error: cnicTooLong(typed) || 'Type all 13 digits of the CNIC.' })
+      document.getElementById('past-cnics-lookup')?.focus()
+      return
+    }
+    const controller = new AbortController()
+    lookupRequest.current = controller
+    setLookup({ busy: true, list: null, error: '' })
+    lookUpPastCnic(connectorId, user.user_key, typed, controller.signal)
+      .then((found) => { if (!controller.signal.aborted) setLookup({ busy: false, list: found, error: '' }) })
+      .catch((reason) => {
+        if (!controller.signal.aborted) setLookup({ busy: false, list: null, error: explainCnicChangeError(reason, 'This CNIC could not be looked for. Try again.') })
+      })
+  }
+
+  const unconfirmed = Boolean(chosen?.confirm && !checked)
   const start = async (event: FormEvent) => {
     event.preventDefault()
-    if (!chosen || busy) return
+    if (!chosen || busy || unconfirmed) return
     const asked = fromDate || null
     setBusy(true)
     setError('')
     try {
       const job = await startManualCnicChange(connectorId, user.user_key, {
         group_token: chosen.group_token, from_date: asked, idempotency_key: key.current,
+        ...(chosen.confirm && { confirmed_same_person: true }),
       })
       setBusy(false)
       onStarted(job, startDateWarning(job, asked))
@@ -1569,7 +1701,8 @@ export function PastCnicsDialog({
 
   // With a start date the number of punches is not known here, so the date is named instead.
   const fromDay = formatCalendarDay(fromDate)
-  const what = !chosen ? '' : fromDay ? `punches from ${fromDay}` : punchCount(chosen.count)
+  const what = !chosen ? '' : fromDay ? `punches from ${fromDay}` : chosen.count ? punchCount(chosen.count) : 'the punches in Oracle'
+  const chosenMachine = chosen?.kind === 'OTHER_MACHINE' ? 'that machine' : 'this machine'
   const single = Boolean(chosen && chosen.count === 1 && !fromDay)
   const title = chosen ? `Correct ${what}?` : `Past CNICs of ${user.display_name}`
 
@@ -1579,7 +1712,7 @@ export function PastCnicsDialog({
       title={title}
       description={chosen
         ? `${user.display_name} · User ${user.user_id} on ${deviceName}`
-        : `Older CNICs that are still on this person’s punches on ${deviceName}.`}
+        : 'Older CNICs that are still on this person’s punches.'}
       onClose={() => { if (!busy) onClose() }}
       className="cnic-change-dialog"
     >
@@ -1602,35 +1735,26 @@ export function PastCnicsDialog({
             <div className="empty-state compact">
               <Icon name="check" />
               <h3>No older CNICs</h3>
-              <p>Every punch of this person on this machine carries the current CNIC.</p>
+              <p>The dashboard knows no punch of this person under an older CNIC. If there is one, look for it below.</p>
             </div>
           )}
-          {list && list.rows.length > 0 && (
-            <ul className="cnic-change-past-list">
-              {list.rows.map((group) => (
-                <li key={group.group_token} className="cnic-change-past-item">
-                  <div>
-                    <Cnic value={group.cnic_masked} spoken="CNIC" unknown="CNIC not known" />
-                    <strong>{punchCount(group.count)}</strong>
-                    <small>{punchDays(group)}</small>
-                    <small>{group.other_name ? `More than one name on these punches: ${group.other_name} and ${group.display_name}` : group.display_name ? `Name on these punches: ${group.display_name}` : 'No name on these punches'}</small>
-                  </div>
-                  <button
-                    ref={(node) => {
-                      if (node) groupButtons.current.set(group.group_token, node)
-                      else groupButtons.current.delete(group.group_token)
-                    }}
-                    className="button secondary small"
-                    type="button"
-                    aria-label={`Correct these punches: ${punchCount(group.count)} under ${formatCnic(group.cnic_masked) ? `CNIC ${formatCnic(group.cnic_masked)}` : 'an older CNIC'}`}
-                    onClick={() => choose(group)}
-                  >
-                    Correct these punches
-                  </button>
-                </li>
-              ))}
-            </ul>
+          {list && list.rows.length > 0 && <PastCnicGroups groups={list.rows} choose={choose} buttons={groupButtons.current} />}
+          {/* Below the list, and only once that is there, so the field does not move under the hand. */}
+          {list && (
+            <form className="cnic-change-lookup" noValidate onSubmit={look}>
+              <label htmlFor="past-cnics-lookup">Look for another CNIC</label>
+              <div>
+                <input id="past-cnics-lookup" inputMode="numeric" autoComplete="off" placeholder="13 digits" value={typed} aria-invalid={Boolean(cnicTooLong(typed)) || undefined} aria-describedby="past-cnics-lookup-hint" onChange={(event) => type(event.target.value)} />
+                <button className="button secondary" type="submit" aria-disabled={lookup?.busy || undefined}>{lookup?.busy ? 'Looking…' : 'Look'}</button>
+              </div>
+              <small id="past-cnics-lookup-hint">{cnicTooLong(typed) || 'An older CNIC of this person that is not listed above. The dashboard looks on every machine and in Oracle.'}</small>
+            </form>
           )}
+          {lookup?.error && <div className="message pattern-blocked cnic-change-failure" role="alert"><Icon name="alert" /><span>{lookup.error}</span></div>}
+          <div ref={lookupAnswer} className="cnic-change-lookup-answer" aria-live="polite">
+            {lookupList && <p className="cnic-change-past-count">{oracleRowsWords(lookupList.rows.find((row) => row.oracle_rows !== null)?.oracle_rows ?? null)}{!lookupList.rows.length && ' The dashboard knows no punch under it.'}</p>}
+          </div>
+          {lookupList && <PastCnicGroups groups={lookupList.rows} choose={choose} buttons={groupButtons.current} />}
           <footer className="dialog-actions">
             <button className="button secondary" type="button" onClick={onClose}>Close</button>
           </footer>
@@ -1644,8 +1768,10 @@ export function PastCnicsDialog({
               <h3>What happens</h3>
               <ul className="cnic-change-plain-list">
                 <li>
-                  {fromDay ? `The punches from ${fromDay}` : `The ${punchCount(chosen.count)}`} saved under {formatCnic(chosen.cnic_masked) && 'CNIC '}<Cnic value={chosen.cnic_masked} unknown="the older CNIC" /> {single ? 'moves' : 'move'} to this person’s current CNIC{currentCnic && <>{' '}<Cnic value={currentCnic} unknown="" /></>}, in the dashboard and in Oracle.{fromDay ? ' Older punches are left alone.' : ''}
+                  {chosen.count ? <>{fromDay ? `The punches from ${fromDay}` : `The ${punchCount(chosen.count)}`} saved under</> : <>Oracle is asked about every punch of this person on {chosenMachine}{fromDay && ` from ${fromDay}`}. The ones it has under</>} {formatCnic(chosen.cnic_masked) && 'CNIC '}<Cnic value={chosen.cnic_masked} unknown="the older CNIC" /> {single ? 'moves' : 'move'} to this person’s current CNIC{currentCnic && <>{' '}<Cnic value={currentCnic} unknown="" /></>}, in the dashboard and in Oracle.{fromDay ? ' Older punches are left alone.' : ''}
                 </li>
+                {chosen.kind === 'OTHER_MACHINE' && punchPlace(chosen) && <li>They were made on another machine: {punchPlace(chosen)}. {punchNames(chosen)}.</li>}
+                {chosen.asks_oracle && chosen.count > 0 && <li>Oracle is also asked about this person’s other punches on {chosenMachine}. The ones it still has under the old CNIC are corrected too.</li>}
                 <li>{single
                   ? 'HR’s attendance then picks it up for the current CNIC, like a punch that arrived late.'
                   : 'HR’s attendance then picks them up for the current CNIC, like punches that arrived late.'}</li>
@@ -1653,7 +1779,9 @@ export function PastCnicsDialog({
               </ul>
             </div>
           </div>
-          {(chosen.other_name || (chosen.display_name && chosen.display_name !== user.display_name)) && (
+          {/* The dashboard's own reason says more than the name alone. */}
+          {chosen.confirm && <div className="message pattern-waiting" role="note"><Icon name="alert" /><span>{confirmReason(chosen.confirm)}</span></div>}
+          {!chosen.confirm && (chosen.other_name || (chosen.display_name && chosen.display_name !== user.display_name)) && (
             <div className="message pattern-waiting" role="note">
               <Icon name="alert" />
               <span>{chosen.other_name
@@ -1661,11 +1789,13 @@ export function PastCnicsDialog({
                 : <>The name on {chosen.count === 1 ? 'this punch' : 'these punches'} is <strong>{chosen.display_name}</strong>, not {user.display_name}. Go on only if it is the same person.</>}</span>
             </div>
           )}
+          {chosen.also_change_there && <div className="message pattern-notice" role="note"><Icon name="info" /><span>{ALSO_CHANGE_THERE}</span></div>}
           <FromDateField id="past-cnics-from" value={fromDate} onChange={changeDate} />
+          {chosen.confirm && <label className="check-field"><input type="checkbox" checked={checked} onChange={(event) => setChecked(event.target.checked)} /> I checked: this is the same person</label>}
           {error && <div className="message pattern-blocked" role="alert"><Icon name="alert" /><span>{error}</span></div>}
           <footer className="dialog-actions">
             <button className="button secondary" type="button" disabled={busy} onClick={() => choose(null)}>Back</button>
-            <button className="button primary" type="submit" disabled={busy}>{busy ? 'Starting…' : `Correct ${what}`}</button>
+            <button className="button primary" type="submit" disabled={busy || unconfirmed}>{busy ? 'Starting…' : `Correct ${what}`}</button>
           </footer>
         </form>
       )}

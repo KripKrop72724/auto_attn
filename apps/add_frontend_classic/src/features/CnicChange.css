@@ -194,6 +194,14 @@
 .cnic-change-past-item > div { min-width: 0; display: grid; justify-items: start; gap: 2px; }
 .cnic-change-past-item code, .cnic-change-plain-list code, .cnic-change-earlier code { padding: 2px 7px; border: 1px solid var(--border); border-radius: var(--radius-xs); color: var(--text); background: var(--surface-sunken); font-size: 12px; font-weight: 500; letter-spacing: .02em; white-space: nowrap; }
 .cnic-change-past-item strong { margin-top: 6px; font-size: 15px; font-variant-numeric: tabular-nums; }
+.cnic-change-past-item .cnic-change-fact { margin-top: 6px; }
+.cnic-change-past-title { margin: 16px 0 8px; font-size: 14px; }
+.cnic-change-lookup { display: grid; gap: 6px; margin: 16px 0 12px; padding-top: 16px; border-top: 1px solid var(--border); }
+.cnic-change-lookup label { color: var(--text); font-size: 13px; font-weight: 500; }
+.cnic-change-lookup > div { display: flex; gap: 8px; }
+.cnic-change-lookup input { min-width: 0; max-width: 260px; flex: 1 1 auto; }
+.cnic-change-lookup-answer:not(:empty) { margin-bottom: 10px; }
+.cnic-change-lookup small { color: var(--text-secondary); line-height: 1.45; }
 .cnic-change-past-item small { color: var(--text-secondary); overflow-wrap: anywhere; }
 .cnic-change-plain-list { display: grid; gap: 6px; margin: 6px 0 0; padding-left: 18px; color: var(--text-secondary); font-size: 13px; line-height: 1.5; }
 .cnic-change-dialog .cnic-change-from-date { margin-bottom: 16px; }
@@ -234,6 +242,7 @@
   .cnic-change-decision-actions .button, .cnic-change-row-actions .button { flex: 1 1 100%; }
   .cnic-change-past-item { grid-template-columns: minmax(0, 1fr); }
   .cnic-change-past-item .button { width: 100%; }
+  .cnic-change-lookup input { max-width: none; }
 }
 @media (max-width: 560px) {
   .cnic-change-pair { gap: 4px; }

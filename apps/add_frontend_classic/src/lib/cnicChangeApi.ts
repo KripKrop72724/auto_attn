@@ -10,8 +10,8 @@ export type {
   CnicChangeWaiting, PastAttendanceChoice, PastCnicGroup, PastCnicList,
 } from '../types'
 
-// Every call for "CNIC change" lives here (contract: docs/cnic-change.md), so
-// paths and field names can be adjusted in one place. Answers are read
+// Every call for "CNIC change" lives here (contract: docs/cnic-change.md and
+// docs/cnic-change-leftovers.md), so paths and field names can be adjusted in one place. Answers are read
 // defensively: a missing optional field never breaks a screen. An answer whose
 // shape is not known at all is an error, never an empty list: "nothing here"
 // must only be said when the dashboard really said so.
@@ -34,6 +34,8 @@ const count = (value: unknown) => {
   const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0
 }
+/** A number where 0 and "not known" are two different answers. */
+const countOrNull = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null)
 const time = (value: unknown) => (typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : null)
 const day = (value: unknown) => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null)
 const cursor = (value: unknown) => (typeof value === 'string' && value ? value : typeof value === 'number' ? value : null)
@@ -103,12 +105,14 @@ export function normalizeCnicChangeJob(value: unknown): CnicChangeJob | null {
     decided_by: textOrNull(row.decided_by),
     decided_at: time(row.decided_at),
     from_date: day(row.from_date),
-    counts: { total, updated, already, not_sent_yet: notSentYet, attention, remaining },
+    counts: { total, updated, already, not_sent_yet: notSentYet, attention, remaining, checking: count(counts.checking) },
     progress_percent: Math.min(100, Math.max(0, Math.round(reported))),
     oracle: {
       new_cnic_in_hr: flag(oracle.new_cnic_in_hr),
       old_cnic_in_hr: flag(oracle.old_cnic_in_hr),
       old_employee_days: count(oracle.old_employee_days),
+      left_rows: countOrNull(oracle.left_rows),
+      left_checked_at: time(oracle.left_checked_at),
     },
     waiting: waiting ? {
       code: text(waiting.code),
@@ -193,6 +197,7 @@ export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
   const body = record(value)
   const punches = record(body.punches)
   const oracle = record(body.oracle)
+  const elsewhere = record(body.elsewhere)
   const others = Array.isArray(body.other_devices) ? body.other_devices : []
   // Without a punch count the answer says nothing: reading it as "no punches"
   // would hide the choice about past attendance.
@@ -220,14 +225,31 @@ export function normalizeCnicChangePreview(value: unknown): CnicChangePreview {
     oracle_ready: flag(firstDefined(body.oracle_ready, oracle.ready)),
     same_cnic: flag(body.same_cnic),
     active_job: normalizeCnicChangeJob(body.active_job),
+    elsewhere: count(elsewhere.punches) ? { punches: count(elsewhere.punches), machines: count(elsewhere.machines) } : null,
   }
 }
 
 /** The answer for the CNIC that is already saved: nothing would change, so there is nothing to count. */
 const unchangedCnicPreview = (): CnicChangePreview => ({
   total: 0, in_oracle: 0, first_at: null, last_at: null, new_cnic_in_hr: null, old_cnic_in_hr: null,
-  taken_by: [], other_devices: [], oracle_ready: null, same_cnic: true, active_job: null,
+  taken_by: [], other_devices: [], oracle_ready: null, same_cnic: true, active_job: null, elsewhere: null,
 })
+
+// Whatever is sent for `blocked` or `confirm`, other than nothing, holds the
+// group back: a reason that cannot be read never makes it free to start.
+const blockedReason = (value: unknown): PastCnicGroup['blocked'] => {
+  if (value === undefined || value === null || value === false) return null
+  const code = text(record(value).code)
+  return { code, text: text(record(value).text) || refusals[code] || 'These punches cannot be moved from here.' }
+}
+const confirmReason = (value: unknown): PastCnicGroup['confirm'] => {
+  if (value === undefined || value === null || value === false) return null
+  const { reasons } = record(value)
+  return {
+    reasons: (Array.isArray(reasons) ? reasons : []).filter((reason): reason is string => typeof reason === 'string'),
+    text: text(record(value).text),
+  }
+}
 
 export function normalizePastCnics(value: unknown): PastCnicList {
   const rows = listArray(value, ['rows', 'items', 'groups'])
@@ -236,6 +258,7 @@ export function normalizePastCnics(value: unknown): PastCnicList {
     rows: rows
       .map((item): PastCnicGroup => {
         const row = record(item)
+        const machine = record(row.machine)
         return {
           group_token: id(row.group_token),
           cnic_masked: text(row.cnic_masked),
@@ -244,9 +267,19 @@ export function normalizePastCnics(value: unknown): PastCnicList {
           last_at: time(firstDefined(row.last_at, row.last_event_at)),
           display_name: textOrNull(firstDefined(row.display_name, row.name)),
           other_name: textOrNull(row.other_name),
+          kind: row.kind === 'OTHER_MACHINE' ? 'OTHER_MACHINE' : 'THIS_MACHINE',
+          machine: row.machine && typeof row.machine === 'object' ? { serial: text(machine.serial), device_name: text(machine.device_name) } : null,
+          user_id: text(row.user_id),
+          released: count(row.released),
+          asks_oracle: row.asks_oracle === true,
+          oracle_rows: countOrNull(row.oracle_rows),
+          also_change_there: Boolean(row.also_change_there),
+          blocked: blockedReason(row.blocked),
+          confirm: confirmReason(row.confirm),
         }
       })
-      .filter((row) => row.group_token),
+      // A blocked group is shown with its reason, also when it came without a token.
+      .filter((row) => row.group_token || row.blocked),
   }
 }
 
@@ -314,11 +347,24 @@ export const retryCnicChange = (jobId: string, idempotencyKey: string) =>
 export const listPastCnics = (connectorId: string, userKey: string, signal?: AbortSignal) =>
   api<unknown>(`${userPath(connectorId, userKey)}/past-cnics`, { signal }).then(normalizePastCnics)
 
-/** Starts a change by hand for one older CNIC picked from `listPastCnics`. */
+/**
+ * The punches of a CNIC the operator typed, on every machine. Like in the
+ * preview, the CNIC travels in the body, never in a URL.
+ */
+export const lookUpPastCnic = (connectorId: string, userKey: string, cnic: string, signal?: AbortSignal) =>
+  api<unknown>(`${userPath(connectorId, userKey)}/past-cnics/lookup`, {
+    method: 'POST', body: JSON.stringify({ cnic }), signal,
+  }).then(normalizePastCnics)
+
+/**
+ * Starts a change by hand for one older CNIC picked from `listPastCnics` or
+ * `lookUpPastCnic`. `confirmed_same_person` is sent only when the operator
+ * ticked that box.
+ */
 export const startManualCnicChange = (
   connectorId: string,
   userKey: string,
-  body: { group_token: string; from_date: string | null; idempotency_key: string },
+  body: { group_token: string; from_date: string | null; idempotency_key: string; confirmed_same_person?: true },
 ) => post(`${userPath(connectorId, userKey)}/cnic-changes`, body)
 
 const SAVED_UNTIL_ORACLE_IS_READY = 'CNIC changes are still saved, and the past attendance is corrected by itself once Oracle is ready.'
@@ -390,6 +436,12 @@ const refusals: Record<string, string> = {
   ORDS_UNAVAILABLE: ORACLE_NOT_ANSWERING,
   ORDS_BUSY: ORACLE_NOT_ANSWERING,
   BACKUP_READ_ONLY: 'This is a backup device. Make this change on its main device.',
+  CNIC_CHANGE_RUNNING: 'Another correction of this person is still running. Wait until it has finished.',
+  CNIC_CHANGE_CONFIRM_REQUIRED: 'First check that this is the same person. Close this list, open Past CNICs again and tick the box.',
+  OLD_CNIC_IN_HR: 'HR has an employee with this CNIC. The punches may be that employee’s own, so they are not moved.',
+  OLD_CNIC_IN_USE: 'Another person has this CNIC on a machine. The punches may be theirs, so they are not moved.',
+  DIFFERENT_PERSON: 'It was answered before that a different person used this user ID, so these punches are not moved.',
+  ORACLE_NOT_ASKED: 'Oracle could not be asked just now, so it is not known whose punches these are. Try again later.',
   IDEMPOTENCY_KEY_REUSED: 'This request was already used for a different action. Try again.',
 }
 
