@@ -24,6 +24,7 @@ from test_cnic_change import (
     B,
     C,
     D,
+    GROUP_KEYS,
     JOB_KEYS,
     OTHER_SERIAL,
     PASSWORD,
@@ -54,7 +55,7 @@ ADMIN_PASSWORD = "synthetic-admin-password"
 ROOT = "/api/v2/cnic-changes"
 PREVIEW_KEYS = {
     "current_cnic_masked", "new_cnic_masked", "punches", "oracle_ready", "new_cnic_in_hr",
-    "old_cnic_in_hr", "new_cnic_taken_by", "other_devices", "active_job",
+    "old_cnic_in_hr", "new_cnic_taken_by", "other_devices", "elsewhere", "active_job",
 }
 
 
@@ -170,6 +171,7 @@ def every_route(job_id: str = "no-such-change", connector_id: str = "no-device",
         ("POST", f"{ROOT}/{job_id}/resume", idempotent),
         ("POST", f"{ROOT}/{job_id}/retry", idempotent),
         ("GET", f"{user}/past-cnics", None),
+        ("POST", f"{user}/past-cnics/lookup", {"cnic": A}),
         ("POST", f"{user}/cnic-changes", {"group_token": "1." + "0" * 64, "from_date": None, **idempotent}),
     ]
 
@@ -196,6 +198,7 @@ def test_the_routes_of_the_contract_are_the_routes_served():
         ("POST", "/api/v2/cnic-changes/{job_id}/resume"),
         ("POST", "/api/v2/cnic-changes/{job_id}/retry"),
         ("GET", "/api/v2/devices/{connector_id}/users/{user_key}/past-cnics"),
+        ("POST", "/api/v2/devices/{connector_id}/users/{user_key}/past-cnics/lookup"),
         ("POST", "/api/v2/devices/{connector_id}/users/{user_key}/cnic-changes"),
     }
     assert len(every_route()) == len(served)
@@ -933,7 +936,8 @@ def test_past_cnics_and_a_change_started_by_hand(api):
     assert [(row["cnic_masked"], row["total"]) for row in body["rows"]] == [
         (format_cnic(A), 3), (format_cnic(B), 1),
     ]
-    assert set(body["rows"][0]) == {"cnic_masked", "total", "first_at", "last_at", "display_name", "other_name", "group_token"}
+    assert set(body["rows"][0]) == GROUP_KEYS
+    assert not api.oracle.requests  # Only this machine's punches: nothing to ask Oracle.
     assert body["rows"][0]["first_at"] == "2026-09-01T04:00:00+00:00"
     # The CNICs are shown as written; a lookup hash is never sent.
     for secret in (cnic_lookup(A), cnic_lookup(B), cnic_lookup(C)):
