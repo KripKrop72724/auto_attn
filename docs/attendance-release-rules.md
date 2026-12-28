@@ -178,7 +178,8 @@ record times. List hint (`direct_ords_identity`):
 
 `punch_display_name` is filled on every preview row whose saved name is not
 simply today's name (`name_check` `SHORTER` or `DIFFERENT`), not only for
-`NAME_DIFFERS`. In the "Confirm today's CNIC" section a punch whose name is
+`NAME_DIFFERS`, and on every row whose CNIC was corrected since (section 6).
+In the "Confirm today's CNIC" section a punch whose name is
 written shorter gets a tick of its own per saved name
 (`decision_group: "today|..."`), apart from the punches saved under today's
 name, so the person ticking sees which name the match rests on.

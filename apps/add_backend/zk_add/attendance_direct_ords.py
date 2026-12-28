@@ -1041,8 +1041,8 @@ def _decision(row, punch, held_elsewhere: bool, corrected: str | None) -> tuple[
         return "CHOOSE_CNIC", _group_key(
             "choose", row, punch.cnic_hash, punch.basis, choices, signals, held_elsewhere,
             # A correction with a start date covers only some punches of a user ID.
-            # And one choice is for one name, on ADD's record and with the punch:
-            # the dialog shows both.
+            # And one choice is for one name, on ADD's record and with the punch
+            # (none is apart from today's): the dialog shows both.
             *([corrected, _as_shown(row["punch_time_display_name"]), _as_shown(row["punch_display_name"])]
               if corrected else []),
         )
@@ -1113,10 +1113,11 @@ def preview(session, event_ids) -> dict:
             "record_before_ended_at": punch.record_before_until if punch else None,
             "record_after_started_at": punch.record_after_from if punch else None,
             # The name saved with the punch, whenever it is not simply today's
-            # name: the person deciding must see what the match rests on.
+            # name: the person deciding must see what the match rests on. Always
+            # for a CNIC that was corrected since: there the name decides.
             "punch_display_name": (
                 event.display_name if punch and (
-                    NAME_DIFFERS in punch.signals or hr_required or names in {NAME_SHORTER, NAME_DIFFERENT}
+                    check.corrected is not None or NAME_DIFFERS in punch.signals or hr_required or names in {NAME_SHORTER, NAME_DIFFERENT}
                 ) else None
             ),
             "name_check": names,

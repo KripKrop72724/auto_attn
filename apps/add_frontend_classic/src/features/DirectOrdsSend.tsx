@@ -344,11 +344,20 @@ const confirmReason = (row: DirectOrdsPreviewRow, punches = 1) => {
   if (row.record_position === 'AFTER_LAST_RECORD') return "The punch is after ADD's last record of this user ID."
   return 'ADD has no record of who used this user ID at the time of the punch.'
 }
-/** "Confirm today's CNIC": the name to compare with today's gets a line of its own. */
+/** The name to compare with today's gets a line of its own. */
 const savedNameLine = (row: DirectOrdsPreviewRow) => {
   if (!row.punch_display_name) return ''
   const differs = row.name_check === 'DIFFERENT' || (row.evidence_signals || []).includes('NAME_DIFFERS')
-  return `Name saved with the punch: ${row.punch_display_name}${differs ? " (not today's name)" : row.name_check === 'SHORTER' ? " (a shorter way of writing today's name)" : ''}`
+  return `Name saved with the punch: ${row.punch_display_name}${differs ? " (not today's name)" : row.name_check === 'SHORTER' ? " (a shorter way of writing today's name)" : row.name_check === 'SAME' ? " (today's name)" : ''}`
+}
+/** A CNIC that was corrected since: whose punch it is, only the name saved with it can tell. */
+const correctedSince = (row: DirectOrdsPreviewRow, punches: number) => {
+  const one = punches === 1
+  return <>
+    <small>The older CNIC was corrected since, so nothing is chosen for you. Check the name first: the user ID may have been another person's when {one ? 'this punch was' : 'these punches were'} made.</small>
+    <small><strong>{savedNameLine(row) || `No name was saved with ${one ? 'this punch' : 'these punches'}. Ask HR who had the user ID then.`}</strong></small>
+    {!row.cnic_choices.includes('CURRENT') && <small>Today's CNIC can't be chosen here. Choose the older CNIC only if HR confirmed it.</small>}
+  </>
 }
 /** The other notes of that card, without what the saved-name line and the reason already say. */
 const confirmNotes = (row: DirectOrdsPreviewRow) => evidenceText({
@@ -834,7 +843,7 @@ export function DirectOrdsSend({ selected, single, clearSelection, refresh, open
           {recommended.length > 0 && <button className="button secondary small" type="button" onClick={() => setChoices((current) => recommendedChoices(decisions.choose, current))}>Use the recommended CNIC for all</button>}
           <small role="status">{recommended.length > 0 ? `The recommended CNIC is chosen for ${count(punchesIn(onRecommended))} of ${count(punchesIn(recommended))} that have one.` : 'ADD has no recommendation for these.'}{needChoice > 0 ? ` ${count(needChoice)} still ${needChoice === 1 ? 'needs' : 'need'} your choice.` : ''}</small>
         </div>
-        <div className="direct-send-list">{decisions.choose.map((group) => { const row = group.rows[0]; const choice = decisions.chosen(group); const notes = evidenceText(row); return <fieldset key={group.key}><legend>{groupLabel(group)}</legend>{row.punch_time_cnic_held_by_other && <small className="attention-copy">Another active terminal user has the punch-time CNIC today. Choosing it confirms that HR verified this employee, not that user, punched.</small>}{row.punch_time_cnic_corrected && <small>The older CNIC was corrected since, so nothing is chosen for you. Check the name first: the user ID may have been another person's when this punch was made.</small>}{row.punch_time_cnic === 'CHANGED_NEAR_PUNCH' && <small>{confirmReason(row)}{notes ? ` What ADD's records show: ${notes}.` : ''}</small>}{row.cnic_choices.includes('PUNCH_TIME') && <label><input type="radio" name={`cnic-${group.key}`} checked={choice === 'PUNCH_TIME'} onChange={() => setChoices((current) => ({ ...current, [group.key]: 'PUNCH_TIME' }))} /> {otherCnicLabel(row)} {formatCnic(row.punch_time_cnic_masked)}{row.punch_time_display_name ? ` (${row.punch_time_display_name})` : ''}{row.default_cnic_choice === 'PUNCH_TIME' ? ' · recommended' : ''}</label>}{row.cnic_choices.includes('CURRENT') && <label><input type="radio" name={`cnic-${group.key}`} checked={choice === 'CURRENT'} onChange={() => setChoices((current) => ({ ...current, [group.key]: 'CURRENT' }))} /> {todayLabel(row)}</label>}{!choice && <small>No CNIC chosen; {group.rows.length === 1 ? 'this punch is' : 'these punches are'} skipped.</small>}</fieldset> })}</div>
+        <div className="direct-send-list">{decisions.choose.map((group) => { const row = group.rows[0]; const choice = decisions.chosen(group); const notes = row.punch_time_cnic_corrected ? confirmNotes(row) : evidenceText(row); return <fieldset key={group.key}><legend>{groupLabel(group)}</legend>{row.punch_time_cnic_held_by_other && <small className="attention-copy">Another active terminal user has the punch-time CNIC today. Choosing it confirms that HR verified this employee, not that user, punched.</small>}{row.punch_time_cnic_corrected && correctedSince(row, group.rows.length)}{row.punch_time_cnic === 'CHANGED_NEAR_PUNCH' && <small>{confirmReason(row)}{notes ? ` What ADD's records show: ${notes}.` : ''}</small>}{row.cnic_choices.includes('PUNCH_TIME') && <label><input type="radio" name={`cnic-${group.key}`} checked={choice === 'PUNCH_TIME'} onChange={() => setChoices((current) => ({ ...current, [group.key]: 'PUNCH_TIME' }))} /> {otherCnicLabel(row)} {formatCnic(row.punch_time_cnic_masked)}{row.punch_time_display_name ? ` (${row.punch_time_display_name})` : ''}{row.default_cnic_choice === 'PUNCH_TIME' ? ' · recommended' : ''}</label>}{row.cnic_choices.includes('CURRENT') && <label><input type="radio" name={`cnic-${group.key}`} checked={choice === 'CURRENT'} onChange={() => setChoices((current) => ({ ...current, [group.key]: 'CURRENT' }))} /> {todayLabel(row)}</label>}{!choice && <small>No CNIC chosen; {group.rows.length === 1 ? 'this punch is' : 'these punches are'} skipped.</small>}</fieldset> })}</div>
       </section>}
       {decisions.hr.length > 0 && <section className="attendance-direct-check pattern-waiting" aria-label="HR must confirm who punched">
         <header className="direct-send-head"><strong>HR must confirm who punched</strong><span>{count(decisions.hr.length)} · {people(peopleIn(decisions.hr))} · {hrTicked.toLocaleString()} of {decisions.hr.length.toLocaleString()} ticked</span></header>

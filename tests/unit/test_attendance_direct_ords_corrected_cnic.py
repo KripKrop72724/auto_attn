@@ -557,9 +557,14 @@ def test_one_choice_is_never_for_two_names(store):
         rows = {row["event_id"]: row for row in direct.preview(db, [event_id, *ids.values()])["rows"]}
     group = {name: rows[value]["decision_group"] for name, value in ids.items()}
     assert {row["decision_kind"] for row in rows.values()} == {"CHOOSE_CNIC"}
-    assert group["same"] == group["todays name"] == rows[event_id]["decision_group"]
-    assert group["one"] == group["one again"]
-    assert len({group["same"], group["one"], group["two"], group["next person"]}) == 4
+    assert group["same"] == rows[event_id]["decision_group"] and group["one"] == group["one again"]
+    # No name at all is not today's name: that punch may be the former holder's.
+    assert len({group[name] for name in ("same", "todays name", "one", "two", "next person")}) == 5
+    # The person who decides sees every name, also when it is today's.
+    assert {name: rows[value]["punch_display_name"] for name, value in ids.items()} == {
+        "same": None, "todays name": TODAYS_NAME, "one": "Former Holder", "one again": "FORMER  holder",
+        "two": "Zed Ali", "next person": None,
+    }
     assert rows[ids["next person"]]["punch_time_display_name"] == "Hamid Khan"
 
 

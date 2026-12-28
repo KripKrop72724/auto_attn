@@ -472,6 +472,30 @@ describe('the send dialog', () => {
     expect((within(sana).getByLabelText(/Today's CNIC/) as HTMLInputElement).checked).toBe(true)
   })
 
+  it('shows the name saved with every corrected punch, so that groups of one user ID can be told apart', async () => {
+    const corrected = (id: number, overrides: Partial<DirectOrdsPreviewRow>) => ({
+      ...changed(id, '201', 'Hamid Khan'), punch_time_cnic_corrected: true, default_cnic_choice: null, punch_time_display_name: 'Bilal Aslam',
+      decision_group: `choose|${id}`, ...overrides,
+    })
+    const rows = [
+      corrected(1, { punch_display_name: 'Bilal Aslam', name_check: 'DIFFERENT', evidence_signals: ['NAME_DIFFERS'] }),
+      corrected(2, { punch_display_name: 'Hamid Khan', name_check: 'SAME' }),
+      corrected(3, { punch_display_name: null, name_check: null, cnic_choices: ['PUNCH_TIME'] }),
+      corrected(4, { punch_display_name: 'Hamid', name_check: 'SHORTER', punch_time_cnic: 'CHANGED_NEAR_PUNCH' }),
+    ]
+    stubAdd({ preview: () => rows })
+    render(<DirectOrdsSend {...props()} selected={rows.map((row) => event({ id: row.event_id, event_uid: `e-${row.event_id}` }))} />)
+    openSend('Send 4 punches')
+    const [bilal, hamid, unnamed, shorter] = within(await region('CNIC changed since the punch')).getAllByRole('group').map((group) => group.textContent || '')
+    expect(bilal).toMatch(/Name saved with the punch: Bilal Aslam \(not today's name\)/)
+    expect(hamid).toMatch(/Name saved with the punch: Hamid Khan \(today's name\)/)
+    expect(unnamed).toMatch(/No name was saved with this punch\. Ask HR who had the user ID then\./)
+    expect(unnamed).toMatch(/Today's CNIC can't be chosen here\. Choose the older CNIC only if HR confirmed it\./)
+    expect(hamid).not.toMatch(/can't be chosen here/)
+    expect(shorter.match(/saved with the punch/g)).toHaveLength(1)
+    expect(shorter).toMatch(/Hamid \(a shorter way of writing today's name\)/)
+  })
+
   it('applies the recommended CNIC to every group that has one and counts what still needs a choice', async () => {
     const rows = [changed(1, '201', 'Sana Tariq'), changed(2, '201', 'Sana Tariq'), changed(3, '202', 'Imran Yousaf'), changed(4, '203', 'Nadia Farooq', false)]
     const add = stubAdd({ preview: () => rows })

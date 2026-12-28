@@ -68,6 +68,13 @@ def same_person(db, connector):
     job.status, job.total_items = "COMPLETED", 5
 
 
+def shown_name(sessions, event_id):
+    with sessions() as db:
+        row = direct.preview(db, [event_id])["rows"][0]
+        assert row["punch_time_cnic_corrected"] is True
+        return row["punch_display_name"]
+
+
 def sent_by_itself(sessions, event_id):
     auto.tick()
     with sessions() as db:
@@ -94,6 +101,7 @@ def test_the_former_holders_punch_is_not_sent_with_the_next_persons_cnic(
         if given_back:  # by the name only, once more
             lists(db, connector, FIRST, B, 122, 140, fingerprint=fingerprint)
         db.commit()
+    assert shown_name(backend, event_id) == saved
     assert sent_by_itself(backend, event_id) is None
 
 

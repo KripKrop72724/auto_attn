@@ -228,7 +228,8 @@ A held punch is on the held list ("choose the CNIC"). The send dialog says that
 the CNIC was corrected since, shows the name on ADD's record and the name saved
 with the punch, and has nothing chosen beforehand. A person looks at the name and
 chooses once for all punches with the same evidence; punches with another name on
-the record or saved with the punch are asked about apart.
+the record or saved with the punch, or without a saved name, are asked about
+apart.
 
 One click, the automatic release and "Release all now" follow this. An answer, a
 pause or a resume between the approval and the queueing stops the approval
