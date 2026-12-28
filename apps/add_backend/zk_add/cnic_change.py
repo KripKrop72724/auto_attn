@@ -111,6 +111,7 @@ from zk_add.ords_states import (
     ORDS_MEMBERSHIP_REVERIFY_STATUSES,
 )
 from zk_add.settings import settings
+from zk_add.terminal_change import readable_serial
 from zk_add.time_utils import ensure_utc, utc_now
 
 
@@ -135,7 +136,10 @@ LEFT_BEHIND = "LEFT_BEHIND"
 # The change is on hold because of the person on the machine, not because of
 # Oracle. The dashboard looks again by itself.
 HOLD_CODES = frozenset(
-    {"CNIC_CHANGED_AGAIN", "CNIC_CHANGE_USER_NOT_ACTIVE", "CNIC_CHANGE_DUPLICATE_CNIC"}
+    {
+        "CNIC_CHANGED_AGAIN", "CNIC_CHANGE_USER_NOT_ACTIVE", "CNIC_CHANGE_DUPLICATE_CNIC",
+        "DIFFERENT_PERSON",
+    }
 )
 # Punches that need a look and may be asked again with "Try again now".
 RETRYABLE_REVIEW_CODES = frozenset({
@@ -214,6 +218,8 @@ STATUS_TEXT = {
 }
 # A finished change while Oracle still has punches under its old CNIC.
 LEFT_IN_ORACLE_TEXT = "Corrected, more left in Oracle"
+# The same, when the change itself moved no punch.
+NOTHING_CORRECTED_TEXT = "Nothing corrected yet, more left in Oracle"
 WAIT_TEXT = {
     "ORDS_UNAVAILABLE": "Oracle is not answering.",
     "ORDS_BUSY": "Oracle is busy.",
@@ -236,6 +242,9 @@ WAIT_TEXT = {
     "CNIC_CHANGE_USER_NOT_ACTIVE": "This person is no longer on the machine.",
     "CNIC_CHANGE_DUPLICATE_CNIC": (
         "This CNIC is also on another person on this machine. Fix that on the machine first."
+    ),
+    "DIFFERENT_PERSON": (
+        "The last answer for these punches was that they belong to a different person."
     ),
     "DASHBOARD_ERROR": "The dashboard could not work on this change just now.",
 }
@@ -1267,23 +1276,36 @@ def _terminal_punches(user_id: str, serial: str | None, zkt_device_id: int):
 
     A replaced ESP or a backup board of the same terminal wrote the same
     serial, so its punches are included. Punches saved without a serial
-    belong to the board that captured them.
+    belong to the board that captured them, but not those it got before it
+    came to the machine it is on: there the user ID was somebody else's
+    (the rule of ``terminal_change.made_here``). A machine whose serial could
+    not be read ("unknown") has none: another such machine is not this one.
     """
-    own = and_(
-        AttendanceEvent.device_serial.is_(None), AttendanceEvent.zkt_device_id == zkt_device_id
+    event = AttendanceEvent
+    unnamed = event.device_serial.is_(None)
+    if readable_serial(serial) is None:
+        unnamed = or_(unnamed, event.device_serial == serial) if serial else unnamed
+        serial = None
+    on_another_machine = (
+        select(ZKTDevice.id)
+        .where(
+            ZKTDevice.id == event.zkt_device_id,
+            ZKTDevice.identity_snapshot_serial.is_not(None),
+            event.captured_at < ZKTDevice.terminal_changed_at,
+        )
+        .correlate(event)
+        .exists()
     )
-    return and_(
-        AttendanceEvent.user_id == user_id,
-        or_(AttendanceEvent.device_serial == serial, own) if serial else own,
-    )
+    own = and_(unnamed, event.zkt_device_id == zkt_device_id, not_(on_another_machine))
+    return and_(event.user_id == user_id, or_(event.device_serial == serial, own) if serial else own)
 
 
 def sources_of(job: Job) -> list[tuple[str | None, str]]:
     """The (terminal serial, terminal user ID) pairs whose punches the job is about.
 
     Its own pair, or, for a correction of another machine's punches, exactly
-    the pairs of ``punch_sources`` and not its own. A pair that cannot be read
-    is left out: fewer punches, never more.
+    the pairs of ``punch_sources`` and not its own. A pair that cannot be read,
+    or whose serial names no machine, is left out: fewer punches, never more.
     """
     if not job.punch_sources:
         return [(job.terminal_serial, job.user_id)]
@@ -1291,7 +1313,7 @@ def sources_of(job: Job) -> list[tuple[str | None, str]]:
     for entry in job.punch_sources:
         serial = entry.get("serial") if isinstance(entry, dict) else None
         user_id = entry.get("user_id") if isinstance(entry, dict) else None
-        if isinstance(serial, str) and serial and isinstance(user_id, str) and user_id:
+        if isinstance(serial, str) and readable_serial(serial) and isinstance(user_id, str) and user_id:
             if (serial, user_id) not in pairs:
                 pairs.append((serial, user_id))
     return pairs
@@ -2246,7 +2268,8 @@ def hold_reason(session: Session, job: Job) -> str | None:
     and decided. It only goes on while the person on the machine still has
     that CNIC: not when the person left the machine, was given another CNIC
     since (seen in a user list that recorded no change), or shares the CNIC
-    with someone else on the machine.
+    with someone else on the machine. And a correction of another machine's
+    punches not once they were said to be a different person's.
     """
     user = _holder(session, job)
     if user is None:
@@ -2255,7 +2278,31 @@ def hold_reason(session: Session, job: Job) -> str | None:
         return "CNIC_CHANGED_AGAIN"
     if _in_cnic_conflict(session, user):
         return "CNIC_CHANGE_DUPLICATE_CNIC"
+    if job.punch_sources and _given_to_another(session, job):
+        return "DIFFERENT_PERSON"
     return None
+
+
+def _given_to_another(session: Session, job: Job) -> bool:
+    """Is "a different person" the newest answer for a (serial, user ID) pair of this change?
+
+    Its own decision is one of those answers, so only a later one counts.
+    """
+    pairs = sources_of(job)
+    answers = session.scalars(
+        select(Job).where(
+            Job.decision.in_(("UPDATE", "KEEP")),
+            or_(
+                Job.terminal_serial.in_([serial for serial, _user_id in pairs]),
+                Job.punch_sources.is_not(None),
+            ),
+        )
+    ).all()
+    for pair in pairs:
+        given = [change for change in answers if pair in sources_of(change)]
+        if given and max(given, key=_answered_at).decision == "KEEP":
+            return True
+    return False
 
 
 def _wait_without_oracle(
@@ -3571,10 +3618,19 @@ def _reopen_refusal(session: Session, job: Job) -> str | None:
     )
     if retryable is None:
         return "CNIC_CHANGE_NOTHING_TO_RETRY"
-    newer = session.scalar(
-        select(Job.id).where(Job.device_user_id == job.device_user_id, Job.id > job.id).limit(1)
-    )
-    return "CNIC_CHANGE_NEWER_CHANGE" if newer is not None else None
+    others = session.execute(
+        select(Job.id, Job.status, Job.punch_sources).where(
+            Job.device_user_id == job.device_user_id, Job.id != job.id
+        )
+    ).all()
+    # A newer correction of another machine's punches says nothing about these.
+    if any(
+        other.id > job.id and (not other.punch_sources or other.punch_sources == job.punch_sources)
+        for other in others
+    ):
+        return "CNIC_CHANGE_NEWER_CHANGE"
+    # A person has one unfinished change at a time.
+    return "CNIC_CHANGE_RUNNING" if any(other.status in UNFINISHED for other in others) else None
 
 
 def retry(
@@ -4087,59 +4143,117 @@ def _on_hold(job: Job) -> bool:
 def _nothing_for_past_cnics(job: Job, session: Session | None) -> bool:
     """The punches under this change's old CNIC are not ones "Past CNICs…" should move.
 
-    The person has that CNIC again (then they are where they belong), or a
-    different person has the user ID now: Past CNICs would open for that person.
+    - A correction from that CNIC has a start date: the user ID was somebody
+      else's before that day, and those punches stay under it on purpose.
+    - The person has that CNIC again (then they are where they belong), or a
+      different person has the user ID now: Past CNICs would open for that person.
+    - Somebody with another name has that CNIC on a machine today: they may be
+      that person's own.
     """
+    if job.from_date is not None or any(_coverage(job).values()):
+        return True
     return session is not None and (
-        _cnic_now(session, job) == job.old_cnic_lookup_hash or _different_person(job, session)[0]
+        _cnic_now(session, job) == job.old_cnic_lookup_hash
+        or _has_start_date(job, session)
+        or _different_person(job, session)[0]
+        or _old_cnic_in_use(job, session)
+    )
+
+
+def _has_start_date(job: Job, session: Session) -> bool:
+    """Was a start date given for this old CNIC of this user ID, by any correction?"""
+    return session.scalar(
+        select(Job.id)
+        .where(
+            Job.decision == "UPDATE",
+            Job.from_date.is_not(None),
+            Job.old_cnic_lookup_hash == job.old_cnic_lookup_hash,
+            Job.user_id == job.user_id,
+            or_(
+                Job.device_user_id == job.device_user_id, Job.terminal_serial == job.terminal_serial
+            ),
+        )
+        .limit(1)
+    ) is not None
+
+
+def _old_cnic_in_use(job: Job, session: Session) -> bool:
+    """Does somebody with another name have the old CNIC on a machine today?
+
+    The rule by which Past CNICs blocks such punches (OLD_CNIC_IN_USE).
+    """
+    from zk_add.cnic_change_groups import _same_name
+
+    user = _holder(session, job)
+    others = session.scalars(
+        select(DeviceUser).where(
+            DeviceUser.cnic_lookup_hash == job.old_cnic_lookup_hash,
+            DeviceUser.lifecycle_state == "ACTIVE",
+            DeviceUser.id != (user.id if user is not None else job.device_user_id),
+        )
+    ).all()
+    return any(
+        user is None or not _same_name(
+            other.display_name, user, _readable(user.cnic_encrypted), _readable(job.old_cnic_encrypted)
+        )
+        for other in others
     )
 
 
 def _left_rows(job: Job, session: Session | None) -> int | None:
     """How many punches Oracle still has under the old CNIC, for the screens.
 
-    None when it is not known, or when it is nothing for the person of this card.
+    None when it is not known, when it is nothing for the person of this card,
+    or when they can all be the punches the card lists as needing a look.
     """
-    if job.oracle_left_rows and _nothing_for_past_cnics(job, session):
+    if job.oracle_left_rows and (
+        job.oracle_left_rows <= int(job.needs_review or 0) or _nothing_for_past_cnics(job, session)
+    ):
         return None
     return job.oracle_left_rows
 
 
-def _left_in_oracle(job: Job, session: Session | None) -> int:
-    """How many punches left in Oracle the card of a finished change speaks about.
+def _left_in_oracle(job: Job, left_rows: int | None) -> int:
+    """How many punches left in Oracle (``_left_rows``) the card of a finished change speaks about.
 
     0 when there is nothing to tell the operator: Oracle was not asked yet or
     has none, or HR has an employee with that CNIC (they may be that
     employee's own).
     """
-    if job.status not in FINISHED or not job.oracle_left_rows or job.old_cnic_in_hr is not False:
+    if job.status not in FINISHED or job.old_cnic_in_hr is not False:
         return 0
-    return int(_left_rows(job, session) or 0)
+    return int(left_rows or 0)
 
 
-def _left_text(left: int) -> str:
-    """The sentence a finished card gets while Oracle has punches left. Empty for none."""
+def _left_text(left: int, attention: int = 0) -> str:
+    """The sentence a finished card gets while Oracle has punches left. Empty for none.
+
+    ``attention``: the punches the same card lists as needing a look.
+    """
     if not left:
         return ""
     made, them = ("It was", "it") if left == 1 else ("They were", "them")
+    if attention:
+        made = "Some of them may be the punches that need a look. The others were"
     return (
-        f" Oracle still has {_count(left)} under the old CNIC. {made} made on another machine, "
-        f"or the dashboard has no record of {them}. "
+        f" Oracle still has {_count(left)} under the old CNIC. {made} made on another machine or "
+        f"under another user ID, or the dashboard has no record of {them}. "
         "Open Past CNICs… to correct the ones the dashboard knows."
     )
 
 
 def _detail_text(
     job: Job, shared: dict | None, session: Session | None = None, *, in_conflict: bool = False,
-    checking: int = 0,
+    checking: int = 0, left: int = 0,
 ) -> str:
+    """``checking``: punches Oracle is only asked about. ``left``: see ``_left_in_oracle``."""
     counts = _counts(job)
     total, done = counts["total"], counts["updated"] + counts["already"]
     progress = f"{done} of {_count(total)} corrected in Oracle."
     if checking and not counts["remaining"]:
         # Only check items are left: punches Oracle is asked about to be sure.
         progress = (
-            f"{progress} {_count(checking)} more to check in Oracle."
+            f"{progress} {_count(checking).replace(' ', ' more ')} to check in Oracle."
             if total
             else f"{_count(checking)} of this person to check in Oracle."
         )
@@ -4190,14 +4304,16 @@ def _detail_text(
         return progress if job.frozen_at else "It had not started yet."
     if status == "COMPLETED":
         text = f"{_count(done)} corrected in Oracle."
-        if not total:
+        if not total and left:
+            text = "This correction found no punch to move here."
+        elif not total:
             text = "No past punches needed correcting."
         elif counts["not_sent_yet"]:
             text += f" {_count(counts['not_sent_yet'])} not sent yet will go with the new CNIC."
-        return text + _left_text(_left_in_oracle(job, session))
+        return text + _left_text(left)
     if status == "COMPLETED_WITH_ATTENTION":
         text = f"{progress} {_count(counts['attention'])} need{'s' if counts['attention'] == 1 else ''} a look."
-        return text + _left_text(_left_in_oracle(job, session))
+        return text + _left_text(left, counts["attention"])
     if status == "KEPT":
         return "Past attendance stays under the old CNIC."
     return _superseded_text(job, session)
@@ -4257,13 +4373,16 @@ def serialize(job: Job, session: Session | None = None, *, can_reopen: bool | No
         and user is not None
         and _in_cnic_conflict(session, user)
     )
+    counts = _counts(job)
+    left_rows = _left_rows(job, session)
+    left = _left_in_oracle(job, left_rows)
     if _on_hold(job):
         status_text = "On hold"
-    elif _left_in_oracle(job, session):
-        status_text = LEFT_IN_ORACLE_TEXT
+    elif left:
+        moved = counts["updated"] + counts["already"] + counts["not_sent_yet"]
+        status_text = LEFT_IN_ORACLE_TEXT if moved else NOTHING_CORRECTED_TEXT
     else:
         status_text = STATUS_TEXT["WAITING_ORACLE"] if shared else STATUS_TEXT.get(status, status)
-    counts = _counts(job)
     if status == "SUPERSEDED" and counts["remaining"]:
         # Punches the newer change took over are counted there. Of the others,
         # only those still under the old CNIC today (the same two answers as the sentence).
@@ -4303,7 +4422,7 @@ def serialize(job: Job, session: Session | None = None, *, can_reopen: bool | No
         "status": status,
         "status_text": status_text,
         "detail_text": _detail_text(
-            job, shared, session, in_conflict=in_conflict, checking=counts["checking"]
+            job, shared, session, in_conflict=in_conflict, checking=counts["checking"], left=left
         ),
         "decision": job.decision,
         "decided_by": job.decided_by,
@@ -4315,7 +4434,7 @@ def serialize(job: Job, session: Session | None = None, *, can_reopen: bool | No
             "new_cnic_in_hr": new_in_hr,
             "old_cnic_in_hr": job.old_cnic_in_hr,
             "old_employee_days": int(job.old_employee_days or 0),
-            "left_rows": _left_rows(job, session),
+            "left_rows": left_rows,
             "left_checked_at": _iso(job.oracle_left_checked_at),
         },
         "waiting": waiting,

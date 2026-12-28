@@ -56,6 +56,12 @@ punch without a serial was stored as serial `unknown`; for a punch without a
 serial both the machine's serial and `unknown` are tried before a
 `SOURCE_MISMATCH` counts.
 
+A punch without a serial that the board got before it came to the machine it is
+on (`terminal_changed_at`) is not this machine's: there the user ID was somebody
+else's. It is never chosen, listed or counted here. This is the rule of
+`terminal_change.made_here`. A machine whose serial is empty or `unknown` has no
+serial: only the punches of its own board are its punches.
+
 ## Rule 2: punches of the person on other machines
 
 They are never added silently. "Past CNICs…" lists them as groups of their own
@@ -94,7 +100,10 @@ be started, not even confirmed.
 A change started for another machine's group has exactly that one pair and does
 **not** cover its own pair. (Then `S` is only `punch_sources`.) Who the person
 is, whether they still have the new CNIC (`hold_reason`) and which board shows
-the card stay those of the person the operator opened.
+the card stay those of the person the operator opened. When "a different person"
+is answered for that pair after the change was started, it goes on hold
+(`DIFFERENT_PERSON`) and nothing more is sent. It is not a newer change of the
+person's own punches: those can still be tried again, once it has finished.
 
 While a decided change of the same person is unfinished, another one cannot be
 started by hand: 409 `CNIC_CHANGE_RUNNING`, "Another correction of this person
@@ -120,13 +129,28 @@ Changes finished before this release are checked the same way, once.
 When `oracle_left_rows` > 0 and HR has no employee with the old CNIC, a finished
 card says `status_text` "Corrected, more left in Oracle" and `detail_text` gets:
 "Oracle still has N punches under the old CNIC. They were made on another
-machine, or the dashboard has no record of them. Open Past CNICs… to correct
-the ones the dashboard knows." When HR has such an employee the punches may be
-that employee's own and nothing is said. Phone app punches are not counted.
-JSON: `oracle.left_rows` (number or null), `oracle.left_checked_at`. Nothing is
-said either, and `left_rows` is null, when the person has the old CNIC again, or
-when by the operator's answers a different person has the user ID now: "Past
-CNICs…" would open for that person.
+machine or under another user ID, or the dashboard has no record of them. Open
+Past CNICs… to correct the ones the dashboard knows." When the change moved no
+punch, the card says "Nothing corrected yet, more left in Oracle", and one that
+found none (`total` 0) begins with "This correction found no punch to move
+here." When HR has such an employee the punches may be that employee's own and
+nothing is said. Phone app punches are not counted.
+JSON: `oracle.left_rows` (number or null), `oracle.left_checked_at`.
+
+Nothing is said either, and `left_rows` is null, when
+
+- the change, one it carried on, or another correction of this user ID from the
+  same old CNIC has a **start date**. The user ID was somebody else's before
+  that day. Those punches stay under the old CNIC on purpose, and "Past CNICs…"
+  would move them to the wrong person;
+- the person has the old CNIC again;
+- by the operator's answers a different person has the user ID now: "Past
+  CNICs…" would open for that person;
+- an active person with another name has the old CNIC on any machine today (the
+  rule of `OLD_CNIC_IN_USE`): they may be that person's own;
+- there are no more of them than punches that need a look on the same card. When
+  there are more, the text says "Some of them may be the punches that need a
+  look. The others were made on another machine …".
 
 ## Rule 5: a corrected CNIC is not sent again
 

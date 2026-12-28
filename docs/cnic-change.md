@@ -502,9 +502,10 @@ punches of an unfinished change Oracle is still only asked about; they are not
 part of `total`, `remaining` or `progress_percent`. `oracle.left_rows` is how
 many punches Oracle still had under the old CNIC, on all machines together, at
 `oracle.left_checked_at` (null: not asked yet, no number in the answer, or
-the person has the old CNIC again or a different person has the user ID now).
+nothing for this person: docs/cnic-change-leftovers.md, rule 4, has the list).
 While it is above 0 and HR has no employee with the old CNIC, a finished
-change says "Corrected, more left in Oracle". `oracle.new_cnic_in_hr` is the
+change says "Corrected, more left in Oracle", or "Nothing corrected yet, more
+left in Oracle" when it moved no punch. `oracle.new_cnic_in_hr` is the
 answer HR gave while the change ran; when it was false and no punch of a
 finished change carries that CNIC any more, it is null. The `*_cnic_masked` fields keep
 their older names but hold the full CNIC as written (`crypto.format_cnic`,
@@ -597,6 +598,8 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
    this change corrects to, the person was removed from the machine (also
    when their place on the machine was given to another user ID), or the
    same CNIC is also on another person of that machine. Fix it on the machine.
+   A correction of another machine's punches is also held when "a different
+   person" was answered there after it was started.
    The dashboard checks again by itself, and a CNIC that changed again shows
    as a new change after the machine's next user list.
 8. If HR has an employee with the old CNIC, the card says how many of that
@@ -641,6 +644,8 @@ Plain words, no jargon; the dashboard is called "the dashboard", Oracle is
 12. To undo a correction, change the CNIC back the same way.
 13. "Corrected, more left in Oracle" means Oracle still has punches under the
     old CNIC that this correction does not cover: they were made on another
-    machine, or the dashboard has no record of them. "Past CNICs…" corrects
-    the ones the dashboard knows. In the list the badge says "More left in
-    Oracle", and when nothing was moved "N left in Oracle" stands beside it.
+    machine or under another user ID, or the dashboard has no record of them.
+    "Past CNICs…" corrects the ones the dashboard knows. "Nothing corrected yet,
+    more left in Oracle" is the same after a correction that moved no punch. In
+    the list the badge says "More left in Oracle", and when nothing was moved
+    "N left in Oracle" stands beside it.

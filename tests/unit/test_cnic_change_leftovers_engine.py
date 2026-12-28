@@ -59,6 +59,7 @@ from zk_add.models import (
     OrdsOutbox,
 )
 from zk_add.settings import settings
+from zk_add.terminal_change import of_other_terminal
 from zk_add.time_utils import ensure_utc, utc_now
 
 
@@ -153,7 +154,7 @@ def test_oracle_is_asked_about_delivered_punches_the_dashboard_cannot_answer_for
             "remaining": 0, "checking": 6}
         assert running["progress_percent"] == 100
         assert running["detail_text"] == (
-            "2 of 2 punches corrected in Oracle. 6 punches more to check in Oracle.")
+            "2 of 2 punches corrected in Oracle. 6 more punches to check in Oracle.")
     drain(oracle)
     done = assert_counters(store, job)
     assert done.status == "COMPLETED" and (done.total_items, done.oracle_updated) == (4, 4)
@@ -247,6 +248,60 @@ def test_a_punch_without_a_serial_is_asked_under_the_machines_serial_and_as_unkn
     assert event_cnic(store, elsewhere) == A
     assert [(serial, count) for serial, _user, _old, count in asked(oracle)] == [
         (SERIAL, 3), ("unknown", 2), (SERIAL, 1), ("unknown", 1)]
+
+
+def test_a_punch_without_a_serial_from_the_boards_former_machine_is_not_this_machines(store):
+    """The board was moved: before that day the user ID was somebody else's on another machine."""
+    oracle = FakeOracle()
+    moved = datetime(2026, 6, 1, 6, tzinfo=timezone.utc)
+    with store() as db:
+        connector, user, job, _own = start(db)
+        former = [
+            punch(db, connector, serial=None, when=MARCH), released(db, connector, A, serial=None, when=MARCH),
+        ]
+        named = punch(db, connector, when=MARCH)  # It names this machine.
+        here = [
+            punch(db, connector, serial=None, when=SEPTEMBER),
+            released(db, connector, A, serial=None, when=SEPTEMBER),
+        ]
+        for event in (*former, *here):
+            oracle.hold(event, A, serial="unknown")
+        oracle.hold(named, A)
+        zkt = connector.zkt_device
+        zkt.identity_snapshot_serial, zkt.terminal_changed_at = zkt.serial, moved
+        db.commit()
+        for event in (*former, named, *here):
+            assert of_other_terminal(zkt, event.device_serial, event.captured_at) is (event in former)
+        # Past CNICs and the edit dialog count by the same rule.
+        (group,) = cc.past_cnics(db, user)
+        assert group["total"] == 3
+    drain(oracle)
+    done = assert_counters(store, job)
+    assert (done.status, done.total_items, done.oracle_updated) == ("COMPLETED", 3, 3)
+    assert [oracle_cnic(oracle, event) for event in (*former, named, *here)] == [A, A, B, B, B]
+    assert [event_cnic(store, event) for event in former] == [A, None]
+
+
+@pytest.mark.parametrize("nothing", ["unknown", ""])
+def test_a_serial_nobody_could_read_names_no_machine(store, nothing):
+    """Two boards whose machines gave no serial: each has its own punches only."""
+    oracle = FakeOracle()
+    with store() as db:
+        connector, _user, job, _own = start(db)
+        other = make_connector(db, mac="e0:72:a1:00:00:53", zone="LF-ZONE-DIR-01", serial=OTHER_SERIAL)
+        connector.zkt_device.serial = other.zkt_device.serial = job.terminal_serial = nothing
+        db.flush()
+        own = [
+            punch(db, connector, serial="unknown" if nothing else None), punch(db, connector, serial=None),
+            released(db, connector, A, serial=None),
+        ]
+        theirs = [punch(db, other, serial="unknown"), released(db, other, A, serial="unknown")]
+        for event in (*own, *theirs):
+            oracle.hold(event, A, serial="unknown")
+        db.commit()
+    drain(oracle)
+    assert assert_counters(store, job).oracle_updated == 3
+    assert [oracle_cnic(oracle, event) for event in (*own, *theirs)] == [B, B, B, A, A]
 
 
 def test_a_check_item_is_never_shown_as_a_punch_that_needs_a_look(store):
@@ -553,6 +608,94 @@ def test_sources_that_cannot_be_read_cover_nothing():
     assert cc.sources_of(job) == []
     job.punch_sources = [{"serial": "X", "user_id": "88"}] * 2
     assert cc.sources_of(job) == [("X", "88")]
+    job.punch_sources = [{"serial": serial, "user_id": "88"} for serial in ("", "unknown", "Unknown ")]
+    assert cc.sources_of(job) == []  # Not the serial of any machine.
+
+
+def test_a_correction_of_another_machines_punches_waits_once_they_are_said_to_be_somebody_elses(store):
+    oracle = FakeOracle()
+    with store() as db:
+        _connector, other, _user, job, _own, known, sent = elsewhere(db)
+        for event in (known, sent):
+            oracle.hold(event, A)
+        snapshot(db, other, [person(D, "Sara Noor", "9", "88")])
+        theirs = user_of(db, other, "88")
+        earlier = record(db, theirs, C, decision="KEEP")
+        earlier.decided_at = job.decided_at - timedelta(days=1)
+        db.commit()
+        # An answer from before this change was known when it was started.
+        assert cc.hold_reason(db, job) is None
+        later = record(db, theirs, A, decision="KEEP")
+        db.commit()
+        assert cc.hold_reason(db, job) == "DIFFERENT_PERSON"
+    assert step(oracle).status == "WAITING_ORACLE"
+    make_due(store, job)
+    assert not step(oracle).worked and not oracle.calls("changes")
+    with store() as db:
+        shown = card(db, job)
+        assert (shown["status_text"], shown["waiting"]["code"]) == ("On hold", "DIFFERENT_PERSON")
+        assert shown["detail_text"] == (
+            "The last answer for these punches was that they belong to a different person. "
+            "Past attendance is not corrected meanwhile. The dashboard checks again by itself.")
+        with pytest.raises(cc.CnicChangeError) as refused:
+            cc.retry(db, db.get(Job, job.id), ADMIN)
+        assert refused.value.code == "DIFFERENT_PERSON"
+        db.rollback()
+        # That answer was a slip: "same person" was said there since.
+        undone = record(db, db.get(DeviceUser, theirs.id), A)
+        assert cc._answered_at(undone) > cc._answered_at(later)
+        undone.status, undone.next_attempt_at = "COMPLETED", None
+        db.commit()
+    make_due(store, job)
+    drain(oracle)
+    assert assert_counters(store, job).oracle_updated == 2
+    assert [oracle_cnic(oracle, event) for event in (known, sent)] == [B, B]
+
+
+def test_a_correction_of_another_machines_punches_does_not_end_trying_again(store):
+    """It is not a newer change of this machine's punches. But only one change runs at a time."""
+    oracle = FakeOracle()
+    with store() as db:
+        _connector, user, job, (own,) = start(db, punches=1)
+        oracle.hold(own, C)  # OTHER_CNIC: it needs a look.
+        db.commit()
+    drain(oracle)
+    oracle.rows[own.event_uid]["cnic"] = A
+
+    def refusal() -> str | None:
+        with store() as db:
+            row = db.get(Job, job.id)
+            answer = cc._reopen_refusal(db, row)
+            assert cc.serialize(row, db)["can"]["retry"] is (answer is None)
+            return answer
+
+    assert refusal() is None
+    with store() as db:
+        away = record(
+            db, db.get(DeviceUser, user.id), A, punch_sources=[{"serial": OTHER_SERIAL, "user_id": "88"}])
+        db.commit()
+    assert refusal() == "CNIC_CHANGE_RUNNING"
+    drain(oracle)
+    assert reload_job(store, away).status == "COMPLETED" and refusal() is None
+    with store() as db:
+        cc.retry(db, db.get(Job, job.id), ADMIN)
+        db.commit()
+        # Now the older one runs: the other may not start beside it.
+        db.add(Item(
+            job_id=away.id, attendance_event_id=own.id, event_uid=own.event_uid, before_cnic_encrypted="x",
+            before_cnic_lookup_hash="x", state="NEEDS_REVIEW", result_code="OTHER_CNIC"))
+        db.flush()
+        assert cc._reopen_refusal(db, db.get(Job, away.id)) == "CNIC_CHANGE_RUNNING"
+        db.rollback()
+    drain(oracle)
+    assert oracle_cnic(oracle, own) == B and assert_counters(store, job).status == "COMPLETED"
+    with store() as db:  # A newer change of his own punches still ends it.
+        db.get(Job, job.id).status = "COMPLETED_WITH_ATTENTION"
+        db.execute(update(Item).where(Item.job_id == job.id).values(state="NEEDS_REVIEW", result_code="OTHER_CNIC"))
+        newer = record(db, db.get(DeviceUser, user.id), D)
+        newer.status = "COMPLETED"
+        db.commit()
+    assert refusal() == "CNIC_CHANGE_NEWER_CHANGE"
 
 
 def test_a_correction_for_another_machine_is_not_carried_on_to_this_ones_punches(store):
@@ -635,8 +778,8 @@ def test_the_card_says_how_many_punches_oracle_still_has(store):
         assert shown["status_text"] == "Corrected, more left in Oracle"
         assert shown["detail_text"] == (
             "2 punches corrected in Oracle. Oracle still has 2 punches under the old CNIC. "
-            "They were made on another machine, or the dashboard has no record of them. "
-            "Open Past CNICs… to correct the ones the dashboard knows.")
+            "They were made on another machine or under another user ID, or the dashboard has no "
+            "record of them. Open Past CNICs… to correct the ones the dashboard knows.")
         assert shown["status"] == "COMPLETED"
     assert look(check) == [] and len(oracle.calls("preview")) == 1  # Once, not all the time.
     # The person has the old CNIC again: those punches are where they belong.
@@ -649,12 +792,117 @@ def test_the_card_says_how_many_punches_oracle_still_has(store):
         row = db.get(Job, job.id)
         row.oracle_left_rows = 1
         assert cc.serialize(row, db)["detail_text"].endswith(
-            "Oracle still has 1 punch under the old CNIC. It was made on another machine, or the "
-            "dashboard has no record of it. Open Past CNICs… to correct the ones the dashboard knows.")
-        row.status, row.needs_review = "COMPLETED_WITH_ATTENTION", 1
+            "Oracle still has 1 punch under the old CNIC. It was made on another machine or under "
+            "another user ID, or the dashboard has no record of it. "
+            "Open Past CNICs… to correct the ones the dashboard knows.")
+        # The punches this card lists as needing a look are not left a second time.
+        row.status, row.needs_review = "COMPLETED_WITH_ATTENTION", 2
+        for left, said in ((1, False), (2, False), (5, True)):
+            row.oracle_left_rows = left
+            shown = cc.serialize(row, db)
+            assert shown["oracle"]["left_rows"] == (left if said else None)
+            assert shown["status_text"] == (
+                "Corrected, more left in Oracle" if said else "Finished, some punches need a look")
+            assert shown["detail_text"] == "2 of 2 punches corrected in Oracle. 2 punches need a look." + (
+                " Oracle still has 5 punches under the old CNIC. "
+                "Some of them may be the punches that need a look. "
+                "The others were made on another machine or under another user ID, or the dashboard "
+                "has no record of them. Open Past CNICs… to correct the ones the dashboard knows."
+                if said else "")
+        db.rollback()
+
+
+def test_a_correction_that_found_nothing_does_not_say_corrected(store):
+    """The machine was replaced: every old punch is on the other one."""
+    oracle = FakeOracle()
+    with store() as db:
+        _connector, _user, job, _own = start(db)
+        other = make_connector(db, mac="e0:72:a1:00:00:53", zone="LF-ZONE-DIR-01", serial=OTHER_SERIAL)
+        for _ in range(3):
+            oracle.hold(punch(db, other), A)
+        db.commit()
+    drain(oracle)
+    with store() as db:  # Not asked yet: nothing is known to be left.
+        shown = card(db, job)
+        assert (shown["status_text"], shown["detail_text"]) == (
+            "Past attendance corrected", "No past punches needed correcting.")
+    look(cc.LeftOverCheck(oracle.transport))
+    with store() as db:
+        shown = card(db, job)
+        assert shown["counts"]["total"] == 0 and shown["oracle"]["left_rows"] == 3
+        assert shown["status_text"] == cc.NOTHING_CORRECTED_TEXT == "Nothing corrected yet, more left in Oracle"
+        assert shown["detail_text"].startswith(
+            "This correction found no punch to move here. Oracle still has 3 punches under the old CNIC. ")
+        # Neither when every punch it found needs a look.
+        row = db.get(Job, job.id)
+        row.status, row.total_items, row.needs_review = "COMPLETED_WITH_ATTENTION", 1, 1
         shown = cc.serialize(row, db)
-        assert shown["status_text"] == "Corrected, more left in Oracle"
-        assert "1 punch needs a look. Oracle still has 1 punch" in shown["detail_text"]
+        assert shown["status_text"] == cc.NOTHING_CORRECTED_TEXT
+        assert shown["detail_text"].startswith("0 of 1 punch corrected in Oracle. 1 punch needs a look. Oracle still")
+        row.oracle_updated, row.total_items = 1, 2
+        assert cc.serialize(row, db)["status_text"] == cc.LEFT_IN_ORACLE_TEXT
+        db.rollback()
+
+
+def says_what_is_left(db, row: Job, left: int = 2) -> bool:
+    """Does the card speak of ``left`` punches in Oracle? Its text, headline and number agree."""
+    row.oracle_left_rows, row.old_cnic_in_hr = left, False
+    shown = cc.serialize(row, db)
+    said = shown["oracle"]["left_rows"] == left
+    assert shown["oracle"]["left_rows"] in (left, None)
+    assert ("Past CNICs" in shown["detail_text"]) is said
+    assert ("left in Oracle" in shown["status_text"]) is said
+    return said
+
+
+def test_nothing_is_said_about_what_a_start_date_leaves_behind(store):
+    """The user ID was somebody else's before that day: those punches stay on purpose."""
+    oracle = FakeOracle()
+    with store() as db:
+        connector, user, job, _own = start(db, punches=1, in_oracle=oracle)
+        job.from_date = date(2026, 6, 1)
+        db.commit()
+    drain(oracle)
+    with store() as db:
+        row = db.get(Job, job.id)
+        assert not says_what_is_left(db, row)
+        # Nor by a later correction of his other machine's punches from the same CNIC.
+        later = record(db, db.get(DeviceUser, user.id), A)
+        later.punch_sources, later.status = [{"serial": OTHER_SERIAL, "user_id": "1034"}], "COMPLETED"
+        db.flush()
+        assert not says_what_is_left(db, later)
+        row.from_date = None
+        db.flush()
+        assert says_what_is_left(db, row) and says_what_is_left(db, later)
+        # A change that finished an older one, which had a start date.
+        row.old_cnic_lookup_hash, row.from_hashes = cnic_lookup(C), [
+            cnic_lookup(C), {"hash": cnic_lookup(A), "from_date": "2026-06-01"}]
+        assert not says_what_is_left(db, row)
+        row.from_hashes = [cnic_lookup(C), cnic_lookup(A)]
+        assert says_what_is_left(db, row)
+        db.rollback()
+
+
+def test_nothing_is_said_when_somebody_else_has_the_old_cnic_today(store):
+    oracle = FakeOracle()
+    with store() as db:
+        _connector, user, job, _own = start(db, punches=1, in_oracle=oracle)
+    drain(oracle)
+    with store() as db:
+        row = db.get(Job, job.id)
+        assert says_what_is_left(db, row)
+        other = make_connector(db, mac="e0:72:a1:00:00:53", zone="LF-ZONE-DIR-01", serial=OTHER_SERIAL)
+        snapshot(db, other, [person(A, "Bilal Tariq", "9", "3001")])
+        db.flush()
+        assert not says_what_is_left(db, row)
+        # The same person, still with the old CNIC there: that is what Past CNICs… is for.
+        holder = user_of(db, other, "3001")
+        holder.display_name = db.get(DeviceUser, user.id).display_name
+        db.flush()
+        assert says_what_is_left(db, row)
+        holder.display_name, holder.lifecycle_state = "Bilal Tariq", "DELETED"
+        db.flush()
+        assert says_what_is_left(db, row)
         db.rollback()
 
 

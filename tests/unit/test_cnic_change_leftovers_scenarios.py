@@ -90,12 +90,13 @@ GROUP_KEYS = {
     "also_change_there",
 }
 CORRECTED, MORE_LEFT = "Past attendance corrected", "Corrected, more left in Oracle"
+NOTHING_YET = "Nothing corrected yet, more left in Oracle"
 
 
 def left_text(rows: int) -> str:
     return (
-        f"Oracle still has {rows} punches under the old CNIC. They were made on another machine, "
-        "or the dashboard has no record of them. Open Past CNICs… to correct the ones the dashboard knows."
+        f"Oracle still has {rows} punches under the old CNIC. They were made on another machine or "
+        "under another user ID, or the dashboard has no record of them. Open Past CNICs… to correct the ones the dashboard knows."
     )
 
 
@@ -594,8 +595,14 @@ def test_a_the_start_date_keeps_the_released_punches_before_it_out(api):
     shown = run(api, job.job_id)
     assert (shown["counts"]["total"], shown["counts"]["updated"]) == (7, 7)
     only_moved(api, before, late)
-    done = left_in_oracle(api, {job.job_id: 7})[job.job_id]
-    assert done["status_text"] == MORE_LEFT and left_text(7) in done["detail_text"]
+    # Those 7 are the earlier holder's of this user ID and stay on purpose: the card must not
+    # send the operator to Past CNICs, which would move them to Hamid.
+    the_loop(api, lambda: card(api, job.job_id)["oracle"]["left_checked_at"], seconds=15)
+    done = card(api, job.job_id)
+    with api.sessions() as db:
+        assert db.scalar(select(Job.oracle_left_rows).where(Job.job_id == job.job_id)) == 7
+    assert done["oracle"]["left_checked_at"] and done["oracle"]["left_rows"] is None
+    assert done["status_text"] == CORRECTED and done["detail_text"] == "7 punches corrected in Oracle."
 
 
 def test_a_a_punch_saved_without_a_serial_is_found_under_both_names_oracle_may_have(api):
@@ -734,14 +741,14 @@ def test_b_changes_finished_before_this_release_are_looked_at_once(api):
     """Four older changes. Nothing was ever asked about the first, the second is due again."""
     connector, user = a_place(api)
     api.oracle.add(A, 6, serial=FORMER_SERIAL)
-    api.oracle.add(C, 2, serial=FORMER_SERIAL)
+    api.oracle.add(E, 8, serial=FORMER_SERIAL)
     now, before = utc_now(), everything(api)
     asked_yesterday = {"oracle_left_rows": 9, "oracle_left_checked_at": now - timedelta(hours=25)}
     jobs = {}
     for old, finished, state in (
         (A, now - timedelta(days=60), {}),
-        (C, now - timedelta(days=5), asked_yesterday),
-        (D, now - timedelta(days=60), asked_yesterday),  # Its 30 days are over.
+        (E, now - timedelta(days=5), asked_yesterday),
+        ("3520277777777", now - timedelta(days=60), asked_yesterday),  # Its 30 days are over.
         ("3520266666666", now - timedelta(days=5), {"decision": "KEEP", "status": "KEPT"}),
     ):
         job = record(api.db, user, old)
@@ -753,13 +760,12 @@ def test_b_changes_finished_before_this_release_are_looked_at_once(api):
             setattr(job, column, value)
         api.db.commit()
         jobs[old] = job.job_id
-    # Bilal's 6 punches are under C in Oracle, too.
-    cards = left_in_oracle(api, {jobs[A]: 6, jobs[C]: 8})
-    assert cards[jobs[A]]["status_text"] == MORE_LEFT and left_text(6) in cards[jobs[A]]["detail_text"]
+    cards = left_in_oracle(api, {jobs[A]: 6, jobs[E]: 8})
+    assert cards[jobs[A]]["status_text"] == NOTHING_YET and left_text(6) in cards[jobs[A]]["detail_text"]
     the_loop(api, lambda: False, seconds=2.5)
     asked = [body["old_cnic"] for body in api.oracle.calls("preview")]
-    assert sorted(asked) == sorted([A, C])
-    assert card(api, jobs[D])["oracle"]["left_rows"] == 9
+    assert sorted(asked) == sorted([A, E])
+    assert card(api, jobs["3520277777777"])["oracle"]["left_rows"] == 9
     assert card(api, jobs["3520266666666"])["oracle"]["left_rows"] is None
     only_moved(api, before, ())
 
