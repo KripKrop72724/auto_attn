@@ -14,8 +14,11 @@ CONCURRENTLY, never blocks a release and has a time limit. When it cannot be
 built in time ADD runs without it: the same look-up is only slower. The log
 then names the statement to run.
 
-No row is changed. Downgrade drops the index and the columns; the previous
-release does not read them. See docs/cnic-change-leftovers.md.
+The upgrade changes no row. Downgrade pauses the unfinished corrections of
+another machine's punches, then drops the index and the columns: the previous
+release does not know punch_sources and would correct the punches of the
+person's own machine instead. Do not resume those there. See
+docs/cnic-change-leftovers.md.
 """
 
 import logging
@@ -92,6 +95,18 @@ def downgrade() -> None:
     else:
         op.execute(f"DROP INDEX IF EXISTS {INDEX}")
     present = _columns()
+    if "punch_sources" in present:
+        paused = op.get_bind().execute(sa.text(
+            f"UPDATE {JOBS} SET status = 'PAUSED', updated_at = CURRENT_TIMESTAMP, "
+            "next_attempt_at = NULL, lease_owner = NULL, lease_expires_at = NULL, "
+            "wait_code = NULL, wait_message = NULL, wait_since = NULL "
+            "WHERE punch_sources IS NOT NULL AND status IN ('QUEUED', 'RUNNING', 'WAITING_ORACLE')"
+        )).rowcount
+        if paused:
+            log.warning(
+                "%s unfinished CNIC changes about another machine's punches were paused. "
+                "Do not resume them in the previous release.", paused,
+            )
     for name, _column in reversed(COLUMNS):
         if name in present:
             op.drop_column(JOBS, name)

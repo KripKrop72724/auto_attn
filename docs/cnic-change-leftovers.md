@@ -78,23 +78,44 @@ A group of another machine is
   serial and user ID (`DIFFERENT_PERSON`);
 - **to be confirmed** ("I checked: this is the same person") when a name on
   its punches is not the same name (`name_check` neither SAME nor SHORTER),
-  no name is known, or the user ID is not this person's user ID;
+  no name is known, the user ID is not this person's user ID, or the active
+  person with that serial and user ID today has a CNIC that is neither the old
+  one nor this person's (`OTHER_CNIC`; the text names that person);
 - otherwise ready.
+
+A board that was removed from ADD (`removed_at` set, or inactive) keeps its
+people on record, and nobody can change their CNIC any more. Such a person
+with the old CNIC and another name does not block: the group is to be confirmed
+(`NAME_DIFFERS`, the text names that person). They never count for
+`also_change_there`.
 
 `DIFFERENT_PERSON` also blocks when the operators' newest answers, over all
 machines, say that the old CNIC and the person's CNIC of today are two people.
+The answers are followed to the end: later corrections of either CNIC do not
+hide an earlier "a different person".
 A group of this machine that holds directly released punches is to be confirmed
 as well when the name on them differs or is not known: such a release may have
 sent the CNIC of whoever had the user ID before.
 
 These are checked when listed and again when started. A blocked group can never
-be started, not even confirmed.
+be started, not even confirmed. A confirmation counts only for the reasons and
+names the operator was shown: when there is something else to check at the
+start, the list is out of date (`CNIC_CHANGE_TOKEN_INVALID`). The audit row
+`CNIC_CHANGE_CONFIRMED` of the change holds the reasons (`confirmed`), no names.
+
+Nothing is started while the dashboard cannot tell whether the board is still
+on the machine its people were read from (`terminal_change.in_doubt`; a board
+that was never seen on a machine is not in doubt):
+`CNIC_CHANGE_MACHINE_IN_DOUBT`.
 
 `punch_sources` is JSON, `[{"serial": "...", "user_id": "..."}]`, null for none.
 A change started for another machine's group has exactly that one pair and does
 **not** cover its own pair. (Then `S` is only `punch_sources`.) Who the person
 is, whether they still have the new CNIC (`hold_reason`) and which board shows
 the card stay those of the person the operator opened.
+The release before this one does not know `punch_sources`: going back to it
+(the downgrade) pauses such changes when they are unfinished. Do not resume
+them there.
 
 While a decided change of the same person is unfinished, another one cannot be
 started by hand: 409 `CNIC_CHANGE_RUNNING`, "Another correction of this person
@@ -169,7 +190,8 @@ it has today plus:
   other machine. New punches there go on arriving under it until it is changed
   there too; the screen says so.
 - `blocked`: `{"code": "...", "text": "..."}` or null.
-- `confirm`: `{"reasons": ["NAME_DIFFERS" | "NAME_UNKNOWN" | "OTHER_USER_ID"], "text": "..."}` or null.
+- `confirm`: `{"reasons": ["NAME_DIFFERS" | "NAME_UNKNOWN" | "OTHER_USER_ID" | "OTHER_CNIC"], "text": "..."}`
+  or null.
 
 `GET .../past-cnics` may ask Oracle (5 seconds at most, as the preview does), and
 only when there is another machine's group.
@@ -177,8 +199,9 @@ only when there is another machine's group.
 `POST .../cnic-changes` gains `"confirmed_same_person": false`. New refusals
 (409 unless noted): `CNIC_CHANGE_RUNNING`, `CNIC_CHANGE_CONFIRM_REQUIRED`,
 `OLD_CNIC_IN_HR`, `OLD_CNIC_IN_USE`, `DIFFERENT_PERSON`, `ORACLE_NOT_ASKED`,
-`CNIC_UNCHANGED` (the typed CNIC is today's). Tokens bind the serial, the user
-ID and the CNIC as well (`cnic-change-group-v3`); `BACKUP_READ_ONLY` stays.
+`CNIC_CHANGE_MACHINE_IN_DOUBT`, `CNIC_UNCHANGED` (the typed CNIC is today's).
+Tokens bind the serial, the user ID, the CNIC and what is to be confirmed as
+well (`cnic-change-group-v3`); `BACKUP_READ_ONLY` stays.
 
 The edit dialog's preview gains `elsewhere`: `{"punches": 141, "machines": 1}`,
 the punches the dashboard knows under the current CNIC on other machines (saved
