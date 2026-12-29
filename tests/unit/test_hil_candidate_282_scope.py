@@ -23,6 +23,8 @@ CONNECTORS = ("0c1e0001-0000-4000-8000-000000000001", "0c1e0002-0000-4000-8000-0
               "0c1e0003-0000-4000-8000-000000000003")
 LHRCENTRAL = [{"connector_id": connector, "mac": pin["mac"], "terminal_serial": pin["terminal_serial"]}
               for connector, pin in zip(CONNECTORS, PINS)]
+# The reviewed extension of the published marker; never a scope to build for.
+KASUR_PATTOKI = json.loads((ROOT / "deploy/add/hil-targets-2.8.2-kasur-pattoki.json").read_text())
 
 
 def provenance_script(checks: Path) -> str:
@@ -74,6 +76,9 @@ def test_2_8_2_publishes_to_an_exact_lhrcentral_or_nationwide_prefix(tmp_path, t
     [LHRCENTRAL[0], {**LHRCENTRAL[1], "connector_id": CONNECTORS[0]}],
     [{**LHRCENTRAL[0], "zone_id": "LF-ZONE-LHRCENTRAL-01"}],
     [NATIONWIDE[0], LHRCENTRAL[0]],
+    KASUR_PATTOKI,
+    KASUR_PATTOKI[:4],
+    KASUR_PATTOKI[3:],
     [],
 ])
 def test_2_8_2_refuses_any_other_scope(tmp_path, targets):

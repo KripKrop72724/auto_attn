@@ -442,3 +442,68 @@ def test_deployed_check_admits_the_bld9_k50_marker_only_over_the_published_17(
         assert checker.require_published_hil(other, other_signature, marker(other, signed)) == "CATALOG_CURRENT"
         with pytest.raises(ValueError):
             checker.require_published_hil(other, other_signature, marker(other, extended), 17)
+
+
+def test_deployed_check_admits_the_kasur_pattoki_marker_only_over_the_published_three(
+    package, published_release_database
+):
+    """The workflow's real deployed-ADD gate for the KASUR-01 and PATTOKI-01 2.8.2 marker."""
+    from sqlalchemy import select
+    from zk_add.zkt282_lhrcentral import PUBLISHED_IDENTITY, extended_targets
+
+    manifest, write, _ = package
+    release_id, version, git_sha, image_sha256, application_sha256 = PUBLISHED_IDENTITY
+    # Legacy authority: 2.8.2's manifest carries no hil_targets; the marker is the scope authority.
+    del manifest["hil_targets"]
+    maker, Release = published_release_database
+
+    def publish(value, targets):
+        signature = write(value)[1].read_text().strip()
+        with maker() as session:
+            session.query(Release).delete()
+            session.add(Release(
+                release_id=value["release_id"], version=value["version"], git_sha=value["git_sha"],
+                image_sha256=value["image_sha256"], image_size=1380352, signing_key_id="key",
+                partition_layout="test", storage_name="2.8.2",
+                manifest={**value, "_publication_mode": "HIL_ONLY", "_hil_target_mac": None,
+                          "_hil_targets": targets},
+                manifest_signature=signature, state="HIL_ONLY"))
+            session.commit()
+        return signature
+
+    def marker(value, targets):
+        return {"schema_version": 2, "targets": targets, **{
+            key: value[key] for key in ("version", "git_sha", "image_sha256", "application_sha256")}}
+
+    manifest.update(release_id=release_id, version=version, git_sha=git_sha, image_sha256=image_sha256,
+                    application_sha256=application_sha256, image_size=1380352, signing_key_id="key")
+    extended = extended_targets()
+    published = extended[:3]
+    signature = publish(manifest, published)
+    # Step 1: the published three are current.
+    assert checker.require_published_hil(manifest, signature, marker(manifest, published)) == "CATALOG_CURRENT"
+    # Step 3 (preview) and step 4 (after the marker is replaced): only over exactly three.
+    candidate = marker(manifest, extended)
+    assert checker.require_published_hil(manifest, signature, candidate, 3) == "CATALOG_REFRESH_PENDING"
+    for previous in (0, 2, 4, 5):
+        with pytest.raises(ValueError):
+            checker.require_published_hil(manifest, signature, candidate, previous)
+    # Anything but the exact five is refused.
+    for targets in (extended[:4], [*published, extended[4], extended[3]], extended[3:],
+                    [*extended[:4], {**extended[4], "terminal_serial": "OTHER"}],
+                    [*extended, {**extended[4], "connector_id": "other", "mac": "00:11:22:33:44:55"}]):
+        with pytest.raises(ValueError):
+            checker.require_published_hil(manifest, signature, marker(manifest, targets), 3)
+    # After ADD's next catalog read refreshes the row, the five are current.
+    with maker() as session:
+        row = session.scalar(select(Release))
+        row.manifest = {**row.manifest, "_hil_targets": extended}
+        session.commit()
+    assert checker.require_published_hil(manifest, signature, candidate, 3) == "CATALOG_CURRENT"
+    # Other 2.8.2 bytes keep the three; the five-target marker is refused.
+    for changes in ({"git_sha": "0" * 40}, {"image_sha256": "0" * 64}, {"application_sha256": "0" * 64}):
+        other = {**manifest, **changes}
+        other_signature = publish(other, published)
+        assert checker.require_published_hil(other, other_signature, marker(other, published)) == "CATALOG_CURRENT"
+        with pytest.raises(ValueError):
+            checker.require_published_hil(other, other_signature, marker(other, extended), 3)

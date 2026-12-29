@@ -339,7 +339,8 @@ def _parse_release_hil_targets(identity: tuple, raw: Any) -> list[HilTarget]:
     if k50_targets is not None:
         return k50_targets
     # zone-lite-2.8.2 may instead reach the reviewed LHRCENTRAL ESPs, outside
-    # the 17, whose MB40-VL/ID terminals return 49-byte records.
+    # the 17, whose MB40-VL/ID terminals return 49-byte records. Only its exact
+    # published bytes may append KASUR-01 and PATTOKI-01, for the same reason.
     lhrcentral_targets = lhrcentral_282.exposure(identity, raw)
     if lhrcentral_targets is not None:
         return lhrcentral_targets

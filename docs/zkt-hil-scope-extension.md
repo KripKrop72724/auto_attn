@@ -15,6 +15,25 @@ K50 exposure of `2.7.4` is a separate, reviewed exposure in
 exact bytes only; the nationwide denominator remains 17. See
 [zone-lite-2.7.4-hil.md](zone-lite-2.7.4-hil.md).
 
+The KASUR-01 and PATTOKI-01 exposure of `2.8.2` is a second one in the same
+workflow. It appends those two ESPs, whose terminals return 49-byte records,
+after the three published LHRCENTRAL ESPs, for the exact published bytes only:
+
+| Scope | Confirmation | What it does |
+|---|---|---|
+| `2.8.2-kasur-pattoki-preview` | `PREVIEW-2.8.2-KASUR-PATTOKI-HIL` | Runs every check; changes nothing |
+| `2.8.2-kasur-pattoki` | `EXTEND-2.8.2-KASUR-PATTOKI-HIL` | Repeats the checks, replaces only `.hil-only.json`, keeps one exact backup |
+
+The order is fixed: (1) deploy ADD with this support, (2) preview, (3) apply,
+(4) campaign KASUR-01, (5) verify KASUR-01, (6) campaign PATTOKI-01.
+
+**Hazard, for both exposures.** An ADD that does not know the longer list
+cannot read the marker, and then every firmware catalog read fails, for every
+release. Before ADD is rolled back past this support, restore the exact
+`.hil-scope-before-*.json` over `.hil-only.json` and open the firmware page
+once; only then roll ADD back. The full runbook, verification and rollback are
+in [zone-lite-2.8.2-release.md](zone-lite-2.8.2-release.md#kasur-01-and-pattoki-01-29-december-2026).
+
 ## Review and preview
 
 Run the workflow from current `main`, with all required CI checks successful.
