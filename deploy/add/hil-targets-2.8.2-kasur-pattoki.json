@@ -1,0 +1,27 @@
+[
+  {
+    "connector_id": "f95b7aba-b7e6-4d88-ba86-a13f629e61ca",
+    "mac": "ac:27:6e:a3:44:68",
+    "terminal_serial": "COVP232060159"
+  },
+  {
+    "connector_id": "ab6a9ef6-537d-4658-9e3f-8b61ff9bba42",
+    "mac": "14:c1:9f:46:97:d0",
+    "terminal_serial": "COVP232060174"
+  },
+  {
+    "connector_id": "932e1a4f-0151-45eb-bbd0-202df6dddc51",
+    "mac": "a4:cb:8f:d4:55:28",
+    "terminal_serial": "COVP232060177"
+  },
+  {
+    "connector_id": "d3508961-85fb-45cd-b7d8-fcd8e53f9d47",
+    "mac": "84:c7:bb:7a:11:3c",
+    "terminal_serial": "COVP232060181"
+  },
+  {
+    "connector_id": "c179819a-f264-4dec-94f5-8cfb7dc07d46",
+    "mac": "cc:68:c7:83:c0:88",
+    "terminal_serial": "COVP232060183"
+  }
+]

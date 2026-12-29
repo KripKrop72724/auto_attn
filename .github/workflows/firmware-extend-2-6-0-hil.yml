@@ -8,9 +8,9 @@ on:
         required: true
         default: '2.6.0'
         type: choice
-        options: ['2.6.0', '2.6.15-bld5', '2.6.15-cities', '2.7.4-bld9-k50-preview', '2.7.4-bld9-k50']
+        options: ['2.6.0', '2.6.15-bld5', '2.6.15-cities', '2.7.4-bld9-k50-preview', '2.7.4-bld9-k50', '2.8.2-kasur-pattoki-preview', '2.8.2-kasur-pattoki']
       confirmation:
-        description: Type EXTEND-2.6.0-HIL, EXTEND-2.6.15-BLD5-HIL, EXTEND-2.6.15-CITIES-HIL, PREVIEW-2.7.4-BLD9-K50-HIL, or EXTEND-2.7.4-BLD9-K50-HIL
+        description: Type EXTEND-2.6.0-HIL, EXTEND-2.6.15-BLD5-HIL, EXTEND-2.6.15-CITIES-HIL, PREVIEW-2.7.4-BLD9-K50-HIL, EXTEND-2.7.4-BLD9-K50-HIL, PREVIEW-2.8.2-KASUR-PATTOKI-HIL, or EXTEND-2.8.2-KASUR-PATTOKI-HIL
         required: true
         type: string
 
@@ -40,6 +40,8 @@ jobs:
             2.6.15-cities) test "$CONFIRMATION" = 'EXTEND-2.6.15-CITIES-HIL' ;;
             2.7.4-bld9-k50-preview) test "$CONFIRMATION" = 'PREVIEW-2.7.4-BLD9-K50-HIL' ;;
             2.7.4-bld9-k50) test "$CONFIRMATION" = 'EXTEND-2.7.4-BLD9-K50-HIL' ;;
+            2.8.2-kasur-pattoki-preview) test "$CONFIRMATION" = 'PREVIEW-2.8.2-KASUR-PATTOKI-HIL' ;;
+            2.8.2-kasur-pattoki) test "$CONFIRMATION" = 'EXTEND-2.8.2-KASUR-PATTOKI-HIL' ;;
             *) exit 1 ;;
           esac
           gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" > /tmp/hil-extension-checks.json
@@ -147,3 +149,13 @@ jobs:
           . ./deploy/add/firmware-2-7-4-bld9-k50-hil-scope.ps1
           $mode = if ($env:RELEASE_SCOPE -ceq '2.7.4-bld9-k50') { 'apply' } else { 'preview' }
           Invoke-Zkt274Bld9K50HilExtension -StoreDirectory $env:ADD_FIRMWARE_STORE_HOST_PATH -Mode $mode
+      - name: Preview or extend only the KASUR-01 and PATTOKI-01 quarantine marker of the immutable 2.8.2 image
+        if: inputs.scope == '2.8.2-kasur-pattoki-preview' || inputs.scope == '2.8.2-kasur-pattoki'
+        env:
+          RELEASE_SCOPE: ${{ inputs.scope }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:ADD_FIRMWARE_STORE_HOST_PATH) { throw 'Production firmware store is not configured' }
+          . ./deploy/add/firmware-2-8-2-kasur-pattoki-hil-scope.ps1
+          $mode = if ($env:RELEASE_SCOPE -ceq '2.8.2-kasur-pattoki') { 'apply' } else { 'preview' }
+          Invoke-Zkt282KasurPattokiHilExtension -StoreDirectory $env:ADD_FIRMWARE_STORE_HOST_PATH -Mode $mode

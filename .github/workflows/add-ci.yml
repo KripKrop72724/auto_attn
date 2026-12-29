@@ -36,6 +36,7 @@ jobs:
           ./tests/firmware/test_reader_matrix_policy.ps1
           ./tests/firmware/test_journal_hil_extension.ps1
           ./tests/firmware/test_bld9_k50_hil_extension.ps1
+          ./tests/firmware/test_kasur_pattoki_hil_extension.ps1
           ./tests/firmware/test_backup_restore.ps1
           ./tests/firmware/test_deployed_firmware_contract.ps1
           ./tests/firmware/test_usb_wifi_rescue_signing.ps1
@@ -171,6 +172,7 @@ jobs:
           ./tests/firmware/test_reader_matrix_policy.ps1
           ./tests/firmware/test_journal_hil_extension.ps1
           ./tests/firmware/test_bld9_k50_hil_extension.ps1
+          ./tests/firmware/test_kasur_pattoki_hil_extension.ps1
       - name: Exercise pre-migration backup restore gate
         shell: pwsh
         run: ./tests/firmware/test_backup_restore.ps1

@@ -170,7 +170,9 @@ and `Zone Lite fleet-proven ZKT promotion` promotes the exact bytes to
 AVAILABLE on field evidence. 2.8.2 may instead be published to an exact
 ordered prefix of the three LHRCENTRAL ESPs, whose MB40-VL/ID terminals
 return 49-byte attendance records (`deploy/add/hil-pins-2.8.2-lhrcentral.json`;
-[2.8.2 release](zone-lite-2.8.2-release.md)). 2.8.3 (4096 terminal users) may
+[2.8.2 release](zone-lite-2.8.2-release.md)); the published 2.8.2 may then be
+extended to exactly KASUR-01 and PATTOKI-01 as well, by its reviewed marker
+extension only. 2.8.3 (4096 terminal users) may
 instead reach an exact ordered prefix of the FSDMAIN ESPs
 (`deploy/add/hil-pins-2.8.3-fsdmain.json`; [2.8.3 release](zone-lite-2.8.3-release.md)). No other version and no ad hoc
 list reaches an ESP outside the 17 as HIL.

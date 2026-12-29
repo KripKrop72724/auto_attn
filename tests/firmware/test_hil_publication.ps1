@@ -875,6 +875,11 @@ function New-LhrcentralRows([int[]]$Indexes) {
 function ConvertTo-ScopeJson($Rows) { return (ConvertTo-Json -InputObject @($Rows) -Depth 5 -Compress) }
 $nationwideRows = ConvertFrom-Json -InputObject $nationwide
 $nationwideRows = @($nationwideRows)
+# The reviewed KASUR-01 and PATTOKI-01 extension of the published marker is
+# never a scope for signing or publication.
+$kasurJson = Get-Content -LiteralPath (Join-Path $repo 'deploy/add/hil-targets-2.8.2-kasur-pattoki.json') -Raw
+$kasurRows = ConvertFrom-Json -InputObject $kasurJson
+$kasurRows = @($kasurRows)
 foreach ($accepted in @((ConvertTo-ScopeJson (New-LhrcentralRows @(0))), (ConvertTo-ScopeJson (New-LhrcentralRows @(0, 1))),
                         (ConvertTo-ScopeJson (New-LhrcentralRows @(0, 1, 2))), $nationwide,
                         (ConvertTo-ScopeJson @($nationwideRows[0..1])))) {
@@ -884,6 +889,7 @@ $lhrMutations = [ordered]@{
     'order' = (New-LhrcentralRows @(1, 0, 2)); 'gap' = (New-LhrcentralRows @(0, 2)); 'repeat' = (New-LhrcentralRows @(0, 1, 2, 0))
     'later-first' = (New-LhrcentralRows @(1)); 'after-nationwide' = @($nationwideRows[0]) + (New-LhrcentralRows @(0))
     'adhoc' = (ConvertFrom-Json -InputObject $targets)
+    'kasur-pattoki' = $kasurRows; 'kasur' = @($kasurRows[0..3]); 'kasur-pattoki-only' = @($kasurRows[3..4])
 }
 foreach ($mutation in @('serial', 'mac', 'connector-case', 'connector-name', 'connector-repeat', 'extra-key', 'missing-key')) {
     $rows = New-LhrcentralRows @(0, 1, 2)
@@ -920,7 +926,9 @@ $lhrScope = ConvertTo-ScopeJson (New-LhrcentralRows @(0, 1, 2))
 foreach ($arguments in @(@{ PublicationMode = 'AVAILABLE' }, @{ PublicationMode = 'HIL_ONLY'; HilTargetsJson = $targets },
                          @{ PublicationMode = 'HIL_ONLY'; HilTargetMac = 'ac:27:6e:a3:44:68' },
                          @{ PublicationMode = 'HIL_ONLY'; HilTargetsJson = (ConvertTo-ScopeJson $lhrMutations['serial']) },
-                         @{ PublicationMode = 'HIL_ONLY'; HilTargetsJson = (ConvertTo-ScopeJson $lhrMutations['order']) })) {
+                         @{ PublicationMode = 'HIL_ONLY'; HilTargetsJson = (ConvertTo-ScopeJson $lhrMutations['order']) },
+                         @{ PublicationMode = 'HIL_ONLY'; HilTargetsJson = (ConvertTo-ScopeJson $lhrMutations['kasur']) },
+                         @{ PublicationMode = 'HIL_ONLY'; HilTargetsJson = $kasurJson })) {
     $rejected = $false
     try { & $publish -SourceDirectory $source -StoreDirectory $store -Version 2.8.2 @arguments } catch { $rejected = $true }
     if (-not $rejected) { throw 'Unscoped 2.8.2 publication accepted' }
@@ -1131,6 +1139,68 @@ foreach ($identity in @(
     if (-not $rejected) { throw "K50 extension accepted $($identity.Version) $($identity.ExpectedGitSha)" }
 }
 if ((Get-FileHash -LiteralPath $k50Marker).Hash -cne $k50MarkerHash) { throw 'Refused K50 extension changed the 2.7.4 marker' }
+# The KASUR-01 and PATTOKI-01 extension appends two reviewed ESPs to the marker
+# of the immutable signed 2.8.2; the three LHRCENTRAL ESPs stay first.
+. (Join-Path $repo 'deploy/add/firmware-2-8-2-kasur-pattoki-hil-scope.ps1')
+$kasurArguments = @{
+    ExpectedGitSha = '6bd7ab71befd0ce7582b479b51a2ce26e64f75b7'
+    ExpectedImageSha256 = 'cefd609f97bb5bd9fc3f58646dad3879a444e86dc8279d8927021624ee26651f'
+    ExpectedApplicationSha256 = 'c5e0ea1011ee4afe4e7b59726a11f4f5f2468c63551bb3c18769223238566f41'
+    ExistingTargetsJson = (ConvertTo-ScopeJson @($kasurRows[0..2]))
+    ExtendedTargetsJson = $kasurJson
+}
+Assert-Zkt282KasurPattokiHilExtension @kasurArguments
+foreach ($field in @('ExpectedGitSha', 'ExpectedImageSha256', 'ExpectedApplicationSha256')) {
+    $changed = $kasurArguments.Clone()
+    $changed[$field] = '0' * $changed[$field].Length
+    $rejected = $false
+    try { Assert-Zkt282KasurPattokiHilExtension @changed } catch { $rejected = $true }
+    if (-not $rejected) { throw "KASUR-01 and PATTOKI-01 extension accepted changed $field" }
+}
+foreach ($mutation in @('existing-prefix', 'existing-connector', 'prefix', 'connector', 'mac', 'mac-case', 'serial', 'order', 'missing', 'repeat', 'extra', 'extra-key', 'new-only')) {
+    $changed = $kasurArguments.Clone()
+    $changedTargets = ConvertFrom-Json -InputObject $kasurJson
+    $changedTargets = @($changedTargets)
+    $existingTargets = @($changedTargets[0..2])
+    switch ($mutation) {
+        'existing-prefix' { $existingTargets = @($changedTargets[0..1]) }
+        'existing-connector' { $existingTargets = (New-LhrcentralRows @(0, 1, 2)) }
+        'prefix' { $changedTargets[2].connector_id = $lhrConnectors[2] }
+        'connector' { $changedTargets[3].connector_id = $lhrConnectors[0] }
+        'mac' { $changedTargets[3].mac = '00:11:22:33:44:55' }
+        'mac-case' { $changedTargets[4].mac = $changedTargets[4].mac.ToUpperInvariant() }
+        'serial' { $changedTargets[4].terminal_serial = 'replacement' }
+        'order' { $saved = $changedTargets[3]; $changedTargets[3] = $changedTargets[4]; $changedTargets[4] = $saved }
+        'missing' { $changedTargets = @($changedTargets[0..3]) }
+        'repeat' { $changedTargets[4] = $changedTargets[3] }
+        'extra' { $changedTargets = @($changedTargets) + @([pscustomobject]@{connector_id='replacement';mac='00:11:22:33:44:55';terminal_serial='replacement'}) }
+        'extra-key' { $changedTargets[3] | Add-Member -MemberType NoteProperty -Name display_name -Value 'KASUR-01' }
+        'new-only' { $changedTargets = @($changedTargets[3..4]) }
+    }
+    if ($mutation -in @('existing-prefix', 'existing-connector')) { $changed.ExistingTargetsJson = ConvertTo-ScopeJson $existingTargets }
+    else { $changed.ExtendedTargetsJson = ConvertTo-ScopeJson $changedTargets }
+    $rejected = $false
+    try { Assert-Zkt282KasurPattokiHilExtension @changed } catch { $rejected = $true }
+    if (-not $rejected) { throw "KASUR-01 and PATTOKI-01 extension accepted $mutation" }
+}
+# The real extension refuses any other 2.8.2 bytes or platform version before
+# the published marker changes.
+$kasurMarker = Join-Path $store '2.8.2/.hil-only.json'
+$kasurMarkerHash = (Get-FileHash -LiteralPath $kasurMarker).Hash
+$publishedKasur = Get-Content -LiteralPath (Join-Path $store '2.8.2/manifest.json') -Raw | ConvertFrom-Json
+foreach ($identity in @(
+    @{ Version = '2.8.2'; ExpectedGitSha = $publishedKasur.git_sha; ExpectedImageSha256 = $publishedKasur.image_sha256; ExpectedApplicationSha256 = $publishedKasur.application_sha256 },
+    @{ Version = '2.8.2'; ExpectedGitSha = $kasurArguments.ExpectedGitSha; ExpectedImageSha256 = $kasurArguments.ExpectedImageSha256; ExpectedApplicationSha256 = $kasurArguments.ExpectedApplicationSha256 },
+    @{ Version = '2.8.1'; ExpectedGitSha = $kasurArguments.ExpectedGitSha; ExpectedImageSha256 = $kasurArguments.ExpectedImageSha256; ExpectedApplicationSha256 = $kasurArguments.ExpectedApplicationSha256 },
+    @{ Version = '2.8.3'; ExpectedGitSha = $kasurArguments.ExpectedGitSha; ExpectedImageSha256 = $kasurArguments.ExpectedImageSha256; ExpectedApplicationSha256 = $kasurArguments.ExpectedApplicationSha256 })) {
+    $rejected = $false
+    try {
+        & (Join-Path $repo 'deploy/add/extend-ordered-hil-scope.ps1') -StoreDirectory $store @identity `
+            -ExistingTargetsJson $kasurArguments.ExistingTargetsJson -ExtendedTargetsJson $kasurJson -PreviewOnly
+    } catch { $rejected = $true }
+    if (-not $rejected) { throw "KASUR-01 and PATTOKI-01 extension accepted $($identity.Version) $($identity.ExpectedGitSha)" }
+}
+if ((Get-FileHash -LiteralPath $kasurMarker).Hash -cne $kasurMarkerHash) { throw 'Refused KASUR-01 and PATTOKI-01 extension changed the 2.8.2 marker' }
 # Family-labelled Hikvision bytes use a separate immutable package identity.
 $hikImage = Join-Path $source 'zone-lite-hikvision-3.1.0.bin'
 [IO.File]::WriteAllText($hikImage, 'Hikvision fixture, not deployable firmware')
